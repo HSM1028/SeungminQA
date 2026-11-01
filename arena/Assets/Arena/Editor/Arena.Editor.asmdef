@@ -1,0 +1,11 @@
+{
+    "name": "Arena.Editor",
+    "rootNamespace": "SeungminQA.Arena.Editor",
+    "references": [
+        "Arena.Runtime"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "autoReferenced": false
+}

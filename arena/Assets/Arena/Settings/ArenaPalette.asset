@@ -1,0 +1,43 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 2bb17c0ff1c507b4db8a7b547cc5906b, type: 3}
+  m_Name: ArenaPalette
+  m_EditorClassIdentifier: Arena.Runtime::SeungminQA.Arena.ArenaPalette
+  RoomFloor:
+  - {fileID: 2100000, guid: 2d662d35412bdec4b87f30174782b709, type: 2}
+  - {fileID: 2100000, guid: 101758201e2e8f64d910f4f8437829ec, type: 2}
+  - {fileID: 2100000, guid: b7feaee71e7e0bf40b5dbad9852ecb44, type: 2}
+  RoomWall:
+  - {fileID: 2100000, guid: 13f78a58fcd2bc24bae4ca13fe1ce139, type: 2}
+  - {fileID: 2100000, guid: 1bda674bc7f0e4d4497b8cb745b8520a, type: 2}
+  - {fileID: 2100000, guid: e0193af09b6033d47b61c0d235267b4e, type: 2}
+  CorridorFloor:
+  - {fileID: 2100000, guid: 0dce24be8a60df94782c51f439d67920, type: 2}
+  - {fileID: 2100000, guid: 956ef2cb17e1cd944a91f4a20c7db8f8, type: 2}
+  CorridorWall:
+  - {fileID: 2100000, guid: 897d18df1da443846a817fa3166666bc, type: 2}
+  - {fileID: 2100000, guid: 6353fe18c42ce3e438b0b966817017fb, type: 2}
+  JunctionFloor:
+  - {fileID: 2100000, guid: 0604d25a192e0504285a2840c75edd21, type: 2}
+  - {fileID: 2100000, guid: df11aff332171aa438efc85567fc0606, type: 2}
+  JunctionWall:
+  - {fileID: 2100000, guid: 6753f7b6ce81f0d4e943e614aedb9b8e, type: 2}
+  - {fileID: 2100000, guid: 0a22edd276eba9e4caaeec75a7bffdff, type: 2}
+  StartFloor: {fileID: 2100000, guid: ea308e9cad962e04d8fde8b1a49d4c70, type: 2}
+  StartWall: {fileID: 2100000, guid: 6f0185603f8dc1948a07a7c908bd682b, type: 2}
+  Landmark: {fileID: 2100000, guid: 53a10ca7ba75dd44886f81434c94680e, type: 2}
+  Door: {fileID: 2100000, guid: b982ee83f97f58049b0698994f7d6e28, type: 2}
+  Terminal: {fileID: 2100000, guid: cbfe8bb9ec4769544a148d9b2500cd7b, type: 2}
+  TerminalScreen: {fileID: 2100000, guid: be5c985c742e2254a9cfe1e2219d3b6e, type: 2}
+  Exit: {fileID: 2100000, guid: 78f22f0f8016fda4f910414a8e8259e7, type: 2}
+  Crate: {fileID: 2100000, guid: ae5ba68b8ba1b5842866c848a2bb438c, type: 2}
+  Pit: {fileID: 2100000, guid: 768efb8498973694c9ec3ffe517e2744, type: 2}

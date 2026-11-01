@@ -1,0 +1,8 @@
+{
+    "name": "Arena.Runtime",
+    "rootNamespace": "SeungminQA.Arena",
+    "references": [
+        "Unity.InputSystem"
+    ],
+    "autoReferenced": true
+}
