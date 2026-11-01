@@ -14,3 +14,13 @@
 *.mp4
 # build_report.py로 다시 만들 수 있는 29 MB 발표 파일
 prototype-local-qa/docs/presentation/*.pptx
+
+# 아레나 Unity 프로젝트 생성물
+arena/Library/
+arena/Temp/
+arena/Logs/
+arena/UserSettings/
+arena/Builds/
+arena/*.csproj
+arena/*.sln
+arena/*.slnx
