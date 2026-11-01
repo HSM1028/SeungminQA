@@ -1,0 +1,98 @@
+{
+  "id": "cgw-full-input-intent",
+  "version": 1,
+  "name": "DRAFT CGW 전체 조작 · 현재 검증기 거부 예상",
+  "controls": [
+    {
+      "name": "MoveForward",
+      "key": "W",
+      "mode": "hold",
+      "durationMs": 200
+    },
+    {
+      "name": "MoveLeft",
+      "key": "A",
+      "mode": "hold",
+      "durationMs": 200
+    },
+    {
+      "name": "MoveBack",
+      "key": "S",
+      "mode": "hold",
+      "durationMs": 200
+    },
+    {
+      "name": "MoveRight",
+      "key": "D",
+      "mode": "hold",
+      "durationMs": 200
+    },
+    {
+      "name": "Jump",
+      "key": "Space",
+      "mode": "tap",
+      "durationMs": 80
+    },
+    {
+      "name": "Sprint",
+      "key": "Shift",
+      "mode": "hold",
+      "durationMs": 200
+    },
+    {
+      "name": "CrouchToggle",
+      "key": "Ctrl",
+      "mode": "tap",
+      "durationMs": 80
+    },
+    {
+      "name": "InteractAimed",
+      "key": "MouseLeft",
+      "mode": "tap",
+      "durationMs": 80
+    },
+    {
+      "name": "UiClick",
+      "key": "MouseLeft",
+      "mode": "tap",
+      "durationMs": 80
+    },
+    {
+      "name": "Look",
+      "key": "RelativeMouse",
+      "mode": "hold",
+      "durationMs": 100
+    },
+    {
+      "name": "DanceMenu",
+      "key": "T",
+      "mode": "hold",
+      "durationMs": 200
+    },
+    {
+      "name": "ForwardAlternate",
+      "key": "Up",
+      "mode": "hold",
+      "durationMs": 200
+    },
+    {
+      "name": "LeftAlternate",
+      "key": "Left",
+      "mode": "hold",
+      "durationMs": 200
+    },
+    {
+      "name": "BackAlternate",
+      "key": "Down",
+      "mode": "hold",
+      "durationMs": 200
+    },
+    {
+      "name": "RightAlternate",
+      "key": "Right",
+      "mode": "hold",
+      "durationMs": 200
+    }
+  ],
+  "anchors": []
+}

@@ -1,0 +1,25 @@
+{
+  "name": "CGW 4인 LAN · 1회 플레이",
+  "target": "qa/targets/cgw.json",
+  "profile": "qa/profiles/cgw.json",
+  "maxSeconds": 3600,
+  "closeAtEnd": true,
+  "players": [
+    {
+      "role": "host",
+      "scenario": "qa/scenarios/cgw-4p-host.json"
+    },
+    {
+      "role": "client1",
+      "scenario": "qa/scenarios/cgw-4p-client.json"
+    },
+    {
+      "role": "client2",
+      "scenario": "qa/scenarios/cgw-4p-client.json"
+    },
+    {
+      "role": "client3",
+      "scenario": "qa/scenarios/cgw-4p-client-abnormal.json"
+    }
+  ]
+}

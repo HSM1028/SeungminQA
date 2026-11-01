@@ -1,0 +1,30 @@
+{
+  "name": "CGW 조작 점검 (게임플레이 화면에서 시작)",
+  "notes": "메뉴 흐름과 무관하게 '실행 중인 게임에 연결'로 시작합니다. inventory 상태 설명은 실제 화면 확인 전 초안입니다.",
+  "maxSeconds": 600,
+  "states": {
+    "gameplay": "first-person 3D world view with the in-game HUD; no menu, inventory or loading panel covers the view",
+    "inventory": "an inventory panel or item grid is opened over the game view",
+    "loading": "a loading screen with a progress bar or loading text",
+    "menu": "a menu screen with buttons and no first-person game view behind it"
+  },
+  "steps": [
+    { "id": "ready", "title": "게임플레이 화면 확인", "timeoutSeconds": 120, "until": { "state": "gameplay" } },
+    { "id": "flashlight", "title": "손전등 껐다 켜기 (F)", "timeoutSeconds": 20,
+      "do": [ { "press": "flashlight" }, { "wait": 800 }, { "press": "flashlight" } ],
+      "until": { "state": "gameplay", "confirm": 1 } },
+    { "id": "inventory-open", "title": "인벤토리 열기 (TAB)", "timeoutSeconds": 15, "onTimeout": "continue",
+      "do": [ { "press": "inventory" } ], "until": { "state": "inventory" } },
+    { "id": "inventory-close", "title": "인벤토리 닫기 (TAB)", "timeoutSeconds": 15,
+      "do": [ { "press": "inventory" } ], "until": { "state": "gameplay" } },
+    { "id": "walk-look", "title": "이동과 시점 회전 (WASD · 마우스)", "timeoutSeconds": 30,
+      "do": [ { "press": "forward" }, { "look": [320, 0] }, { "press": "forward" }, { "look": [-640, 0] }, { "press": "left" }, { "press": "right" }, { "press": "backward" } ],
+      "until": { "state": "gameplay", "confirm": 1 }, "failIf": { "state": "menu" } },
+    { "id": "interact-kick", "title": "상호작용과 발차기 (E · 우클릭)", "timeoutSeconds": 20,
+      "do": [ { "press": "interact" }, { "wait": 500 }, { "press": "kick" } ],
+      "until": { "state": "gameplay", "confirm": 1 }, "failIf": { "state": "menu" } },
+    { "id": "explore", "title": "주변 탐색 (Qwen 행동 선택)", "timeoutSeconds": 90,
+      "do": [ { "explore": { "goal": "walk around the current area, face different directions and look at nearby objects without leaving the area", "actions": ["forward", "backward", "left", "right", "look_left", "look_right", "interact"], "maxActions": 12 } } ],
+      "until": { "all": [ { "afterSeconds": 40 }, { "state": "gameplay" } ], "confirm": 1 }, "failIf": { "state": "menu" } }
+  ]
+}

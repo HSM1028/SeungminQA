@@ -1,0 +1,13 @@
+SENTINELQA  /  PORTFOLIO 연구 주제
+연구·개발 계획 |  2026.09 01 / 07
+GAME QA AUTOMATION
+SentinelQA
+반복 플레이를
+재현 가능한 증거로
+실제 입력 · 영상 · 로그 · 성능을 연결하는 자동 QA 플랫폼
+Windows 우선 /   Unity 선택 연동
+01 PLAY
+↓
+02 OBSERVE
+↓
+03 REPRODUCE

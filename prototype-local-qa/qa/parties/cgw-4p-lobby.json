@@ -1,0 +1,25 @@
+{
+  "name": "CGW 4인 LAN · 로비→베이스캠프 확인",
+  "target": "qa/targets/cgw.json",
+  "profile": "qa/profiles/cgw.json",
+  "maxSeconds": 1200,
+  "closeAtEnd": true,
+  "players": [
+    {
+      "role": "host",
+      "scenario": "qa/scenarios/cgw-4p-host-lobby.json"
+    },
+    {
+      "role": "client1",
+      "scenario": "qa/scenarios/cgw-4p-client-lobby.json"
+    },
+    {
+      "role": "client2",
+      "scenario": "qa/scenarios/cgw-4p-client-lobby.json"
+    },
+    {
+      "role": "client3",
+      "scenario": "qa/scenarios/cgw-4p-client-lobby.json"
+    }
+  ]
+}

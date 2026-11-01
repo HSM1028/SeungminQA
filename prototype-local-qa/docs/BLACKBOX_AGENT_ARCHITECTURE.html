@@ -1,0 +1,867 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>SeungminQA 에이전트 도면</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+KR:wght@400;600&display=swap">
+<style>
+/* 단일 열: 그림 12장 뒤 기술 스택 표 */
+:root{
+  --paper:#FFFFFF;--paper-2:#FFFFFF;--node:#FFFFFF;--ink:#13203A;--ink-2:#53627C;--line:#A7B4C8;--grid:#E3E9F1;
+  --blue:#2459B8;--teal:#0F8475;--amber:#A86A12;--violet:#6A4CB4;--red:#C23B12;
+  --sans:"IBM Plex Sans KR","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --mono:"IBM Plex Mono","IBM Plex Sans KR",Consolas,ui-monospace,monospace;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --paper:#0C1422;--paper-2:#0F192A;--node:#122036;--ink:#E2E9F4;--ink-2:#9CADC6;--line:#3A4B67;--grid:#16233A;
+  --blue:#7AA9FF;--teal:#46C4B2;--amber:#E3A94F;--violet:#AA92FF;--red:#FF7C4E;color-scheme:dark}}
+:root[data-theme="dark"]{
+  --paper:#0C1422;--paper-2:#0F192A;--node:#122036;--ink:#E2E9F4;--ink-2:#9CADC6;--line:#3A4B67;--grid:#16233A;
+  --blue:#7AA9FF;--teal:#46C4B2;--amber:#E3A94F;--violet:#AA92FF;--red:#FF7C4E;color-scheme:dark}
+body{background:var(--paper);color:var(--ink);font-family:var(--sans)}
+main{max-width:1240px;margin:0 auto;padding-block:20px 48px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));display:grid;gap:26px}
+.lg{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;font-size:12px;color:var(--ink-2)}
+.lg .gap{width:1px;height:14px;background:var(--line)}
+.sw{display:inline-block;width:12px;height:12px;border:1.5px solid var(--ink-2);margin-right:6px;vertical-align:-2px;background:var(--node)}
+.sw.b{border-color:var(--blue);background:color-mix(in srgb,var(--blue) 12%,var(--node))}
+.sw.t{border-color:var(--teal);background:color-mix(in srgb,var(--teal) 12%,var(--node))}
+.sw.a{border-color:var(--amber);background:color-mix(in srgb,var(--amber) 12%,var(--node))}
+.sw.v{border-color:var(--violet);background:color-mix(in srgb,var(--violet) 12%,var(--node))}
+.sw.r{border-color:var(--red);background:color-mix(in srgb,var(--red) 12%,var(--node))}
+figure{margin:0;border:1px solid var(--line);background:var(--paper)}
+figcaption,.cap{display:flex;gap:10px;align-items:baseline;font-family:var(--mono);font-size:12px;color:var(--ink-2);padding:10px 14px 0}
+figcaption b,.cap b{color:var(--ink);font-weight:500}
+.sc{overflow-x:auto;padding:8px}
+.sc svg{display:block;width:100%;min-width:960px;height:auto}
+.sc text{font-family:var(--sans);font-size:13px;fill:var(--ink)}
+.sc .m{font-family:var(--mono);font-size:10.5px;fill:var(--ink-2)}
+.sc .tag{font-family:var(--mono);font-size:10.5px;fill:var(--ink-2);letter-spacing:.05em}
+.sc .s{font-size:12px}
+.sc .big{font-family:var(--mono);font-size:22px;font-weight:500}
+.sc .w6{font-weight:600}
+.sc .rd{fill:var(--red)}
+.sc .c{text-anchor:middle}
+.sc .en{text-anchor:end}
+.sc .b{fill:var(--node);stroke:var(--ink-2);stroke-width:1.1}
+.sc .bb{fill:color-mix(in srgb,var(--blue) 8%,var(--node));stroke:var(--blue)}
+.sc .bt{fill:color-mix(in srgb,var(--teal) 9%,var(--node));stroke:var(--teal)}
+.sc .ba{fill:color-mix(in srgb,var(--amber) 9%,var(--node));stroke:var(--amber)}
+.sc .bv{fill:color-mix(in srgb,var(--violet) 9%,var(--node));stroke:var(--violet)}
+.sc .br{fill:color-mix(in srgb,var(--red) 8%,var(--node));stroke:var(--red)}
+.sc .dsh{stroke-dasharray:4 3}
+.sc .hd{fill:color-mix(in srgb,var(--ink) 9%,var(--node));stroke:var(--ink-2);stroke-width:1.1}
+.sc .fr{fill:none;stroke:var(--line);stroke-width:1;stroke-dasharray:5 4}
+.sc .dv{stroke:var(--line);stroke-width:1}
+.sc .e{fill:none;stroke:var(--ink-2);stroke-width:1.3;marker-end:url(#ah)}
+.sc .e.r{stroke:var(--red);marker-end:url(#ahr)}
+.sc .e.v{stroke:var(--violet);marker-end:url(#ahv)}
+.sc .e.a{stroke:var(--amber);marker-end:url(#aha)}
+.sc .e.d{stroke-dasharray:5 4}
+.sc .e.two{marker-start:url(#ah)}
+.sc .ln0{fill:none;stroke:var(--red);stroke-width:1.3}
+.sc .brk{fill:none;stroke:var(--ink-2);stroke-width:1}
+.sc .ln{fill:none;stroke-width:20}
+.sc .sb{stroke:var(--blue)}.sc .st{stroke:var(--teal)}.sc .sa{stroke:var(--amber)}.sc .sv{stroke:var(--violet)}
+.sc .fade{opacity:.35}
+.sc .gl{stroke:var(--line);stroke-width:1;opacity:.55}
+.sc .g1{fill:color-mix(in srgb,var(--blue) 20%,var(--node))}
+.sc .g2{fill:color-mix(in srgb,var(--amber) 24%,var(--node))}
+.sc .g3{fill:color-mix(in srgb,var(--teal) 22%,var(--node))}
+.sc .win{fill:color-mix(in srgb,var(--red) 8%,transparent)}
+.sc .inc{stroke:var(--red);stroke-width:1.5}
+.sc .tk{stroke:var(--ink-2);stroke-width:1.3}
+.sc .pm{fill:none;stroke:var(--teal);stroke-width:1.6}
+.sc .thr{stroke:var(--red);stroke-width:1;stroke-dasharray:3 3}
+.sc .dots{stroke:var(--ink-2);stroke-width:5;stroke-linecap:round}
+.sc .vid{stroke:var(--teal);stroke-width:8}
+.sc .sep{stroke:var(--line);stroke-width:1}
+.sc .s1{fill:var(--red)}.sc .s2{fill:var(--amber)}.sc .s3{fill:var(--blue)}
+.sc .ct{font-family:var(--mono);font-size:10px;fill:var(--paper);text-anchor:middle;font-weight:500}
+.sc .on{fill:var(--blue)}
+.sc .off{fill:none;stroke:var(--line);stroke-width:1.5}
+.sc .bar{fill:color-mix(in srgb,var(--blue) 55%,var(--node))}
+.sc .barr{fill:color-mix(in srgb,var(--red) 50%,var(--node))}
+.sc .bara{fill:color-mix(in srgb,var(--amber) 55%,var(--node))}
+.sc .barn{fill:color-mix(in srgb,var(--ink-2) 40%,var(--node))}
+.sc .bo{fill:none;stroke:var(--ink-2);stroke-width:1}
+.sc .cA{fill:color-mix(in srgb,var(--amber) 18%,var(--node));stroke:var(--amber)}
+.sc .cR{fill:color-mix(in srgb,var(--red) 16%,var(--node));stroke:var(--red)}
+.sc .cB{fill:color-mix(in srgb,var(--blue) 16%,var(--node));stroke:var(--blue)}
+.sc .cN{fill:var(--node);stroke:var(--line)}
+.mk{fill:var(--ink-2)}.mkr{fill:var(--red)}.mkv{fill:var(--violet)}.mka{fill:var(--amber)}
+.tb{border:1px solid var(--line);background:var(--paper);min-width:0}
+.tw{overflow-x:auto}
+table{width:100%;min-width:760px;border-collapse:collapse;font-size:13px}
+th{text-align:left;font-family:var(--mono);font-size:11px;font-weight:500;color:var(--ink-2);letter-spacing:.05em;padding:7px 12px;border-bottom:1px solid var(--line)}
+td{padding:7px 12px;border-bottom:1px solid var(--grid);vertical-align:top;line-height:1.45}
+tr:last-child td{border-bottom:0}
+td.k{font-weight:600;white-space:nowrap;width:16%}
+td.x{width:30%}
+td.v{font-family:var(--mono);font-size:12px;color:var(--ink-2)}
+td.z{width:96px;white-space:nowrap}
+.st{display:inline-block;font-family:var(--mono);font-size:11px;padding:1px 7px;border-radius:2px;white-space:nowrap;border:1px solid}
+.st.u{background:var(--ink);color:var(--paper);border-color:var(--ink)}
+.st.p{color:var(--blue);border-color:var(--blue);background:color-mix(in srgb,var(--blue) 10%,transparent)}
+.st.k{color:var(--ink-2);border-color:var(--line);border-style:dashed}
+.st.d{color:var(--amber);border-color:var(--amber);background:color-mix(in srgb,var(--amber) 10%,transparent)}
+.num{font-variant-numeric:tabular-nums}
+</style>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk" d="M0,1 L9,5 L0,9 z"/></marker>
+<marker id="ahr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mkr" d="M0,1 L9,5 L0,9 z"/></marker>
+<marker id="ahv" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mkv" d="M0,1 L9,5 L0,9 z"/></marker>
+<marker id="aha" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mka" d="M0,1 L9,5 L0,9 z"/></marker>
+</defs></svg>
+
+<main>
+
+<div class="lg">
+<span><i class="sw b"></i>제어·하네스</span><span><i class="sw t"></i>지각·GPU</span><span><i class="sw a"></i>기억·지식</span><span><i class="sw v"></i>VLM</span><span><i class="sw r"></i>사건·보고</span><span><i class="sw"></i>게임·외부</span>
+<span class="gap"></span>
+<span class="st u">사용 중</span><span class="st p">도입 예정</span><span class="st k">후보</span><span class="st d">설계</span>
+</div>
+
+<!-- 01 -->
+<figure><figcaption><b>01</b>시스템 구성</figcaption><div class="sc">
+<svg viewBox="0 0 1200 620" role="img" aria-label="시스템 구성">
+<path class="e" d="M110,70 V20 H1078 V68"/>
+<text class="m c" x="600" y="15">Player.log 꼬리 · PresentMon ETW · 프로세스 계측</text>
+<path class="e" d="M455,70 V44 H1052 V68"/>
+<text class="m c" x="760" y="39">에이전트 이벤트 · step_id · place_id 태그</text>
+
+<rect class="fr" x="20" y="70" width="180" height="530"/>
+<text class="tag" x="30" y="86">게임 인스턴스 ×1~4</text>
+<rect class="b" x="36" y="96" width="148" height="50" rx="3"/><text class="c" x="110" y="117">Host</text><text class="m c" x="110" y="134">CGW.exe · 창 모드</text>
+<rect class="b" x="36" y="156" width="148" height="50" rx="3"/><text class="c" x="110" y="177">Client 1</text><text class="m c" x="110" y="194">CGW.exe · 창 모드</text>
+<rect class="b" x="36" y="216" width="148" height="50" rx="3"/><text class="c" x="110" y="237">Client 2</text><text class="m c" x="110" y="254">CGW.exe · 창 모드</text>
+<rect class="b" x="36" y="276" width="148" height="50" rx="3"/><text class="c" x="110" y="297">Client 3</text><text class="m c" x="110" y="314">CGW.exe · 창 모드</text>
+<rect class="b" x="36" y="346" width="148" height="44" rx="3"/><text class="c" x="110" y="365">Player.log</text><text class="m c" x="110" y="381">인스턴스별 · 꼬리 읽기</text>
+<rect class="b dsh" x="36" y="404" width="148" height="60" rx="3"/><text class="c" x="110" y="424">QA 빌드 관찰 로그</text><text class="m c" x="110" y="441">[QA-OBS] 0.5 s</text><text class="m c" x="110" y="455">채점 전용</text>
+<rect class="b" x="36" y="482" width="148" height="44" rx="3"/><text class="c" x="110" y="501">빌드 exe</text><text class="m c" x="110" y="517">SHA-256 기록</text>
+<rect class="b" x="36" y="536" width="148" height="50" rx="3"/><text class="c" x="110" y="557">조작 프로필·시나리오</text><text class="m c" x="110" y="574">게임 카드 · JSON</text>
+
+<path class="e" d="M288,121 H204"/><text class="m c" x="245" y="115">키·마우스</text>
+<path class="e" d="M202,171 H286"/><text class="m c" x="245" y="165">화면 프레임</text>
+
+<rect class="fr" x="290" y="70" width="330" height="390"/>
+<text class="tag" x="300" y="86">에이전트 워커 · 창 1개당 1개</text>
+<rect class="b bb" x="306" y="96" width="96" height="50" rx="3"/><text class="c" x="354" y="117">캡처</text><text class="m c" x="354" y="134">WGC/DXGI 30 Hz</text>
+<rect class="b bb" x="410" y="96" width="92" height="50" rx="3"/><text class="c" x="456" y="117">입력</text><text class="m c" x="456" y="134">SendInput</text>
+<rect class="b bb" x="510" y="96" width="94" height="50" rx="3"/><text class="c" x="557" y="117">에피소드</text><text class="m c" x="557" y="134">시도·시드·F8</text>
+<rect class="b bb" x="306" y="158" width="298" height="44" rx="3"/><text class="c" x="455" y="177">시나리오 엔진</text><text class="m c" x="455" y="193">runner.py Engine · schedule · agent 행동</text>
+<rect class="b bv" x="306" y="214" width="145" height="50" rx="3"/><text class="c" x="378.5" y="235">상위 계획기</text><text class="m c" x="378.5" y="252">VLM · 사건 기반</text>
+<rect class="b bb" x="459" y="214" width="145" height="50" rx="3"/><text class="c" x="531.5" y="235">검증기</text><text class="m c" x="531.5" y="252">단계 완료·막힘</text>
+<rect class="b bb" x="306" y="276" width="298" height="50" rx="3"/><text class="c" x="455" y="297">스킬 실행기 · 10 Hz</text><text class="m c" x="455" y="314">navigate · interact · explore · search · flee</text>
+<rect class="b bb" x="306" y="338" width="145" height="50" rx="3"/><text class="c" x="378.5" y="359">시행착오 휴리스틱</text><text class="m c" x="378.5" y="376">예산·사다리·UCB</text>
+<rect class="b ba" x="459" y="338" width="145" height="50" rx="3"/><text class="c" x="531.5" y="359">L1 시도 내 지도</text><text class="m c" x="531.5" y="376">노드·통로·프런티어</text>
+<rect class="b bb" x="306" y="400" width="298" height="44" rx="3"/><text class="c" x="455" y="419">기록기</text><text class="m c" x="455" y="435">프레임 10 Hz JPEG · 행동 · 판단</text>
+
+<path class="e d" d="M455,480 V462"/><text class="m" x="464" y="475">실행·관찰</text>
+<rect class="b" x="290" y="480" width="330" height="56" rx="3"/><text class="c" x="455" y="503">SeungminQA Studio</text><text class="m c" x="455" y="521">.NET 10 · Avalonia 11.3.7 · SkiaSharp · SQLite</text>
+<rect class="b" x="290" y="550" width="330" height="50" rx="3"/><text class="c" x="455" y="571">artifacts/</text><text class="m c" x="455" y="588">episodes · runs · incidents · 원본 7일 순환</text>
+
+<path class="e" d="M620,118 H656"/><text class="m c" x="640" y="112">프레임</text>
+<path class="e" d="M660,172 H624"/><text class="m c" x="640" y="166">결과</text>
+<path class="e v" d="M620,239 C642,239 632,372 656,372"/>
+<path class="e two" d="M620,363 C642,363 634,475 656,475"/>
+
+<rect class="fr" x="660" y="70" width="250" height="250"/>
+<text class="tag" x="670" y="86">지각 서버 · GPU</text>
+<rect class="b bt" x="676" y="96" width="218" height="44" rx="3"/><text class="c" x="785" y="115">이미지 인코더</text><text class="m c" x="785" y="131">SigLIP 2 · DINOv3 · V-JEPA 2</text>
+<rect class="b bt" x="676" y="148" width="105" height="44" rx="3"/><text class="c" x="728.5" y="167">깊이</text><text class="m c" x="728.5" y="183">DA-V2 Small</text>
+<rect class="b bt" x="789" y="148" width="105" height="44" rx="3"/><text class="c" x="841.5" y="167">개방 어휘 검출</text><text class="m c" x="841.5" y="183">OWLv2 후보</text>
+<rect class="b bt" x="676" y="200" width="218" height="40" rx="3"/><text class="c" x="785" y="225">상태·장소·방 유형 kNN</text>
+<rect class="b bt" x="676" y="248" width="218" height="56" rx="3"/><text class="c" x="785" y="270">월드모델 예측기</text><text class="m c" x="785" y="288">행동 조건 · MPC(CEM) 5 Hz</text>
+<rect class="b bv" x="660" y="340" width="250" height="64" rx="3"/><text class="c" x="785" y="362">LM Studio · Qwen3.5-4B</text><text class="m c" x="785" y="379">Q4_K_M + mmproj · JSON 스키마</text><text class="m c" x="785" y="394">127.0.0.1:1234</text>
+<rect class="fr" x="660" y="424" width="250" height="176"/>
+<text class="tag" x="670" y="440">지식 저장소 · 게임별</text>
+<rect class="b ba" x="676" y="450" width="105" height="50" rx="3"/><text class="c" x="728.5" y="471">HNSW</text><text class="m c" x="728.5" y="488">L2·L3 벡터</text>
+<rect class="b ba" x="789" y="450" width="105" height="50" rx="3"/><text class="c" x="841.5" y="471">SQLite</text><text class="m c" x="841.5" y="488">그래프·규칙·경로</text>
+<rect class="b ba" x="676" y="510" width="218" height="36" rx="3"/><text class="c s" x="785" y="533">L3 원형·모듈·사전확률·규칙</text>
+<rect class="b ba dsh" x="676" y="554" width="218" height="36" rx="3"/><text class="c s" x="785" y="577">정리 작업 · 50시도마다·야간</text>
+
+<rect class="fr" x="950" y="70" width="230" height="300"/>
+<text class="tag" x="960" y="86">타임라인 버스 · QPC 공통 시계</text>
+<rect class="b" x="966" y="96" width="198" height="30" rx="3"/><text class="c s" x="1065" y="116">에이전트 이벤트</text>
+<rect class="b" x="966" y="132" width="198" height="30" rx="3"/><text class="c s" x="1065" y="152">로그 꼬리 · 50 ms</text>
+<rect class="b" x="966" y="168" width="198" height="30" rx="3"/><text class="c s" x="1065" y="188">PresentMon · 프레임마다</text>
+<rect class="b" x="966" y="204" width="198" height="30" rx="3"/><text class="c s" x="1065" y="224">NVML·psutil · 1 Hz</text>
+<rect class="b" x="966" y="240" width="198" height="30" rx="3"/><text class="c s" x="1065" y="260">ETW 네트워크 · 1 Hz</text>
+<rect class="b" x="966" y="276" width="198" height="30" rx="3"/><text class="c s" x="1065" y="296">영상 프레임 번호</text>
+<rect class="hd" x="966" y="318" width="198" height="40" rx="3"/><text class="m c" x="1065" y="342">timeline.sqlite</text>
+<path class="e r" d="M1065,370 V388"/>
+<rect class="fr" x="950" y="390" width="230" height="160"/>
+<text class="tag" x="960" y="406">사건 파이프라인</text>
+<rect class="b br" x="966" y="414" width="198" height="28" rx="3"/><text class="c s" x="1065" y="433">탐지기 10종</text>
+<rect class="b br" x="966" y="448" width="198" height="28" rx="3"/><text class="c s" x="1065" y="467">증거 묶음 −15 s ~ +5 s</text>
+<rect class="b br" x="966" y="482" width="198" height="28" rx="3"/><text class="c s" x="1065" y="501">서명 · 중복 · 회귀</text>
+<rect class="b br" x="966" y="516" width="198" height="26" rx="3"/><text class="c s" x="1065" y="534">라우터 · outbox</text>
+<path class="e r" d="M986,550 V564"/><path class="e r" d="M1065,550 V564"/><path class="e r" d="M1144,550 V564"/>
+<rect class="b br" x="950" y="566" width="72" height="34" rx="3"/><text class="c s" x="986" y="588">GitHub</text>
+<rect class="b br" x="1029" y="566" width="72" height="34" rx="3"/><text class="c s" x="1065" y="588">Discord</text>
+<rect class="b br" x="1108" y="566" width="72" height="34" rx="3"/><text class="c s" x="1144" y="588">Slack</text>
+</svg></div></figure>
+
+<!-- 02 -->
+<figure><figcaption><b>02</b>실행 주기 · 지연 예산 (0~1,000 ms 축척)</figcaption><div class="sc">
+<svg viewBox="0 0 1200 400" role="img" aria-label="실행 주기와 지연 예산">
+<line class="gl" x1="220" y1="40" x2="220" y2="356"/><line class="gl" x1="310" y1="40" x2="310" y2="356"/><line class="gl" x1="400" y1="40" x2="400" y2="356"/><line class="gl" x1="490" y1="40" x2="490" y2="356"/><line class="gl" x1="580" y1="40" x2="580" y2="356"/><line class="gl" x1="670" y1="40" x2="670" y2="356"/><line class="gl" x1="760" y1="40" x2="760" y2="356"/><line class="gl" x1="850" y1="40" x2="850" y2="356"/><line class="gl" x1="940" y1="40" x2="940" y2="356"/><line class="gl" x1="1030" y1="40" x2="1030" y2="356"/><line class="gl" x1="1120" y1="40" x2="1120" y2="356"/>
+<text class="m c num" x="220" y="376">0</text><text class="m c num" x="310" y="376">100</text><text class="m c num" x="400" y="376">200</text><text class="m c num" x="490" y="376">300</text><text class="m c num" x="580" y="376">400</text><text class="m c num" x="670" y="376">500</text><text class="m c num" x="760" y="376">600</text><text class="m c num" x="850" y="376">700</text><text class="m c num" x="940" y="376">800</text><text class="m c num" x="1030" y="376">900</text><text class="m c num" x="1120" y="376">1000 ms</text>
+
+<text x="20" y="62">캡처</text><text class="m" x="20" y="77">30 Hz · ≤10 ms</text>
+<line class="ln sb" x1="220" y1="64" x2="1120" y2="64" stroke-dasharray="9 21"/>
+<text x="20" y="106">이미지 인코더</text><text class="m" x="20" y="121">10–15 Hz · ≤40 ms</text>
+<line class="ln st" x1="220" y1="108" x2="1120" y2="108" stroke-dasharray="36 54"/>
+<text x="20" y="150">깊이</text><text class="m" x="20" y="165">5 Hz · ≤60 ms</text>
+<line class="ln st" x1="220" y1="152" x2="1120" y2="152" stroke-dasharray="54 126"/>
+<text x="20" y="194">개방 어휘 검출</text><text class="m" x="20" y="209">2–5 Hz · ≤120 ms · 탐색 중</text>
+<line class="ln st" x1="220" y1="196" x2="1120" y2="196" stroke-dasharray="108 297"/>
+<text x="20" y="238">스킬 제어 루프</text><text class="m" x="20" y="253">10 Hz · 주기 ≤100 ms</text>
+<line class="ln sb" x1="220" y1="240" x2="1120" y2="240" stroke-dasharray="88 2"/>
+<text x="20" y="282">월드모델 MPC</text><text class="m" x="20" y="297">5 Hz · ≤150 ms</text>
+<line class="ln sa" x1="220" y1="284" x2="1120" y2="284" stroke-dasharray="135 45"/>
+<text x="20" y="326">VLM</text><text class="m" x="20" y="341">사건 기반 · 0.5–1.5 s · 비동기</text>
+<line class="ln sv" x1="328" y1="328" x2="778" y2="328"/>
+<line class="ln sv fade" x1="778" y1="328" x2="1120" y2="328"/>
+<text class="m" x="1128" y="332">→ 1.5 s</text>
+</svg></div></figure>
+
+<!-- 03 -->
+<figure><figcaption><b>03</b>기억 4층 · 맵이 바뀌어도 남는 것</figcaption><div class="sc">
+<svg viewBox="0 0 1200 500" role="img" aria-label="기억 4층 구조">
+<text class="tag" x="44" y="30">층</text><text class="tag" x="192" y="30">내용</text><text class="tag" x="482" y="30">수명</text><text class="tag" x="632" y="30">크기 상한</text>
+<path class="brk" d="M32,44 H26 V340 H32"/>
+<text class="m c" transform="translate(16,192) rotate(-90)">판단 경로</text>
+
+<rect class="b ba" x="180" y="44" width="640" height="72" rx="3"/>
+<line class="dv" x1="470" y1="52" x2="470" y2="108"/><line class="dv" x1="620" y1="52" x2="620" y2="108"/>
+<text class="big" x="44" y="78">L3</text><text x="44" y="100">전이 지식</text>
+<text x="192" y="74">물체 원형 · 방 모듈 유형 · 사전확률</text><text class="m" x="192" y="94">기술 모델 · 반성 규칙(의미 문맥 키)</text>
+<text x="482" y="74">게임 단위 영구</text><text class="m" x="482" y="94">빌드 버전 태그</text>
+<text x="632" y="74">C×32 · M×64</text><text class="m" x="632" y="94">규칙 ≤2,000 · 문맥당 ≤8</text>
+
+<rect class="b ba" x="180" y="156" width="640" height="72" rx="3"/>
+<line class="dv" x1="470" y1="164" x2="470" y2="220"/><line class="dv" x1="620" y1="164" x2="620" y2="220"/>
+<text class="big" x="44" y="190">L2</text><text x="44" y="212">고정 지도 캐시</text>
+<text x="192" y="186">고정 구역 장소 그래프</text><text class="m" x="192" y="206">경로 캐시 · 지도 서명</text>
+<text x="482" y="186">빌드 단위 · LRU</text><text class="m" x="482" y="206">빌드 변경 시 신뢰 ×0.5</text>
+<text x="632" y="186">지도 ≤20 × 노드 ≤5,000</text><text class="m" x="632" y="206">HNSW + SQLite</text>
+
+<path class="e a" d="M300,266 V231"/><text class="m" x="312" y="253">승격 · 같은 서명 3회 일관 관측</text>
+
+<rect class="b bb" x="180" y="268" width="640" height="72" rx="3"/>
+<line class="dv" x1="470" y1="276" x2="470" y2="332"/><line class="dv" x1="620" y1="276" x2="620" y2="332"/>
+<text class="big" x="44" y="302">L1</text><text x="44" y="324">시도 내 지도</text>
+<text x="192" y="298">이번 판 위상 지도</text><text class="m" x="192" y="318">노드 흡수 · 통로 · 미탐색 경계 · 루프 닫기</text>
+<text x="482" y="298">시도 종료 시 폐기</text><text class="m" x="482" y="318">요약만 L0</text>
+<text x="632" y="298">노드 ≤5,000</text><text class="m" x="632" y="318">메모리 · 판 크기 비례</text>
+
+<line class="sep" x1="20" y1="372" x2="1180" y2="372" stroke-dasharray="6 4"/>
+<text class="m" x="44" y="392">판단 경로 밖</text>
+
+<rect class="b dsh" x="180" y="404" width="640" height="72" rx="3"/>
+<line class="dv" x1="470" y1="412" x2="470" y2="468"/><line class="dv" x1="620" y1="412" x2="620" y2="468"/>
+<text class="big" x="44" y="438">L0</text><text x="44" y="460">원본 기록</text>
+<text x="192" y="434">프레임 10 Hz · 행동 · 타임라인</text><text class="m" x="192" y="454">학습 · 재현 · 포렌식</text>
+<text x="482" y="434">7일 순환</text><text class="m" x="482" y="454">사건 묶음은 영구</text>
+<text x="632" y="434">≈300 MB/시도</text><text class="m" x="632" y="454">판단에 쓰지 않음</text>
+
+<path class="e a" d="M820,304 H850 V80 H823"/>
+<text class="m" x="862" y="196">성공 상호작용 장면 → 원형 · 방 유형</text>
+<path class="e d" d="M820,440 H1170 V64 H823"/>
+<text class="m" x="880" y="432">정리 작업 · 재군집 · 저빈도 제거 · 재학습</text>
+</svg></div></figure>
+
+<!-- 04 -->
+<figure><figcaption><b>04</b>판단 1회 · 비용 상한</figcaption><div class="sc">
+<svg viewBox="0 0 1200 420" role="img" aria-label="판단 1회 데이터 흐름">
+<path class="brk" d="M150,30 V22 H1090 V30"/><text class="m c" x="620" y="16">한 제어 주기 ≤100 ms · 10 Hz</text>
+<text class="m c" x="205" y="62">O(1)</text><text class="m c" x="365" y="62">O(log N) · ≤3 ms</text><text class="m c" x="535" y="62">O(1)+O(log P) · ≤3 ms</text>
+<rect class="b bb" x="20" y="70" width="100" height="50" rx="3"/><text class="c" x="70" y="91">프레임</text><text class="m c" x="70" y="108">30 Hz 캡처</text>
+<rect class="b bt" x="150" y="70" width="110" height="50" rx="3"/><text class="c" x="205" y="91">인코딩</text><text class="m c" x="205" y="108">≤40 ms</text>
+<rect class="b ba" x="290" y="70" width="150" height="50" rx="3"/><text class="c" x="365" y="91">ANN 조회</text><text class="m c" x="365" y="108">장소·방 유형·원형</text>
+<rect class="b ba" x="470" y="70" width="130" height="50" rx="3"/><text class="c" x="535" y="91">L1 갱신</text><text class="m c" x="535" y="108">흡수·엣지·프런티어</text>
+<polygon class="b bb" points="690,62 752,95 690,128 628,95"/><text class="c s" x="690" y="99">목표 보임?</text>
+<rect class="b bb" x="800" y="30" width="150" height="44" rx="3"/><text class="c" x="875" y="49">시각 서보잉</text><text class="m c" x="875" y="65">원형·검출 위치</text>
+<rect class="b ba" x="800" y="128" width="150" height="56" rx="3"/><text class="c" x="875" y="148">경로 결정</text><text class="m c" x="875" y="164">L2 캐시 O(1)</text><text class="m c" x="875" y="178">재계획 O(E log V)</text>
+<rect class="b bb" x="980" y="85" width="110" height="50" rx="3"/><text class="c" x="1035" y="106">스킬 실행</text><text class="m c" x="1035" y="123">≤100 ms</text>
+<rect class="b" x="1110" y="85" width="72" height="50" rx="3"/><text class="m c" x="1146" y="114">SendInput</text>
+<path class="e" d="M120,95 H148"/><path class="e" d="M260,95 H288"/><path class="e" d="M440,95 H468"/><path class="e" d="M600,95 H626"/>
+<path class="e" d="M690,62 V52 H798"/><text class="m c" x="744" y="46">예</text>
+<path class="e" d="M690,128 V156 H798"/><text class="m c" x="744" y="150">아니오</text>
+<path class="e" d="M950,52 H965 V100 H978"/><path class="e" d="M950,156 H965 V120 H978"/><path class="e" d="M1090,110 H1108"/>
+
+<path class="e v" d="M535,120 V240"/>
+<rect class="b bv dsh" x="240" y="222" width="200" height="104" rx="3"/>
+<text class="tag" x="250" y="240">VLM 호출 조건</text>
+<text class="m" x="250" y="262">① 새 방 유형 · 원형 없는 목표</text><text class="m" x="250" y="280">② 상태 판정 저신뢰</text><text class="m" x="250" y="298">③ 재시도 사다리 4단계</text><text class="m" x="250" y="316">④ 시도 종료 후 실패 서술</text>
+<path class="e v d" d="M440,274 H468"/>
+<polygon class="b bv" points="535,242 600,274 535,306 470,274"/><text class="c s" x="535" y="278">조건 충족?</text>
+<path class="e v" d="M600,274 H638"/><text class="m c" x="619" y="266">예</text>
+<path class="e" d="M535,306 V340"/><text class="m" x="545" y="334">아니오 → 호출 없음</text>
+<rect class="b bv" x="640" y="249" width="150" height="50" rx="3"/><text class="c" x="715" y="270">VLM 질의</text><text class="m c" x="715" y="287">LM Studio · 비동기</text>
+<path class="e v" d="M790,274 H828"/>
+<rect class="b ba" x="830" y="249" width="170" height="50" rx="3"/><text class="c" x="915" y="270">규칙 후보·목표 갱신</text><text class="m c" x="915" y="287">L3 규칙 · 상위 계획</text>
+<path class="e a d" d="M915,249 V187"/>
+<rect class="b ba" x="1020" y="249" width="160" height="50" rx="3"/><text class="c" x="1100" y="270">규칙 조회</text><text class="m c" x="1100" y="287">단계 시작·실패 · O(1)+k</text>
+<path class="e a" d="M1100,249 V170 H953"/>
+
+<text class="m c" x="600" y="384">판단 1회 비용 = O(log(C·k + M·k + P_fix) + k) · 누적 시도 수 n과 무관</text>
+<text class="m c rd" x="600" y="404">피할 구조: 전 프레임 색인 O(n·F) → 3,000회 ≈ 벡터 1,800만 · ≈55 GB · 판단마다 O(n)</text>
+</svg></div></figure>
+
+<!-- 05 -->
+<figure><figcaption><b>05</b>무작위 맵 목표 찾기</figcaption><div class="sc">
+<svg viewBox="0 0 1200 470" role="img" aria-label="무작위 맵 목표 찾기 절차">
+<rect class="b bb" x="470" y="16" width="260" height="40" rx="20"/><text class="c" x="600" y="41">단계 시작 · 목표 범주 X</text>
+<path class="e" d="M600,56 V78"/>
+<polygon class="b bb" points="600,80 690,114 600,148 510,114"/><text class="c s" x="600" y="118">X가 화면에 보임?</text>
+<path class="e" d="M690,114 H798"/><text class="m c" x="744" y="106">예 · 원형/검출</text>
+<rect class="b bb" x="800" y="91" width="170" height="46" rx="3"/><text class="c" x="885" y="110">시각 서보잉 접근</text><text class="m c" x="885" y="127">10 Hz 폐루프</text>
+<path class="e" d="M970,114 H1008"/>
+<rect class="b bb" x="1010" y="91" width="170" height="46" rx="3"/><text class="c" x="1095" y="110">도달 검증</text><text class="m c" x="1095" y="127">검증기 · 화면 조건</text>
+<path class="e" d="M1095,137 V170"/>
+<rect class="b bb" x="1010" y="172" width="170" height="36" rx="18"/><text class="c" x="1095" y="195">단계 완료</text>
+<path class="e" d="M600,148 V176"/><text class="m" x="612" y="166">아니오</text>
+<rect class="b ba" x="440" y="178" width="320" height="64" rx="3"/><text class="c" x="600" y="203">프런티어 점수 계산</text><text class="m c" x="600" y="224">P(방 유형 × X) + 새로움 − 이동 비용 − 위험</text>
+<path class="e" d="M600,242 V270"/>
+<rect class="b bb" x="440" y="272" width="320" height="44" rx="3"/><text class="c" x="600" y="291">최고 점수 프런티어로 이동</text><text class="m c" x="600" y="307">L1 그래프 경로 · navigate</text>
+<path class="e" d="M600,316 V342"/>
+<rect class="b ba" x="440" y="344" width="320" height="44" rx="3"/><text class="c" x="600" y="363">새 방 진입 · 방 유형 분류</text><text class="m c" x="600" y="379">kNN 방 원형</text>
+<path class="e" d="M600,388 V414"/>
+<rect class="b ba" x="440" y="416" width="320" height="40" rx="3"/><text class="c" x="600" y="441">사전확률 갱신 · L1 기록</text>
+<path class="e" d="M440,436 H404 V114 H508"/>
+
+<path class="e r d" d="M760,294 H798"/>
+<rect class="b br" x="800" y="270" width="280" height="48" rx="3"/><text class="c" x="940" y="290">크리처·위험 감지 → 도주 기술</text><text class="m c" x="940" y="307">L1 위험 표시 · L3 방 유형 위험도</text>
+<text class="m c" x="940" y="336">조건: 군집 거리 &gt; 기준 또는 원형 없음</text>
+<path class="e v" d="M760,366 H798"/>
+<rect class="b bv" x="800" y="342" width="280" height="50" rx="3"/><text class="c" x="940" y="362">VLM 상담</text><text class="m c" x="940" y="379">“X는 어디에 있을 법한가” → L3 규칙 후보</text>
+
+<rect class="b bb dsh" x="60" y="178" width="300" height="50" rx="3"/><text class="c" x="210" y="198">단계 예산 감시 · T_step</text><text class="m c" x="210" y="215">clamp(1.5 × p95, T_min, T_max)</text>
+<path class="e r" d="M210,228 V270"/><text class="m" x="222" y="252">초과</text>
+<rect class="b br" x="60" y="272" width="300" height="44" rx="3"/><text class="c" x="210" y="291">재시도 사다리 → 06</text><text class="m c" x="210" y="307">같은 엣지 · 대체 경로 · 국소 · VLM · 포기</text>
+</svg></div></figure>
+
+<!-- 06 -->
+<figure><figcaption><b>06</b>시행착오 휴리스틱</figcaption><div class="sc">
+<svg viewBox="0 0 1200 495" role="img" aria-label="시행착오 휴리스틱">
+<rect class="b" x="20" y="30" width="360" height="170" rx="3"/>
+<text class="tag" x="34" y="50">단계 시간 예산</text>
+<text class="m s" x="34" y="76">T_step = clamp(1.5 × p95(성공), T_min, T_max)</text>
+<text class="m" x="34" y="98">기록 5회 미만 → 단계 유형 기본값(축척)</text>
+<text class="s" x="34" y="124">메뉴</text><rect class="bar" x="130" y="114" width="33" height="12"/><text class="m num" x="169" y="124">30 s</text>
+<text class="s" x="34" y="146">이동</text><rect class="bar" x="130" y="136" width="132" height="12"/><text class="m num" x="268" y="146">120 s</text>
+<text class="s" x="34" y="168">상호작용</text><rect class="bar" x="130" y="158" width="22" height="12"/><text class="m num" x="158" y="168">20 s</text>
+<text class="s" x="34" y="190">탐색</text><rect class="bar" x="130" y="180" width="198" height="12"/><text class="m num" x="334" y="190">180 s</text>
+
+<rect class="b" x="20" y="220" width="360" height="110" rx="3"/>
+<text class="tag" x="34" y="240">탐색 · 활용 선택</text>
+<text class="m s" x="34" y="264">점수 = p̂ − λ·μ + β·√(ln N / t)</text>
+<text class="m" x="34" y="286">β 회차마다 감소 · 회귀 검증 모드 β = 0</text>
+<text class="m" x="34" y="306">탐색 시간 ≤ 시도의 20 %</text>
+
+<rect class="b" x="20" y="350" width="360" height="110" rx="3"/>
+<text class="tag" x="34" y="370">엣지 통계</text>
+<text class="m s" x="34" y="394">p̂ ~ Beta(성공 + 1, 실패 + 1)</text>
+<text class="m s" x="34" y="416">엣지 비용 = μ / p̂</text>
+<text class="m" x="34" y="438">갱신 O(1) · 이동평균 · 연속 실패 수</text>
+
+<path class="e" d="M410,384 V96"/><text class="m c" x="410" y="88">비용</text>
+<rect class="b bb" x="430" y="330" width="140" height="48" rx="3"/><text class="c" x="500" y="350">① 같은 엣지 재시도</text><text class="m c" x="500" y="367">자세·조준 보정</text>
+<rect class="b ba" x="580" y="272" width="140" height="48" rx="3"/><text class="c" x="650" y="292">② 대체 경로</text><text class="m c" x="650" y="309">그래프 차선</text>
+<rect class="b bb" x="730" y="214" width="140" height="48" rx="3"/><text class="c" x="800" y="234">③ 국소 탐색</text><text class="m c" x="800" y="251">반경 제한 · 30 s</text>
+<rect class="b bv" x="880" y="156" width="140" height="48" rx="3"/><text class="c" x="950" y="176">④ VLM 상담</text><text class="m c" x="950" y="193">화면 + 규칙 상위 k</text>
+<rect class="b br" x="1030" y="98" width="140" height="48" rx="3"/><text class="c" x="1100" y="118">⑤ 단계 포기</text><text class="m c" x="1100" y="135">진행 불가 사건 기록</text>
+<path class="e" d="M570,354 H575 V296 H578"/><path class="e" d="M720,296 H725 V238 H728"/><path class="e" d="M870,238 H875 V180 H878"/><path class="e r" d="M1020,180 H1025 V122 H1028"/>
+<text class="m" x="430" y="398">실패 시 한 칸 위로 · 칸마다 1회</text>
+
+<rect class="b" x="420" y="420" width="330" height="60" rx="3"/><text class="c" x="585" y="441">시도 중단</text><text class="m c" x="585" y="458">T_run 회귀 10분 · 탐색 20분</text><text class="m c" x="585" y="472">같은 단계 예산 초과 2회</text>
+<text class="m c" x="891" y="418">같은 장소 · 서로 다른 시도</text>
+<rect class="b" x="780" y="428" width="70" height="44" rx="3"/><text class="c s" x="815" y="447">시도 A</text><text class="m c rd" x="815" y="463">막힘</text>
+<rect class="b" x="856" y="428" width="70" height="44" rx="3"/><text class="c s" x="891" y="447">시도 B</text><text class="m c rd" x="891" y="463">막힘</text>
+<rect class="b" x="932" y="428" width="70" height="44" rx="3"/><text class="c s" x="967" y="447">시도 C</text><text class="m c rd" x="967" y="463">막힘</text>
+<path class="e r" d="M1002,450 H1036"/>
+<rect class="b br" x="1038" y="420" width="142" height="60" rx="3"/><text class="c" x="1109" y="442">지형 버그 후보</text><text class="m c" x="1109" y="459">사건 S3</text><text class="m c" x="1109" y="473">더 시도하지 않음</text>
+</svg></div></figure>
+
+<!-- 07 -->
+<figure><figcaption><b>07</b>지도 정체성 · 변하는 환경</figcaption><div class="sc">
+<svg viewBox="0 0 1200 430" role="img" aria-label="지도 정체성과 통로 상태">
+<rect class="fr" x="20" y="20" width="620" height="400"/>
+<text class="tag" x="30" y="36">지도 정체성 · 빌드 변경</text>
+<rect class="b bb" x="40" y="56" width="140" height="40" rx="20"/><text class="c" x="110" y="81">시도 시작</text>
+<path class="e" d="M110,96 V138"/>
+<rect class="b ba" x="40" y="140" width="180" height="56" rx="3"/><text class="c" x="130" y="162">지도 서명 수집</text><text class="m c" x="130" y="180">첫 노드 k = 5 + 씬 OCR</text>
+<path class="e" d="M220,150 H250 V84 H328"/><text class="m c" x="290" y="78">일치</text>
+<path class="e" d="M220,168 H328"/><text class="m c" x="276" y="162">부분 일치</text>
+<path class="e" d="M220,184 H270 V272 H328"/><text class="m c" x="300" y="266">불일치</text>
+<rect class="b ba" x="330" y="56" width="210" height="56" rx="3"/><text class="c" x="435" y="78">고정 지도 재주행</text><text class="m c" x="435" y="96">L2 경로 캐시 · VLM 0회</text>
+<rect class="b ba" x="330" y="150" width="210" height="56" rx="3"/><text class="c" x="435" y="172">모듈 지식 적용</text><text class="m c" x="435" y="190">부분 일치 · 재배치</text>
+<rect class="b bb" x="330" y="244" width="210" height="56" rx="3"/><text class="c" x="435" y="266">L1 탐색 모드</text><text class="m c" x="435" y="284">프런티어 · 목표 찾기</text>
+<path class="e" d="M540,84 H570 V272 H542"/><text class="m" x="578" y="180">어긋남</text>
+<path class="e a d" d="M330,290 H130 V328"/><text class="m c" x="230" y="284">시도 종료 시</text>
+<rect class="b ba" x="40" y="330" width="180" height="56" rx="3"/><text class="c" x="130" y="352">L2 승격</text><text class="m c" x="130" y="370">같은 서명 3회 일관</text>
+<path class="e" d="M230,358 H328"/><text class="m" x="240" y="350">빌드 해시 변경</text><text class="m" x="240" y="374">신뢰 ×0.5</text>
+<rect class="b bb" x="330" y="330" width="210" height="56" rx="3"/><text class="c" x="435" y="352">검증 모드</text><text class="m c" x="435" y="370">첫 K = 5회 · 탐색 0</text>
+<path class="e r" d="M540,358 H554"/>
+<rect class="b br" x="556" y="330" width="76" height="56" rx="3"/><text class="c" x="594" y="352">회귀 후보</text><text class="m c" x="594" y="370">사건</text>
+
+<rect class="fr" x="680" y="20" width="500" height="400"/>
+<text class="tag" x="690" y="36">통로(엣지) 상태 · 변하는 환경</text>
+<rect class="b ba" x="700" y="70" width="150" height="50" rx="3"/><text class="c" x="775" y="91">정상</text><text class="m c" x="775" y="108">Beta 통계 갱신</text>
+<rect class="b bb" x="990" y="70" width="170" height="50" rx="3"/><text class="c" x="1075" y="91">일시 차단</text><text class="m c" x="1075" y="108">TTL 30 s</text>
+<path class="e" d="M850,86 H988"/><text class="m c" x="919" y="80">통과 실패</text>
+<path class="e" d="M990,106 H852"/><text class="m c" x="919" y="122">만료 · 재시도 성공</text>
+<path class="e r" d="M1075,120 V188"/><text class="m" x="1085" y="158">3회 실패</text>
+<rect class="b br" x="990" y="190" width="170" height="50" rx="3"/><text class="c" x="1075" y="211">영구 차단</text><text class="m c" x="1075" y="228">이번 시도 · 재계획</text>
+<rect class="b" x="700" y="190" width="250" height="50" rx="3"/><text class="c" x="825" y="211">일시 장애물</text><text class="m c" x="825" y="228">닫힌 문 · 다른 플레이어 · 크리처</text>
+<path class="e d" d="M900,190 V90"/>
+<rect class="b br" x="700" y="290" width="150" height="50" rx="3"/><text class="c" x="775" y="311">크리처 감지</text><text class="m c" x="775" y="328">화면 검출</text>
+<path class="e r" d="M850,315 H878"/>
+<rect class="b bb" x="880" y="290" width="130" height="50" rx="3"/><text class="c" x="945" y="311">도주 기술</text><text class="m c" x="945" y="328">위험에서 멀어짐</text>
+<path class="e" d="M1010,315 H1038"/>
+<rect class="b ba" x="1040" y="290" width="130" height="50" rx="3"/><text class="c" x="1105" y="311">위험도 반영</text><text class="m c" x="1105" y="328">L1 지점 · L3 방 유형</text>
+<rect class="b ba" x="700" y="360" width="470" height="44" rx="3"/><text class="c" x="935" y="379">움직이는 목표 · 마지막 관측 위치와 시각 저장</text><text class="m c" x="935" y="396">오래된 관측일수록 신뢰 감소</text>
+</svg></div></figure>
+
+<!-- 08 -->
+<figure><figcaption><b>08</b>통합 타임라인 · 진행 시간 × 로그 × 프로파일</figcaption><div class="sc">
+<svg viewBox="0 0 1200 500" role="img" aria-label="통합 타임라인">
+<rect class="win" x="326.7" y="46" width="506.6" height="416"/>
+<text class="m" x="20" y="38">공통 시계 · t_mono_ns</text>
+<line class="tk" x1="200" y1="46" x2="960" y2="46"/>
+<line class="tk" x1="200" y1="46" x2="200" y2="52"/><line class="tk" x1="326.7" y1="46" x2="326.7" y2="52"/><line class="tk" x1="453.3" y1="46" x2="453.3" y2="52"/><line class="tk" x1="580" y1="46" x2="580" y2="52"/><line class="tk" x1="833.3" y1="46" x2="833.3" y2="52"/><line class="tk" x1="960" y1="46" x2="960" y2="52"/>
+<text class="m c num" x="200" y="38">−20 s</text><text class="m c num" x="326.7" y="38">−15 s</text><text class="m c num" x="453.3" y="38">−10 s</text><text class="m c num" x="580" y="38">−5 s</text><text class="m c rd" x="706.7" y="38">사건 t₀</text><text class="m c num" x="833.3" y="38">+5 s</text><text class="m c num" x="960" y="38">+10 s</text>
+
+<text class="s" x="20" y="73">Host · 단계</text>
+<rect class="g1" x="200" y="62" width="202.7" height="14"/><rect class="g2" x="402.7" y="62" width="304" height="14"/><rect class="g3" x="706.7" y="62" width="253.3" height="14"/>
+<text class="m c" x="301.3" y="73">출발 대기</text><text class="m c" x="554.7" y="73">트래블 로딩</text><text class="m c" x="833.3" y="73">TravelScene</text>
+<text class="s" x="20" y="105">Client 1 · 단계</text>
+<rect class="g1" x="200" y="94" width="202.7" height="14"/><rect class="g2" x="402.7" y="94" width="304" height="14"/><rect class="g3" x="706.7" y="94" width="253.3" height="14"/>
+<text class="s" x="20" y="137">Client 2 · 단계</text>
+<rect class="g1" x="200" y="126" width="202.7" height="14"/><rect class="g2" x="402.7" y="126" width="304" height="14"/><rect class="g3" x="706.7" y="126" width="253.3" height="14"/>
+<path class="e r" d="M833.3,146 H988"/>
+<line class="sep" x1="20" y1="152" x2="960" y2="152"/>
+
+<text class="w6" x="20" y="170">Client 3</text>
+<text class="s" x="20" y="187">단계</text>
+<rect class="g1" x="200" y="176" width="202.7" height="14"/><rect class="g2" x="402.7" y="176" width="304" height="14"/><rect class="g3" x="706.7" y="176" width="253.3" height="14"/>
+<text class="s" x="20" y="214">Player.log · 50 ms</text>
+<line class="tk" x1="260" y1="204" x2="260" y2="216"/><line class="tk" x1="402.7" y1="204" x2="402.7" y2="216"/><line class="tk" x1="470" y1="204" x2="470" y2="216"/><line class="tk" x1="650" y1="204" x2="650" y2="216"/><line class="tk" x1="706.7" y1="204" x2="706.7" y2="216"/><line class="tk" x1="760" y1="204" x2="760" y2="216"/><line class="tk" x1="890" y1="204" x2="890" y2="216"/>
+<text class="s" x="20" y="262">PresentMon · 프레임마다</text>
+<line class="thr" x1="200" y1="276" x2="960" y2="276"/><text class="m rd" x="204" y="270">정지 기준 max(100 ms, p99 × 3)</text>
+<path class="pm" d="M200,286 H702 L706.7,232 L711.4,286 H960"/>
+<text class="m rd" x="716" y="240">2,055 ms · TravelScene 진입</text>
+<text class="s" x="20" y="318">NVML·psutil · 1 Hz</text>
+<line class="dots" x1="200" y1="314" x2="960" y2="314" stroke-dasharray="0 25.333"/>
+<text class="s" x="20" y="346">ETW 네트워크 · 1 Hz</text>
+<line class="dots" x1="200" y1="342" x2="960" y2="342" stroke-dasharray="0 25.333"/>
+<text class="s" x="20" y="374">영상 · 10 fps</text>
+<line class="vid" x1="200" y1="370" x2="960" y2="370" stroke-dasharray="1 1.533"/>
+<text class="s" x="20" y="402">에이전트 이벤트</text>
+<line class="tk" x1="200" y1="392" x2="200" y2="404"/><line class="tk" x1="402.7" y1="392" x2="402.7" y2="404"/><line class="tk" x1="706.7" y1="392" x2="706.7" y2="404"/><line class="tk" x1="790" y1="392" x2="790" y2="404"/>
+<text class="s" x="20" y="432">행 태그</text>
+<text class="m" x="204" y="432">모든 샘플 → step_id · place_id · room_type</text>
+<line class="inc" x1="706.7" y1="46" x2="706.7" y2="462"/>
+<path class="brk" d="M326.7,466 V472 H833.3 V466"/>
+<text class="m c" x="580" y="488">증거 창 −15 s ~ +5 s</text>
+
+<rect class="b br" x="990" y="50" width="190" height="262" rx="3"/>
+<text class="tag" x="1002" y="70">증거 묶음</text>
+<text class="m" x="1002" y="96">로그 · 전 인스턴스</text><text class="m" x="1002" y="116">프레임 시간 그래프</text><text class="m" x="1002" y="136">시스템·네트워크 그래프</text><text class="m" x="1002" y="156">영상 클립</text><text class="m" x="1002" y="176">입력 기록</text><text class="m" x="1002" y="196">단계 · 장소</text><text class="m" x="1002" y="216">직전 화면 3장</text><text class="m" x="1002" y="236">재현 정보 · 시드</text><text class="m" x="1002" y="256">VLM 요약(추정 표시)</text><text class="m" x="1002" y="290">→ artifacts/incidents/</text>
+<rect class="b" x="990" y="330" width="190" height="136" rx="3"/>
+<text class="tag" x="1002" y="348">행 스키마</text>
+<text class="m" x="1002" y="370">t_mono_ns · t_wall</text><text class="m" x="1002" y="388">run_id · attempt</text><text class="m" x="1002" y="406">instance · source · kind</text><text class="m" x="1002" y="424">step_id · place_id</text><text class="m" x="1002" y="442">room_type · payload(JSON)</text>
+</svg></div></figure>
+
+<!-- 09 -->
+<figure><figcaption><b>09</b>사건 파이프라인 · 무인 보고</figcaption><div class="sc">
+<svg viewBox="0 0 1200 550" role="img" aria-label="사건 탐지와 보고">
+<rect class="fr" x="20" y="30" width="270" height="450"/>
+<text class="tag" x="30" y="46">탐지기 · 타임라인 구독</text>
+<rect class="b" x="32" y="58" width="246" height="36" rx="3"/><text class="s" x="42" y="73">크래시</text><text class="m" x="42" y="87">비정상 종료 · 덤프</text><rect class="s1" x="236" y="67" width="34" height="18" rx="2"/><text class="ct" x="253" y="80">S1</text>
+<rect class="b" x="32" y="100" width="246" height="36" rx="3"/><text class="s" x="42" y="115">예외·오류 로그</text><text class="m" x="42" y="129">처음 보는 서명 S2 · 반복 S3</text><rect class="s2" x="236" y="109" width="34" height="18" rx="2"/><text class="ct" x="253" y="122">S2</text>
+<rect class="b" x="32" y="142" width="246" height="36" rx="3"/><text class="s" x="42" y="157">프레임 정지</text><text class="m" x="42" y="171">&gt; max(100 ms, p99×3) · ≥1 s S2</text><rect class="s3" x="236" y="151" width="34" height="18" rx="2"/><text class="ct" x="253" y="164">S3</text>
+<rect class="b" x="32" y="184" width="246" height="36" rx="3"/><text class="s" x="42" y="199">지속 FPS 저하</text><text class="m" x="42" y="213">5 s 평균 &lt; p50 × 0.6</text><rect class="s3" x="236" y="193" width="34" height="18" rx="2"/><text class="ct" x="253" y="206">S3</text>
+<rect class="b" x="32" y="226" width="246" height="36" rx="3"/><text class="s" x="42" y="241">메모리 증가</text><text class="m" x="42" y="255">기울기 &gt; 기준 · 10분 지속</text><rect class="s3" x="236" y="235" width="34" height="18" rx="2"/><text class="ct" x="253" y="248">S3</text>
+<rect class="b" x="32" y="268" width="246" height="36" rx="3"/><text class="s" x="42" y="283">네트워크 이상</text><text class="m" x="42" y="297">끊김 · 송수신 ×5 · 동기화 경고</text><rect class="s2" x="236" y="277" width="34" height="18" rx="2"/><text class="ct" x="253" y="290">S2</text>
+<rect class="b" x="32" y="310" width="246" height="36" rx="3"/><text class="s" x="42" y="325">진행 불가</text><text class="m" x="42" y="339">예산 2회 초과 + 화면 변화 없음</text><rect class="s2" x="236" y="319" width="34" height="18" rx="2"/><text class="ct" x="253" y="332">S2</text>
+<rect class="b" x="32" y="352" width="246" height="36" rx="3"/><text class="s" x="42" y="367">지형 막힘</text><text class="m" x="42" y="381">같은 장소 · 다른 시도 3회</text><rect class="s3" x="236" y="361" width="34" height="18" rx="2"/><text class="ct" x="253" y="374">S3</text>
+<rect class="b" x="32" y="394" width="246" height="36" rx="3"/><text class="s" x="42" y="409">화면 이상</text><text class="m" x="42" y="423">규칙 → VLM 2회 확인</text><rect class="s3" x="236" y="403" width="34" height="18" rx="2"/><text class="ct" x="253" y="416">S3</text>
+<rect class="b" x="32" y="436" width="246" height="36" rx="3"/><text class="s" x="42" y="451">기대 불일치</text><text class="m" x="42" y="465">기대 상태가 아닌 화면</text><rect class="s2" x="236" y="445" width="34" height="18" rx="2"/><text class="ct" x="253" y="458">S2</text>
+
+<rect class="b" x="320" y="40" width="200" height="64" rx="3"/><text class="c" x="420" y="62">기준선</text><text class="m c" x="420" y="79">같은 빌드 최근 정상 시도</text><text class="m c" x="420" y="94">단계 × 방 유형별 분포</text>
+<path class="e" d="M320,72 H293"/>
+<path class="e r" d="M290,255 H318"/>
+<rect class="b br" x="320" y="230" width="110" height="50" rx="3"/><text class="c" x="375" y="251">사건</text><text class="m c" x="375" y="268">incident.json</text>
+<path class="e r" d="M430,255 H468"/>
+<rect class="b br" x="470" y="190" width="180" height="130" rx="3"/>
+<text class="tag" x="480" y="208">증거 묶음</text>
+<text class="m" x="480" y="230">창 −15 s ~ +5 s</text><text class="m" x="480" y="248">로그 · 그래프 · 클립</text><text class="m" x="480" y="266">입력 · 화면 3장</text><text class="m" x="480" y="284">재현 명령 · 시드</text><text class="m" x="480" y="302">VLM 요약(추정)</text>
+<path class="e r" d="M650,255 H688"/>
+<rect class="b br" x="690" y="190" width="180" height="130" rx="3"/>
+<text class="tag" x="700" y="208">서명 SHA-256</text>
+<text class="m" x="700" y="230">종류</text><text class="m" x="700" y="248">+ 정규화 메시지</text><text class="m" x="700" y="266">+ 스택 상위 3</text><text class="m" x="700" y="284">+ 씬 + 단계</text><text class="m" x="700" y="302">+ 방 유형</text>
+<path class="e r" d="M870,255 H908"/>
+<rect class="b br" x="910" y="170" width="130" height="170" rx="3"/>
+<text class="tag" x="920" y="188">회귀 판정</text>
+<rect class="cN" x="920" y="198" width="110" height="28" rx="2"/><text class="c s" x="975" y="217">신규</text>
+<rect class="cN" x="920" y="232" width="110" height="28" rx="2"/><text class="c s" x="975" y="251">재발</text>
+<rect class="cN" x="920" y="266" width="110" height="28" rx="2"/><text class="c s" x="975" y="285">해결 추정</text>
+<rect class="cN" x="920" y="300" width="110" height="28" rx="2"/><text class="m c" x="975" y="318">같은 서명 → 횟수</text>
+<path class="e r" d="M1040,255 H1068"/>
+<rect class="b br" x="1070" y="170" width="110" height="170" rx="3"/>
+<text class="tag" x="1080" y="188">라우터</text>
+<text class="s" x="1080" y="214">S1 즉시</text><text class="m" x="1080" y="230">전 채널</text>
+<text class="s" x="1080" y="256">S2 즉시</text><text class="m" x="1080" y="272">이슈 + 알림</text>
+<text class="s" x="1080" y="298">S3 다이제스트</text><text class="m" x="1080" y="314">하루 1회</text>
+<path class="e" d="M975,340 V358"/>
+<rect class="b" x="910" y="360" width="130" height="64" rx="3"/><text class="c" x="975" y="382">우선순위</text><text class="m c" x="975" y="399">심각도 가중</text><text class="m c" x="975" y="413">× log(1+n) × 영향 수</text>
+<path class="e" d="M1040,392 H1068"/>
+<path class="e r" d="M1125,340 V358"/>
+<rect class="b br" x="1070" y="360" width="110" height="64" rx="3"/><text class="c" x="1125" y="382">outbox</text><text class="m c" x="1125" y="399">백오프 · 속도 제한</text><text class="m c" x="1125" y="413">마스킹 · dry-run</text>
+<path class="ln0" d="M1125,424 V440 M928,440 H1133"/>
+<path class="e r" d="M928,440 V454"/><path class="e r" d="M1031,440 V454"/><path class="e r" d="M1133,440 V454"/>
+<rect class="b br" x="880" y="456" width="96" height="52" rx="3"/><text class="c" x="928" y="477">GitHub</text><text class="m c" x="928" y="494">멱등 이슈</text>
+<rect class="b br" x="986" y="456" width="90" height="52" rx="3"/><text class="c" x="1031" y="477">Discord</text><text class="m c" x="1031" y="494">웹훅</text>
+<rect class="b br" x="1086" y="456" width="94" height="52" rx="3"/><text class="c" x="1133" y="477">Slack</text><text class="m c" x="1133" y="494">업로드 API</text>
+<path class="e" d="M560,320 V358"/>
+<rect class="b" x="470" y="360" width="180" height="56" rx="3"/><text class="m c s" x="560" y="382">artifacts/incidents/</text><text class="m c" x="560" y="400">&lt;서명&gt;/&lt;발생&gt;/ · 영구</text>
+<path class="e d" d="M928,508 V530 H155 V482"/>
+<text class="m c" x="540" y="524">오탐 라벨 → 억제 목록 · 기준 조정</text>
+</svg></div></figure>
+
+<!-- 10 -->
+<figure><figcaption><b>10</b>저장 구조 · 스키마</figcaption><div class="sc">
+<svg viewBox="0 0 1200 560" role="img" aria-label="저장 구조와 스키마">
+<g font-size="12">
+<text class="m s" x="24" y="40">prototype-local-qa/</text>
+<text class="m s" x="24" y="64">├─ qa/gamecards/&lt;game&gt;.json</text>
+<text class="m s" x="24" y="88">├─ qa/knowledge/&lt;game&gt;/</text>
+<text class="m s" x="24" y="112">│  ├─ index.hnsw</text>
+<text class="m s" x="24" y="136">│  └─ knowledge.sqlite</text>
+<text class="m s" x="24" y="160">├─ artifacts/episodes/&lt;game&gt;/&lt;scenario&gt;/&lt;attempt&gt;/</text>
+<text class="m s" x="24" y="184">│  ├─ timeline.sqlite</text>
+<text class="m s" x="24" y="208">│  ├─ frames/  10 Hz JPEG</text>
+<text class="m s" x="24" y="232">│  ├─ outcome.json</text>
+<text class="m s" x="24" y="256">│  └─ summary/</text>
+<text class="m s" x="24" y="280">├─ artifacts/incidents/&lt;signature&gt;/&lt;occurrence&gt;/</text>
+<text class="m s" x="24" y="304">│  ├─ incident.json</text>
+<text class="m s" x="24" y="328">│  ├─ logs.txt · perf.png · net.png</text>
+<text class="m s" x="24" y="352">│  ├─ clip.mp4 · frames/</text>
+<text class="m s" x="24" y="376">│  └─ inputs.jsonl · repro.md</text>
+<text class="m s" x="24" y="400">└─ artifacts/runs/&lt;run&gt;/</text>
+</g>
+<rect class="cB" x="392" y="52" width="46" height="16" rx="2"/><text class="m c" x="415" y="64">설정</text>
+<rect class="cA" x="392" y="100" width="46" height="16" rx="2"/><text class="m c" x="415" y="112">영구</text>
+<rect class="cA" x="392" y="124" width="46" height="16" rx="2"/><text class="m c" x="415" y="136">영구</text>
+<rect class="cR" x="392" y="172" width="46" height="16" rx="2"/><text class="m c" x="415" y="184">7일</text>
+<rect class="cR" x="392" y="196" width="46" height="16" rx="2"/><text class="m c" x="415" y="208">7일</text>
+<rect class="cA" x="392" y="220" width="46" height="16" rx="2"/><text class="m c" x="415" y="232">영구</text>
+<rect class="cA" x="392" y="244" width="46" height="16" rx="2"/><text class="m c" x="415" y="256">영구</text>
+<rect class="cA" x="392" y="292" width="46" height="16" rx="2"/><text class="m c" x="415" y="304">영구</text>
+<rect class="cA" x="392" y="316" width="46" height="16" rx="2"/><text class="m c" x="415" y="328">영구</text>
+<rect class="cA" x="392" y="340" width="46" height="16" rx="2"/><text class="m c" x="415" y="352">영구</text>
+<rect class="cA" x="392" y="364" width="46" height="16" rx="2"/><text class="m c" x="415" y="376">영구</text>
+<rect class="cN" x="392" y="388" width="46" height="16" rx="2"/><text class="m c" x="415" y="400">기존</text>
+<text class="m" x="24" y="440">7일 = 원본 순환 · 영구 = 사건 · 요약 · 지식</text>
+
+<rect class="b" x="470" y="30" width="230" height="238" rx="3"/><rect class="hd" x="470" y="30" width="230" height="22" rx="3"/><text class="m w6" x="480" y="45">timeline · timeline.sqlite</text>
+<text class="m" x="480" y="64">t_mono_ns</text><text class="m en" x="690" y="64">INTEGER</text>
+<text class="m" x="480" y="80">t_wall</text><text class="m en" x="690" y="80">TEXT</text>
+<text class="m" x="480" y="96">run_id</text><text class="m en" x="690" y="96">TEXT</text>
+<text class="m" x="480" y="112">attempt</text><text class="m en" x="690" y="112">INTEGER</text>
+<text class="m" x="480" y="128">instance</text><text class="m en" x="690" y="128">TEXT</text>
+<text class="m" x="480" y="144">source</text><text class="m en" x="690" y="144">TEXT</text>
+<text class="m" x="480" y="160">kind</text><text class="m en" x="690" y="160">TEXT</text>
+<text class="m" x="480" y="176">step_id</text><text class="m en" x="690" y="176">TEXT</text>
+<text class="m" x="480" y="192">place_id</text><text class="m en" x="690" y="192">INTEGER</text>
+<text class="m" x="480" y="208">room_type</text><text class="m en" x="690" y="208">INTEGER</text>
+<text class="m" x="480" y="224">payload</text><text class="m en" x="690" y="224">JSON</text>
+<text class="m" x="480" y="240">INDEX</text><text class="m en" x="690" y="240">(instance, t_mono_ns)</text>
+<text class="m" x="480" y="256">INDEX</text><text class="m en" x="690" y="256">(kind, t_mono_ns)</text>
+
+<rect class="b" x="470" y="290" width="230" height="110" rx="3"/><rect class="hd" x="470" y="290" width="230" height="22" rx="3"/><text class="m w6" x="480" y="305">outbox</text>
+<text class="m" x="480" y="324">msg_id · channel</text><text class="m en" x="690" y="324">INT · TEXT</text>
+<text class="m" x="480" y="340">signature</text><text class="m en" x="690" y="340">TEXT</text>
+<text class="m" x="480" y="356">payload</text><text class="m en" x="690" y="356">JSON</text>
+<text class="m" x="480" y="372">attempts · next_at</text><text class="m en" x="690" y="372">INT · INT</text>
+<text class="m" x="480" y="388">state</text><text class="m en" x="690" y="388">TEXT</text>
+
+<rect class="b br" x="470" y="420" width="230" height="94" rx="3"/><rect class="hd" x="470" y="420" width="230" height="22" rx="3"/><text class="m w6" x="480" y="435">incident.json</text>
+<text class="m" x="480" y="454">kind · severity · signature</text>
+<text class="m" x="480" y="470">t · instance · step · room_type</text>
+<text class="m" x="480" y="486">build · seed · priority</text>
+<text class="m" x="480" y="502">report: github · discord · slack</text>
+
+<rect class="fr" x="720" y="20" width="460" height="520"/>
+<text class="tag" x="730" y="36">knowledge.sqlite + index.hnsw</text>
+<rect class="b ba" x="736" y="48" width="200" height="126" rx="3"/><rect class="hd" x="736" y="48" width="200" height="22" rx="3"/><text class="m w6" x="746" y="63">nodes</text>
+<text class="m" x="746" y="82">node_id PK</text><text class="m" x="746" y="98">layer L2 | L3</text><text class="m" x="746" y="114">map_sig → map_signatures</text><text class="m" x="746" y="130">vec_id → index.hnsw</text><text class="m" x="746" y="146">room_type</text><text class="m" x="746" y="162">last_seen_build</text>
+<rect class="b ba" x="960" y="48" width="204" height="142" rx="3"/><rect class="hd" x="960" y="48" width="204" height="22" rx="3"/><text class="m w6" x="970" y="63">edges</text>
+<text class="m" x="970" y="82">src → nodes</text><text class="m" x="970" y="98">dst → nodes</text><text class="m" x="970" y="114">n_try · n_ok</text><text class="m" x="970" y="130">mu_t · var_t</text><text class="m" x="970" y="146">last_ok_build</text><text class="m" x="970" y="162">fail_streak</text><text class="m" x="970" y="178">block_until (TTL)</text>
+<path class="e" d="M960,78 H938"/>
+<path class="e" d="M836,174 V190"/>
+<rect class="b ba" x="736" y="192" width="200" height="110" rx="3"/><rect class="hd" x="736" y="192" width="200" height="22" rx="3"/><text class="m w6" x="746" y="207">map_signatures</text>
+<text class="m" x="746" y="226">sig_id PK</text><text class="m" x="746" y="242">scene</text><text class="m" x="746" y="258">k_vec_ids [5]</text><text class="m" x="746" y="274">seen_count</text><text class="m" x="746" y="290">build</text>
+<rect class="b ba" x="960" y="208" width="204" height="110" rx="3"/><rect class="hd" x="960" y="208" width="204" height="22" rx="3"/><text class="m w6" x="970" y="223">route_cache</text>
+<text class="m" x="970" y="242">step_id</text><text class="m" x="970" y="258">goal_node</text><text class="m" x="970" y="274">start_cluster</text><text class="m" x="970" y="290">path [node_id]</text><text class="m" x="970" y="306">macros [action]</text>
+<rect class="b ba" x="736" y="320" width="200" height="94" rx="3"/><rect class="hd" x="736" y="320" width="200" height="22" rx="3"/><text class="m w6" x="746" y="335">priors</text>
+<text class="m" x="746" y="354">category</text><text class="m" x="746" y="370">room_type</text><text class="m" x="746" y="386">n_found</text><text class="m" x="746" y="402">n_search</text>
+<rect class="b ba" x="960" y="336" width="204" height="126" rx="3"/><rect class="hd" x="960" y="336" width="204" height="22" rx="3"/><text class="m w6" x="970" y="351">rules</text>
+<text class="m" x="970" y="370">rule_id PK</text><text class="m" x="970" y="386">ctx (step, room, category)</text><text class="m" x="970" y="402">text</text><text class="m" x="970" y="418">emb_id → index.hnsw</text><text class="m" x="970" y="434">utility</text><text class="m" x="970" y="450">evidence_frames</text>
+<rect class="b bt" x="736" y="432" width="200" height="94" rx="3"/><rect class="hd" x="736" y="432" width="200" height="22" rx="3"/><text class="m w6" x="746" y="447">index.hnsw</text>
+<text class="m" x="746" y="466">dim = 인코더 출력</text><text class="m" x="746" y="482">metric cosine</text><text class="m" x="746" y="498">M 16 · efC 200 · ef 64</text><text class="m" x="746" y="514">원형 · 모듈 · L2 노드</text>
+<path class="e d" d="M736,126 H728 V479 H734"/>
+<path class="e d" d="M960,414 H948 V479 H938"/>
+</svg></div></figure>
+
+<!-- 11 -->
+<figure><figcaption><b>11</b>코드 패키지 · qa/agent/</figcaption><div class="sc">
+<svg viewBox="0 0 1200 470" role="img" aria-label="코드 패키지 의존">
+<rect class="b" x="20" y="30" width="250" height="64" rx="3"/><text class="c" x="145" y="52">Studio · C#</text><text class="m c" x="145" y="68">Avalonia 11.3.7</text><text class="m c" x="145" y="82">실행 · 사건 목록 · 학습 곡선</text>
+<path class="e" d="M270,62 H298"/>
+<rect class="b bb" x="300" y="30" width="270" height="64" rx="3"/><text class="c" x="435" y="52">runner.py · 시나리오 엔진</text><text class="m c" x="435" y="68">Engine · schedule · GameIO</text><text class="m c" x="435" y="82">agent 행동 · 기존 aim/explore = B0</text>
+<path class="e" d="M600,62 H572"/>
+<rect class="b" x="600" y="30" width="280" height="64" rx="3"/><text class="c" x="740" y="52">eval/</text><text class="m c" x="740" y="68">tasks · metrics · ablate</text><text class="m c" x="740" y="82">oracle_cgw · seeds · loadtest</text>
+<rect class="b br" x="910" y="30" width="270" height="64" rx="3"/><text class="c" x="1045" y="52">report/</text><text class="m c" x="1045" y="68">router · outbox · digest · redact</text><text class="m c" x="1045" y="82">github · discord · slack</text>
+
+<path class="e" d="M380,94 V117 H210 V138"/>
+<rect class="b bb" x="20" y="140" width="380" height="80" rx="3"/><text class="c" x="210" y="162">planning/</text><text class="m c" x="210" y="180">compile · planner · verify · heuristics</text><text class="m c" x="210" y="196">skills: navigate · interact · click_text · explore</text><text class="m c" x="210" y="210">search · teach_repeat · wait_until · flee</text>
+<path class="e" d="M400,170 H428"/>
+<rect class="b bt" x="430" y="140" width="200" height="80" rx="3"/><text class="c" x="530" y="162">worldmodel/</text><text class="m c" x="530" y="182">dataset · predictor</text><text class="m c" x="530" y="198">train · mpc · 인코더 공유</text>
+<rect class="b bb" x="660" y="140" width="220" height="80" rx="3"/><text class="c" x="770" y="162">onboarding/</text><text class="m c" x="770" y="182">calibrate · hud</text><text class="m c" x="770" y="198">menu_map · gamecard</text>
+<path class="e r" d="M1045,140 V96"/>
+<rect class="b br" x="910" y="140" width="270" height="80" rx="3"/><text class="c" x="1045" y="162">incidents/</text><text class="m c" x="1045" y="182">detectors/* · baseline</text><text class="m c" x="1045" y="198">bundle · signature · triage</text>
+
+<path class="e" d="M210,220 V268"/>
+<path class="e" d="M400,200 H415 V305 H428"/>
+<path class="e" d="M1045,220 V268"/>
+<rect class="b bt" x="20" y="270" width="380" height="70" rx="3"/><text class="c" x="210" y="292">perception/</text><text class="m c" x="210" y="310">server · encoder · state · place</text><text class="m c" x="210" y="326">depth · detect · progress</text>
+<rect class="b ba" x="430" y="270" width="450" height="70" rx="3"/><text class="c" x="655" y="292">knowledge/</text><text class="m c" x="655" y="310">run_map(L1) · fixed_maps(L2) · prototypes · rooms · priors(L3)</text><text class="m c" x="655" y="326">rules · index(ANN) · store(SQLite) · consolidate</text>
+<rect class="b" x="910" y="270" width="270" height="70" rx="3"/><text class="c" x="1045" y="292">timeline/</text><text class="m c" x="1045" y="310">clock · bus · store · sources/</text><text class="m c" x="1045" y="326">log_tail · presentmon · sys · net · video</text>
+
+<rect class="b bb" x="20" y="390" width="860" height="56" rx="3"/><text class="c" x="450" y="412">harness/</text><text class="m c" x="450" y="430">capture · input · episode · recorder · lanes</text>
+<path class="e" d="M880,418 H908"/>
+<rect class="b" x="910" y="390" width="270" height="56" rx="3"/><text class="c" x="1045" y="412">windows_actor.py · 기존</text><text class="m c" x="1045" y="430">SendInput · 창 배치 · 가림 검사</text>
+</svg></div></figure>
+
+<!-- 12 -->
+<figure><figcaption><b>12</b>평가 · 운영 배치</figcaption><div class="sc">
+<svg viewBox="0 0 1200 470" role="img" aria-label="평가 구성과 운영 배치">
+<rect class="fr" x="20" y="20" width="560" height="430"/>
+<text class="tag" x="30" y="36">평가 · 채점 전용 정답지</text>
+<rect class="b bb" x="40" y="56" width="160" height="56" rx="3"/><text class="c" x="120" y="78">에이전트</text><text class="m c" x="120" y="95">B0 · A1 · A2 · A3</text>
+<path class="e" d="M200,84 H248"/><text class="m c" x="224" y="76">화면·입력</text>
+<rect class="b" x="250" y="56" width="180" height="56" rx="3"/><text class="c" x="340" y="78">CGW QA 빌드</text><text class="m c" x="340" y="95">-ckg-qa-bot observe</text>
+<path class="e" d="M450,84 H432"/>
+<rect class="b" x="450" y="56" width="110" height="56" rx="3"/><text class="c" x="505" y="78">맵 시드</text><text class="m c" x="505" y="95">학습 50 · 평가 20</text>
+<path class="e" d="M340,112 V148"/>
+<rect class="b dsh" x="250" y="150" width="180" height="56" rx="3"/><text class="c" x="340" y="172">[QA-OBS] 로그</text><text class="m c" x="340" y="189">좌표 · 씬 · 상태 · 0.5 s</text>
+<path class="e r d" d="M250,178 H120 V114"/><text class="c rd" x="185" y="183">✕</text><text class="m c rd" x="120" y="134">정답 정보 차단</text>
+<path class="e" d="M340,206 V238"/>
+<rect class="b" x="250" y="240" width="180" height="56" rx="3"/><text class="c" x="340" y="262">oracle_cgw.py</text><text class="m c" x="340" y="279">정답 좌표 채점</text>
+<path class="e" d="M340,296 V328"/>
+<rect class="b" x="250" y="330" width="310" height="92" rx="3"/><text class="tag" x="262" y="350">지표</text>
+<text class="m" x="262" y="372">성공률(95% 신뢰구간) · SPL · 발견 시간</text><text class="m" x="262" y="390">막힘 횟수·위치 · 탐색 커버리지</text><text class="m" x="262" y="408">판단 p95 · 시도당 VLM 호출 · GPU 시간</text>
+<text class="m c" x="98" y="228">VLM</text><text class="m c" x="126" y="228">kNN</text><text class="m c" x="154" y="228">L1</text><text class="m c" x="182" y="228">L2·3</text><text class="m c" x="210" y="228">WM</text>
+<text class="m" x="44" y="256">B0</text><circle class="on" cx="98" cy="252" r="6"/><circle class="off" cx="126" cy="252" r="6"/><circle class="off" cx="154" cy="252" r="6"/><circle class="off" cx="182" cy="252" r="6"/><circle class="off" cx="210" cy="252" r="6"/>
+<text class="m" x="44" y="280">A1</text><circle class="on" cx="98" cy="276" r="6"/><circle class="on" cx="126" cy="276" r="6"/><circle class="on" cx="154" cy="276" r="6"/><circle class="off" cx="182" cy="276" r="6"/><circle class="off" cx="210" cy="276" r="6"/>
+<text class="m" x="44" y="304">A2</text><circle class="on" cx="98" cy="300" r="6"/><circle class="on" cx="126" cy="300" r="6"/><circle class="on" cx="154" cy="300" r="6"/><circle class="on" cx="182" cy="300" r="6"/><circle class="off" cx="210" cy="300" r="6"/>
+<text class="m" x="44" y="328">A3</text><circle class="on" cx="98" cy="324" r="6"/><circle class="on" cx="126" cy="324" r="6"/><circle class="on" cx="154" cy="324" r="6"/><circle class="on" cx="182" cy="324" r="6"/><circle class="on" cx="210" cy="324" r="6"/>
+<text class="m" x="44" y="352">참고</text><text class="m c" x="154" y="352">게임 안 봇 · 엔진 정보</text>
+<text class="m" x="44" y="380">L1 = 장소·깊이·시도 내 지도</text><text class="m" x="44" y="396">L2·3 = 고정 지도·전이 지식·규칙</text><text class="m" x="44" y="412">WM = 월드모델</text>
+
+<rect class="fr" x="610" y="20" width="570" height="430"/>
+<text class="tag" x="620" y="36">운영 · 월 3,000회</text>
+<text class="m en" x="1170" y="36">출처: AAA 스튜디오 QA 현업자 · 'QA 1회' 단위 미확인</text>
+<text class="s" x="626" y="64">일 필요 시간</text><rect class="bar" x="780" y="52" width="263.9" height="16"/><text class="m num" x="780" y="82">1,000분 · 100회 × 10분</text>
+<text class="s" x="626" y="110">레인 1개 용량</text><rect class="bo" x="780" y="98" width="380" height="16"/><rect class="bar" x="780" y="98" width="263.9" height="16"/><text class="m num" x="780" y="128">1,440분 · 가동률 69 %</text>
+<text class="s" x="626" y="156">레인 2개 · 레인당</text><rect class="bo" x="780" y="144" width="380" height="16"/><rect class="bar" x="780" y="144" width="132" height="16"/><text class="m num" x="780" y="174">500분 / 1,440분 · 가동률 35 %</text>
+<text class="s" x="626" y="210">원본 월 생성</text><rect class="barr" x="780" y="198" width="380" height="16"/><text class="m num" x="780" y="228">≈900 GB · 300 MB × 3,000회</text>
+<text class="s" x="626" y="256">원본 7일 보존</text><rect class="bara" x="780" y="244" width="88.7" height="16"/><text class="m num" x="780" y="274">≈210 GB</text>
+<text class="s" x="626" y="302">C: 여유 (10-28)</text><rect class="barn" x="780" y="290" width="252.5" height="16"/><text class="m num" x="780" y="320">≈598 GB</text>
+<rect class="b bb" x="626" y="340" width="260" height="44" rx="3"/><text class="c" x="756" y="358">레인 1 · PC 1</text><text class="m c" x="756" y="374">회귀 ≤10분 · 창 1~2</text>
+<rect class="b bb" x="626" y="392" width="260" height="44" rx="3"/><text class="c" x="756" y="410">레인 2 · PC 2 또는 창 레인</text><text class="m c" x="756" y="426">회귀 + 탐색 ≤20분</text>
+<path class="e r" d="M886,362 H918"/><path class="e a" d="M886,414 H918"/>
+<rect class="b br" x="920" y="340" width="250" height="44" rx="3"/><text class="c" x="1045" y="358">사건 → 보고</text><text class="m c" x="1045" y="374">S1·S2 즉시 · S3 하루 1회</text>
+<rect class="b ba" x="920" y="392" width="250" height="44" rx="3"/><text class="c" x="1045" y="410">정리 작업</text><text class="m c" x="1045" y="426">50시도마다 · 야간 · 원본 순환</text>
+</svg></div></figure>
+
+<!-- 기술 스택 -->
+<section class="tb"><div class="cap"><b>S-01</b>실행 환경</div><div class="tw"><table>
+<thead><tr><th>구성 요소</th><th>기술</th><th>버전 · 설정</th><th>상태</th></tr></thead><tbody>
+<tr><td class="k">OS</td><td class="x">Windows 11 Home</td><td class="v">10.0.26200</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">CPU</td><td class="x">AMD Ryzen 9 9950X</td><td class="v">—</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">GPU</td><td class="x">NVIDIA GeForce RTX 5080</td><td class="v">16 GB · Blackwell sm_120</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">디스플레이</td><td class="x">180 Hz</td><td class="v">측정 시 프레임 제한 확인</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">저장소</td><td class="x">C: 1.9 TB</td><td class="v">여유 ≈598 GB (2026-10-28)</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">Python</td><td class="x">CPython</td><td class="v">3.11.9</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">.NET</td><td class="x">SDK 10.0.201</td><td class="v">net10.0-windows10.0.19041.0 · rollForward disable</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">영상</td><td class="x">FFmpeg</td><td class="v">9.0</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">OCR</td><td class="x">Tesseract</td><td class="v">씬 이름 · 메뉴 글자</td><td class="z"><span class="st u">사용 중</span></td></tr>
+</tbody></table></div></section>
+
+<section class="tb"><div class="cap"><b>S-02</b>기존 SeungminQA</div><div class="tw"><table>
+<thead><tr><th>구성 요소</th><th>기술</th><th>버전 · 설정</th><th>상태</th></tr></thead><tbody>
+<tr><td class="k">시나리오 실행</td><td class="x">qa/qwen-player/runner.py</td><td class="v">Engine · schedule · GameIO · 행동 8종 press · look · clickText · clickAt · wait · drag · explore · aim</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">창 제어 · 입력</td><td class="x">windows_actor.py · ctypes user32</td><td class="v">SendInput · 창 배치 · 가림 검사</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">캡처</td><td class="x">Pillow ImageGrab (GDI)</td><td class="v">창 영역 bbox · 교체 대상</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">VLM 호출</td><td class="x">urllib.request → LM Studio</td><td class="v">OpenAI 호환 · response_format json_schema strict</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">녹화</td><td class="x">FFmpeg gdigrab</td><td class="v">10 fps · 2×2 한 화면 · 1920 폭</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">로그 분석</td><td class="x">scan_log · profile_log · warning_kinds · analyze</td><td class="v">LOAD_LINE · STALL_LINE · SCENE_LINE 정규식 · analysis.json</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">상태 분류 벤치</td><td class="x">qa/perception-bench/bench.py</td><td class="v">247프레임 · Qwen 1.0 / 0.46 s · 32×18 kNN 0.968 / 0.012 s · 클래스당 5장 0.901</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">수치 · 이미지</td><td class="x">numpy · Pillow · onnxruntime</td><td class="v">2.4 · 12.1 · 1.27</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">시험</td><td class="x">unittest</td><td class="v">test_runner.py 47건</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">Studio UI</td><td class="x">Avalonia</td><td class="v">11.3.7 · Desktop · Themes.Fluent · Headless</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">Studio 저장</td><td class="x">Microsoft.Data.Sqlite.Core</td><td class="v">10.0.0 · SQLitePCLRaw.provider.winsqlite3 2.1.11</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">Studio 그래픽</td><td class="x">SkiaSharp</td><td class="v">2.88.9</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">Studio 구성</td><td class="x">Core · Application · Adapters · Studio</td><td class="v">Nullable · TreatWarningsAsErrors · 패키지 잠금 파일</td><td class="z"><span class="st u">사용 중</span></td></tr>
+</tbody></table></div></section>
+
+<section class="tb"><div class="cap"><b>S-03</b>캡처 · 입력</div><div class="tw"><table>
+<thead><tr><th>구성 요소</th><th>기술</th><th>버전 · 설정</th><th>상태</th></tr></thead><tbody>
+<tr><td class="k">화면 캡처 1안</td><td class="x">Windows Graphics Capture</td><td class="v">창 단위 · 가림 무관 · 30 Hz · ≤10 ms/장</td><td class="z"><span class="st p">도입 예정</span></td></tr>
+<tr><td class="k">화면 캡처 2안</td><td class="x">DXGI Desktop Duplication</td><td class="v">모니터 단위 · GPU 텍스처</td><td class="z"><span class="st p">도입 예정</span></td></tr>
+<tr><td class="k">Python 바인딩</td><td class="x">windows-capture · dxcam</td><td class="v">P0-2 측정 후 하나 선택</td><td class="z"><span class="st k">후보</span></td></tr>
+<tr><td class="k">캡처 대체 경로</td><td class="x">GDI ImageGrab</td><td class="v">1·2안 실패 시</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">입력</td><td class="x">SendInput</td><td class="v">순번 포커스 전환 · 1~2창 기본</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">포커스 문제 대안</td><td class="x">가상 게임패드 · 인스턴스별 VM/PC</td><td class="v">결정 D2</td><td class="z"><span class="st k">후보</span></td></tr>
+<tr><td class="k">시점 보정</td><td class="x">OpenCV 광류</td><td class="v">yaw · pitch °/마우스 단위 · 오차 ≤15 %</td><td class="z"><span class="st p">도입 예정</span></td></tr>
+<tr><td class="k">녹화 전환</td><td class="x">FFmpeg ddagrab</td><td class="v">Desktop Duplication 필터</td><td class="z"><span class="st k">후보</span></td></tr>
+</tbody></table></div></section>
+
+<section class="tb"><div class="cap"><b>S-04</b>지각 모델</div><div class="tw"><table>
+<thead><tr><th>구성 요소</th><th>기술</th><th>버전 · 설정</th><th>상태</th></tr></thead><tbody>
+<tr><td class="k">추론 런타임</td><td class="x">PyTorch + CUDA</td><td class="v">CUDA 12.8 이상 · sm_120 빌드 · fp16</td><td class="z"><span class="st p">도입 예정</span></td></tr>
+<tr><td class="k">모델 로딩</td><td class="x">Hugging Face transformers</td><td class="v">저장소 밖 로컬 캐시 · 모델 파일 해시 기록</td><td class="z"><span class="st p">도입 예정</span></td></tr>
+<tr><td class="k">이미지 인코더 A</td><td class="x">SigLIP 2</td><td class="v">ViT-B/16 · 텍스트 정렬 임베딩</td><td class="z"><span class="st k">후보 P2-1</span></td></tr>
+<tr><td class="k">이미지 인코더 B</td><td class="x">DINOv2 · DINOv3</td><td class="v">ViT-B · 장소 인식</td><td class="z"><span class="st k">후보 P2-1</span></td></tr>
+<tr><td class="k">영상 인코더 C</td><td class="x">V-JEPA 2</td><td class="v">ViT-L · 월드모델과 인코더 공유</td><td class="z"><span class="st k">후보 P2-1</span></td></tr>
+<tr><td class="k">단안 깊이</td><td class="x">Depth Anything V2</td><td class="v">Small · 5 Hz · ≤60 ms · 벽 1 m 판정</td><td class="z"><span class="st k">후보</span></td></tr>
+<tr><td class="k">개방 어휘 검출</td><td class="x">OWLv2 · Grounding DINO · YOLO-World</td><td class="v">2~5 Hz · ≤120 ms · 탐색 중만</td><td class="z"><span class="st k">후보</span></td></tr>
+<tr><td class="k">상태 · 장소 · 방 유형</td><td class="x">임베딩 kNN</td><td class="v">저신뢰 시 VLM · 목표 정확도 ≥0.97 · ≤50 ms</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">막힘 판정</td><td class="x">행동 대비 화면 변화</td><td class="v">2초 안 감지</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">화면 이상 1차</td><td class="x">규칙 · 검은 화면 · 텍스처 누락</td><td class="v">VLM 2회 확인</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">영상 처리</td><td class="x">opencv-python</td><td class="v">광류 · 리사이즈 · 마스크</td><td class="z"><span class="st p">도입 예정</span></td></tr>
+<tr><td class="k">가속 (선택)</td><td class="x">ONNX 내보내기 · onnxruntime-gpu · TensorRT EP</td><td class="v">인코더 지연 단축</td><td class="z"><span class="st k">후보</span></td></tr>
+</tbody></table></div></section>
+
+<section class="tb"><div class="cap"><b>S-05</b>VLM</div><div class="tw"><table>
+<thead><tr><th>구성 요소</th><th>기술</th><th>버전 · 설정</th><th>상태</th></tr></thead><tbody>
+<tr><td class="k">서버</td><td class="x">LM Studio · lms</td><td class="v">127.0.0.1:1234</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">모델</td><td class="x">Qwen3.5-4B</td><td class="v">Q4_K_M GGUF + mmproj BF16</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">로드</td><td class="x">lms load</td><td class="v">--gpu max · --context-length 8192 · --parallel 1</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">출력</td><td class="x">JSON 스키마 strict</td><td class="v">화면 속 글자는 비신뢰 데이터로 지시</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">호출 조건</td><td class="x">사건 기반 · ≤1 Hz · 비동기</td><td class="v">새 방 유형 · 저신뢰 · 사다리 4단계 · 실패 서술</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">상위 모델 비교</td><td class="x">더 큰 Qwen 계열</td><td class="v">P3 이후</td><td class="z"><span class="st k">후보</span></td></tr>
+</tbody></table></div></section>
+
+<section class="tb"><div class="cap"><b>S-06</b>기억 · 색인</div><div class="tw"><table>
+<thead><tr><th>구성 요소</th><th>기술</th><th>버전 · 설정</th><th>상태</th></tr></thead><tbody>
+<tr><td class="k">벡터 색인</td><td class="x">hnswlib (HNSW)</td><td class="v">cosine · M 16 · efConstruction 200 · ef 64 (초기값)</td><td class="z"><span class="st p">도입 예정</span></td></tr>
+<tr><td class="k">벡터 색인 대안</td><td class="x">FAISS</td><td class="v">HNSW · IVF</td><td class="z"><span class="st k">후보</span></td></tr>
+<tr><td class="k">관계 저장</td><td class="x">SQLite 3 · Python sqlite3</td><td class="v">WAL · 게임별 파일</td><td class="z"><span class="st p">도입 예정</span></td></tr>
+<tr><td class="k">L1 그래프</td><td class="x">메모리 인접 리스트</td><td class="v">Dijkstra · A* · heapq · 노드 ≤5,000</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">노드 생성</td><td class="x">새로움 기준 삽입</td><td class="v">최근접 거리 &gt; τ_new 일 때만</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">엣지 통계</td><td class="x">Beta(성공+1, 실패+1) · 이동평균</td><td class="v">비용 = μ / p̂ · 갱신 O(1)</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">선택 정책</td><td class="x">UCB</td><td class="v">β 회차 감소 · 회귀 모드 β = 0 · 탐색 ≤20 %</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">원형 교체</td><td class="x">다양성 표본추출</td><td class="v">범주당 ≤32 · 모듈당 ≤64</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">규칙 중복 병합</td><td class="x">다국어 문장 임베딩</td><td class="v">multilingual-e5-small · bge-m3</td><td class="z"><span class="st k">후보</span></td></tr>
+<tr><td class="k">정리 작업</td><td class="x">배치 작업</td><td class="v">50시도마다 · 야간 · O(N log N + R)</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">부하 시험</td><td class="x">합성 3,000회분</td><td class="v">조회 p95 ≤3 ms · 판단 p95 증가 &lt;10 %</td><td class="z"><span class="st d">설계</span></td></tr>
+</tbody></table></div></section>
+
+<section class="tb"><div class="cap"><b>S-07</b>월드모델</div><div class="tw"><table>
+<thead><tr><th>구성 요소</th><th>기술</th><th>버전 · 설정</th><th>상태</th></tr></thead><tbody>
+<tr><td class="k">구조</td><td class="x">행동 조건 예측기 · 인코더 고정</td><td class="v">1초 뒤 임베딩 예측</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">참고 방식</td><td class="x">V-JEPA 2-AC</td><td class="v">행동 조건 잠재 예측</td><td class="z"><span class="st k">후보</span></td></tr>
+<tr><td class="k">학습</td><td class="x">PyTorch AMP bf16</td><td class="v">L0 기록 10시간 이상 · 시드 30개 이상</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">계획</td><td class="x">MPC · CEM</td><td class="v">5 Hz · ≤150 ms</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">막힘 감지 보강</td><td class="x">예측 오차</td><td class="v">P2-5 대비 오탐 감소</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">메모리</td><td class="x">예측기 단독</td><td class="v">VRAM ≤0.5 GB</td><td class="z"><span class="st d">설계</span></td></tr>
+</tbody></table></div></section>
+
+<section class="tb"><div class="cap"><b>S-08</b>계측 · 타임라인</div><div class="tw"><table>
+<thead><tr><th>구성 요소</th><th>기술</th><th>버전 · 설정</th><th>상태</th></tr></thead><tbody>
+<tr><td class="k">공통 시계</td><td class="x">time.perf_counter_ns (QPC)</td><td class="v">시작 시 UTC 오프셋 1회 · 여러 PC면 NTP 오프셋</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">프레임 시간</td><td class="x">PresentMon</td><td class="v">ETW · 프로세스별 present · 공통 시계 변환</td><td class="z"><span class="st p">도입 예정</span></td></tr>
+<tr><td class="k">GPU</td><td class="x">NVML · nvidia-ml-py</td><td class="v">사용률 · VRAM · 1 Hz</td><td class="z"><span class="st p">도입 예정</span></td></tr>
+<tr><td class="k">프로세스</td><td class="x">psutil</td><td class="v">CPU · 작업 집합 · 1 Hz</td><td class="z"><span class="st p">도입 예정</span></td></tr>
+<tr><td class="k">네트워크</td><td class="x">ETW 커널 네트워크 공급자</td><td class="v">프로세스별 송수신 바이트 · 1 Hz</td><td class="z"><span class="st k">후보</span></td></tr>
+<tr><td class="k">게임 로그</td><td class="x">Player.log 꼬리 읽기</td><td class="v">50 ms 폴링 · 도착 시각 · 버퍼 지연 표기</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">게임 계측 줄</td><td class="x">GameplayLoadMetrics · VoiceLoading</td><td class="v">profile_log 재사용</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">저장</td><td class="x">timeline.sqlite</td><td class="v">INDEX (instance, t_mono_ns) · (kind, t_mono_ns)</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">그래프</td><td class="x">matplotlib (Agg)</td><td class="v">PNG · 증거 묶음용</td><td class="z"><span class="st p">도입 예정</span></td></tr>
+<tr><td class="k">영상 자르기</td><td class="x">FFmpeg -ss / -to</td><td class="v">키프레임 정렬 · 필요 시 재인코딩</td><td class="z"><span class="st p">도입 예정</span></td></tr>
+</tbody></table></div></section>
+
+<section class="tb"><div class="cap"><b>S-09</b>사건 · 보고</div><div class="tw"><table>
+<thead><tr><th>구성 요소</th><th>기술</th><th>버전 · 설정</th><th>상태</th></tr></thead><tbody>
+<tr><td class="k">서명</td><td class="x">SHA-256</td><td class="v">종류 + 정규화 메시지(숫자·주소·경로 제거) + 스택 상위 3 + 씬 + 단계 + 방 유형</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">GitHub</td><td class="x">REST API · Issues · Labels · Search</td><td class="v">본문 숨김 주석에 서명 → 검색 → 생성 또는 댓글</td><td class="z"><span class="st p">도입 예정</span></td></tr>
+<tr><td class="k">GitHub 인증</td><td class="x">세분화 PAT</td><td class="v">Issues 읽기·쓰기 · 대상 저장소 1개</td><td class="z"><span class="st p">도입 예정</span></td></tr>
+<tr><td class="k">Discord</td><td class="x">웹훅</td><td class="v">multipart · 임베드 · 첨부 크기 상한 안</td><td class="z"><span class="st p">도입 예정</span></td></tr>
+<tr><td class="k">Slack</td><td class="x">Incoming Webhook + 봇 토큰</td><td class="v">files.getUploadURLExternal → files.completeUploadExternal</td><td class="z"><span class="st p">도입 예정</span></td></tr>
+<tr><td class="k">HTTP</td><td class="x">urllib.request</td><td class="v">표준 라이브러리 · 시간 제한</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">비밀</td><td class="x">Windows 자격 증명 관리자 · keyring</td><td class="v">대체 경로 환경 변수</td><td class="z"><span class="st p">도입 예정</span></td></tr>
+<tr><td class="k">마스킹</td><td class="x">정규식</td><td class="v">토큰 · 이메일 · 사용자 경로</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">outbox</td><td class="x">SQLite 표</td><td class="v">지수 백오프 + 지터 · 오프라인 누적</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">속도 제한</td><td class="x">토큰 버킷</td><td class="v">채널별 분당 상한</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">라우팅</td><td class="x">심각도 S1 · S2 · S3</td><td class="v">S1 즉시 전 채널 · S2 즉시 이슈 + 알림 · S3 일일 다이제스트 · 결정 D8</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">오탐 억제</td><td class="x">라벨 · 채널 반응</td><td class="v">억제 목록 · 기준 조정 · 목표 오탐률 ≤10 %</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">기본 동작</td><td class="x">dry-run</td><td class="v">보고 파일만 생성 · 승인 후 전송</td><td class="z"><span class="st d">설계</span></td></tr>
+</tbody></table></div></section>
+
+<section class="tb"><div class="cap"><b>S-10</b>게임 연동 · CGW (평가 전용)</div><div class="tw"><table>
+<thead><tr><th>구성 요소</th><th>기술</th><th>버전 · 설정</th><th>상태</th></tr></thead><tbody>
+<tr><td class="k">엔진</td><td class="x">Unity 6.3 LTS</td><td class="v">NGO 2.9.1 · Input System 1.18</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">QA 봇 어셈블리</td><td class="x">CKG.Infrastructure.QaBot</td><td class="v">defineConstraints UNITY_EDITOR || CKG_QA_BOT</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">QA 빌드</td><td class="x">CKG/Build/Desktop QA Player</td><td class="v">extraScriptingDefines CKG_QA_BOT</td><td class="z"><span class="st u">사용 중</span></td></tr>
+<tr><td class="k">관찰 전용 모드</td><td class="x">-ckg-qa-bot observe</td><td class="v">[QA-OBS] 좌표 · 씬 · 상태 · 0.5 s · E0-1</td><td class="z"><span class="st p">도입 예정</span></td></tr>
+<tr><td class="k">채점기</td><td class="x">eval/oracle_cgw.py</td><td class="v">도달 · SPL · 막힘 위치 · E0-2</td><td class="z"><span class="st p">도입 예정</span></td></tr>
+<tr><td class="k">맵 시드 인자</td><td class="x">QA 빌드 전용</td><td class="v">같은 시드 → 같은 맵 · E0-3 · 결정 D11</td><td class="z"><span class="st p">도입 예정</span></td></tr>
+<tr><td class="k">로그 시각</td><td class="x">로그 줄 시각 출력</td><td class="v">±10 ms · E0-4</td><td class="z"><span class="st k">후보</span></td></tr>
+</tbody></table></div></section>
+
+<section class="tb"><div class="cap"><b>S-11</b>지연 예산</div><div class="tw"><table>
+<thead><tr><th>경로</th><th>주기</th><th>1회 예산</th><th>위치</th></tr></thead><tbody class="num">
+<tr><td class="k">캡처</td><td class="x">30 Hz</td><td class="v">≤10 ms</td><td class="z">harness</td></tr>
+<tr><td class="k">임베딩 인코더</td><td class="x">10~15 Hz</td><td class="v">≤40 ms</td><td class="z">perception</td></tr>
+<tr><td class="k">깊이</td><td class="x">5 Hz</td><td class="v">≤60 ms</td><td class="z">perception</td></tr>
+<tr><td class="k">개방 어휘 검출</td><td class="x">2~5 Hz · 탐색 중만</td><td class="v">≤120 ms</td><td class="z">perception</td></tr>
+<tr><td class="k">장소·방 유형·원형 조회</td><td class="x">10 Hz</td><td class="v">≤3 ms</td><td class="z">knowledge</td></tr>
+<tr><td class="k">L1 갱신</td><td class="x">전이마다</td><td class="v">≤3 ms</td><td class="z">knowledge</td></tr>
+<tr><td class="k">경로 조회 L2</td><td class="x">단계 시작</td><td class="v">≤1 ms</td><td class="z">knowledge</td></tr>
+<tr><td class="k">재계획</td><td class="x">이탈 · 차단 시</td><td class="v">≤20 ms</td><td class="z">planning</td></tr>
+<tr><td class="k">제어 루프 · 스킬</td><td class="x">10 Hz</td><td class="v">≤100 ms</td><td class="z">planning</td></tr>
+<tr><td class="k">월드모델 MPC</td><td class="x">5 Hz</td><td class="v">≤150 ms</td><td class="z">worldmodel</td></tr>
+<tr><td class="k">VLM</td><td class="x">사건 기반 · 최대 1 Hz</td><td class="v">0.5~1.5 s · 비동기</td><td class="z">LM Studio</td></tr>
+</tbody></table></div></section>
+
+<section class="tb"><div class="cap"><b>S-12</b>VRAM 예산 · 16 GB</div><div class="tw"><table>
+<thead><tr><th>항목</th><th>구성</th><th>예상</th><th>비고</th></tr></thead><tbody class="num">
+<tr><td class="k">VLM</td><td class="x">Qwen3.5-4B Q4_K_M + mmproj</td><td class="v">3.5~4.5 GB</td><td class="z">상주</td></tr>
+<tr><td class="k">이미지 인코더</td><td class="x">ViT-L급 fp16</td><td class="v">0.8~1.5 GB</td><td class="z">상주</td></tr>
+<tr><td class="k">깊이</td><td class="x">소형</td><td class="v">0.2~0.5 GB</td><td class="z">상주</td></tr>
+<tr><td class="k">개방 어휘 검출</td><td class="x">소형</td><td class="v">0.5~1.5 GB</td><td class="z">탐색 중</td></tr>
+<tr><td class="k">월드모델 예측기</td><td class="x">인코더 공유</td><td class="v">≤0.5 GB</td><td class="z">P5부터</td></tr>
+<tr><td class="k">게임 창</td><td class="x">1~2개 · 그래픽 하향</td><td class="v">2~6 GB</td><td class="z">4창은 VLM 주기 연장</td></tr>
+</tbody></table></div></section>
+
+<section class="tb"><div class="cap"><b>S-13</b>운영 수치</div><div class="tw"><table>
+<thead><tr><th>항목</th><th>값</th><th>근거 · 설정</th><th>상태</th></tr></thead><tbody class="num">
+<tr><td class="k">반복 규모</td><td class="x">월 3,000회 ≈ 일 100회</td><td class="v">AAA 스튜디오 QA 현업자 증언 · 'QA 1회' 단위 미확인</td><td class="z"><span class="st k">확인 필요</span></td></tr>
+<tr><td class="k">시도 상한</td><td class="x">회귀 10분 · 탐색 20분</td><td class="v">같은 단계 예산 초과 2회 → 중단</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">실행 레인</td><td class="x">2개 이상</td><td class="v">레인 1개면 가동률 69 % · 결정 D10</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">원본 용량</td><td class="x">≈300 MB/시도 · ≈900 GB/월</td><td class="v">10 Hz · 720p JPEG ≈0.4~0.6 MB/s</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">보존</td><td class="x">원본 7일 ≈210 GB</td><td class="v">사건 묶음 · 요약 · 지식은 영구 · 결정 D5</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">정리 작업</td><td class="x">50시도마다 · 야간</td><td class="v">재군집 · 감쇠 · 경로 캐시 재생성 · 규칙 퇴출</td><td class="z"><span class="st d">설계</span></td></tr>
+<tr><td class="k">빌드 변경</td><td class="x">검증 모드 첫 5회</td><td class="v">L2 신뢰 ×0.5 · 탐색 0 · 실패 엣지 → 회귀 후보</td><td class="z"><span class="st d">설계</span></td></tr>
+</tbody></table></div></section>
+
+</main>

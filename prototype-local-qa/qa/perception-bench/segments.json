@@ -1,0 +1,21 @@
+{
+  "source": "artifacts/qwen-player/<run>/video-frames (recorder JPEG, 1280x720)",
+  "labeling": "Boundaries set by visual review of every frame around each scene cut (mean 64x36 grey delta > 12). Spans are inclusive [start, end, state].",
+  "states": {
+    "boot": "Unity splash or blank screen before the title menu",
+    "main_menu": "UNLOAD title with HOST / REFRESH (scenario MainMenuVisible)",
+    "lobby": "Character preview with Quit / Start Game / Invite (scenario HostLobbyReady)",
+    "loading": "Connecting bar over dimmed menu, or Loading Gameplay overlay",
+    "gameplay": "First-person world with HP bar and hotbar HUD (scenario BasecampPlayable)"
+  },
+  "runs": {
+    "live-smoke-02": [[0, 114, "main_menu"]],
+    "live-smoke-03": [[0, 20, "main_menu"], [21, 25, "loading"], [26, 61, "lobby"], [62, 66, "loading"], [67, 245, "gameplay"]],
+    "live-smoke-04": [[0, 260, "gameplay"]],
+    "live-smoke-05": [[0, 19, "boot"], [20, 35, "main_menu"], [36, 38, "loading"], [39, 75, "lobby"], [76, 81, "loading"], [82, 139, "gameplay"]],
+    "live-smoke-06": [[0, 20, "boot"], [21, 52, "main_menu"], [53, 55, "loading"], [56, 85, "lobby"]],
+    "live-smoke-07": [[0, 19, "lobby"], [20, 25, "loading"], [26, 265, "gameplay"]],
+    "live-smoke-08": [[0, 20, "boot"], [21, 47, "main_menu"]],
+    "live-smoke-09": [[0, 16, "main_menu"], [17, 20, "loading"], [21, 55, "lobby"], [56, 60, "loading"], [61, 974, "gameplay"]]
+  }
+}

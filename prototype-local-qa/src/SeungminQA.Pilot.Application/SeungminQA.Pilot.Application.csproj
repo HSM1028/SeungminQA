@@ -1,0 +1,1 @@
+<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><ProjectReference Include="../SeungminQA.Pilot.Core/SeungminQA.Pilot.Core.csproj" /></ItemGroup></Project>

@@ -1,0 +1,282 @@
+{
+  "name": "CGW 2인 영상 경로 · Host",
+  "notes": "2026-10-28 사용자 정상 플레이 영상(정상플레이_영상.mp4)의 경로. 스폰 위치가 플레이어마다 달라 랜드마크(복도 출구 → 홀 가운데 출입구 → 단말기 → 매장입구)를 Qwen 위치 판정으로 조준하며 1초씩 달립니다. 매장 안은 Qwen 탐색.",
+  "maxSeconds": 1800,
+  "states": {
+    "main_menu": "title screen: large white 'UNLOAD' logo at the top-left and a vertical Korean menu at the lower left ('게임 시작', '게임 참여', '설정', '게임 종료'), with no dialog box open",
+    "session_mode": "title screen with a black dialog '[SESSION MODE]' with STEAM and LAN buttons",
+    "find_match": "title screen with a black 'find match' dialog: either the buttons '세션 찾기' and '코드로 참여', or a session list table with Crew Leader name, Members and Join status columns",
+    "lobby": "lobby: top-down security camera view 'CAM-01 ON RECORDING' of characters in a small room, with a crew panel (크루 리더, 현재 인원) and a session panel ('게임 시작', '코드로 초대', '로비 나가기')",
+    "loading": "a black screen or a loading screen, possibly with a small truck icon and 'Loading' in the corner, or the 'UNLOAD / SYSTEM' verification window",
+    "basecamp_corridor": "first-person view in a purple-lit corridor with pipes on the walls, HP/STM bars at the bottom",
+    "basecamp_hall": "first-person view in a large hall with a green floor, yellow floor arrows and pillars, HP/STM bars at the bottom",
+    "truck_inside": "first-person view inside the delivery truck's lit metal cargo room: metal walls with cables, a terminal console with a screen and red buttons, or closed double doors",
+    "intake_conveyor": "a dark narrow chute with conveyor rollers sloping up and orange-black hazard stripes",
+    "terminal_ui": "a terminal screen filling the view with '탑승 인원' (crew list) and the buttons '출발' and '취소'",
+    "departing": "third-person view of the delivery truck moving into a dark round tunnel, no HUD",
+    "arrival_cam": "top-down security camera view 'CAM-01 ON RECORDING' of a character inside the truck's cargo box",
+    "store_outside": "view out of the opened truck or from the street toward a ruined store entrance with a red sign 'MART 매장입구'",
+    "store_inside": "first-person view inside a ruined store: shelves, fridges, debris, plants; the HUD shows '목표 물품 회수'",
+    "spectating": "spectator view after the local player died, following another player",
+    "day_failed": "a result screen saying the day failed or the crew was wiped out",
+    "game_over": "a game over screen"
+  },
+  "steps": [
+    {
+      "id": "menu",
+      "title": "메인 메뉴",
+      "timeoutSeconds": 180,
+      "until": {
+        "state": "main_menu"
+      }
+    },
+    {
+      "id": "start",
+      "title": "게임 시작",
+      "timeoutSeconds": 40,
+      "retryEverySeconds": 6,
+      "do": [
+        {
+          "clickAt": [
+            0.1016,
+            0.6319
+          ]
+        }
+      ],
+      "until": {
+        "state": "session_mode"
+      }
+    },
+    {
+      "id": "lan",
+      "title": "LAN 방 열기",
+      "timeoutSeconds": 60,
+      "retryEverySeconds": 6,
+      "do": [
+        {
+          "clickAt": [
+            0.5641,
+            0.4792
+          ]
+        }
+      ],
+      "until": {
+        "state": "lobby"
+      }
+    },
+    {
+      "id": "crew",
+      "title": "Client 입장 대기",
+      "timeoutSeconds": 300,
+      "after": [
+        "client1:join-room"
+      ],
+      "until": {
+        "all": [
+          {
+            "afterSeconds": 3
+          },
+          {
+            "state": "lobby"
+          }
+        ],
+        "confirm": 1
+      }
+    },
+    {
+      "id": "start-game",
+      "title": "로비에서 게임 시작",
+      "timeoutSeconds": 60,
+      "retryEverySeconds": 8,
+      "do": [
+        {
+          "clickAt": [
+            0.8641,
+            0.7569
+          ]
+        }
+      ],
+      "until": {
+        "state": [
+          "loading",
+          "basecamp_corridor",
+          "basecamp_hall"
+        ]
+      }
+    },
+    {
+      "id": "basecamp",
+      "title": "베이스캠프 도착",
+      "timeoutSeconds": 420,
+      "until": {
+        "state": [
+          "basecamp_corridor",
+          "basecamp_hall"
+        ]
+      }
+    },
+    {
+      "id": "corridor",
+      "title": "복도 출구로 (영상 16~19초)",
+      "timeoutSeconds": 90,
+      "onTimeout": "continue",
+      "retryEverySeconds": 30,
+      "do": [
+        {
+          "wait": 1500
+        },
+        {
+          "aim": {
+            "target": "the bright opening at the far end of the purple-lit corridor, leading into a large hall",
+            "advance": "run_short",
+            "maxSteps": 12
+          }
+        }
+      ],
+      "until": {
+        "state": "basecamp_hall"
+      }
+    },
+    {
+      "id": "board",
+      "title": "홀 가운데 트럭 출입구로 탑승 (영상 19~24초)",
+      "timeoutSeconds": 150,
+      "onTimeout": "continue",
+      "retryEverySeconds": 40,
+      "do": [
+        {
+          "aim": {
+            "target": "the large open doorway in the middle of the far wall of the hall, leading into a lit room with a ramp (not the small white van parked at the left side)",
+            "advance": "run_short",
+            "maxSteps": 20
+          }
+        }
+      ],
+      "until": {
+        "state": "truck_inside"
+      }
+    },
+    {
+      "id": "terminal",
+      "title": "단말기 조준 · E (영상 24~26초)",
+      "timeoutSeconds": 180,
+      "after": [
+        "client1:board"
+      ],
+      "retryEverySeconds": 45,
+      "do": [
+        {
+          "aim": {
+            "target": "the truck terminal console: a tall machine with a glowing screen above red buttons",
+            "press": "interact",
+            "approach": "step",
+            "confirm": 2,
+            "onlyIn": [
+              "truck_inside",
+              "terminal_ui"
+            ],
+            "maxSteps": 16
+          }
+        }
+      ],
+      "until": {
+        "state": "terminal_ui"
+      }
+    },
+    {
+      "id": "depart",
+      "title": "출발 클릭 (영상 27초)",
+      "timeoutSeconds": 40,
+      "retryEverySeconds": 6,
+      "do": [
+        {
+          "clickAt": [
+            0.387,
+            0.708
+          ]
+        }
+      ],
+      "until": {
+        "state": [
+          "departing",
+          "loading",
+          "arrival_cam"
+        ]
+      }
+    },
+    {
+      "id": "arrive",
+      "title": "트래블씬 도착 (영상 40~45초)",
+      "timeoutSeconds": 240,
+      "until": {
+        "state": [
+          "truck_inside",
+          "store_outside"
+        ]
+      }
+    },
+    {
+      "id": "to-store",
+      "title": "트럭에서 내려 매장입구로 (영상 45~50초)",
+      "timeoutSeconds": 120,
+      "onTimeout": "continue",
+      "retryEverySeconds": 40,
+      "do": [
+        {
+          "wait": 2500
+        },
+        {
+          "aim": {
+            "target": "the ruined store entrance with a red 'MART 매장입구' sign, or the truck's open rear doors leading toward it",
+            "advance": "run_short",
+            "maxSteps": 16
+          }
+        }
+      ],
+      "until": {
+        "state": "store_inside"
+      }
+    },
+    {
+      "id": "farming",
+      "title": "매장 탐색 · 아이템 줍기 (Qwen)",
+      "timeoutSeconds": 240,
+      "onTimeout": "continue",
+      "do": [
+        {
+          "explore": {
+            "goal": "explore the store and collect small items: aim the screen center at an item on a shelf or the floor, or at a fridge door, and press interact; avoid walking back out of the store; if a creature appears, run away",
+            "actions": [
+              "forward",
+              "left",
+              "right",
+              "backward",
+              "look_left",
+              "look_right",
+              "interact"
+            ],
+            "maxActions": 40
+          }
+        }
+      ],
+      "until": {
+        "all": [
+          {
+            "afterSeconds": 150
+          },
+          {
+            "state": "store_inside"
+          }
+        ],
+        "confirm": 1
+      },
+      "failIf": {
+        "state": [
+          "spectating",
+          "day_failed",
+          "game_over"
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "slides": 5,
+  "overflow": [],
+  "media": [
+    {
+      "slide": 2,
+      "name": "demo-excerpt.mp4",
+      "milliseconds": 48080
+    },
+    {
+      "slide": 5,
+      "name": "gameplay.mp4",
+      "milliseconds": 163080
+    }
+  ],
+  "renderer": "Microsoft PowerPoint",
+  "interactivePlaybackTested": false
+}

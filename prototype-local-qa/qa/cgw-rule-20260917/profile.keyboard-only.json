@@ -1,0 +1,38 @@
+{
+  "id": "cgw-keyboard-subset",
+  "version": 1,
+  "name": "CGW 키보드 일부 · 실행 미지원 · 마우스/Shift/Ctrl 없음",
+  "controls": [
+    {
+      "name": "MoveForward",
+      "key": "W",
+      "mode": "hold",
+      "durationMs": 200
+    },
+    {
+      "name": "MoveLeft",
+      "key": "A",
+      "mode": "hold",
+      "durationMs": 200
+    },
+    {
+      "name": "MoveBack",
+      "key": "S",
+      "mode": "hold",
+      "durationMs": 200
+    },
+    {
+      "name": "MoveRight",
+      "key": "D",
+      "mode": "hold",
+      "durationMs": 200
+    },
+    {
+      "name": "Jump",
+      "key": "Space",
+      "mode": "tap",
+      "durationMs": 80
+    }
+  ],
+  "anchors": []
+}

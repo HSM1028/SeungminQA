@@ -1,0 +1,356 @@
+{
+  "name": "CGW 4인 · Host 1회 플레이",
+  "notes": "4인 LAN 파티용. 메뉴 · 로비 버튼은 1280x720 화면 비율 좌표로 클릭합니다(2026-10-27 빌드에서 확인). 트럭 이후 상태 설명은 캡처를 받기 전 초안입니다.",
+  "maxSeconds": 3600,
+  "states": {
+    "main_menu": "title screen: large white 'UNLOAD' logo at the top-left and a vertical Korean menu at the lower left ('게임 시작', '게임 참여', '설정', '게임 종료'), with no dialog box open",
+    "session_mode": "title screen with a black dialog '[SESSION MODE]' asking '연결 방식을 선택하시오' with STEAM and LAN buttons",
+    "find_match": "title screen with a black 'find match' dialog: either the buttons '세션 찾기' and '코드로 참여', or a session list table with Crew Leader name, Members and Join status columns",
+    "lobby": "lobby: top-down security camera view 'CAM-01 ON RECORDING' of characters in a room, with a crew panel (크루 리더, 현재 인원) and a session panel ('게임 시작', '코드로 초대', '로비 나가기')",
+    "loading": "loading or black transition screen without the in-game HUD and without menus",
+    "basecamp": "first-person view with HP and STM bars and the ITEM / BAG bar at the bottom and '1주차 1일차 배송' at the top-left, inside the basecamp facility (corridors, garage, truck bay)",
+    "truck": "first-person view inside the delivery truck's cargo box or cabin with a terminal console nearby",
+    "travel": "first-person view with the HP / STM HUD on a delivery map outside the basecamp",
+    "backrooms": "first-person view of the backrooms: repetitive yellowish rooms and corridors",
+    "inventory": "an inventory panel or item grid opened over the first-person view",
+    "spectating": "spectator view after the local player died, following another player",
+    "day_failed": "a result screen saying the day failed or the crew was wiped out",
+    "game_over": "a game over screen"
+  },
+  "steps": [
+    {
+      "id": "menu",
+      "title": "메인 메뉴",
+      "timeoutSeconds": 180,
+      "until": {
+        "state": "main_menu"
+      }
+    },
+    {
+      "id": "start",
+      "title": "게임 시작",
+      "timeoutSeconds": 40,
+      "retryEverySeconds": 6,
+      "do": [
+        {
+          "clickAt": [
+            0.1016,
+            0.6319
+          ]
+        }
+      ],
+      "until": {
+        "state": "session_mode"
+      }
+    },
+    {
+      "id": "lan",
+      "title": "LAN 방 열기",
+      "timeoutSeconds": 60,
+      "retryEverySeconds": 6,
+      "do": [
+        {
+          "clickAt": [
+            0.5641,
+            0.4792
+          ]
+        }
+      ],
+      "until": {
+        "state": "lobby"
+      }
+    },
+    {
+      "id": "crew",
+      "title": "크루 전원 입장 대기",
+      "timeoutSeconds": 420,
+      "after": [
+        "client1:join-room",
+        "client2:join-room",
+        "client3:join-room"
+      ],
+      "until": {
+        "all": [
+          {
+            "afterSeconds": 3
+          },
+          {
+            "state": "lobby"
+          }
+        ],
+        "confirm": 1
+      }
+    },
+    {
+      "id": "start-game",
+      "title": "로비에서 게임 시작",
+      "timeoutSeconds": 60,
+      "retryEverySeconds": 8,
+      "do": [
+        {
+          "clickAt": [
+            0.8641,
+            0.7569
+          ]
+        }
+      ],
+      "until": {
+        "state": [
+          "loading",
+          "basecamp"
+        ]
+      }
+    },
+    {
+      "id": "basecamp",
+      "title": "베이스캠프 도착",
+      "timeoutSeconds": 180,
+      "until": {
+        "state": "basecamp"
+      }
+    },
+    {
+      "id": "to-truck",
+      "title": "트럭 탑승 (탐색)",
+      "timeoutSeconds": 240,
+      "onTimeout": "continue",
+      "do": [
+        {
+          "explore": {
+            "goal": "follow the floor arrows through the corridor to the delivery truck and get inside it",
+            "actions": [
+              "forward",
+              "backward",
+              "left",
+              "right",
+              "look_left",
+              "look_right",
+              "interact"
+            ],
+            "maxActions": 40
+          }
+        }
+      ],
+      "until": {
+        "state": "truck"
+      }
+    },
+    {
+      "id": "depart",
+      "title": "콘솔에서 출발 (E)",
+      "timeoutSeconds": 240,
+      "onTimeout": "continue",
+      "after": [
+        "client1:to-truck",
+        "client2:to-truck",
+        "client3:to-truck"
+      ],
+      "do": [
+        {
+          "explore": {
+            "goal": "aim the screen center at the truck terminal console and press interact to depart",
+            "actions": [
+              "forward",
+              "look_left",
+              "look_right",
+              "look_up",
+              "look_down",
+              "interact"
+            ],
+            "maxActions": 25
+          }
+        }
+      ],
+      "until": {
+        "state": [
+          "loading",
+          "travel"
+        ]
+      }
+    },
+    {
+      "id": "travel",
+      "title": "트래블씬 도착",
+      "timeoutSeconds": 180,
+      "onTimeout": "continue",
+      "until": {
+        "state": "travel"
+      }
+    },
+    {
+      "id": "farming",
+      "title": "맵 탐색 · 아이템 파밍",
+      "timeoutSeconds": 300,
+      "onTimeout": "continue",
+      "do": [
+        {
+          "explore": {
+            "goal": "explore the map and pick up small items by aiming at them and pressing interact; if a creature appears, run away and hide in a cabinet with interact",
+            "actions": [
+              "forward",
+              "backward",
+              "left",
+              "right",
+              "look_left",
+              "look_right",
+              "interact"
+            ],
+            "maxActions": 50
+          }
+        }
+      ],
+      "until": {
+        "all": [
+          {
+            "afterSeconds": 200
+          },
+          {
+            "state": "travel"
+          }
+        ],
+        "confirm": 1
+      },
+      "failIf": {
+        "state": [
+          "spectating",
+          "day_failed",
+          "game_over"
+        ]
+      }
+    },
+    {
+      "id": "portal",
+      "title": "백룸 포탈 이동",
+      "timeoutSeconds": 240,
+      "onTimeout": "continue",
+      "do": [
+        {
+          "explore": {
+            "goal": "find the portal and walk into it",
+            "actions": [
+              "forward",
+              "backward",
+              "left",
+              "right",
+              "look_left",
+              "look_right"
+            ],
+            "maxActions": 40
+          }
+        }
+      ],
+      "until": {
+        "state": "backrooms"
+      },
+      "failIf": {
+        "state": [
+          "spectating",
+          "day_failed",
+          "game_over"
+        ]
+      }
+    },
+    {
+      "id": "cargo",
+      "title": "대형 화물 찾아 끌기",
+      "timeoutSeconds": 300,
+      "onTimeout": "continue",
+      "do": [
+        {
+          "explore": {
+            "goal": "find one large cargo item, aim at it and drag it while holding the left mouse button",
+            "actions": [
+              "forward",
+              "left",
+              "right",
+              "look_left",
+              "look_right",
+              "drag_forward",
+              "drag_left",
+              "drag_right",
+              "kick"
+            ],
+            "maxActions": 50
+          }
+        }
+      ],
+      "until": {
+        "afterSeconds": 200,
+        "confirm": 1
+      },
+      "failIf": {
+        "state": [
+          "spectating",
+          "day_failed",
+          "game_over"
+        ]
+      }
+    },
+    {
+      "id": "back-to-truck",
+      "title": "화물을 들고 트럭 복귀 · 적재",
+      "timeoutSeconds": 300,
+      "onTimeout": "continue",
+      "do": [
+        {
+          "explore": {
+            "goal": "carry the cargo back to the truck and load it, holding the left mouse button while moving",
+            "actions": [
+              "drag_forward",
+              "drag_left",
+              "drag_right",
+              "forward",
+              "look_left",
+              "look_right",
+              "interact"
+            ],
+            "maxActions": 50
+          }
+        }
+      ],
+      "until": {
+        "state": "truck"
+      },
+      "failIf": {
+        "state": [
+          "spectating",
+          "day_failed",
+          "game_over"
+        ]
+      }
+    },
+    {
+      "id": "return",
+      "title": "베이스캠프 귀환 (콘솔 E)",
+      "timeoutSeconds": 240,
+      "after": [
+        "client1:back-to-truck",
+        "client2:back-to-truck",
+        "client3:back-to-truck"
+      ],
+      "do": [
+        {
+          "explore": {
+            "goal": "aim at the truck terminal console and press interact to return to the basecamp",
+            "actions": [
+              "forward",
+              "look_left",
+              "look_right",
+              "look_up",
+              "look_down",
+              "interact"
+            ],
+            "maxActions": 25
+          }
+        }
+      ],
+      "until": {
+        "state": [
+          "loading",
+          "basecamp",
+          "day_failed"
+        ]
+      }
+    }
+  ]
+}

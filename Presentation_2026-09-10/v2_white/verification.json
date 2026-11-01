@@ -1,0 +1,27 @@
+{
+  "slides": 7,
+  "editable_text_shapes_per_slide": [
+    17,
+    17,
+    22,
+    15,
+    20,
+    24,
+    25
+  ],
+  "speaker_notes": "7/7",
+  "aspect_ratio": "16:9",
+  "speaking_seconds": 220,
+  "video_seconds": 60,
+  "buffer_seconds": 20,
+  "out_of_bounds_shapes": [],
+  "pdf_export": "Microsoft PowerPoint native UI",
+  "pdf_pages": 7,
+  "video_embedded": false,
+  "visual_review": "PASS: reviewed all 7 slides rendered by PowerPoint; white backgrounds, black text, revised wording and no visible clipping",
+  "sha256": {
+    "SentinelQA_Portfolio_5min.pptx": "e700b169be4781db3ddfc869f8b928b374ca11713369c1bd573d0eb73108c480",
+    "SentinelQA_Portfolio_5min.pdf": "efadab935270f2d0653c98bbbd34373de2121d9c9c80b26d98eff953e2663a46"
+  },
+  "color_checks": "7/7 slide backgrounds FFFFFF; all slide text runs and paragraphs 000000"
+}

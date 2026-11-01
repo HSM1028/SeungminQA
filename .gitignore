@@ -1,0 +1,16 @@
+# 별도 저장소: 옛 SentinelQA (원격 HSM1028/SentinelQA). 이 저장소에 넣지 않는다.
+/SentinelQA/
+
+# 빌드·실행 산출물 (실행 기록·영상·증거는 경로로만 참조)
+**/bin/
+**/obj/
+**/artifacts/
+**/data/
+**/__pycache__/
+.venv/
+*.user
+
+# 대용량 원본
+*.mp4
+# build_report.py로 다시 만들 수 있는 29 MB 발표 파일
+prototype-local-qa/docs/presentation/*.pptx

@@ -1,0 +1,75 @@
+{
+  "name": "CGW 4인 LAN · 게임 내 자동 QA 봇 (중간 보고 영상)",
+  "driver": "inGameBot",
+  "target": "qa/targets/cgw-qabot.json",
+  "profile": "qa/profiles/cgw.json",
+  "maxSeconds": 1800,
+  "untilPhase": "Return",
+  "extraSeconds": 120,
+  "closeAtEnd": true,
+  "notes": "게임 안 자동 QA 봇(-ckg-qa-bot)이 메뉴 → 로비 → 트럭 탑승·출발 → 역할별 탐색 → 트럭 적재 → 복귀를 스스로 진행합니다. 역할: loot(매장 아이템 줍기), cargo(포털 너머 백룸 대형 화물 포장·끌기, 3인 이상이면 2명이 협동 운반), chaos(벽 비비기·벽 앞 아이템 버렸다 줍기·입력 연타 등 버그 유발용 비정상 플레이). SeungminQA는 창 배치·녹화·로그 수집만 합니다.",
+  "players": [
+    {
+      "role": "host",
+      "gameArgs": [
+        "-ckg-qa-bot",
+        "host",
+        "-ckg-qa-players",
+        "4",
+        "-ckg-qa-seed",
+        "11",
+        "-ckg-qa-task",
+        "loot",
+        "-ckg-qa-explore-seconds",
+        "330"
+      ]
+    },
+    {
+      "role": "client1",
+      "gameArgs": [
+        "-ckg-qa-bot",
+        "client",
+        "-ckg-qa-players",
+        "4",
+        "-ckg-qa-seed",
+        "12",
+        "-ckg-qa-task",
+        "cargo",
+        "-ckg-qa-explore-seconds",
+        "330"
+      ]
+    },
+    {
+      "role": "client2",
+      "gameArgs": [
+        "-ckg-qa-bot",
+        "client",
+        "-ckg-qa-players",
+        "4",
+        "-ckg-qa-seed",
+        "13",
+        "-ckg-qa-task",
+        "cargo",
+        "-ckg-qa-explore-seconds",
+        "330",
+        "-ckg-qa-coop",
+        "1"
+      ]
+    },
+    {
+      "role": "client3",
+      "gameArgs": [
+        "-ckg-qa-bot",
+        "client",
+        "-ckg-qa-players",
+        "4",
+        "-ckg-qa-seed",
+        "14",
+        "-ckg-qa-task",
+        "chaos",
+        "-ckg-qa-explore-seconds",
+        "330"
+      ]
+    }
+  ]
+}

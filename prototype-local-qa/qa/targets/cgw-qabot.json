@@ -1,0 +1,32 @@
+{
+  "name": "CGW QA 빌드 2026-10-28 18:34 (CKG_QA_BOT · LAN 기반)",
+  "executable": "C:\\Users\\hasun\\OneDrive\\바탕 화면\\CGW_QA_20261028_183430_985\\CGW.exe",
+  "workingDirectory": "C:\\Users\\hasun\\OneDrive\\바탕 화면\\CGW_QA_20261028_183430_985",
+  "arguments": [
+    "-screen-fullscreen",
+    "0",
+    "-screen-width",
+    "1280",
+    "-screen-height",
+    "720"
+  ],
+  "environment": {
+    "CKG_VERIFICATION_SAVE_ROOT": "{run}/saves"
+  },
+  "logPath": "%USERPROFILE%/AppData/LocalLow/DefaultCompany/My project/Player.log",
+  "saveBackup": {
+    "path": "%USERPROFILE%/AppData/LocalLow/DefaultCompany/My project"
+  },
+  "windowedLaunch": {
+    "note": "게임 그래픽 설정이 시작 시 화면 모드를 다시 적용하므로, 멀티 실행 동안만 창 모드(id 1 = 3) 1280x720(id 2, 3)으로 바꿨다가 창이 모두 뜨면 원래 값으로 되돌립니다.",
+    "registryKey": "Software\\DefaultCompany\\My project",
+    "valueName": "ckg.graphics.settings.v1_h766865907",
+    "jsonValues": {
+      "1": 3,
+      "2": 1280,
+      "3": 720
+    },
+    "widthId": "2",
+    "heightId": "3"
+  }
+}

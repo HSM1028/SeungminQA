@@ -1,0 +1,104 @@
+<Styles xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <Styles.Resources>
+    <Color x:Key="SystemAccentColor">#FFFFFF</Color>
+    <SolidColorBrush x:Key="SystemControlHighlightAccentBrush">#FFFFFF</SolidColorBrush>
+    <SolidColorBrush x:Key="SystemControlHighlightListAccentLowBrush">#FFFFFF</SolidColorBrush>
+    <SolidColorBrush x:Key="SystemControlHighlightListAccentMediumBrush">#FFFFFF</SolidColorBrush>
+    <SolidColorBrush x:Key="TextControlSelectionHighlightColor">#505050</SolidColorBrush>
+    <SolidColorBrush x:Key="TextControlForeground">#F4F4F4</SolidColorBrush>
+    <SolidColorBrush x:Key="TextControlBackground">#151515</SolidColorBrush>
+    <SolidColorBrush x:Key="TextControlBorderBrush">#505050</SolidColorBrush>
+    <SolidColorBrush x:Key="TextControlBorderBrushFocused">#FFFFFF</SolidColorBrush>
+    <CornerRadius x:Key="ControlCornerRadius">0</CornerRadius>
+    <CornerRadius x:Key="OverlayCornerRadius">0</CornerRadius>
+  </Styles.Resources>
+  <Style Selector="Window">
+    <Setter Property="FontFamily" Value="avares://SeungminQA/Assets/Fonts#GalmuriMono9" />
+    <Setter Property="Foreground" Value="#F4F4F4" />
+    <Setter Property="FontSize" Value="20" />
+  </Style>
+  <Style Selector="Button">
+    <Setter Property="Background" Value="#222222" />
+    <Setter Property="Foreground" Value="#F4F4F4" />
+    <Setter Property="BorderBrush" Value="#505050" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="CornerRadius" Value="0" />
+    <Setter Property="Padding" Value="14,9" />
+  </Style>
+  <Style Selector="Button:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="#FFFFFF" />
+    <Setter Property="Foreground" Value="#222222" />
+    <Setter Property="BorderBrush" Value="#FFFFFF" />
+  </Style>
+  <Style Selector="Button:pressed /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="#FFFFFF" />
+    <Setter Property="Foreground" Value="#222222" />
+  </Style>
+  <Style Selector="Button:focus-visible /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="BorderBrush" Value="#CCCCCC" />
+    <Setter Property="BorderThickness" Value="2" />
+  </Style>
+  <Style Selector="Button.stop">
+    <Setter Property="Background" Value="#222222" />
+    <Setter Property="Foreground" Value="#CCCCCC" />
+    <Setter Property="BorderBrush" Value="#777777" />
+  </Style>
+  <Style Selector="TextBox">
+    <Setter Property="Background" Value="#151515" />
+    <Setter Property="Foreground" Value="#F4F4F4" />
+    <Setter Property="BorderBrush" Value="#505050" />
+    <Setter Property="CaretBrush" Value="#FFFFFF" />
+    <Setter Property="SelectionBrush" Value="#505050" />
+    <Setter Property="CornerRadius" Value="0" />
+  </Style>
+  <Style Selector="ComboBox">
+    <Setter Property="Background" Value="#151515" />
+    <Setter Property="Foreground" Value="#F4F4F4" />
+    <Setter Property="BorderBrush" Value="#505050" />
+    <Setter Property="CornerRadius" Value="0" />
+  </Style>
+  <Style Selector="ComboBox:pointerover /template/ Border#Background">
+    <Setter Property="Background" Value="#353535" />
+  </Style>
+  <Style Selector="ComboBoxItem">
+    <Setter Property="Foreground" Value="#F4F4F4" />
+    <Setter Property="CornerRadius" Value="0" />
+  </Style>
+  <Style Selector="ListBox">
+    <Setter Property="Background" Value="#151515" />
+    <Setter Property="BorderBrush" Value="#505050" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="CornerRadius" Value="0" />
+    <Setter Property="Padding" Value="4" />
+  </Style>
+  <Style Selector="ListBoxItem">
+    <Setter Property="Foreground" Value="#F4F4F4" />
+    <Setter Property="CornerRadius" Value="0" />
+    <Setter Property="Padding" Value="10,10" />
+  </Style>
+  <Style Selector="ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="#FFFFFF" />
+    <Setter Property="Foreground" Value="#222222" />
+    <Setter Property="BorderBrush" Value="#FFFFFF" />
+    <Setter Property="BorderThickness" Value="2,0,0,0" />
+  </Style>
+  <Style Selector="ListBoxItem:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="Background" Value="#353535" />
+  </Style>
+  <Style Selector="NumericUpDown">
+    <Setter Property="Background" Value="#151515" />
+    <Setter Property="Foreground" Value="#F4F4F4" />
+    <Setter Property="BorderBrush" Value="#505050" />
+    <Setter Property="CornerRadius" Value="0" />
+  </Style>
+  <Style Selector="CheckBox">
+    <Setter Property="Foreground" Value="#F4F4F4" />
+  </Style>
+  <Style Selector="Expander">
+    <Setter Property="Foreground" Value="#F4F4F4" />
+    <Setter Property="CornerRadius" Value="0" />
+  </Style>
+  <Style Selector="CheckBox:checked /template/ Path#CheckGlyph">
+    <Setter Property="Fill" Value="#191919" />
+  </Style>
+</Styles>

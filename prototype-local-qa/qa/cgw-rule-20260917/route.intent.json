@@ -1,0 +1,153 @@
+{
+  "schemaVersion": 1,
+  "route": {
+    "id": "DRAFT-CGW-observation-gates-NOT-EXECUTABLE",
+    "version": 1,
+    "start": "main-menu",
+    "timeoutMs": 1800000,
+    "maxNodeVisits": 40,
+    "maxRestartsPerIteration": 0
+  },
+  "nodes": [
+    {
+      "id": "main-menu",
+      "type": "WaitForState",
+      "args": {
+        "state": "MainMenuVisible"
+      },
+      "success": {
+        "screenState": "MainMenuVisible"
+      },
+      "timeoutMs": 60000,
+      "retries": 0,
+      "onSuccess": "host-lobby",
+      "onFailure": "failed"
+    },
+    {
+      "id": "host-lobby",
+      "type": "WaitForState",
+      "args": {
+        "state": "HostLobbyReady"
+      },
+      "success": {
+        "screenState": "HostLobbyReady"
+      },
+      "timeoutMs": 60000,
+      "retries": 0,
+      "onSuccess": "basecamp",
+      "onFailure": "failed"
+    },
+    {
+      "id": "basecamp",
+      "type": "WaitForState",
+      "args": {
+        "state": "BasecampPlayable"
+      },
+      "success": {
+        "screenState": "BasecampPlayable"
+      },
+      "timeoutMs": 60000,
+      "retries": 0,
+      "onSuccess": "travel-console",
+      "onFailure": "failed"
+    },
+    {
+      "id": "travel-console",
+      "type": "WaitForState",
+      "args": {
+        "state": "TravelConsoleOpen"
+      },
+      "success": {
+        "screenState": "TravelConsoleOpen"
+      },
+      "timeoutMs": 60000,
+      "retries": 0,
+      "onSuccess": "departure",
+      "onFailure": "failed"
+    },
+    {
+      "id": "departure",
+      "type": "WaitForState",
+      "args": {
+        "state": "DepartureAccepted"
+      },
+      "success": {
+        "screenState": "DepartureAccepted"
+      },
+      "timeoutMs": 60000,
+      "retries": 0,
+      "onSuccess": "travel-ready",
+      "onFailure": "failed"
+    },
+    {
+      "id": "travel-ready",
+      "type": "WaitForState",
+      "args": {
+        "state": "TravelGameplayReady"
+      },
+      "success": {
+        "screenState": "TravelGameplayReady"
+      },
+      "timeoutMs": 60000,
+      "retries": 0,
+      "onSuccess": "explore",
+      "onFailure": "failed"
+    },
+    {
+      "id": "explore",
+      "type": "WaitForState",
+      "args": {
+        "state": "ExplorationObserved"
+      },
+      "success": {
+        "screenState": "ExplorationObserved"
+      },
+      "timeoutMs": 60000,
+      "retries": 0,
+      "onSuccess": "creature-observe",
+      "onFailure": "failed"
+    },
+    {
+      "id": "creature-observe",
+      "type": "WaitForState",
+      "args": {
+        "state": "CreatureActuallyObserved"
+      },
+      "success": {
+        "screenState": "CreatureActuallyObserved"
+      },
+      "timeoutMs": 60000,
+      "retries": 0,
+      "onSuccess": "evade",
+      "onFailure": "failed"
+    },
+    {
+      "id": "evade",
+      "type": "WaitForState",
+      "args": {
+        "state": "CreatureEvadedObserved"
+      },
+      "success": {
+        "screenState": "CreatureEvadedObserved"
+      },
+      "timeoutMs": 60000,
+      "retries": 0,
+      "onSuccess": "done",
+      "onFailure": "failed"
+    },
+    {
+      "id": "done",
+      "type": "End",
+      "args": {
+        "result": "success"
+      }
+    },
+    {
+      "id": "failed",
+      "type": "End",
+      "args": {
+        "result": "failed"
+      }
+    }
+  ]
+}

@@ -1,0 +1,67 @@
+{
+  "format": "seungminqa-preparation-target-v1",
+  "packageId": "Rule-6851c2e0f-20260917",
+  "displayName": "CGW Rule 6851c2e0f + build fixes (등록 전용)",
+  "sourceBase": "6851c2e0f6315f9d820a519e6c7f275365dc92e6",
+  "sourceHasBuildFix": true,
+  "archive": "C:/CGW_QA/Packages/Rule-6851c2e0f-20260917.zip",
+  "archiveSha256": "5802862c51f8dff16fb92b9ba653a794372e0ed8f39f7a07812d277a4eac1e55",
+  "archiveBytes": 252102852,
+  "filesManifest": "C:/CGW_QA/Handoffs/Rule-6851c2e0f-20260917/package-files.json",
+  "filesManifestSha256": "071339277d3e9ca79431185e4198b45347fb226debe10048d47af59b0eecb15b",
+  "buildPackage": "C:/CGW_QA/Handoffs/Rule-6851c2e0f-20260917/BUILD_PACKAGE.json",
+  "executable": "C:/CGW_QA/Builds/Rule-6851c2e0f-20260917/CGW_QA.exe",
+  "workingDirectory": "C:/CGW_QA/Builds/Rule-6851c2e0f-20260917",
+  "steamAppId": 480,
+  "participants": [
+    {
+      "machine": "LOCAL_PC",
+      "role": "Host"
+    }
+  ],
+  "automaticLaunchAllowed": false,
+  "runnerStatus": "UNSUPPORTED_EXTERNAL_BUILD",
+  "modelPolicy": {
+    "mode": "off-until-game-observer-validated",
+    "endpoint": "http://127.0.0.1:1234",
+    "frontierFallback": false
+  },
+  "runRoot": "C:/CGW_QA/SeungminQA/Runs",
+  "isolation": {
+    "childEnvironmentOnly": true,
+    "name": "CKG_VERIFICATION_SAVE_ROOT",
+    "value": "{newAbsoluteRunDirectory}/saves",
+    "logArgument": [
+      "-logFile",
+      "{newAbsoluteRunDirectory}/Player.log"
+    ],
+    "playerPrefsIsolation": "NOT_VERIFIED",
+    "steamStateIsolation": "NOT_VERIFIED"
+  },
+  "inputOwner": {
+    "assigned": null,
+    "status": "UNASSIGNED",
+    "simultaneousOwners": 1,
+    "requiredBinding": [
+      "packageHash",
+      "exe",
+      "pid",
+      "processStart",
+      "hwnd",
+      "interactiveSession",
+      "freshFrame",
+      "foreground"
+    ],
+    "focusLoss": "release-owned-input-and-latch-stop-no-auto-refocus",
+    "maximumActionMs": 500,
+    "modelWait": "release-all-input-before-model-call"
+  },
+  "windowArguments": [
+    "-screen-fullscreen",
+    "0",
+    "-screen-width",
+    "1280",
+    "-screen-height",
+    "720"
+  ]
+}

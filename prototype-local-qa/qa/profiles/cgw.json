@@ -1,0 +1,22 @@
+{
+  "name": "CGW 조작 (2026-10-27)",
+  "look": { "stepX": 160, "stepY": 80 },
+  "actions": {
+    "forward": { "keys": ["w"], "ms": 500 },
+    "step": { "keys": ["w"], "ms": 250 },
+    "run": { "keys": ["shift", "w"], "ms": 2000 },
+    "run_short": { "keys": ["shift", "w"], "ms": 1000 },
+    "backward": { "keys": ["s"], "ms": 500 },
+    "left": { "keys": ["a"], "ms": 400 },
+    "right": { "keys": ["d"], "ms": 400 },
+    "interact": { "keys": ["e"], "ms": 100 },
+    "kick": { "buttons": ["right"], "ms": 100 },
+    "flashlight": { "keys": ["f"], "ms": 80 },
+    "inventory": { "keys": ["tab"], "ms": 80 },
+    "menu": { "keys": ["escape"], "ms": 80 },
+    "grab": { "buttons": ["left"], "ms": 2000 },
+    "drag_forward": { "keys": ["w"], "buttons": ["left"], "ms": 2000 },
+    "drag_left": { "keys": ["w"], "buttons": ["left"], "ms": 2000, "moves": [[-80, 0], [-80, 0], [-80, 0]] },
+    "drag_right": { "keys": ["w"], "buttons": ["left"], "ms": 2000, "moves": [[80, 0], [80, 0], [80, 0]] }
+  }
+}

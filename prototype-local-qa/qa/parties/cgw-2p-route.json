@@ -1,0 +1,17 @@
+{
+  "name": "CGW 2인 LAN · 영상 경로 (트럭 → 매장)",
+  "target": "qa/targets/cgw.json",
+  "profile": "qa/profiles/cgw.json",
+  "maxSeconds": 1800,
+  "closeAtEnd": true,
+  "players": [
+    {
+      "role": "host",
+      "scenario": "qa/scenarios/cgw-2p-route-host.json"
+    },
+    {
+      "role": "client1",
+      "scenario": "qa/scenarios/cgw-2p-route-client.json"
+    }
+  ]
+}

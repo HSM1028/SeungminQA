@@ -1,0 +1,1 @@
+<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><ProjectReference Include="../SeungminQA.Pilot.Application/SeungminQA.Pilot.Application.csproj" /><PackageReference Include="Microsoft.Data.Sqlite.Core" Version="10.0.0" /><PackageReference Include="SQLitePCLRaw.provider.winsqlite3" Version="2.1.11" /><PackageReference Include="SkiaSharp" Version="2.88.9" /></ItemGroup></Project>
