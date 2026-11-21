@@ -1,0 +1,34 @@
+{
+  "E": {
+    "title": "실험군: BT + SLM + 월드모델",
+    "role": "experimental",
+    "driver": "bt",
+    "slm": true,
+    "world_model": true,
+    "shows": "전체 시스템의 수치"
+  },
+  "C1": {
+    "title": "비교군 1: SLM 제거 (BT + 월드모델)",
+    "role": "comparison",
+    "driver": "bt",
+    "slm": false,
+    "world_model": true,
+    "shows": "E와의 차이가 SLM이 더하는 것이다"
+  },
+  "C2": {
+    "title": "비교군 2: 월드모델 제거 (BT + SLM)",
+    "role": "comparison",
+    "driver": "bt",
+    "slm": true,
+    "world_model": false,
+    "shows": "E와의 차이가 월드모델(상태 믿음, 전이 경로, 기대)이 더하는 것이다"
+  },
+  "C3": {
+    "title": "비교군 3: SLM 단독 (BT와 월드모델 없음)",
+    "role": "comparison",
+    "driver": "slm_only",
+    "slm": true,
+    "world_model": false,
+    "shows": "모델이 화면을 보고 매번 행동을 고르는 기존 방식. E와의 차이가 BT 구조가 더하는 것이다"
+  }
+}

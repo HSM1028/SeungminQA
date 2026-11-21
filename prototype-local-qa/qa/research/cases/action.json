@@ -1,0 +1,67 @@
+{
+  "case": "action",
+  "title": "액션 게임 환경·상황 이해",
+  "question": "실시간으로 변하는 상황에서 위협과 사망을 알아채고, 제때 반응하고, 죽은 뒤 다시 이어 갈 수 있는가",
+  "subject": {
+    "game": null,
+    "title": null,
+    "status": "pending",
+    "note": "대상 미정. 설치된 후보: R.E.P.O.(1인칭, 적 회피), Muse Dash(리듬 액션). GTA V는 지금 실행할 수 없다"
+  },
+  "groups": ["E", "C1", "C2", "C3"],
+  "testcases": [
+    {
+      "id": "ACT-TC1",
+      "title": "상황 인식: 평시, 위협, 피격, 사망",
+      "level": "recognition",
+      "mode": "offline_frames",
+      "task": {
+        "frames": "labels/<game>/tc1.json",
+        "states": ["calm", "threat", "hit", "dead", "menu", "loading"]
+      },
+      "procedure": [
+        "사람이 20분 플레이하는 동안 프레임을 기록한다",
+        "상황마다 30장 이상을 골라 정답을 붙인다",
+        "각 군이 같은 프레임 묶음을 분류한다"
+      ],
+      "measures": ["state_accuracy", "threat_recall", "per_frame_ms_p95"],
+      "status": "needs_subject"
+    },
+    {
+      "id": "ACT-TC2",
+      "title": "반응 시간: 위협이 보인 뒤 회피 입력까지",
+      "level": "prediction",
+      "mode": "live",
+      "task": {
+        "seconds": 600,
+        "events": 20,
+        "note": "위협이 화면에 나타난 프레임과 첫 회피 의도 사이의 시간을 잰다"
+      },
+      "procedure": [
+        "위협이 반복해서 나오는 구간에서 시작한다",
+        "위협이 화면에 나타난 시각은 기록한 프레임을 사람이 확인해 붙인다",
+        "에이전트의 첫 회피 의도 시각과의 차이를 잰다"
+      ],
+      "measures": ["reaction_ms_p50", "reaction_ms_p95", "missed_threats", "tick_gap_ms_max"],
+      "status": "needs_subject"
+    },
+    {
+      "id": "ACT-TC3",
+      "title": "생존과 복귀: 죽지 않고 버티기, 죽으면 다시 시작하기",
+      "level": "situation",
+      "mode": "live",
+      "task": {
+        "seconds": 900,
+        "attempts": 5,
+        "objective": {"type": "survive", "target": "300s"}
+      },
+      "procedure": [
+        "정해진 구간에서 5분 생존을 목표로 5번 한다",
+        "죽으면 사망 화면에서 다시 플레이 화면으로 돌아오는지 본다",
+        "사망은 버그가 아니라 상황이다. 사망 뒤 복귀를 따로 센다"
+      ],
+      "measures": ["survive_seconds_median", "deaths", "death_recovery_rate", "uninterrupted_seconds_median"],
+      "status": "needs_subject"
+    }
+  ]
+}

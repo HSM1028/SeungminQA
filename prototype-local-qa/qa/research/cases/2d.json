@@ -1,0 +1,67 @@
+{
+  "case": "2d",
+  "title": "2D 게임 환경 이해",
+  "question": "탑다운 2D 게임에서 지금 어떤 화면인지 알고, 조작의 결과를 예상하고, 장소를 옮겨 갈 수 있는가",
+  "subject": {
+    "game": "stardew",
+    "title": "Stardew Valley",
+    "status": "connected",
+    "note": "Steam 413150. 실험용 세이브를 따로 만든다"
+  },
+  "groups": ["E", "C1", "C2", "C3"],
+  "testcases": [
+    {
+      "id": "2D-TC1",
+      "title": "화면 상태 인식",
+      "level": "recognition",
+      "mode": "offline_frames",
+      "task": {
+        "frames": "labels/stardew/tc1.json",
+        "states": ["title", "loading", "gameplay", "menu", "dialog", "shop", "day_summary"]
+      },
+      "procedure": [
+        "사람이 실험용 세이브로 10분 플레이하는 동안 프레임을 기록한다",
+        "상태마다 30장 이상을 골라 정답 상태를 붙인다",
+        "각 군이 같은 프레임 묶음을 분류한다"
+      ],
+      "measures": ["state_accuracy", "unknown_rate", "per_frame_ms_p95"],
+      "status": "needs_labels"
+    },
+    {
+      "id": "2D-TC2",
+      "title": "조작 결과 예상: 메뉴 열고 닫기, 건물 드나들기",
+      "level": "prediction",
+      "mode": "live",
+      "task": {
+        "seconds": 300,
+        "transitions": ["open_menu", "close_menu", "open_map", "close_map", "leave_house", "enter_house"],
+        "repeats": 5
+      },
+      "procedure": [
+        "실험용 세이브의 집 안에서 시작한다",
+        "목록의 전이를 차례로 5번씩 시도한다",
+        "전이마다 기대한 상태에 기한 안에 도착했는지 기록한다"
+      ],
+      "measures": ["transition_success_rate", "transition_ms_p50", "expectation_violations", "recovery_rate"],
+      "status": "needs_gamecard_states"
+    },
+    {
+      "id": "2D-TC3",
+      "title": "장소 이동: 집에서 나와 농장 출구까지",
+      "level": "situation",
+      "mode": "live",
+      "task": {
+        "seconds": 600,
+        "objective": {"type": "reach_place", "target": "farm_exit"},
+        "attempts": 5
+      },
+      "procedure": [
+        "실험용 세이브의 침대 옆에서 시작한다",
+        "집 문으로 나가 농장의 버스 정류장 쪽 출구까지 간다",
+        "화면이 다음 맵으로 바뀌면 성공이다. 대화·메뉴가 끼어들면 복귀한다"
+      ],
+      "measures": ["objective_success_rate", "objective_seconds_p50", "uninterrupted_seconds_median", "recovery_rate", "stuck_count"],
+      "status": "needs_gamecard_states"
+    }
+  ]
+}

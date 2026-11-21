@@ -1,0 +1,69 @@
+{
+  "case": "strategy",
+  "title": "전략 게임 상황 이해",
+  "question": "화면의 수치와 문구에서 지금 상황을 읽고, 선택의 결과를 예상하고, 목표에 맞는 결정을 이어 갈 수 있는가",
+  "subject": {
+    "game": null,
+    "title": null,
+    "status": "pending",
+    "note": "대상 미정. 후보: 로보토미 코퍼레이션(미설치). 이 PC에는 오프라인 전략 게임이 설치돼 있지 않다"
+  },
+  "groups": ["E", "C1", "C2", "C3"],
+  "testcases": [
+    {
+      "id": "STR-TC1",
+      "title": "상황 판독: 자원, 목표 수치, 경고",
+      "level": "recognition",
+      "mode": "offline_frames",
+      "task": {
+        "frames": "labels/<game>/tc1.json",
+        "fields": ["resource", "quota", "day", "alert"],
+        "note": "프레임마다 화면에 적힌 수치와 경고 여부를 정답으로 붙인다"
+      },
+      "procedure": [
+        "사람이 플레이하는 동안 프레임을 기록한다",
+        "60장을 골라 화면의 자원·목표 수치·경고 여부를 정답으로 붙인다",
+        "각 군이 같은 프레임에서 값을 읽는다"
+      ],
+      "measures": ["field_exact_match", "alert_recall", "per_frame_ms_p95"],
+      "status": "needs_subject"
+    },
+    {
+      "id": "STR-TC2",
+      "title": "선택 결과 예상: 명령을 내리면 무엇이 바뀌는가",
+      "level": "prediction",
+      "mode": "live",
+      "task": {
+        "seconds": 600,
+        "decisions": 20,
+        "pausable": true,
+        "note": "명령 전에 '어떤 수치가 어느 쪽으로 바뀔지'를 적게 하고, 실제 변화와 맞춘다"
+      },
+      "procedure": [
+        "일시정지한 상태에서 명령 하나를 고르고 예상 변화를 기록한다",
+        "명령을 내리고 정해진 시간 뒤 화면의 수치를 읽는다",
+        "예상한 방향과 실제 방향이 같은지 센다"
+      ],
+      "measures": ["prediction_direction_accuracy", "expectation_violations", "decision_seconds_p50"],
+      "status": "needs_subject"
+    },
+    {
+      "id": "STR-TC3",
+      "title": "목표 달성: 하루의 목표 수치를 채우기",
+      "level": "situation",
+      "mode": "live",
+      "task": {
+        "seconds": 1200,
+        "attempts": 3,
+        "objective": {"type": "reach_quota", "target": "day_1"}
+      },
+      "procedure": [
+        "실험용 세이브의 첫날에서 시작한다",
+        "그날의 목표 수치를 채우고 하루를 끝내면 성공이다",
+        "이벤트 팝업과 실패 화면이 끼어들면 복귀한다"
+      ],
+      "measures": ["objective_success_rate", "objective_seconds_p50", "invalid_action_rate", "recovery_rate"],
+      "status": "needs_subject"
+    }
+  ]
+}
