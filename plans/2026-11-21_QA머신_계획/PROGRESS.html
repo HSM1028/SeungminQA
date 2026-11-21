@@ -123,7 +123,7 @@
 
 <header>
   <h1>SeungminQA 진행 상황</h1>
-  <p>월드모델, 로컬 SLM, 행동 트리(BT)를 묶어, 화면과 입력만으로 게임을 이해하고 끊김 없이 플레이하며 이상을 찾아 보고하는 QA 머신.</p>
+  <p>월드모델, 로컬 SLM, 행동 트리(BT)를 묶어, 화면과 입력만으로 게임을 플레이하며 버그와 성능 문제를 사람 없이 잡아 보고하는 QA 머신.</p>
   <div class="meta">2026-11-21 기준 · 수치는 모두 이 날 이 PC(RTX 5080, Windows 11)에서 잰 값 · 대부분 1회 실행이라 동작 확인이지 측정이 아니다</div>
 </header>
 
@@ -157,6 +157,8 @@
   <tr><td>S2 목표 따라가기</td><td><span class="badge b-wait"><i>·</i>대기</span></td><td>SLM 요청 형식, 계획 채택 검증</td><td>과제 서브트리, 목표 해석을 실제로 쓰는 것</td></tr>
   <tr><td>S3 장르 일반화</td><td><span class="badge b-wait"><i>·</i>대기</span></td><td>Stardew Valley 연결(실행, 창, 캡처)</td><td>실험용 세이브, 상태 규칙, 다른 게임</td></tr>
   <tr><td>S4 학습형 월드모델</td><td><span class="badge b-wait"><i>·</i>대기</span></td><td>최소형(선형) 시험: 기준선을 못 이김</td><td>사전학습 인코더의 잠재 공간, 더 많은 기록</td></tr>
+  <tr><td>성능 계측·탐지</td><td><span class="badge b-wait"><i>·</i>계획만</span></td><td>계획 문서. PresentMon 설치돼 있음</td><td>수집기, 탐지기 5종, 기준선 비교</td></tr>
+  <tr><td>보고</td><td><span class="badge b-wait"><i>·</i>계획만</span></td><td>증거 묶음까지 구현</td><td>보고서 생성, 서명과 수명, GitHub·Discord 전달</td></tr>
   <tr><td>Q 무인 QA</td><td><span class="badge b-run"><i>▸</i>골격만</span></td><td>탐지기 7종, 증거 묶음</td><td>보고 어댑터, 주입 버그 재현율 측정</td></tr>
   <tr><td>이해 연구(4케이스)</td><td><span class="badge b-part"><i>!</i>정의됨</span></td><td>테스트케이스 12개, 군 4개, 실행기. 3D는 네 군 모두 실행 확인</td><td>정답 프레임, 액션·전략 대상, 측정</td></tr>
   <tr><td>다중 인스턴스</td><td><span class="badge b-done"><i>✓</i>v0 동작</span></td><td>가상 입력으로 1·2·4개 동시 조작, 입력 모드 2개</td><td>멀티플레이 빌드, 안전장치 실측</td></tr>
