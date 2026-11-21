@@ -20,6 +20,10 @@ namespace SeungminQA.Arena
         public bool Autopilot { get; private set; }
         public bool AutopilotBugs { get; private set; }
         public float QuitAfterSeconds { get; private set; } = -1f;
+        /// <summary>가상 입력 수신기가 듣는 포트. 0이면 꺼짐.</summary>
+        public int QaInputPort { get; private set; }
+        public string QaInputToken { get; private set; }
+        public bool QaInputEnabled => QaInputPort > 0;
 
         public bool BugEnabled(string id)
         {
@@ -43,6 +47,8 @@ namespace SeungminQA.Arena
                     case "-truth":
                     case "-window":
                     case "-quit-after":
+                    case "-qa-input-port":
+                    case "-qa-input-token":
                         if (!seen.Add(flag)) { error = "duplicate argument " + flag; return false; }
                         if (i + 1 >= argv.Count) { error = "missing value for " + flag; return false; }
                         if (!result.Apply(flag, argv[++i], out error)) return false;
@@ -60,6 +66,24 @@ namespace SeungminQA.Arena
                 error = "-autopilot-bugs requires -autopilot";
                 return false;
             }
+            if (seen.Contains("-qa-input-port") != seen.Contains("-qa-input-token"))
+            {
+                error = "-qa-input-port and -qa-input-token must be given together";
+                return false;
+            }
+            if (result.QaInputEnabled && result.Autopilot)
+            {
+                error = "-qa-input-port cannot be used with -autopilot";
+                return false;
+            }
+            return true;
+        }
+
+        static bool ValidToken(string value)
+        {
+            if (value.Length < 8 || value.Length > 64) return false;
+            foreach (char c in value)
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) return false;
             return true;
         }
 
@@ -111,6 +135,22 @@ namespace SeungminQA.Arena
                         return false;
                     }
                     QuitAfterSeconds = seconds;
+                    return true;
+                case "-qa-input-port":
+                    if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out int port) || port < 1024 || port > 65535)
+                    {
+                        error = "invalid -qa-input-port " + value;
+                        return false;
+                    }
+                    QaInputPort = port;
+                    return true;
+                case "-qa-input-token":
+                    if (!ValidToken(value))
+                    {
+                        error = "invalid -qa-input-token (8-64 letters or digits)";
+                        return false;
+                    }
+                    QaInputToken = value;
                     return true;
             }
             error = "unhandled argument " + flag;

@@ -16,6 +16,7 @@ namespace SeungminQA.Arena
         TruthLogger logger;
         PlayerController player;
         Autopilot autopilot;
+        VirtualInput virtualInput;
         float quitAt = -1f;
         bool autopilotQuitScheduled;
         bool ended;
@@ -45,7 +46,8 @@ namespace SeungminQA.Arena
             MapLayout map = MapLayout.Generate(args.Seed);
             logger = new TruthLogger(args.TruthPath);
             session = new ArenaSession(map, args, logger);
-            session.WriteHeader(Application.productName + " " + Application.version + " / Unity " + Application.unityVersion);
+            string build = Application.productName + " " + Application.version + " / Unity " + Application.unityVersion;
+            session.WriteHeader(build);
             BuiltArena built = MapBuilder.Build(map, palette, session, transform);
 
             var playerObject = new GameObject("Player");
@@ -66,6 +68,22 @@ namespace SeungminQA.Arena
                 autopilot.Init(map, session, built, player, args.AutopilotBugs);
             }
             if (args.QuitAfterSeconds > 0f) quitAt = Time.realtimeSinceStartup + args.QuitAfterSeconds;
+
+            if (args.QaInputEnabled)
+            {
+                // 가상 입력 수신기. 정답 로그 머리는 ArenaSession 소유라 사건으로 남긴다.
+                virtualInput = gameObject.AddComponent<VirtualInput>();
+                if (virtualInput.Begin(args.QaInputPort, args.QaInputToken, build, logger.Clock, out string inputError))
+                {
+                    session.LogEvent("qa_input", "\"mode\":\"virtual\",\"port\":" + Json.Int(args.QaInputPort));
+                }
+                else
+                {
+                    session.LogEvent("qa_input_error", "\"message\":" + Json.Str(inputError));
+                    hud.ShowError(inputError);
+                    quitAt = Time.realtimeSinceStartup + 5f;
+                }
+            }
         }
 
         void Update()

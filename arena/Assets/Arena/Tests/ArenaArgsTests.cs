@@ -85,5 +85,66 @@ namespace SeungminQA.Arena.Tests
 
         [Test]
         public void AutopilotBugsWithoutAutopilot_Fails() => Fail("-autopilot-bugs");
+
+        [Test]
+        public void QaInput_DefaultsToOff()
+        {
+            ArenaArgs args = Parse("-seed", "3");
+            Assert.IsFalse(args.QaInputEnabled);
+            Assert.AreEqual(0, args.QaInputPort);
+            Assert.IsNull(args.QaInputToken);
+        }
+
+        [Test]
+        public void QaInput_ParsesPortAndToken()
+        {
+            ArenaArgs args = Parse("-qa-input-port", "40123", "-qa-input-token", "Abcd1234");
+            Assert.IsTrue(args.QaInputEnabled);
+            Assert.AreEqual(40123, args.QaInputPort);
+            Assert.AreEqual("Abcd1234", args.QaInputToken);
+        }
+
+        [Test]
+        public void QaInput_AcceptsRangeEdges()
+        {
+            Assert.AreEqual(1024, Parse("-qa-input-port", "1024", "-qa-input-token", "abcdefgh").QaInputPort);
+            Assert.AreEqual(65535, Parse("-qa-input-port", "65535", "-qa-input-token", new string('a', 64)).QaInputPort);
+        }
+
+        [Test]
+        public void QaInput_BadPort_Fails()
+        {
+            Fail("-qa-input-port", "1023", "-qa-input-token", "abcdefgh");
+            Fail("-qa-input-port", "65536", "-qa-input-token", "abcdefgh");
+            Fail("-qa-input-port", "-1", "-qa-input-token", "abcdefgh");
+            Fail("-qa-input-port", "http", "-qa-input-token", "abcdefgh");
+        }
+
+        [Test]
+        public void QaInput_BadToken_Fails()
+        {
+            Fail("-qa-input-port", "40123", "-qa-input-token", "abc1234");
+            Fail("-qa-input-port", "40123", "-qa-input-token", new string('a', 65));
+            Fail("-qa-input-port", "40123", "-qa-input-token", "abcd-1234");
+            Fail("-qa-input-port", "40123", "-qa-input-token", "abcd 1234");
+        }
+
+        [Test]
+        public void QaInput_OnlyOneOfPair_Fails()
+        {
+            StringAssert.Contains("together", Fail("-qa-input-port", "40123"));
+            StringAssert.Contains("together", Fail("-qa-input-token", "abcdefgh"));
+        }
+
+        [Test]
+        public void QaInput_WithAutopilot_Fails() =>
+            StringAssert.Contains("-autopilot", Fail("-qa-input-port", "40123", "-qa-input-token", "abcdefgh", "-autopilot"));
+
+        [Test]
+        public void QaInput_DuplicateOrMissingValue_Fails()
+        {
+            Fail("-qa-input-port", "40123", "-qa-input-port", "40124", "-qa-input-token", "abcdefgh");
+            Fail("-qa-input-port", "40123", "-qa-input-token");
+        }
     }
 }
