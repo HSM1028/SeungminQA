@@ -2,13 +2,13 @@
 
 이 프로젝트의 현재 이름은 **SeungminQA**입니다. 이전 이름은 SentinelQA입니다.
 
-빌드·조작법·시나리오만 받아 화면과 입력으로 게임을 플레이하고, 시행착오로 익히며, 사람 없이 이상을 찾아 보고하는 QA 에이전트를 연구하는 독립 프로젝트입니다.
+월드모델, 로컬 SLM, 행동 트리(BT)를 조합해, 화면과 입력만으로 게임을 이해하고 끊김 없이 플레이하며 이상을 찾아 보고하는 QA 머신을 만드는 독립 프로젝트입니다.
 
 | 위치 | 내용 |
 |---|---|
-| `plans/2026-11-02_연구계획/` | 연구 계획: 연구 질문, 환경, 단계, 상태(`STATUS.md`) |
+| `plans/2026-11-21_QA머신_계획/` | 현재 계획: 목표, 아키텍처, 단계와 게이트, 상태(`STATUS.md`) |
 | `research/` | 실험 기록, 연구 일지, 결정 기록 |
-| `prototype-local-qa/docs/BLACKBOX_AGENT_PLAN.md` | 설계 기준(v2) |
+| `prototype-local-qa/docs/BLACKBOX_AGENT_PLAN.md` | 옛 설계 문서(v2). 구조는 현재 계획의 `10_아키텍처.md`가 대체 |
 | `SentinelQA/` | 옛 저장소(원격 `HSM1028/SentinelQA`). 이 저장소에서 제외 |
 
 현재 실행 가능한 프로토타입은 `prototype-local-qa`에 있습니다.

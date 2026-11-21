@@ -35,14 +35,14 @@ Studio의 `ArtifactHash`는 정렬된 BuildFile 배열을 **현재 C# 직렬화�
 
 ## 사용 방법
 
-프로토타입 루트 `C:/Users/hasun/MyWorkSpace/SentinelQA/prototype-local-qa`에서 PowerShell 7과 Python 3.11 이상을 사용합니다.
+프로토타입 루트 `C:/Users/hasun/MyWorkSpace/SeungminQA/prototype-local-qa`에서 PowerShell 7과 Python 3.11 이상을 사용합니다.
 
 ```powershell
 # 패키지/환경 검사 + 새 전용 카탈로그 + 미실행 launch 계획 생성
 ./qa/cgw-rule-20260917/Prepare.ps1
 
 # 이번에 준비한 카탈로그를 GUI로 확인 (Studio만 열림)
-./qa/cgw-rule-20260917/Open-Catalog.ps1 -Catalog 'C:/Users/hasun/MyWorkSpace/SentinelQA/prototype-local-qa/artifacts/cgw-rule-20260917/20260916-195259-a9760b85/prepared/catalog'
+./qa/cgw-rule-20260917/Open-Catalog.ps1 -Catalog 'C:/Users/hasun/MyWorkSpace/SeungminQA/prototype-local-qa/artifacts/cgw-rule-20260917/20260916-195259-a9760b85/prepared/catalog'
 ```
 
 다시 준비하면 새로운 출력 경로가 표시됩니다. 해당 경로의 `prepared/catalog`를 Open-Catalog에 넘깁니다. GUI의 빌드 라이브러리에서 `CGW Rule 6851c2e0f + build fixes (등록 전용)`을 확인할 수 있습니다. 기본 내장 시험 시나리오는 Test Arena용이며 CGW 시나리오로 실행하지 마세요. CGW 캠페인은 등록하지 않았습니다.
