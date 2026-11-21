@@ -1,0 +1,349 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SeungminQA 진행 상황</title>
+<style>
+  :root {
+    color-scheme: light;
+    --page: #f4f3ef;
+    --surface-1: #fcfcfb;
+    --text-primary: #0b0b0b;
+    --text-secondary: #52514e;
+    --text-muted: #898781;
+    --grid: #e1e0d9;
+    --axis: #c3c2b7;
+    --border: rgba(11, 11, 11, 0.10);
+    --series-1: #2a78d6;
+    --track: #ecebe6;
+    --good: #0ca30c;
+    --warning: #fab219;
+    --serious: #ec835a;
+    --critical: #d03b3b;
+    --good-text: #006300;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --page: #121211;
+      --surface-1: #1a1a19;
+      --text-primary: #f0efec;
+      --text-secondary: #c3c2b7;
+      --text-muted: #898781;
+      --grid: #2c2c2a;
+      --axis: #383835;
+      --border: rgba(255, 255, 255, 0.10);
+      --series-1: #3987e5;
+      --track: #262624;
+      --good-text: #0ca30c;
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --page: #121211;
+    --surface-1: #1a1a19;
+    --text-primary: #f0efec;
+    --text-secondary: #c3c2b7;
+    --text-muted: #898781;
+    --grid: #2c2c2a;
+    --axis: #383835;
+    --border: rgba(255, 255, 255, 0.10);
+    --series-1: #3987e5;
+    --track: #262624;
+    --good-text: #0ca30c;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--page);
+    color: var(--text-primary);
+    font: 15px/1.6 "Pretendard", "Malgun Gothic", "Apple SD Gothic Neo", system-ui, sans-serif;
+  }
+  main { max-width: 1040px; margin: 0 auto; padding: 32px 16px 64px; }
+  header h1 { font-size: 28px; line-height: 1.25; margin: 0 0 6px; letter-spacing: -0.01em; }
+  header p { margin: 0; color: var(--text-secondary); }
+  .meta { color: var(--text-muted); font-size: 13px; margin-top: 8px; }
+  h2 { font-size: 19px; margin: 40px 0 12px; letter-spacing: -0.01em; }
+  h3 { font-size: 15px; margin: 0 0 4px; }
+  p { margin: 0 0 10px; }
+  .lead { color: var(--text-secondary); margin: -4px 0 14px; }
+  .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 18px 20px; }
+  .grid { display: grid; gap: 12px; }
+  .g4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .g2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  @media (max-width: 760px) { .g4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } .g2 { grid-template-columns: 1fr; } }
+  .tile .num { font-size: 30px; font-weight: 700; line-height: 1.1; font-variant-numeric: tabular-nums; }
+  .tile .unit { font-size: 15px; font-weight: 500; color: var(--text-secondary); margin-left: 3px; }
+  .tile .lbl { color: var(--text-secondary); font-size: 13px; margin-top: 6px; }
+  .tile .sub { color: var(--text-muted); font-size: 12px; margin-top: 2px; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--grid); vertical-align: top; }
+  th { color: var(--text-secondary); font-weight: 600; font-size: 13px; white-space: nowrap; }
+  tr:last-child td { border-bottom: 0; }
+  td.n { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  td:first-child { white-space: nowrap; }
+  .scroll { overflow-x: auto; }
+  code { font: 12.5px/1.4 ui-monospace, "Cascadia Code", Consolas, monospace; background: var(--track); padding: 1px 5px; border-radius: 4px; }
+  .badge { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; font-weight: 600; white-space: nowrap; color: var(--text-primary); }
+  .badge i { width: 14px; height: 14px; border-radius: 50%; display: inline-grid; place-items: center; font-style: normal; font-size: 10px; color: #fff; }
+  .b-done i { background: var(--good); }
+  .b-run i { background: var(--series-1); }
+  .b-part i { background: var(--warning); color: #0b0b0b; }
+  .b-wait i { background: var(--axis); color: var(--text-primary); }
+  .b-fail i { background: var(--critical); }
+  /* 막대: 한 계열, 얇은 막대, 값은 글자로 */
+  .chart { margin-top: 10px; }
+  .row { display: grid; grid-template-columns: 150px 1fr 74px; align-items: center; gap: 10px; padding: 5px 0; position: relative; }
+  .row .name { color: var(--text-secondary); font-size: 13px; }
+  .row .val { text-align: right; font-size: 13px; font-variant-numeric: tabular-nums; }
+  .bar { height: 12px; background: var(--track); border-radius: 0 4px 4px 0; border-left: 1px solid var(--axis); position: relative; }
+  .bar span { display: block; height: 100%; background: var(--series-1); border-radius: 0 4px 4px 0; min-width: 2px; }
+  .row:hover .bar span { filter: brightness(1.12); }
+  .row[data-tip]:hover::after {
+    content: attr(data-tip); position: absolute; left: 160px; top: -30px; z-index: 2;
+    background: var(--text-primary); color: var(--surface-1); padding: 4px 8px; border-radius: 6px; font-size: 12px; white-space: nowrap;
+  }
+  .note { color: var(--text-muted); font-size: 12.5px; margin-top: 8px; }
+  .story { border-left: 3px solid var(--axis); padding: 2px 0 2px 14px; margin: 0 0 16px; }
+  .story:last-child { margin-bottom: 0; }
+  .story .how { color: var(--text-secondary); }
+  .story .ev { color: var(--text-muted); font-size: 12.5px; }
+  ul { margin: 0; padding-left: 20px; }
+  li { margin: 3px 0; }
+  .flow { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; }
+  @media (max-width: 760px) { .flow { grid-template-columns: 1fr; } }
+  .flow div { background: var(--track); border-radius: 8px; padding: 10px 12px; font-size: 13px; }
+  .flow b { display: block; font-size: 14px; }
+  .flow small { color: var(--text-secondary); }
+</style>
+</head>
+<body>
+<main>
+
+<header>
+  <h1>SeungminQA 진행 상황</h1>
+  <p>월드모델, 로컬 SLM, 행동 트리(BT)를 묶어, 화면과 입력만으로 게임을 이해하고 끊김 없이 플레이하며 이상을 찾아 보고하는 QA 머신.</p>
+  <div class="meta">2026-11-21 기준 · 수치는 모두 이 날 이 PC(RTX 5080, Windows 11)에서 잰 값 · 대부분 1회 실행이라 동작 확인이지 측정이 아니다</div>
+</header>
+
+<h2>한눈에</h2>
+<div class="grid g4">
+  <div class="card tile"><div class="num">770<span class="unit">건</span></div><div class="lbl">자동 시험 통과</div><div class="sub">아레나 EditMode 65건은 따로</div></div>
+  <div class="card tile"><div class="num">4<span class="unit">개</span></div><div class="lbl">동시에 조작한 게임 프로세스</div><div class="sub">가상 입력, 전경 불필요</div></div>
+  <div class="card tile"><div class="num">2<span class="unit">개</span></div><div class="lbl">연결한 실험 대상</div><div class="sub">자체 아레나, Stardew Valley</div></div>
+  <div class="card tile"><div class="num">10<span class="unit">ms</span></div><div class="lbl">OS 입력이 게임에 닿는 시간</div><div class="sub">짝이 맞은 5건, 9.1~10.2 ms</div></div>
+</div>
+
+<h2>구조</h2>
+<p class="lead">BT가 초당 10번 게임을 직접 움직이고, 느린 모델은 옆에서 조언만 한다. 그래서 모델이 답하지 않아도 게임은 멈추지 않는다.</p>
+<div class="card">
+  <div class="flow">
+    <div><b>캡처</b><small>30 fps, 창 단위</small></div>
+    <div><b>지각</b><small>10 Hz, 화면 상태와 신호</small></div>
+    <div><b>월드모델</b><small>상태 믿음, 기대 전이</small></div>
+    <div><b>행동 트리</b><small>안전 &gt; 복귀 &gt; 탐침 &gt; 과제</small></div>
+    <div><b>입력</b><small>OS 입력 또는 가상 입력</small></div>
+  </div>
+  <p class="note">SLM은 행동 트리 옆의 비동기 조언자다(목표 문구 해석, 모르는 화면 분류). 모든 구성요소가 같은 시계로 사건을 남기고, QA 탐지기는 그 기록을 구독만 한다.</p>
+</div>
+
+<h2>단계 현황</h2>
+<div class="card scroll">
+<table>
+  <tr><th>단계</th><th>상태</th><th>된 것</th><th>남은 것</th></tr>
+  <tr><td>S0 기반</td><td><span class="badge b-part"><i>!</i>대부분 됨</span></td><td>캡처, 입력 프로세스, 시계, 타임라인, 지표. 아레나에서 실제 입력 통과</td><td>F8 정지와 강제 종료 시 키 해제의 실측, GTA V 환경 확인</td></tr>
+  <tr><td>S1 끊기지 않는 골격</td><td><span class="badge b-run"><i>▸</i>골격만</span></td><td>BT 엔진, 복귀 서브트리, 막힘 사다리, 탐침 4종. 가상 게임 시험 통과</td><td>실제 게임의 게임 카드, 경로 판독, 30분 무개입 세션</td></tr>
+  <tr><td>S2 목표 따라가기</td><td><span class="badge b-wait"><i>·</i>대기</span></td><td>SLM 요청 형식, 계획 채택 검증</td><td>과제 서브트리, 목표 해석을 실제로 쓰는 것</td></tr>
+  <tr><td>S3 장르 일반화</td><td><span class="badge b-wait"><i>·</i>대기</span></td><td>Stardew Valley 연결(실행, 창, 캡처)</td><td>실험용 세이브, 상태 규칙, 다른 게임</td></tr>
+  <tr><td>S4 학습형 월드모델</td><td><span class="badge b-wait"><i>·</i>대기</span></td><td>최소형(선형) 시험: 기준선을 못 이김</td><td>사전학습 인코더의 잠재 공간, 더 많은 기록</td></tr>
+  <tr><td>Q 무인 QA</td><td><span class="badge b-run"><i>▸</i>골격만</span></td><td>탐지기 7종, 증거 묶음</td><td>보고 어댑터, 주입 버그 재현율 측정</td></tr>
+  <tr><td>이해 연구(4케이스)</td><td><span class="badge b-part"><i>!</i>정의됨</span></td><td>테스트케이스 12개, 군 4개, 실행기. 3D는 네 군 모두 실행 확인</td><td>정답 프레임, 액션·전략 대상, 측정</td></tr>
+  <tr><td>다중 인스턴스</td><td><span class="badge b-done"><i>✓</i>v0 동작</span></td><td>가상 입력으로 1·2·4개 동시 조작, 입력 모드 2개</td><td>멀티플레이 빌드, 안전장치 실측</td></tr>
+</table>
+</div>
+
+<h2>잰 것</h2>
+<p class="lead">막대는 한 가지 색으로 크기만 나타낸다. 값은 오른쪽에 적었다.</p>
+<div class="grid g2">
+
+  <div class="card">
+    <h3>20초 동안 판단한 횟수</h3>
+    <p class="how" style="color:var(--text-secondary)">아레나, 실제 입력, 군마다 1회. 목표는 초당 10번(200회).</p>
+    <div class="chart">
+      <div class="row" data-tip="틱 간격 최대 102 ms, 이동 26.8 m"><span class="name">E · BT+SLM+월드모델</span><div class="bar"><span style="width:100%"></span></div><span class="val">200회</span></div>
+      <div class="row" data-tip="틱 간격 최대 102 ms, 이동 26.0 m"><span class="name">C1 · SLM 제거</span><div class="bar"><span style="width:100%"></span></div><span class="val">200회</span></div>
+      <div class="row" data-tip="틱 간격 최대 101 ms, 이동 26.2 m"><span class="name">C2 · 월드모델 제거</span><div class="bar"><span style="width:100%"></span></div><span class="val">200회</span></div>
+      <div class="row" data-tip="틱 간격 최대 643 ms, 이동 18.5 m, 모델 응답 중앙값 489 ms"><span class="name">C3 · SLM 단독</span><div class="bar"><span style="width:20%"></span></div><span class="val">40회</span></div>
+    </div>
+    <p class="note">E·C1·C2가 같은 것은 과제 서브트리가 없어 셋 다 기본 탐색만 했기 때문이다. C3는 모델이 답할 때까지 멈춘다.</p>
+  </div>
+
+  <div class="card">
+    <h3>화면 캡처 속도</h3>
+    <p style="color:var(--text-secondary)">목표 30 fps. 새 방식은 상한(30)에 맞춰 돈다.</p>
+    <div class="chart">
+      <div class="row" data-tip="전체 화면 2560×1440, 장당 약 59 ms"><span class="name">기존 GDI</span><div class="bar"><span style="width:56%"></span></div><span class="val">16.8 fps</span></div>
+      <div class="row" data-tip="아레나 창 1280×720, 장당 p95 1.1 ms"><span class="name">DXGI (dxcam)</span><div class="bar"><span style="width:100%"></span></div><span class="val">30.1 fps</span></div>
+      <div class="row" data-tip="아레나와 Stardew Valley 창 1280×720"><span class="name">WGC</span><div class="bar"><span style="width:100%"></span></div><span class="val">30.0 fps</span></div>
+    </div>
+    <p class="note">GDI는 전체 화면, 나머지는 게임 창이라 해상도가 다르다. WGC는 전경이 아닌 창도 잡는다.</p>
+  </div>
+
+  <div class="card">
+    <h3>입력이 게임에 닿기까지</h3>
+    <p style="color:var(--text-secondary)">아레나. 낮을수록 좋다.</p>
+    <div class="chart">
+      <div class="row" data-tip="짝이 맞은 5건, 9.1~10.2 ms"><span class="name">OS 입력</span><div class="bar"><span style="width:30%"></span></div><span class="val">약 10 ms</span></div>
+      <div class="row" data-tip="확인 응답 기준 p50 22~32 ms, p95 26~33 ms"><span class="name">가상 입력</span><div class="bar"><span style="width:97%"></span></div><span class="val">22~33 ms</span></div>
+    </div>
+    <p class="note">가상 입력은 다음 프레임에 적용되고 그다음 프레임에 응답한다. 연결 뒤 첫 입력만 150~280 ms 걸렸고 원인은 모른다. 미리 정한 기준(p95 20 ms)은 넘지 못했다.</p>
+  </div>
+
+  <div class="card">
+    <h3>다음 화면 예측 오차 (월드모델 최소형)</h3>
+    <p style="color:var(--text-secondary)">처음 보는 시드에서 평가. 낮을수록 좋다.</p>
+    <div class="chart">
+      <div class="row" data-tip="다음 화면 = 지금 화면"><span class="name">그대로 복사</span><div class="bar"><span style="width:69%"></span></div><span class="val">0.036</span></div>
+      <div class="row" data-tip="썸네일 선형 예측, 학습 715쌍"><span class="name">화면만 본 예측</span><div class="bar"><span style="width:94%"></span></div><span class="val">0.049</span></div>
+      <div class="row" data-tip="전진량과 회전량을 함께 넣은 선형 예측"><span class="name">화면 + 행동</span><div class="bar"><span style="width:100%"></span></div><span class="val">0.052</span></div>
+    </div>
+    <p class="note">반증 결과다. 픽셀 수준의 단순 모델은 "그대로 복사"보다 나쁘고, 행동을 넣어도 나아지지 않았다.</p>
+  </div>
+
+</div>
+
+<div class="card scroll" style="margin-top:12px">
+<table>
+  <tr><th>그 밖의 실측</th><th>값</th><th>조건</th></tr>
+  <tr><td>실제 창에서의 제어 주기</td><td class="n">200틱, 틱 간격 최대 124 ms</td><td>아레나, 20초. 틱 계산 p99 0.44 ms, 지각 p95 7.3 ms</td></tr>
+  <tr><td>아레나 정답 로그와 에이전트 시계</td><td class="n">차이 0.005 ms</td><td>시계를 고친 뒤. UTC 대비 어긋남 -0.80~0.09 ms</td></tr>
+  <tr><td>SLM 형식 준수</td><td class="n">30 / 30</td><td>닫힌 어휘 요청 3종 × 10회. 화면 분류 중앙값 297 ms, 첫 호출 9초</td></tr>
+  <tr><td>막힘 감지와 복귀</td><td class="n">2회, 각 약 0.25초</td><td>아레나 실제 입력 20초</td></tr>
+  <tr><td>두 프로세스 동시</td><td class="n">300틱씩, 34.8 m와 32.9 m</td><td>30초, 다른 에이전트의 입력 0건</td></tr>
+  <tr><td>네 프로세스 동시</td><td class="n">300틱씩, 캡처 30 fps</td><td>30초, 틱 간격 최대 102 ms</td></tr>
+  <tr><td>Stardew Valley 캡처</td><td class="n">30 fps, 1280×720</td><td>SMAPI 4.3.2, 모드 105개. 입력은 보내지 않음</td></tr>
+</table>
+</div>
+
+<h2>실제로 돌려 보고 알게 된 것</h2>
+<p class="lead">연구 기록과 포트폴리오에서 "무엇이 막혔고, 왜였고, 어떻게 풀었나"로 쓸 수 있는 이야기들이다.</p>
+<div class="card">
+  <div class="story">
+    <h3>측정 장치의 시계가 틀려 있었다</h3>
+    <p class="how">아레나 정답 로그의 시각을 에이전트 시계와 그대로 맞출 수 있다고 설계에 적혀 있었다. 기록을 열어 보니 첫 값이 3.3초였고, 시스템 카운터는 그때 157,683초였다. 프로세스 시작 기준의 값이었던 것이다. 원시 카운터를 직접 읽게 고친 뒤 차이는 0.005 ms가 됐다.</p>
+    <p class="ev">근거: <code>artifacts/arena-v0/gate-20261102-r3/</code>, <code>artifacts/s0/arena-clock/truth.jsonl</code></p>
+  </div>
+  <div class="story">
+    <h3>시험 86건과 독립 리뷰를 통과한 코드가 실제 두 번째 실행에서 멈췄다</h3>
+    <p class="how">짧게 누르는 입력이 끝날 때마다 입력 프로세스가 오류로 정지했다. 행동 트리는 길게 누르는 입력만 써서 드러나지 않았고, "SLM 단독" 비교군을 처음 돌리자 10.8초에 드러났다. 시험은 키가 떼어졌는지만 보고, 정지하지 않았는지는 보지 않았다. 비교군은 연구 장치이면서 시험 장치이기도 했다.</p>
+    <p class="ev">근거: <code>artifacts/research/3d/3D-TC3/C3/</code>, <code>agent/tests/test_input_proc.py</code></p>
+  </div>
+  <div class="story">
+    <h3>모듈은 각각 맞는데 이어 붙이니 걷지 않았다</h3>
+    <p class="how">화면 분류기는 "다른 규칙이 다 틀렸을 때의 기본 상태"를 신뢰도 0.5로 주고, 상태 믿음은 0.6 이상만 받아들였다. 단위 시험은 모두 통과했지만 에이전트는 영원히 "모르는 화면"에 있었다. 가상 게임으로 전체를 이어 돌리는 시험을 먼저 만든 덕에 잡혔다.</p>
+    <p class="ev">근거: <code>agent/tests/simgame.py</code>, <code>agent/tests/test_runtime_agent.py</code></p>
+  </div>
+  <div class="story">
+    <h3>SLM은 틀릴 때도 확신한다</h3>
+    <p class="how">Stardew Valley 타이틀 화면에 상태 이름 6개를 주고 물으니 3번 모두 "게임 메뉴", 신뢰도 1.0이라고 답했다. 정답은 "타이틀"이다. 상태 이름만으로는 구분하지 못하고, 모델이 말하는 신뢰도는 쓸 수 없다. 그래서 SLM의 답은 검증을 통과해야만 쓰이게 했다.</p>
+    <p class="ev">근거: <code>artifacts/research/connect/stardew/frame-title.png</code></p>
+  </div>
+  <div class="story">
+    <h3>"간섭 있음"이라고 적을 뻔했다</h3>
+    <p class="how">두 게임을 동시에 돌린 기록에서 "자기 에이전트가 보낸 적 없는 키 누름"이 1건 나왔다. 사건의 시각을 열어 보니 간섭이 아니었다. 연결 뒤 첫 입력만 150~280 ms 늦게 적용돼, 내가 정한 대조 범위를 벗어난 자기 입력이었다. 숫자 하나보다 사건의 순서와 간격을 봐야 한다.</p>
+    <p class="ev">근거: <code>artifacts/ipc/i2/</code>, <code>artifacts/ipc/crosstalk.py</code></p>
+  </div>
+  <div class="story">
+    <h3>"끊김 없이"의 실제 결함은 구조에 있었다</h3>
+    <p class="how">행동 트리의 순차 노드는 조건을 처음 한 번만 본다. 그래서 탐침 도중에 상황이 바뀌어도 탐침이 계속됐고, 감독은 "선점됐다"고 오판했다. 조건을 매 틱 다시 보는 노드로 바꿨다. 어디에 어떤 노드를 쓰느냐가 선점의 전부였다.</p>
+    <p class="ev">근거: <code>agent/runtime/trees.py</code>, <code>agent/probe/library.py</code></p>
+  </div>
+  <div class="story">
+    <h3>Windows가 막는 것을 우회하지 않았다</h3>
+    <p class="how">구현을 맡은 작업자가 "백그라운드 프로세스의 전경 전환 차단"을 우회하는 코드를 넣었다. 사용자가 쓰던 창을 빼앗지 않게 하려는 차단이라 걷어냈다. 전환이 막히면 사용자가 게임 창을 클릭한다.</p>
+    <p class="ev">근거: <code>agent/harness/winapi.py</code>의 <code>set_foreground</code></p>
+  </div>
+</div>
+
+<h2>연구·포트폴리오에 쓸 수 있는 소재</h2>
+<p class="lead">지금 있는 것만 적었다. "쓸 수 있는 정도"는 주장으로 내놓을 수 있는 수준이다.</p>
+<div class="card scroll">
+<table>
+  <tr><th>소재</th><th>보여 줄 수 있는 것</th><th>근거</th><th>쓸 수 있는 정도</th></tr>
+  <tr><td>정답을 아는 QA 시험 환경</td><td>시드로 만드는 맵, 주입 버그 4종, 정답 좌표 로그, 채점기. 같은 시드는 같은 맵</td><td><code>arena/</code>, <code>agent/eval/oracle_arena.py</code></td><td><span class="badge b-done"><i>✓</i>수치 있음</span></td></tr>
+  <tr><td>끊기지 않는 구조</td><td>불변식 8개와 그것을 지키는 시험. 모델이 10초 늦어도 틱이 그대로</td><td><code>10_아키텍처.md</code> §4, <code>test_runtime_agent.py</code></td><td><span class="badge b-part"><i>!</i>가상 게임에서만</span></td></tr>
+  <tr><td>구성요소를 하나씩 뺀 비교</td><td>실험군 1개와 비교군 3개. SLM 단독은 초당 2번밖에 판단하지 못한다</td><td><code>qa/research/</code>, <code>artifacts/research/3d/</code></td><td><span class="badge b-part"><i>!</i>1회, 20초</span></td></tr>
+  <tr><td>프로세스별 가상 입력</td><td>한 PC에서 게임 4개를 전경 없이 동시에 조작. 프로토콜 사양과 양쪽 구현</td><td><code>VIRTUAL_INPUT_PROTOCOL.md</code>, <code>artifacts/ipc/</code></td><td><span class="badge b-part"><i>!</i>동작 확인</span></td></tr>
+  <tr><td>입력 안전 설계</td><td>대상 창 확인, 정지 래치, 하트비트, 사람 입력 감지, 보내지 않는 키 조합</td><td><code>agent/harness/input_proc.py</code>와 시험 89건</td><td><span class="badge b-part"><i>!</i>F8은 미실측</span></td></tr>
+  <tr><td>버그를 유발하는 플레이</td><td>벽 비비기, 모서리 끼기, 점프·상호작용 연타. 예산, 중복 방지, 탐침 뒤 복귀 판정</td><td><code>40_비정상_플레이_QA.md</code>, <code>agent/probe/</code></td><td><span class="badge b-wait"><i>·</i>가상 게임에서만</span></td></tr>
+  <tr><td>반증 기록</td><td>가장 단순한 월드모델은 기준선을 못 이긴다. 무엇이 필요한지의 근거</td><td><code>artifacts/s0/wm/linear-train35-test7.json</code></td><td><span class="badge b-done"><i>✓</i>수치 있음</span></td></tr>
+  <tr><td>측정 장치를 먼저 검증한 이야기</td><td>구동기·채점기·시계의 결함 4개를 에이전트보다 먼저 찾았다</td><td><code>research/notebook/</code> 2편</td><td><span class="badge b-done"><i>✓</i>기록 있음</span></td></tr>
+  <tr><td>AI와 일한 방식</td><td>역할을 나눈 구현(작업자 14명)과 독립 리뷰. 리뷰가 잡은 13건, 실제 실행이 잡은 1건</td><td><code>research/notebook/2026-11-21_*.md</code></td><td><span class="badge b-done"><i>✓</i>기록 있음</span></td></tr>
+</table>
+</div>
+<p class="note">규모: 에이전트 코드 약 1만 줄, 시험 약 9천 줄, 아레나 C# 약 3,800줄. 커밋 13개.</p>
+
+<h2>아직 확인하지 못한 것</h2>
+<div class="grid g2">
+  <div class="card">
+    <h3>안전</h3>
+    <ul>
+      <li>F8 비상 정지(짧게 눌렀을 때 30번 중 30번 잡는지)</li>
+      <li>에이전트가 죽었을 때 눌린 키가 떼어지는지</li>
+      <li>가상 입력에서의 정지와 연결 끊김 처리</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3>측정</h3>
+    <ul>
+      <li>거의 모든 수치가 1회 실행이다. 반복과 신뢰구간이 없다</li>
+      <li>30분 무개입 세션을 한 번도 돌리지 않았다</li>
+      <li>진행·막힘 판정이 화면 변화에만 기댄다. 차량과 사람이 움직이는 게임에서는 속을 수 있다</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3>대상</h3>
+    <ul>
+      <li>GTA V는 실행할 수 없다(계정 비밀번호 찾는 중)</li>
+      <li>Stardew Valley는 타이틀 화면만 봤다. 입력을 보낸 적이 없다</li>
+      <li>액션·전략 케이스의 대상이 정해지지 않았다</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3>구성요소</h3>
+    <ul>
+      <li>학습형 월드모델은 없다. 지금은 구조형뿐이다</li>
+      <li>SLM이 실제 게임 진행에 쓰인 적이 없다(과제가 없어서)</li>
+      <li>보고 어댑터(GitHub, Discord)가 없다</li>
+    </ul>
+  </div>
+</div>
+
+<h2>정해 주셔야 하는 것</h2>
+<div class="card scroll">
+<table>
+  <tr><th>결정</th><th>내용</th><th>권장</th></tr>
+  <tr><td>Stardew Valley 준비</td><td>실험용 세이브를 따로 만든다. 지금 모드 구성(105개) 그대로 할지</td><td>실험은 같은 구성에서만 비교한다</td></tr>
+  <tr><td>액션 케이스의 대상</td><td>설치된 후보는 R.E.P.O.와 Muse Dash</td><td>R.E.P.O.(혼자 하는 방)</td></tr>
+  <tr><td>전략 케이스의 대상</td><td>오프라인 전략 게임이 설치돼 있지 않다</td><td>로보토미 코퍼레이션 설치</td></tr>
+  <tr><td>멀티플레이 실험의 대상</td><td>가상 입력 수신기를 넣을 직접 만든 게임</td><td>—</td></tr>
+  <tr><td>GTA V의 BattlEye</td><td>런처 설정에서 끄면 스토리 모드만 실행된다</td><td>공식 설정으로 끈다</td></tr>
+  <tr><td>게이트 수치와 일정</td><td>단계별 통과 기준, 논문·체크포인트 날짜</td><td>—</td></tr>
+</table>
+</div>
+
+<h2>다음</h2>
+<div class="card">
+  <ul>
+    <li>아레나에 과제 서브트리(단말기 찾기, 상호작용, 출구 찾기)를 넣는다. 그래야 네 군의 수치가 갈린다.</li>
+    <li>F8 정지와 강제 종료 시 키 해제를 실제로 잰다.</li>
+    <li>Stardew Valley에서 사용자가 플레이하는 동안 프레임을 기록해 정답을 붙인다.</li>
+    <li>이해 연구의 사전 등록(예측 수치와 반증 조건)을 쓰고 3D 케이스부터 반복 측정한다.</li>
+  </ul>
+  <p class="note">자세한 내용: <code>plans/2026-11-21_QA머신_계획/STATUS.md</code>, <code>research/notebook/2026-11-21_S0_기반과_골격.md</code></p>
+</div>
+
+</main>
+</body>
+</html>
