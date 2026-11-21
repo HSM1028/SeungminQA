@@ -20,6 +20,7 @@ from agent.harness.recorder import FrameRecorder
 from agent.incidents.bundle import write_bundle
 from agent.incidents.pipeline import IncidentPipeline
 from agent.metrics import continuity
+from agent.metrics.perf import perf_report
 from agent.runtime.agent import Agent
 from agent.timeline.bus import TimelineBus
 from agent.timeline.clock import clock_pair
@@ -69,6 +70,8 @@ class SessionOptions:
     input: Optional[str] = None       # 'os'(SendInput, 전경 필요) | 'virtual'(게임 안 수신기, 전경 불필요). None이면 게임 카드의 기본값
     input_port: Optional[int] = None  # 가상 입력 포트. exe를 직접 띄우면 빈 포트를 고른다
     input_token: Optional[str] = None
+    perf: bool = True                 # 프레임 시간·CPU·메모리를 수집하고 성능 이상을 탐지한다
+    task: bool = True                 # 게임의 과제 서브트리(games/<game>/trees.json)를 쓴다
     out: Optional[str] = None
     seed: int = 0
     hz: float = 10.0
@@ -171,6 +174,7 @@ def run_session(opt: SessionOptions) -> dict:
 
     process = None
     backend = capture = recorder = advisor = actuator = None
+    perf_sources: list = []
     incidents_stop = threading.Event()
     stop = threading.Event()
     reason = 'done'
@@ -198,6 +202,18 @@ def run_session(opt: SessionOptions) -> dict:
             raise RuntimeError(f'게임 창을 찾지 못했습니다: {title!r}')
 
         backend = _make_backend(opt.backend, hwnd, 15 if opt.exe else 2)
+        if opt.perf:
+            # 성능은 게임 프로세스 단위로 잰다. 수집에 실패해도 세션은 계속하고 perf_missing으로 남는다
+            from agent.harness.winapi import RealWinBackend as _Win
+            from agent.timeline.sources.presentmon import PresentMonSource
+            from agent.timeline.sources.sysmon import SysmonSource
+            ident = _Win().identity(hwnd)
+            game_pid = ident[0] if ident else (process.pid if process is not None else None)
+            if game_pid:
+                perf_sources = [PresentMonSource(game_pid, emit, clock, session_name=f'sqa-{game_pid}'),
+                                SysmonSource(game_pid, emit, clock)]
+                for src in perf_sources:
+                    src.start()
         capture = cap.CaptureThread(backend, clock=clock, emit=emit)
         capture.start()
 
@@ -235,7 +251,10 @@ def run_session(opt: SessionOptions) -> dict:
             from agent.slm.client import LmStudioClient
             advisor = Advisor(LmStudioClient(model=opt.model), clock=clock, emit=emit)
 
-        pipeline = IncidentPipeline(emit)
+        from agent.incidents.detectors import default_detectors
+        from agent.incidents.perf_detectors import default_perf_detectors
+        detectors = default_detectors() + (default_perf_detectors() if opt.perf else [])
+        pipeline = IncidentPipeline(emit, detectors=detectors)
         incident_sub = bus.subscribe('incidents', maxsize=200_000)
         incident_thread = threading.Thread(target=pipeline.run, args=(incident_sub, incidents_stop),
                                            name='incidents', daemon=True)
@@ -246,8 +265,13 @@ def run_session(opt: SessionOptions) -> dict:
             agent = SlmOnlyAgent(card, capture, actuator, clock=clock, emit=emit,
                                  model=opt.model, hz=opt.hz)
         else:
+            trees_path = QA_DIR / 'games' / opt.game / 'trees.json'
+            game_trees = json.loads(trees_path.read_text(encoding='utf-8')) \
+                if opt.task and trees_path.exists() else {}
             agent = Agent(card, capture, actuator, clock=clock, emit=emit, advisor=advisor,
-                          probe=opt.probe, hz=opt.hz, seed=opt.seed, world_model=opt.world_model)
+                          probe=opt.probe, hz=opt.hz, seed=opt.seed, world_model=opt.world_model,
+                          extra_library=game_trees.get('library'), task_subtrees=game_trees.get('tasks'),
+                          goal=game_trees.get('default_goal'))
 
         def watch() -> None:
             nonlocal reason
@@ -284,6 +308,7 @@ def run_session(opt: SessionOptions) -> dict:
         stop.set()
         for closer in (
             lambda: actuator.close() if hasattr(actuator, 'close') else None,
+            *[src.stop for src in perf_sources],
             lambda: recorder.stop() if recorder else None,
             lambda: capture.stop() if capture else None,
             lambda: backend.close() if backend else None,
@@ -322,7 +347,7 @@ def run_session(opt: SessionOptions) -> dict:
         'label': opt.label,
         'config': {'driver': opt.driver, 'slm': opt.slm, 'world_model': opt.world_model,
                    'probe': opt.probe, 'dry_input': opt.dry_input, 'backend': opt.backend,
-                   'input': input_mode},
+                   'input': input_mode, 'task': opt.task, 'perf': opt.perf},
         'input_mode': input_mode,
         'input_stats': actuator.stats() if hasattr(actuator, 'stats') else None,
         'out': str(out),
@@ -334,6 +359,7 @@ def run_session(opt: SessionOptions) -> dict:
         'recorder': recorder.stats() if recorder is not None else None,
         'incidents': bundles,
         'metrics': continuity.summarize(events),
+        'perf': perf_report(events),
     }
     (out / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2, default=str),
                                       encoding='utf-8')

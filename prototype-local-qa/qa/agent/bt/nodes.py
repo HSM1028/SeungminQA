@@ -297,6 +297,21 @@ class Succeeder(_Decorator):
         return RUNNING if s is RUNNING else SUCCESS
 
 
+class Repeat(_Decorator):
+    """자식을 되풀이한다. 자식이 끝나도(SUCCESS·FAILURE) RUNNING을 돌려주고 다음 틱에 다시 시작한다.
+
+    스스로는 끝나지 않는다. Timeout 아래에 두고, 끝내는 조건은 바깥의 Reactive 노드가 맡는다.
+    Retry와 달리 자식을 reset하지 않아서 안쪽 Cooldown이 시도 사이에도 유지된다.
+    """
+
+    def _tick(self, ctx: TickContext) -> Status:
+        self.child.tick(ctx)
+        return RUNNING
+
+    def _halt(self, ctx: TickContext) -> None:
+        self.child.halt(ctx)
+
+
 # ---------------------------------------------------------------- 잎 노드
 
 class Condition(Node):

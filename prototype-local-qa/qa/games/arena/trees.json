@@ -1,0 +1,114 @@
+{
+  "notes": [
+    "아레나 과제: 단말기를 찾아 켜고(E를 1초 누름) 출구(바닥의 초록 판)에 닿는다.",
+    "화면에서 읽는 것: 왼쪽 위 과제 문구(Find the terminal / Go to the exit / Complete), 가운데 아래 상호작용 안내(Hold E / Press E / Terminal ON).",
+    "대상이 어느 쪽에 보이는지는 SLM에 묻는다(왼쪽·가운데·오른쪽·없음). SLM이 없으면 돌아다니다 안내 글자를 만나야 한다.",
+    "과제 문구는 매 틱 확인한다(ReactiveFallback). 문구가 바뀌면 하던 탐색을 끊고 다음 목표로 넘어간다.",
+    "탐색은 Repeat로 되풀이한다. Retry와 달리 시도 사이에 Cooldown이 유지되어, 위치 질문은 2초마다, E는 1.5초마다만 나간다.",
+    "복귀(막힘, 메뉴 등)가 과제를 끊으면 과제는 처음부터 다시 돈다. 그래서 각 단계는 과제 문구로 이미 지난 단계인지 먼저 본다.",
+    "단말기는 높이 1.4 m라 눈높이(1.6 m)의 조준점이 그 위로 지나간다. 단말기를 찾는 동안은 시점을 25도 내려 둔다(set_pitch는 쌓이지 않는다)."
+  ],
+  "default_goal": {"type": "arena_run"},
+  "tasks": {"arena_run": "task_arena_run"},
+  "library": {
+    "task_arena_run": {
+      "type": "Sequence", "name": "arena_run",
+      "children": [
+        {"type": "Fallback", "name": "terminal_step", "children": [
+          {"type": "Sequence", "name": "terminal_already_on", "children": [
+            {"type": "Fallback", "name": "past_terminal", "children": [
+              {"type": "Condition", "condition": "objective_text_is", "args": {"pattern": "go to the exit"}},
+              {"type": "Condition", "condition": "objective_text_is", "args": {"pattern": "complete"}}
+            ]},
+            {"type": "Action", "action": "complete_objective", "args": {"ok": true, "id": "terminal"}}
+          ]},
+          {"type": "Subtree", "ref": "find_terminal"}
+        ]},
+        {"type": "Fallback", "name": "exit_step", "children": [
+          {"type": "Sequence", "name": "exit_already_reached", "children": [
+            {"type": "Condition", "condition": "objective_text_is", "args": {"pattern": "complete"}},
+            {"type": "Action", "action": "complete_objective", "args": {"ok": true, "id": "exit"}}
+          ]},
+          {"type": "Subtree", "ref": "reach_exit"}
+        ]},
+        {"type": "Action", "action": "set_pitch", "args": {"degrees": 0}},
+        {"type": "Action", "action": "finish_goal", "args": {"ok": true}}
+      ]
+    },
+    "find_terminal": {
+      "type": "Timeout", "ms": 300000,
+      "child": {
+        "type": "Sequence", "name": "find_terminal_steps",
+        "children": [
+          {"type": "Action", "action": "mark_objective", "args": {"id": "terminal", "type": "activate", "text": "Find the terminal"}},
+          {"type": "Action", "action": "set_pitch", "args": {"degrees": 25}},
+          {"type": "ReactiveFallback", "name": "terminal_loop", "children": [
+            {"type": "Condition", "condition": "objective_text_is", "args": {"pattern": "go to the exit"}},
+            {"type": "Repeat", "child": {"type": "Subtree", "ref": "seek_terminal_once"}}
+          ]},
+          {"type": "Action", "action": "complete_objective", "args": {"ok": true}}
+        ]
+      }
+    },
+    "seek_terminal_once": {
+      "type": "ReactiveSequence", "name": "seek_terminal",
+      "children": [
+        {"type": "Succeeder", "child": {"type": "Cooldown", "ms": 2000, "child":
+          {"type": "Action", "action": "locate", "args": {"target": "a dark computer terminal with a bright cyan screen"}}}},
+        {"type": "ReactiveFallback", "name": "terminal_reactions", "children": [
+          {"type": "Sequence", "name": "activate", "children": [
+            {"type": "Condition", "condition": "text_seen", "args": {"roi": "prompt", "pattern": "hold e"}},
+            {"type": "Timeout", "ms": 4000, "child":
+              {"type": "Action", "action": "hold_until_text", "args": {"control": "interact", "roi": "prompt", "pattern": "terminal on", "ms": 3000}}}
+          ]},
+          {"type": "Subtree", "ref": "open_what_is_in_front"},
+          {"type": "Sequence", "name": "approach_terminal", "children": [
+            {"type": "Condition", "condition": "target_seen", "args": {}},
+            {"type": "Action", "action": "turn_to_target", "args": {"units": 200}},
+            {"type": "Timeout", "ms": 2500, "child":
+              {"type": "Action", "action": "walk_until_text", "args": {"roi": "prompt", "pattern": "hold e", "ms": 2000}}}
+          ]},
+          {"type": "Subtree", "ref": "explore_roam"}
+        ]}
+      ]
+    },
+    "open_what_is_in_front": {
+      "type": "Sequence", "name": "press_e_prompt",
+      "children": [
+        {"type": "Condition", "condition": "text_seen", "args": {"roi": "prompt", "pattern": "press e"}},
+        {"type": "Cooldown", "ms": 1500, "child": {"type": "Action", "action": "control", "args": {"name": "interact", "ms": 120}}}
+      ]
+    },
+    "reach_exit": {
+      "type": "Timeout", "ms": 300000,
+      "child": {
+        "type": "Sequence", "name": "reach_exit_steps",
+        "children": [
+          {"type": "Action", "action": "mark_objective", "args": {"id": "exit", "type": "reach", "text": "Go to the exit"}},
+          {"type": "Action", "action": "set_pitch", "args": {"degrees": 10}},
+          {"type": "ReactiveFallback", "name": "exit_loop", "children": [
+            {"type": "Condition", "condition": "objective_text_is", "args": {"pattern": "complete"}},
+            {"type": "Repeat", "child": {"type": "Subtree", "ref": "seek_exit_once"}}
+          ]},
+          {"type": "Action", "action": "complete_objective", "args": {"ok": true}}
+        ]
+      }
+    },
+    "seek_exit_once": {
+      "type": "ReactiveSequence", "name": "seek_exit",
+      "children": [
+        {"type": "Succeeder", "child": {"type": "Cooldown", "ms": 2000, "child":
+          {"type": "Action", "action": "locate", "args": {"target": "a bright green square pad on the floor"}}}},
+        {"type": "ReactiveFallback", "name": "exit_reactions", "children": [
+          {"type": "Subtree", "ref": "open_what_is_in_front"},
+          {"type": "Sequence", "name": "approach_exit", "children": [
+            {"type": "Condition", "condition": "target_seen", "args": {}},
+            {"type": "Action", "action": "turn_to_target", "args": {"units": 200}},
+            {"type": "Timeout", "ms": 2500, "child": {"type": "Action", "action": "hold_control", "args": {"name": "forward", "ms": 1500}}}
+          ]},
+          {"type": "Subtree", "ref": "explore_roam"}
+        ]}
+      ]
+    }
+  }
+}

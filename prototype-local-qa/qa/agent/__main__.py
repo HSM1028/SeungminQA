@@ -33,6 +33,8 @@ def main(argv=None) -> int:
     run.add_argument('--input-token', help='가상 입력 토큰')
     run.add_argument('--no-slm', action='store_true')
     run.add_argument('--no-probe', action='store_true')
+    run.add_argument('--no-perf', action='store_true', help='성능 수집과 성능 탐지를 끈다')
+    run.add_argument('--no-task', action='store_true', help='과제 서브트리 없이 기본 탐색만 한다')
     run.add_argument('--out', help='세션 폴더. 기본은 artifacts/sessions/<game>/<시각>')
     run.add_argument('--seed', type=int, default=0)
 
@@ -82,7 +84,8 @@ def main(argv=None) -> int:
     summary = run_session(SessionOptions(
         game=args.game, seconds=args.seconds, exe=args.exe, exe_args=args.exe_args, title=args.title,
         backend=args.backend, dry_input=args.dry_input, slm=not args.no_slm, probe=not args.no_probe,
-        out=args.out, seed=args.seed, input=args.input, input_port=args.input_port,
+        out=args.out, seed=args.seed, perf=not args.no_perf, task=not args.no_task,
+        input=args.input, input_port=args.input_port,
         input_token=args.input_token))
     brief = {k: summary[k] for k in ('session', 'out', 'end_reason', 'notes', 'events', 'incidents')}
     print(json.dumps(brief, ensure_ascii=False, indent=2))

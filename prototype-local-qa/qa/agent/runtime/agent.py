@@ -15,9 +15,12 @@ from agent.contracts import (
 from agent.perception.classifier import RuleClassifier
 from agent.perception.fast import FastPerception
 from agent.runtime import trees
+from agent.perception.ocr import OcrUnavailable, TesseractOcr
+from agent.perception.slow import SlowPerception
 from agent.runtime.leaves import register_runtime_leaves
+from agent.runtime.skills import register_skill_leaves
 from agent.runtime.monitors import (
-    ProgressMonitor, RecoveryMonitor, SlmBridge, StuckMonitor, TrackingActuator,
+    BumpMonitor, ProgressMonitor, RecoveryMonitor, SlmBridge, StuckMonitor, TrackingActuator,
 )
 from agent.world.model import BeliefUpdater, ExpectationTracker, WorldModel
 
@@ -60,13 +63,17 @@ class Agent:
                  extra_signals: Optional[list[Callable]] = None,
                  register: Optional[Callable] = None,
                  hz: float = 10.0, inline_perception: bool = False, seed: int = 0,
-                 world_model: bool = True) -> None:
+                 world_model: bool = True, goal: Optional[Mapping[str, Any]] = None,
+                 ocr: Any = None) -> None:
         self.card = card
         self.clock = clock
         self.emit = emit
         self.hz = hz
         self.inline_perception = inline_perception
-        self.bb = Blackboard({'mode': 'progress', 'stuck': False, 'plan': None, 'forbidden': False,
+        self.bb = Blackboard({'mode': 'progress', 'stuck': False, 'blocked': False, 'plan': None,
+                              'forbidden': False,
+                              'goal': dict(goal) if goal else None, 'goal_done': None,
+                              'text': {}, 'target': None,
                               'objective': None, 'probe': None, 'frame_age_ms': BLIND_AGE_MS})
         self.forbidden_entered = False
         self.monitor_errors = 0
@@ -90,6 +97,7 @@ class Agent:
 
         registry = default_registry()
         register_runtime_leaves(registry)
+        register_skill_leaves(registry)
         library = dict(trees.core_library(card))
         self.director = None
         probe_branch = None
@@ -114,15 +122,25 @@ class Agent:
         self.tree = BehaviorTree(load_tree(root_spec, registry, library))
 
         self.stuck = StuckMonitor(card)
+        self.bump = BumpMonitor(card)
         self.recovery = RecoveryMonitor(card, emit)
         self.progress = ProgressMonitor(card, emit)
         self.slm = SlmBridge(advisor, card, emit, subtree_ok=self.subtrees.ok)
         self.perception = FastPerception(
             source, classifier or RuleClassifier(card.data['states']), self._on_observation,
             clock=clock, emit=emit, hz=hz, extra_signals=extra_signals)
+        # 느린 지각: 화면의 글자(과제 문구, 상호작용 안내)를 읽는다. OCR이 없으면 글자 없이 돈다
+        rois = (card.data.get('screen') or {}).get('text_rois') or {}
+        self.slow = None
+        if rois:
+            try:
+                self.slow = SlowPerception(source, rois, ocr or TesseractOcr(preprocess=True), self.bb,
+                                           clock=clock, emit=emit)
+            except OcrUnavailable:
+                self.slow = None
         self.services = {
             'card': card, 'world': self.world, 'expect': self.expect, 'probe': self.director,
-            'slm': self.slm, 'frame_source': source, 'subtrees': self.subtrees,
+            'slm': self.slm, 'frame_source': source, 'subtrees': self.subtrees, 'seed': seed,
             'plan_choices': sorted(n for n in library if n.startswith('task_')),
         }
         self.ticks = 0
@@ -145,6 +163,8 @@ class Agent:
         now = self.clock()
         if self.inline_perception:
             self.perception.step()
+            if self.slow is not None:
+                self.slow.step()                  # 시험용. 실제 실행에서는 따로 도는 스레드다
         frame = self.source.latest()
         obs = self.bb.get('obs')
         # 눈먼 상태는 캡처가 멎었을 때만이 아니다. 지각이 멎어 관측이 낡아도 행동의 근거가 없다(I7)
@@ -192,6 +212,7 @@ class Agent:
             self.stuck.give_up(now)
             stuck = False
         self.bb.set('stuck', stuck)
+        self.bb.set('blocked', self.bump.update(snap, self.actuator, now))
         self.progress.update(snap, self.actuator, now)
         self.bb.set('last_progress_ns', self.progress.last_progress_ns)
         self.slm.poll(self.bb, now)
@@ -204,6 +225,8 @@ class Agent:
         t_end = self.clock() + int(seconds * 1e9) if seconds is not None else None
         if not self.inline_perception:
             self.perception.start()
+            if self.slow is not None:
+                self.slow.start()
         try:
             next_ns = self.clock()
             while not stop.is_set():
@@ -221,11 +244,13 @@ class Agent:
             self.shutdown()
 
     def shutdown(self) -> None:
-        if not self.inline_perception:
-            self.perception.stop()
         ctx = TickContext(self.bb, self.bb.snapshot(), self.clock(), self.actuator, self.emit, self.services)
         self.tree.halt(ctx)
         self.actuator.release_all()
+        if not self.inline_perception:
+            self.perception.stop()
+            if self.slow is not None:
+                self.slow.stop()
 
     def report(self) -> dict:
         return {
@@ -243,4 +268,8 @@ class Agent:
             'slm': {'asked': self.slm.asked, 'applied': self.slm.applied, 'discarded': self.slm.discarded},
             'probe': self.director.stats() if self.director is not None else None,
             'perception': self.perception.stats(),
+            'slow_perception': self.slow.stats() if self.slow is not None else None,
+            'goal': self.bb.get('goal'),
+            'bumps': self.bump.count,
+            'goal_done': self.bb.get('goal_done'),
         }

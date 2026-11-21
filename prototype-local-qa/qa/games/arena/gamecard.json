@@ -19,9 +19,16 @@
     "left": {"key": "a"},
     "right": {"key": "d"},
     "interact": {"key": "e", "ms": 1200},
-    "look": {"units_per_degree": null},
+    "look": {"units_per_degree": 10},
     "jump": null,
     "pause": null
+  },
+  "screen": {
+    "text_rois": {
+      "task": [0.008, 0.015, 0.24, 0.085],
+      "prompt": [0.40, 0.545, 0.60, 0.62]
+    },
+    "note": "1280x720 창 기준. HUD가 픽셀 고정 크기라 다른 해상도에서는 영역이 달라진다"
   },
   "states": {
     "gameplay": {"class": "gameplay", "detect": [{"default": true}]}
@@ -31,7 +38,7 @@
     "activate_terminal": {"progress": ["prompt"]},
     "reach_exit": {"progress": ["motion"]}
   },
-  "default_actions": {"gameplay": "explore_forward"},
+  "default_actions": {"gameplay": "explore_roam"},
   "rules": {
     "budgets_ms": {
       "loading": 120000,

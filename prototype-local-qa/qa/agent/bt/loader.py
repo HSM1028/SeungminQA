@@ -25,6 +25,7 @@ _DECORATORS = {
     'Cooldown': nodes.Cooldown,
     'Inverter': nodes.Inverter,
     'Succeeder': nodes.Succeeder,
+    'Repeat': nodes.Repeat,
 }
 _LEAVES = ('Condition', 'Action', 'Subtree')
 
@@ -132,6 +133,8 @@ class _Validator:
         elif typ == 'Retry':
             if not _is_int(spec.get('times')) or spec['times'] < 1:
                 self.add(f"{where}: 'times' must be an integer >= 1")
+        elif typ == 'Repeat' and not timed:
+            self.add(f'{where}: Repeat never ends and needs a Timeout ancestor (I3)')
         child, problem = _decorator_child(spec)
         if problem:
             self.add(f'{where}: {problem}')

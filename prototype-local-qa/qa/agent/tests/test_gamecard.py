@@ -339,7 +339,7 @@ class ArenaCardTest(unittest.TestCase):
         self.assertEqual(card.control('interact')['key'], 'e')
         self.assertGreaterEqual(card.control('interact')['ms'], 1000)   # E를 1초 이상 누른다
         self.assertIsNone(card.control('jump'))
-        self.assertEqual(card.default_action('gameplay'), 'explore_forward')
+        self.assertEqual(card.default_action('gameplay'), 'explore_roam')
         self.assertFalse(card.data['capabilities']['pausable'])
         self.assertFalse(card.data['capabilities']['jump'])
         self.assertEqual(card.state_class('gameplay'), 'gameplay')

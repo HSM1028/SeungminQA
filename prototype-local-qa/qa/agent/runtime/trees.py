@@ -8,10 +8,9 @@ from __future__ import annotations
 from typing import Any, Mapping, Optional
 
 from agent.contracts import STATE_CLASSES
+from agent.runtime.leaves import look_units
 
 RECOVER_CLASSES = ('loading', 'cutscene', 'dialog', 'menu', 'dead', 'unknown')
-DEFAULT_LOOK = 200
-"""시점 보정값이 없을 때 한 번에 돌리는 마우스 단위."""
 PLAN_TIMEOUT_MS = 60_000
 
 
@@ -53,9 +52,7 @@ def subtree(ref: str) -> dict:
 # ---------------------------------------------------------------- 공통 서브트리
 
 def _look_units(card, degrees: float) -> int:
-    look = card.control('look') or {}
-    per_degree = look.get('units_per_degree')
-    return int(degrees * per_degree) if per_degree else int(DEFAULT_LOOK * degrees / 45)
+    return look_units(card, degrees)
 
 
 def _unstuck(card) -> dict:
@@ -93,6 +90,14 @@ def _explore_forward(card) -> dict:
     ))
 
 
+def _explore_roam(card) -> dict:
+    """앞으로 걷다가 앞이 막히면(bb.blocked) 바로 방향을 바꾼다. 벽을 계속 밀지 않는다."""
+    return timeout(20_000, {'type': 'ReactiveFallback', 'name': 'explore_roam', 'children': [
+        guard('bump_turn', cond('bb_true', path='blocked'), act('turn_away', min_deg=50, max_deg=130)),
+        act('hold_control', name='forward', ms=3000),
+    ]})
+
+
 def core_library(card) -> dict[str, dict]:
     """게임과 무관한 서브트리. 게임 카드의 조작과 예산으로 만든다."""
     menu_budget = card.budget_ms('menu') or 10_000
@@ -127,6 +132,7 @@ def core_library(card) -> dict[str, dict]:
             act('noop')),
         'unstuck': _unstuck(card),
         'explore_forward': _explore_forward(card),
+        'explore_roam': _explore_roam(card),
         'wait_idle': act('noop'),
     }
 
@@ -155,7 +161,7 @@ def missing_defaults(card, library: Mapping[str, dict]) -> list[str]:
 
 def build_root(card, library: Mapping[str, dict], probe_branch: Optional[dict] = None,
                task_subtrees: Optional[Mapping[str, str]] = None) -> dict:
-    """루트 트리 스펙. task_subtrees는 목표 유형 → 서브트리 이름."""
+    """루트 트리 스펙. task_subtrees는 세션 목표(bb.goal.type) → 서브트리 이름."""
     children = [
         guard('safety_stop', cond('actuator_stopped'), act('noop')),
         guard('blind', cond('frame_stale', ms=200), act('release_all')),
@@ -170,7 +176,7 @@ def build_root(card, library: Mapping[str, dict], probe_branch: Optional[dict] =
     children.append(guard('plan', cond('bb_true', path='plan'), timeout(PLAN_TIMEOUT_MS, act('run_plan'))))
     for objective_type, name in (task_subtrees or {}).items():
         children.append(guard(f'task_{objective_type}',
-                              cond('bb_equals', path='objective.type', value=objective_type),
+                              cond('bb_equals', path='goal.type', value=objective_type),
                               subtree(name)))
     children.append(subtree(default_subtree(card, 'gameplay', library)))
     return {'type': 'ReactiveFallback', 'name': 'root', 'children': children}

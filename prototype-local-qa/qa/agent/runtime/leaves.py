@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import random
 from typing import Any, Optional
 
 from agent.bt.registry import HOLD_LEASE_MS, Registry
@@ -12,12 +13,21 @@ from agent.contracts import Intent, Status
 SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
 
 DEFAULT_TAP_MS = 80
+DEFAULT_LOOK = 200
+"""시점 보정값이 없을 때 45도로 치는 마우스 단위."""
 
 
 def _key(ctx, name: str) -> Optional[str]:
     card = ctx.services.get('card')
     control = card.control(name) if card is not None else None
     return control.get('key') if control else None
+
+
+def look_units(card, degrees: float) -> int:
+    """degrees만큼 돌리는 마우스 단위. 게임 카드에 보정값(look.units_per_degree)이 없으면 기본값을 쓴다."""
+    look = (card.control('look') if card is not None else None) or {}
+    per_degree = look.get('units_per_degree')
+    return int(degrees * per_degree) if per_degree else int(DEFAULT_LOOK * degrees / 45)
 
 
 def noop(ctx) -> Status:
@@ -84,6 +94,35 @@ class HoldControl:
     def _release(self, ctx) -> None:
         if self._key is not None:
             ctx.actuator.send(Intent('release', key=self._key, tag=self.name))
+
+
+class TurnAway:
+    """막힌 쪽에서 벗어나게 시점을 min_deg~max_deg 사이로 돌린다. 한 틱에 끝난다.
+
+    직전 회전에서 same_dir_ms 안에 다시 불리면 같은 방향으로 돈다(구석에서 좌우로 흔들리지 않게).
+    그보다 오래됐으면 방향을 새로 뽑는다. 난수는 세션 시드(ctx.services['seed'])에서 나온다.
+    """
+
+    def __init__(self, min_deg: float = 50, max_deg: float = 130, same_dir_ms: float = 3000) -> None:
+        self.min_deg, self.max_deg, self.same_dir_ms = float(min_deg), float(max_deg), float(same_dir_ms)
+        self._rng: Optional[random.Random] = None
+        self._dir = 1
+        self._last_ns: Optional[int] = None
+
+    def start(self, ctx) -> None:
+        if self._rng is None:
+            self._rng = random.Random(f"turn_away:{ctx.services.get('seed', 0)}")
+
+    def tick(self, ctx) -> Status:
+        if self._last_ns is None or (ctx.now_ns - self._last_ns) / 1e6 > self.same_dir_ms:
+            self._dir = self._rng.choice((-1, 1))
+        degrees = self._rng.uniform(self.min_deg, self.max_deg)
+        self._last_ns = ctx.now_ns
+        dx = self._dir * look_units(ctx.services.get('card'), degrees)
+        return SUCCESS if ctx.actuator.send(Intent('move', dx=dx, dy=0, tag='look')) else FAILURE
+
+    def halt(self, ctx) -> None:
+        pass
 
 
 class FollowPath:
@@ -228,5 +267,6 @@ def register_runtime_leaves(registry: Registry) -> None:
     registry.register_action('look', look, instant=True)
     registry.register_action('ask_slm', ask_slm, instant=True)
     registry.register_action('hold_control', HoldControl)
+    registry.register_action('turn_away', TurnAway)
     registry.register_action('follow_path', FollowPath)
     registry.register_action('run_plan', RunPlan)

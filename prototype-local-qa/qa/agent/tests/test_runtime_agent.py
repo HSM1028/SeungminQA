@@ -91,7 +91,8 @@ class WalkTest(unittest.TestCase):
         card = GameCard.load(Path(__file__).resolve().parents[2] / 'games' / 'arena' / 'gamecard.json')
         clock = FakeClock()
         game = SimGame(clock)
-        agent = Agent(card, game, game, clock=clock, inline_perception=True, probe=False)
+        no_text = type('NoText', (), {'read': lambda self, image: ''})()
+        agent = Agent(card, game, game, clock=clock, inline_perception=True, probe=False, ocr=no_text)
         self.assertEqual(agent.missing_defaults, [])
         for _ in range(20):
             clock.advance(TICK_MS)

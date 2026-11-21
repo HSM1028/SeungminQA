@@ -143,6 +143,37 @@ class StuckMonitor:
         return self.stuck
 
 
+class BumpMonitor:
+    """앞이 막혔다는 빠른 신호. 이동 키를 누르는데 화면이 after_ms 동안 안 변하면 참.
+
+    StuckMonitor(3초)보다 먼저 서서 탐색이 방향을 바꾸게 한다. 시점을 돌리면 처음부터 다시 센다.
+    돌려도 계속 막혀 있으면 StuckMonitor가 막힘으로 보고 사다리를 꺼낸다(그쪽은 시점 회전으로 풀리지 않는다).
+    """
+
+    def __init__(self, card, after_ms: float = 700, motion_low: float = 0.01, look_grace_ms: float = 400) -> None:
+        self._keys = _move_keys(card)
+        self.after_ms = after_ms
+        self.motion_low = motion_low
+        self.look_grace_ms = look_grace_ms
+        self._low_since: Optional[int] = None
+        self.blocked = False
+        self.count = 0
+
+    def update(self, snap: Mapping[str, Any], tracker: TrackingActuator, now_ns: int) -> bool:
+        belief: Belief = snap.get('belief')
+        motion = _motion(snap.get('obs'))
+        judged = belief is not None and belief.state_class == 'gameplay' and motion is not None             and snap.get('mode') != 'probe'             and (now_ns - tracker.last_look_ns) / 1e6 >= self.look_grace_ms             and tracker.active_recently(self._keys, now_ns) and motion < self.motion_low
+        if not judged:
+            self._low_since = None
+            self.blocked = False
+        elif self._low_since is None:
+            self._low_since = now_ns
+        elif not self.blocked and (now_ns - self._low_since) / 1e6 >= self.after_ms:
+            self.blocked = True
+            self.count += 1
+        return self.blocked
+
+
 class RecoveryMonitor:
     """게임플레이를 벗어난 구간과 막힘 구간을 recovery_start/recovery_end로 남긴다.
 
@@ -244,6 +275,7 @@ class SlmBridge:
     """BT와 SLM 조언자 사이. 묻는 것은 막히지 않고, 답은 검증을 거쳐야 블랙보드에 들어간다."""
 
     HINT_MS = 3000
+    LOCATE_WAIT_MS = 6000     # 답이 안 오는 위치 질문을 이만큼 지나면 잊는다
 
     def __init__(self, advisor, card, emit: Emit, subtree_ok=None) -> None:
         self._advisor = advisor
@@ -251,11 +283,13 @@ class SlmBridge:
         self._emit = emit
         self._subtree_ok = subtree_ok or (lambda name: False)
         self._plan_version = 0
+        self._locating = ''
+        self._locate: Optional[dict] = None    # 답을 기다리는 위치 질문 {'target', 'asked_ns', 'actuator'}
         self.asked = 0
         self.applied = 0
         self.discarded = 0
 
-    def ask(self, kind: str, ctx) -> bool:
+    def ask(self, kind: str, ctx, **params) -> bool:
         if self._advisor is None or self._advisor.busy():
             return False
         belief: Belief = ctx.snap.get('belief')
@@ -270,6 +304,19 @@ class SlmBridge:
                 return False
             system, text, schema, validate = slm_requests.choose_subtree(
                 list(names), f'state={belief.state}')
+        elif kind == 'locate_target':
+            from agent.slm.locate import locate_target, mask_rois
+            target = str(params.get('target') or '').strip()
+            if not target or image is None:
+                return False
+            if self._locate is not None and (ctx.now_ns - self._locate['asked_ns']) / 1e6 < self.LOCATE_WAIT_MS:
+                return False                      # 앞 질문의 답을 아직 받지 않았다. 답이 다른 대상에 붙지 않게 한다
+            system, text, schema, validate = locate_target(target)
+            image = mask_rois(image, (self._card.data.get('screen') or {}).get('text_rois'))
+            if target != self._locating:
+                ctx.bb.set('target', None)        # 다른 대상에 대한 지난 답으로 돌지 않게 한다
+            self._locating = target
+            self._locate = {'target': target, 'asked_ns': ctx.now_ns, 'actuator': ctx.actuator}
         else:
             return False
         self._advisor.request(kind, system, text, schema, belief.version, image=image, validate=validate)
@@ -280,9 +327,27 @@ class SlmBridge:
         if self._advisor is None:
             return
         result = self._advisor.poll()
-        if result is None or not result.ok or not result.data:
+        if result is None:
+            return
+        pending = None
+        if result.kind == 'locate_target':
+            pending, self._locate = self._locate, None
+        if not result.ok or not result.data:
             return
         belief: Belief = bb.get('belief')
+        if result.kind == 'locate_target':
+            # 어느 쪽에 보이는지는 곧 낡는 정보다. 물은 시각(그 화면의 시각)을 붙여 두고, 쓰는 쪽이 신선한지 본다
+            where = result.data.get('where')
+            looked = getattr(pending['actuator'], 'last_look_ns', None) if pending else None
+            if pending is None or where not in ('left', 'center', 'right', 'none'):
+                self.discarded += 1
+            elif looked is not None and looked >= pending['asked_ns']:
+                self.discarded += 1               # 물은 뒤에 시점을 돌렸다. 돌기 전 화면의 방향이다
+            else:
+                bb.set('target', {'target': pending['target'], 'where': where, 't_ns': pending['asked_ns']})
+                self._emit('slm', 'target_located', {'target': pending['target'], 'where': where})
+                self.applied += 1
+            return
         if result.belief_version != belief.version:            # 묻던 때와 상황이 달라졌다
             self.discarded += 1
             self._emit('runtime', 'plan_rejected', {'reason': 'stale'})
