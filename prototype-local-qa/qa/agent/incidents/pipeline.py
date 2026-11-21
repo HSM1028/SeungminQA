@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import threading
-from typing import Optional
+from typing import Mapping, Optional
 
 from agent.contracts import Emit
 from agent.incidents.detectors import default_detectors
@@ -19,7 +19,15 @@ def _overlap(a0: int, a1: Optional[int], b0: int, b1: int) -> bool:
 
 
 class IncidentPipeline:
-    def __init__(self, emit: Emit, detectors: Optional[list] = None, dedupe_s: float = 60.0) -> None:
+    def __init__(self, emit: Emit, detectors: Optional[list] = None, dedupe_s: float = 60.0,
+                 dedupe_s_by_kind: Optional[Mapping[str, float]] = None, max_per_kind: int = 50) -> None:
+        # 정지(frame_hitch)는 10초 간격의 두 번도 두 번의 발생이라 짧게(5초)만 묶는다. 대신 1초마다 멎는
+        # 게임에서 사건이 수천 건 나오지 않게, 종류마다 세션에서 낼 수 있는 수(max_per_kind)를 둔다.
+        # 넘은 것은 내지 않고 suppressed로 센다.
+        by_kind = {'frame_hitch': 5.0, 'long_loading': 5.0} if dedupe_s_by_kind is None else dict(dedupe_s_by_kind)
+        self._dedupe_by_kind = {k: int(v * 1e9) for k, v in by_kind.items()}
+        self._max_per_kind = max_per_kind
+        self._emitted: dict[str, int] = {}
         self._emit = emit
         self._detectors = list(detectors) if detectors is not None else default_detectors()
         self._dedupe_ns = int(dedupe_s * 1e9)
@@ -123,11 +131,13 @@ class IncidentPipeline:
             detail.setdefault('state', self._state)
         sig = (cand['kind'],) + tuple(detail[k] for k in ('state', 'action', 'probe_place') if k in detail)
         last = self._last_emit.get(sig)
-        if last is not None and t1 - last < self._dedupe_ns:
+        window = self._dedupe_by_kind.get(cand['kind'], self._dedupe_ns)
+        if (last is not None and t1 - last < window) or self._emitted.get(cand['kind'], 0) >= self._max_per_kind:
             self._repeats[sig] = self._repeats.get(sig, 0) + 1
             self._suppressed += 1
             return None
         self._last_emit[sig] = t1
+        self._emitted[cand['kind']] = self._emitted.get(cand['kind'], 0) + 1
         self._seq += 1
         data = {'id': f'inc-{self._seq:04d}', 'kind': cand['kind'], 'severity': cand['severity'],
                 't0_ns': t0, 't1_ns': t1, 'during_probe': probe is not None, 'detail': detail}

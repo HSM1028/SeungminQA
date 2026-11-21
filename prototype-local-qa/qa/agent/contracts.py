@@ -44,11 +44,15 @@ EVENT_KINDS = frozenset({
     'recovery_start', 'recovery_end', 'objective_start', 'objective_done',
     'objective_blocked', 'progress',
     # SLM
-    'slm_request', 'slm_response', 'slm_timeout', 'slm_rejected',
+    'slm_request', 'slm_response', 'slm_timeout', 'slm_rejected', 'target_located',
     # 비정상 플레이
     'probe_start', 'probe_action', 'probe_end',
     # 교란 주입과 QA
     'disruption_injected', 'incident_candidate', 'bundle_written',
+    # 성능
+    'perf_frame', 'perf_sys', 'perf_missing',
+    # 느린 지각(글자 읽기)
+    'text_read',
     # 타임라인 자체
     'drop',
 })
@@ -89,12 +93,17 @@ EVENT_DATA = {
     'slm_response': 'id, kind, ms, ok',
     'slm_timeout': 'id, kind, ms',
     'slm_rejected': 'id, kind, reason',
+    'target_located': 'target, where',                 # SLM이 답한 대상의 방향(left|center|right|none)
     'probe_start': 'id, kind, place, budget_ms',
     'probe_action': 'id, step, kind, key',
     'probe_end': 'id, kind, ms, returned, reason',         # returned: 예산 안에 진행으로 돌아갔는가
     'disruption_injected': 'id, class',
     'incident_candidate': 'id, kind, severity, t0_ns, t1_ns, during_probe, detail',
     'bundle_written': 'id, path',
+    'perf_frame': 'n, ft_p50, ft_p95, ft_p99, ft_max, spikes, cpu_busy_ms, gpu_busy_ms, window_ms, t0_ns, t1_ns',  # 0.5초 창. t0·t1은 프레임 자신의 시각
+    'perf_sys': 'cpu_percent, rss_mb, private_mb, handles, gpu_percent, vram_mb',     # 1 Hz. 못 얻은 값은 None
+    'perf_missing': 'metric, reason',
+    'text_read': 'roi, text, ms',                          # OCR이 읽은 글자. 바뀔 때만 낸다
     'drop': 'subscriber, count',
 }
 
@@ -248,6 +257,12 @@ class Blackboard:
       objective      dict | None   현재 목표 {'type', 'params', 'text'}
       probe          dict | None   탐침 감독이 고른 탐침 {'kind', 'place', 'budget_ms'}
       mode           str           'progress' | 'probe'
+      blocked        bool          이동 키를 누르는데 화면이 안 변한다(앞이 막힘). 탐색이 방향을 바꾼다
+      goal           dict | None   세션의 목표 {'type': ...}. 루트가 이것으로 과제 가지를 고른다
+      goal_done      dict | None   끝낸 목표 {'type', 'ok', 't_ns'}
+      pitch_units    int           set_pitch가 지금까지 보낸 세로 시점 이동의 합(마우스 단위, 아래가 양수)
+      text           dict          느린 지각이 읽은 글자 {영역: {'text', 'raw', 't_ns'}}
+      target         dict | None   SLM이 답한 대상의 방향 {'target', 'where', 't_ns'}
     """
 
     def __init__(self, initial: Optional[Mapping[str, Any]] = None) -> None:
