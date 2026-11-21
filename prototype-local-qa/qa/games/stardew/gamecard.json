@@ -1,0 +1,65 @@
+{
+  "game": "stardew",
+  "title": "Stardew Valley",
+  "verified": false,
+  "notes": [
+    "2026-11-21 연결 확인: Steam 413150, SMAPI 4.3.2와 모드 105개가 붙은 채로 실행된다. 창 1280x720, WGC 캡처 30 fps.",
+    "창 제목이 'Stardew Valley 1.6.15 - running SMAPI 4.3.2 with 105 mods'처럼 버전에 따라 바뀐다. 그래서 제목 앞부분으로 찾는다.",
+    "타이틀 화면만 확인했다. 플레이 화면의 상태 판별 규칙과 조작은 실험용 세이브로 프레임을 모은 뒤 채운다.",
+    "모드가 화면과 조작을 바꿀 수 있다. 실험은 같은 모드 구성에서만 비교한다."
+  ],
+  "build": {
+    "executable": "C:/Program Files (x86)/Steam/steamapps/common/Stardew Valley/StardewModdingAPI.exe",
+    "process": "StardewModdingAPI.exe",
+    "window_title": "Stardew Valley",
+    "window_title_match": "prefix",
+    "launch": "steam://rungameid/413150",
+    "build_id": "1.6.15 + SMAPI 4.3.2 (모드 105개)"
+  },
+  "capabilities": {"pausable": true, "jump": false},
+  "controls": {
+    "forward": {"key": "w"},
+    "back": {"key": "s"},
+    "left": {"key": "a"},
+    "right": {"key": "d"},
+    "menu_back": {"key": "escape"},
+    "interact": null,
+    "jump": null,
+    "look": null
+  },
+  "states": {
+    "title": {"class": "menu", "detect": [{"default": true}]},
+    "coop_menu": {"class": "forbidden", "detect": []},
+    "loading": {"class": "loading", "detect": []},
+    "gameplay": {"class": "gameplay", "detect": []},
+    "game_menu": {"class": "menu", "detect": []},
+    "dialog": {"class": "dialog", "detect": []},
+    "day_summary": {"class": "cutscene", "detect": []}
+  },
+  "transitions": [],
+  "ui": {
+    "title_buttons": {
+      "new_game": [0.21, 0.84],
+      "load_game": [0.40, 0.84],
+      "coop": [0.60, 0.84],
+      "exit": [0.79, 0.84]
+    }
+  },
+  "objective_types": {
+    "reach_place": {"description": "go to a named place on the map", "progress": ["motion"]}
+  },
+  "default_actions": {
+    "menu": "wait_idle",
+    "forbidden": "recover_forbidden",
+    "loading": "recover_loading",
+    "gameplay": "wait_idle",
+    "dialog": "wait_idle",
+    "cutscene": "wait_idle"
+  },
+  "rules": {
+    "budgets_ms": {"loading": 60000, "cutscene": 120000, "menu": 600000, "dialog": 30000, "dead": 60000, "stuck": 60000, "unknown": 30000},
+    "forbidden_states": ["coop_menu"],
+    "not_bugs": [],
+    "probe": {"allowed": [], "session_ratio": 0.0, "max_ms": 20000, "cooldown_ms": 120000}
+  }
+}

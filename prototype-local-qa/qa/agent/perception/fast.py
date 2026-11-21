@@ -1,0 +1,186 @@
+"""빠른 지각. 10 Hz로 최신 프레임을 관측(상태, 신뢰도, 신호)으로 바꾼다. 느린 모델은 부르지 않는다."""
+from __future__ import annotations
+
+import threading
+from collections import deque
+from typing import Any, Callable, Optional
+
+import numpy as np
+
+from agent.contracts import Clock, Emit, FrameSource, Observation, default_clock, null_emit
+from agent.perception import signals as sg
+
+_STAGES = ('grab', 'signals', 'classify', 'publish', 'total')
+_WINDOW = 600  # 단계별로 최근 이만큼의 시간을 남긴다
+
+
+def _plain(value: Any) -> Any:
+    """JSON으로 직렬화되는 파이썬 값으로 바꾼다. numpy 스칼라와 배열도 변환한다."""
+    if isinstance(value, np.generic):  # np.float64는 float의 하위 클래스라 먼저 걸러야 한다
+        return value.item()
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _plain(v) for k, v in value.items()}
+    return str(value)
+
+
+class FastPerception:
+    """최신 프레임에서 신호와 상태를 계산해 on_observation으로 넘긴다.
+
+    step()은 소스·분류기·추가 신호·콜백의 예외를 밖으로 던지지 않고 오류 수만 센다.
+    분류기가 실패한 프레임은 관측 없이 None이다(프레임은 처리한 것으로 친다).
+    콜백이 실패해도 관측은 돌려준다.
+    Observation.t_ns는 프레임의 t_ns다. extra_signals의 값은 기본 신호를 덮어쓸 수 있다.
+    """
+
+    def __init__(self, source: FrameSource, classifier: Any,
+                 on_observation: Callable[[Observation], None],
+                 clock: Clock = default_clock, emit: Emit = null_emit,
+                 hz: float = 10, event_hz: float = 2,
+                 extra_signals: Optional[list[Callable[[np.ndarray], dict]]] = None) -> None:
+        if hz <= 0:
+            raise ValueError('hz는 0보다 커야 한다')
+        self._source = source
+        self._classifier = classifier
+        self._on_observation = on_observation
+        self._clock = clock
+        self._emit = emit
+        self._period_ns = int(1e9 / hz)
+        self._event_period_ns = int(1e9 / event_hz) if event_hz > 0 else None
+        self._extra = list(extra_signals or [])
+        self._lock = threading.RLock()
+        self._last_frame_id: Optional[int] = None
+        self._prev_thumb: Optional[np.ndarray] = None
+        self._last_event_ns: Optional[int] = None
+        self._processed = 0
+        self._errors = 0
+        self._last_error: Optional[str] = None
+        self._times: dict[str, deque] = {s: deque(maxlen=_WINDOW) for s in _STAGES}
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    # ------------------------------------------------------------ 한 걸음
+
+    def _fail(self, ex: BaseException) -> None:
+        with self._lock:
+            self._errors += 1
+            self._last_error = f'{type(ex).__name__}: {ex}'
+
+    def _compute_signals(self, image: np.ndarray) -> dict[str, Any]:
+        thumb = sg.thumbnail(image)
+        fx, fy = sg.flow_bias(self._prev_thumb, thumb)
+        out: dict[str, Any] = {
+            'motion': sg.motion(self._prev_thumb, thumb),
+            'dark': sg.darkness(thumb),
+            'letterbox': sg.letterbox(image),
+            'place': sg.place_fingerprint(image),
+            'flow_x': fx,
+            'flow_y': fy,
+        }
+        self._prev_thumb = thumb
+        for fn in self._extra:
+            try:
+                out.update(fn(image))
+            except Exception as ex:
+                self._fail(ex)
+        return {k: _plain(v) for k, v in out.items()}
+
+    def step(self) -> Optional[Observation]:
+        """새 프레임이 있으면 관측을 만들어 콜백을 부르고 돌려준다. 없거나 이미 처리한 프레임이면 None."""
+        with self._lock:
+            t_start = self._clock()
+            try:
+                frame = self._source.latest()
+            except Exception as ex:
+                self._fail(ex)
+                return None
+            if frame is None or frame.frame_id == self._last_frame_id:
+                return None
+            self._last_frame_id = frame.frame_id
+            t_grab = self._clock()
+            try:
+                signals = self._compute_signals(frame.image)
+            except Exception as ex:
+                self._fail(ex)
+                return None
+            t_sig = self._clock()
+            try:
+                state, conf = self._classifier.predict(frame.image, dict(signals))
+                state = str(state)
+                conf = min(1.0, max(0.0, float(conf)))
+            except Exception as ex:
+                self._fail(ex)
+                return None
+            t_cls = self._clock()
+
+            obs = Observation(frame.t_ns, frame.frame_id, state, conf, signals)
+            self._publish(obs, t_start)
+            t_end = self._clock()
+            self._processed += 1
+            for name, a, b in (('grab', t_start, t_grab), ('signals', t_grab, t_sig),
+                               ('classify', t_sig, t_cls), ('publish', t_cls, t_end),
+                               ('total', t_start, t_end)):
+                self._times[name].append((b - a) / 1e6)
+            return obs
+
+    def _publish(self, obs: Observation, now_ns: int) -> None:
+        """사건 표본을 내고 콜백을 부른다. 실패는 오류 수로만 남긴다."""
+        period = self._event_period_ns
+        if period is not None and (self._last_event_ns is None or now_ns - self._last_event_ns >= period):
+            self._last_event_ns = now_ns
+            try:
+                self._emit('perception', 'observation', {
+                    'frame_id': obs.frame_id, 'state': obs.state,
+                    'confidence': obs.confidence, 'signals': dict(obs.signals)})
+            except Exception as ex:
+                self._fail(ex)
+        try:
+            self._on_observation(obs)
+        except Exception as ex:
+            self._fail(ex)
+
+    # ------------------------------------------------------------ 스레드
+
+    def start(self) -> None:
+        """hz로 step()을 도는 스레드를 시작한다. 이미 돌고 있으면 아무것도 하지 않는다."""
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name='fast-perception', daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout: float = 2.0) -> None:
+        self._stop.set()
+        t = self._thread
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            began = self._clock()
+            try:
+                self.step()
+            except Exception as ex:  # step이 스스로 못 잡은 예외에도 스레드는 산다
+                self._fail(ex)
+            elapsed = self._clock() - began
+            self._stop.wait(max(0.0, (self._period_ns - elapsed) / 1e9))
+
+    # ------------------------------------------------------------ 통계
+
+    def stats(self) -> dict[str, Any]:
+        """처리 수, 오류 수, 단계별 시간(ms) p50·p95."""
+        with self._lock:
+            stages = {}
+            for name, times in self._times.items():
+                if times:
+                    p50, p95 = np.percentile(list(times), [50, 95])
+                    stages[name] = {'n': len(times), 'p50_ms': float(p50), 'p95_ms': float(p95)}
+                else:
+                    stages[name] = {'n': 0, 'p50_ms': 0.0, 'p95_ms': 0.0}
+            return {'processed': self._processed, 'errors': self._errors,
+                    'last_error': self._last_error, 'stages': stages}

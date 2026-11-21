@@ -1,0 +1,351 @@
+"""게임 카드 검증과 적재 시험."""
+import copy
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from agent.contracts import STATE_CLASSES
+from agent.world.gamecard import CardError, GameCard, validate_card
+
+ARENA_CARD = Path(__file__).resolve().parents[2] / 'games' / 'arena' / 'gamecard.json'
+
+# 메뉴·일시정지·사망·금지 상태가 있는 가상의 카드
+VIRTUAL_CARD = {
+    'game': 'virtual',
+    'title': 'Virtual',
+    'build': {'executable': None, 'process': 'V.exe', 'window_title': 'Virtual', 'build_id': None},
+    'capabilities': {'pausable': True, 'jump': True},
+    'controls': {
+        'forward': {'key': 'w'},
+        'interact': {'key': 'e', 'ms': 300},
+        'look': {'units_per_degree': 12.5},
+        'jump': {'key': 'space'},
+        'crouch': None,
+    },
+    'states': {
+        'gameplay': {'class': 'gameplay', 'detect': [{'default': True}]},
+        'paused': {'class': 'menu', 'detect': [{'text': 'PAUSED'}]},
+        'menu': {'class': 'menu', 'detect': [{'text': 'MENU'}]},
+        'dead': {'class': 'dead', 'detect': [{'text': 'YOU DIED'}]},
+        'loading': {'class': 'loading', 'detect': []},
+        'cutscene': {'class': 'cutscene', 'detect': []},
+        'online': {'class': 'forbidden', 'detect': [{'text': 'ONLINE'}]},
+    },
+    'transitions': [
+        {'from': 'gameplay', 'to': 'paused', 'action': 'pause',
+         'macro': [{'tap': 'escape', 'ms': 80}], 'expect_ms': 1500},
+        {'from': 'paused', 'to': 'gameplay', 'action': 'resume',
+         'macro': [{'tap': 'escape', 'ms': 80}, {'wait': 200}], 'expect_ms': 1500},
+        {'from': 'paused', 'to': 'menu', 'action': 'open_menu',
+         'macro': [{'point': [0.5, 0.4]}, {'tap': 'mouse_left', 'ms': 60}], 'expect_ms': 2000},
+        {'from': 'menu', 'to': 'paused', 'action': 'back',
+         'macro': [{'tap': 'escape', 'ms': 80}], 'expect_ms': 1500},
+        {'from': 'menu', 'to': 'loading', 'action': 'start',
+         'macro': [{'hold': 'enter', 'ms': 100}], 'expect_ms': 5000},
+        {'from': 'loading', 'to': 'gameplay', 'action': 'wait',
+         'macro': [{'wait': 1000}], 'expect_ms': 120000},
+        {'from': 'dead', 'to': 'gameplay', 'action': 'respawn',
+         'macro': [{'tap': 'enter', 'ms': 80}], 'expect_ms': 8000},
+        {'from': 'dead', 'to': 'loading', 'action': 'respawn',
+         'macro': [{'tap': 'enter', 'ms': 80}], 'expect_ms': 20000},
+    ],
+    'objective_types': {'reach_exit': {'progress': ['motion']}},
+    'default_actions': {
+        'gameplay': 'explore_forward', 'menu': 'back_to_gameplay', 'dead': 'respawn',
+        'loading': 'wait', 'cutscene': 'skip_or_wait', 'forbidden': 'escape_back',
+    },
+    'rules': {
+        'budgets_ms': {'loading': 120000, 'menu': 10000, 'dead': 60000, 'stuck': 60000},
+        'forbidden_states': ['online'],
+        'not_bugs': ['death_by_fall'],
+        'probe': {'allowed': ['wall_rub'], 'session_ratio': 0.2, 'max_ms': 20000, 'cooldown_ms': 120000},
+    },
+}
+
+
+def card_with(**changes):
+    d = copy.deepcopy(VIRTUAL_CARD)
+    d.update(changes)
+    return d
+
+
+class ValidateCardTest(unittest.TestCase):
+    def assertProblem(self, data, text):
+        problems = validate_card(data)
+        self.assertTrue(any(text in p for p in problems), f'{text!r} not in {problems}')
+
+    def test_virtual_card_is_valid(self):
+        self.assertEqual(validate_card(VIRTUAL_CARD), [])
+
+    def test_non_dict_input_gives_problems_without_exception(self):
+        for bad in (None, 5, 'x', [], [1, 2], 3.5, True):
+            self.assertTrue(validate_card(bad), bad)
+
+    def test_garbage_nested_values_do_not_raise(self):
+        garbage = [None, 1, 'x', [], {}, [[]], {'a': []}]
+        for field in VIRTUAL_CARD:
+            for g in garbage:
+                d = copy.deepcopy(VIRTUAL_CARD)
+                d[field] = g
+                validate_card(d)
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['states']['gameplay']['class'] = ['x']
+        d['transitions'][0]['from'] = ['x']
+        d['rules']['forbidden_states'] = [['x'], {}]
+        d['rules']['budgets_ms'] = {'loading': [], 'x': None}
+        self.assertTrue(validate_card(d))
+
+    def test_missing_required_fields(self):
+        for f in ('game', 'build', 'controls', 'states', 'transitions', 'default_actions', 'rules'):
+            d = copy.deepcopy(VIRTUAL_CARD)
+            del d[f]
+            self.assertProblem(d, f'필수 필드 없음: {f}')
+
+    def test_optional_fields_may_be_missing(self):
+        d = copy.deepcopy(VIRTUAL_CARD)
+        for f in ('title', 'capabilities', 'objective_types'):
+            del d[f]
+        self.assertEqual(validate_card(d), [])
+
+    def test_build_needs_process_and_window_title(self):
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['build']['process'] = ''
+        self.assertProblem(d, 'build.process')
+        d = copy.deepcopy(VIRTUAL_CARD)
+        del d['build']['window_title']
+        self.assertProblem(d, 'build.window_title')
+
+    def test_state_class_must_be_known(self):
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['states']['gameplay']['class'] = 'lobby'
+        self.assertProblem(d, 'STATE_CLASSES')
+
+    def test_state_detect_must_be_list(self):
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['states']['paused']['detect'] = {'text': 'PAUSED'}
+        self.assertProblem(d, 'states.paused.detect')
+
+    def test_states_must_not_be_empty(self):
+        self.assertProblem(card_with(states={}), 'states')
+
+    def test_transition_endpoints_must_be_states(self):
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['transitions'][0]['to'] = 'nowhere'
+        self.assertProblem(d, 'transitions[0].to')
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['transitions'][1]['from'] = 'nowhere'
+        self.assertProblem(d, 'transitions[1].from')
+
+    def test_transition_self_loop_rejected(self):
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['transitions'][0]['to'] = 'gameplay'
+        self.assertProblem(d, 'from과 to가 같음')
+
+    def test_transition_action_and_expect_ms(self):
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['transitions'][0]['action'] = ''
+        self.assertProblem(d, 'transitions[0].action')
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['transitions'][0]['expect_ms'] = 0
+        self.assertProblem(d, 'transitions[0].expect_ms')
+        d = copy.deepcopy(VIRTUAL_CARD)
+        del d['transitions'][0]['expect_ms']
+        self.assertProblem(d, 'transitions[0].expect_ms')
+
+    def test_macro_step_formats(self):
+        bad_steps = [
+            {'tap': 'e'},                       # ms 없음
+            {'tap': 'e', 'ms': 5},              # 너무 짧음
+            {'tap': '', 'ms': 80},              # 키 없음
+            {'hold': 'w', 'ms': -1},
+            {'hold': 'w', 'ms': 'x'},
+            {'wait': -5},
+            {'wait': 'x'},
+            {'point': [0.5]},
+            {'point': [0.5, 1.5]},
+            {'point': 'ab'},
+            {'tap': 'e', 'ms': 80, 'wait': 5},  # 둘 이상
+            {'jump': 1},                        # 알 수 없는 단계
+            'tap',
+        ]
+        for step in bad_steps:
+            d = copy.deepcopy(VIRTUAL_CARD)
+            d['transitions'][0]['macro'] = [step]
+            self.assertProblem(d, 'macro[0]')
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['transitions'][0]['macro'] = 'escape'
+        self.assertProblem(d, 'transitions[0].macro')
+
+    def test_macro_may_be_omitted_or_empty(self):
+        d = copy.deepcopy(VIRTUAL_CARD)
+        del d['transitions'][0]['macro']
+        d['transitions'][1]['macro'] = []
+        self.assertEqual(validate_card(d), [])
+
+    def test_every_used_class_needs_default_action(self):
+        for cls in ('gameplay', 'menu', 'dead', 'loading', 'cutscene', 'forbidden'):
+            d = copy.deepcopy(VIRTUAL_CARD)
+            del d['default_actions'][cls]
+            self.assertProblem(d, f'default_actions.{cls}')
+
+    def test_unused_class_does_not_need_default_action(self):
+        d = copy.deepcopy(VIRTUAL_CARD)
+        self.assertNotIn('dialog', d['default_actions'])
+        self.assertEqual(validate_card(d), [])
+
+    def test_default_actions_keys_and_values(self):
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['default_actions']['lobby'] = 'x'
+        self.assertProblem(d, 'default_actions.lobby')
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['default_actions']['menu'] = ''
+        self.assertProblem(d, 'default_actions.menu')
+
+    def test_budgets_must_be_positive(self):
+        for bad in (0, -1, 'x', None, True, float('inf')):
+            d = copy.deepcopy(VIRTUAL_CARD)
+            d['rules']['budgets_ms']['menu'] = bad
+            self.assertProblem(d, 'rules.budgets_ms.menu')
+
+    def test_budget_name_must_be_known(self):
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['rules']['budgets_ms']['lobby'] = 1000
+        self.assertProblem(d, 'rules.budgets_ms.lobby')
+
+    def test_forbidden_states_must_be_states(self):
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['rules']['forbidden_states'] = ['online', 'ghost']
+        self.assertProblem(d, "'ghost'")
+
+    def test_probe_ranges(self):
+        for key, bad in (('session_ratio', 1.5), ('session_ratio', -0.1), ('session_ratio', 'x'),
+                         ('max_ms', 0), ('cooldown_ms', -1), ('allowed', 'wall_rub'),
+                         ('allowed', [1])):
+            d = copy.deepcopy(VIRTUAL_CARD)
+            d['rules']['probe'][key] = bad
+            self.assertProblem(d, f'rules.probe.{key}')
+
+    def test_controls_shape(self):
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['controls']['forward'] = 'w'
+        self.assertProblem(d, 'controls.forward')
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['controls']['interact']['key'] = ''
+        self.assertProblem(d, 'controls.interact.key')
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['controls']['interact']['ms'] = 0
+        self.assertProblem(d, 'controls.interact.ms')
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['controls']['look']['units_per_degree'] = -1
+        self.assertProblem(d, 'units_per_degree')
+
+
+class GameCardTest(unittest.TestCase):
+    def setUp(self):
+        self.card = GameCard.from_dict(VIRTUAL_CARD)
+
+    def test_from_dict_rejects_invalid_with_problems(self):
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['states']['gameplay']['class'] = 'lobby'
+        with self.assertRaises(CardError) as cm:
+            GameCard.from_dict(d)
+        self.assertTrue(cm.exception.problems)
+        with self.assertRaises(CardError):
+            GameCard.from_dict(None)
+
+    def test_from_dict_copies_input(self):
+        d = copy.deepcopy(VIRTUAL_CARD)
+        card = GameCard.from_dict(d)
+        d['states']['gameplay']['class'] = 'dead'
+        self.assertEqual(card.state_class('gameplay'), 'gameplay')
+
+    def test_load_valid_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'card.json'
+            p.write_text(json.dumps(VIRTUAL_CARD, ensure_ascii=False), encoding='utf-8')
+            self.assertEqual(GameCard.load(p).game, 'virtual')
+
+    def test_load_bad_files_raise_card_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / 'nope.json'
+            with self.assertRaises(CardError):
+                GameCard.load(missing)
+            broken = Path(tmp) / 'broken.json'
+            broken.write_text('{not json', encoding='utf-8')
+            with self.assertRaises(CardError):
+                GameCard.load(broken)
+            wrong = Path(tmp) / 'wrong.json'
+            wrong.write_text('[1, 2]', encoding='utf-8')
+            with self.assertRaises(CardError):
+                GameCard.load(wrong)
+
+    def test_state_class(self):
+        self.assertEqual(self.card.state_class('paused'), 'menu')
+        self.assertEqual(self.card.state_class('dead'), 'dead')
+        self.assertEqual(self.card.state_class('unknown'), 'unknown')
+        self.assertEqual(self.card.state_class('not_in_card'), 'unknown')
+
+    def test_control(self):
+        self.assertEqual(self.card.control('forward'), {'key': 'w'})
+        self.assertEqual(self.card.control('interact'), {'key': 'e', 'ms': 300})
+        self.assertIsNone(self.card.control('crouch'))      # null: 없는 조작
+        self.assertIsNone(self.card.control('swim'))        # 적지 않음
+        c = self.card.control('forward')
+        c['key'] = 'x'
+        self.assertEqual(self.card.control('forward'), {'key': 'w'})
+
+    def test_budget_ms(self):
+        self.assertEqual(self.card.budget_ms('menu'), 10000)
+        self.assertEqual(self.card.budget_ms('cutscene'), 180000)   # 카드에 없으면 복귀 표 값
+        self.assertEqual(self.card.budget_ms('gameplay'), 0)
+        self.assertIsInstance(self.card.budget_ms('loading'), int)
+
+    def test_default_action(self):
+        self.assertEqual(self.card.default_action('menu'), 'back_to_gameplay')
+        self.assertIsNone(self.card.default_action('dialog'))
+
+    def test_is_forbidden(self):
+        self.assertTrue(self.card.is_forbidden('online'))
+        self.assertFalse(self.card.is_forbidden('paused'))
+        self.assertFalse(self.card.is_forbidden('unknown'))
+
+    def test_is_forbidden_by_class(self):
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['rules']['forbidden_states'] = []
+        self.assertTrue(GameCard.from_dict(d).is_forbidden('online'))
+
+    def test_probe_rules(self):
+        p = self.card.probe_rules()
+        self.assertEqual(p['allowed'], ['wall_rub'])
+        self.assertEqual(p['session_ratio'], 0.2)
+        d = copy.deepcopy(VIRTUAL_CARD)
+        del d['rules']['probe']
+        p = GameCard.from_dict(d).probe_rules()
+        self.assertEqual(p['allowed'], [])
+        p['allowed'].append('x')
+        self.assertEqual(GameCard.from_dict(d).probe_rules()['allowed'], [])
+
+
+class ArenaCardTest(unittest.TestCase):
+    def test_arena_card_passes_validation(self):
+        data = json.loads(ARENA_CARD.read_text(encoding='utf-8'))
+        self.assertEqual(validate_card(data), [])
+
+    def test_arena_card_facts(self):
+        card = GameCard.load(ARENA_CARD)
+        self.assertEqual(card.game, 'arena')
+        self.assertEqual(card.control('forward'), {'key': 'w'})
+        self.assertEqual(card.control('interact')['key'], 'e')
+        self.assertGreaterEqual(card.control('interact')['ms'], 1000)   # E를 1초 이상 누른다
+        self.assertIsNone(card.control('jump'))
+        self.assertEqual(card.default_action('gameplay'), 'explore_forward')
+        self.assertFalse(card.data['capabilities']['pausable'])
+        self.assertFalse(card.data['capabilities']['jump'])
+        self.assertEqual(card.state_class('gameplay'), 'gameplay')
+        for cls in card.data['rules']['budgets_ms']:
+            self.assertIn(cls, STATE_CLASSES + ('stuck',))
+
+
+if __name__ == '__main__':
+    unittest.main()

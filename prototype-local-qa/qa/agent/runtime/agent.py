@@ -1,0 +1,246 @@
+"""에이전트 조립 지점. 지각 → 믿음 → 감시자 → BT 틱을 한 바퀴로 묶는다.
+
+틱은 모델·디스크·네트워크를 기다리지 않는다(불변식 I1). 느린 일은 SLM 조언자 스레드와
+기록 스레드가 한다. 이 파일만 모든 패키지를 안다.
+"""
+from __future__ import annotations
+
+import threading
+from typing import Any, Callable, Mapping, Optional
+
+from agent.bt import BehaviorTree, TickContext, default_registry, load_tree, validate_tree
+from agent.contracts import (
+    Actuator, Blackboard, Clock, Emit, FrameSource, Observation, Status, default_clock, null_emit,
+)
+from agent.perception.classifier import RuleClassifier
+from agent.perception.fast import FastPerception
+from agent.runtime import trees
+from agent.runtime.leaves import register_runtime_leaves
+from agent.runtime.monitors import (
+    ProgressMonitor, RecoveryMonitor, SlmBridge, StuckMonitor, TrackingActuator,
+)
+from agent.world.model import BeliefUpdater, ExpectationTracker, WorldModel
+
+BLIND_AGE_MS = 1e9
+"""프레임이 한 장도 없을 때의 프레임 나이."""
+BLIND_REPORT_MS = 60_000.0
+"""tick_stats에 적는 프레임 나이의 상한. 눈먼 틱이 지표의 분위수를 터뜨리지 않게 한다."""
+
+
+class SubtreeCache:
+    """이름으로 서브트리 노드를 꺼낸다. 처음 쓸 때 검증하고 적재한다."""
+
+    def __init__(self, registry, library: Mapping[str, dict]) -> None:
+        self._registry = registry
+        self._library = library
+        self._nodes: dict[str, Any] = {}
+
+    def ok(self, name: str) -> bool:
+        if name not in self._library:
+            return False
+        spec = {'type': 'Timeout', 'ms': trees.PLAN_TIMEOUT_MS, 'child': {'type': 'Subtree', 'ref': name}}
+        return not validate_tree(spec, self._registry, self._library)
+
+    def get(self, name: str):
+        if name not in self._nodes:
+            if not self.ok(name):
+                return None
+            # ok()가 검증한 것과 같은 모양(Timeout 아래)으로 적재한다
+            spec = {'type': 'Timeout', 'ms': trees.PLAN_TIMEOUT_MS, 'child': {'type': 'Subtree', 'ref': name}}
+            self._nodes[name] = load_tree(spec, self._registry, self._library)
+        return self._nodes[name]
+
+
+class Agent:
+    def __init__(self, card, source: FrameSource, actuator: Actuator, *,
+                 clock: Clock = default_clock, emit: Emit = null_emit,
+                 classifier: Any = None, advisor: Any = None, probe: bool = True,
+                 extra_library: Optional[Mapping[str, dict]] = None,
+                 task_subtrees: Optional[Mapping[str, str]] = None,
+                 extra_signals: Optional[list[Callable]] = None,
+                 register: Optional[Callable] = None,
+                 hz: float = 10.0, inline_perception: bool = False, seed: int = 0,
+                 world_model: bool = True) -> None:
+        self.card = card
+        self.clock = clock
+        self.emit = emit
+        self.hz = hz
+        self.inline_perception = inline_perception
+        self.bb = Blackboard({'mode': 'progress', 'stuck': False, 'plan': None, 'forbidden': False,
+                              'objective': None, 'probe': None, 'frame_age_ms': BLIND_AGE_MS})
+        self.forbidden_entered = False
+        self.monitor_errors = 0
+        self.last_monitor_error: Optional[str] = None
+        self.source = source
+        self.actuator = TrackingActuator(actuator, emit, clock)
+
+        self.world_model = world_model
+        if world_model:
+            self.world = WorldModel(card, emit)
+            confirm = 3
+        else:
+            # 비교군(월드모델 끔): 전이 그래프가 없고 기대를 세우지 않는다. 믿음은 그때그때의 관측 그대로다
+            bare = dict(card.data)
+            bare['transitions'] = []
+            self.world = WorldModel(type(card).from_dict(bare), emit)
+            confirm = 1
+        # 규칙 분류기는 "다른 규칙이 다 틀렸을 때의 기본 상태"를 신뢰도 0.5로 준다. 그것도 믿어야 한다.
+        self.beliefs = BeliefUpdater(card, clock, emit, confirm_frames=confirm, min_confidence=0.5)
+        self.expect = ExpectationTracker(self.world, emit)
+
+        registry = default_registry()
+        register_runtime_leaves(registry)
+        library = dict(trees.core_library(card))
+        self.director = None
+        probe_branch = None
+        if probe and card.probe_rules().get('allowed'):
+            from agent.probe.director import ProbeDirector
+            from agent.probe.leaves import register_probe_leaves
+            from agent.probe.library import probe_branch as make_probe_branch, probe_library
+            register_probe_leaves(registry)
+            probes = probe_library(card)
+            if probes:
+                library.update(probes)
+                self.director = ProbeDirector(card, emit, seed=seed)
+                probe_branch = make_probe_branch(card)
+        if register is not None:
+            register(registry)
+        library.update(extra_library or {})
+        self.registry = registry
+        self.library = library
+        self.subtrees = SubtreeCache(registry, library)
+        self.missing_defaults = trees.missing_defaults(card, library)
+        root_spec = trees.build_root(card, library, probe_branch, task_subtrees)
+        self.tree = BehaviorTree(load_tree(root_spec, registry, library))
+
+        self.stuck = StuckMonitor(card)
+        self.recovery = RecoveryMonitor(card, emit)
+        self.progress = ProgressMonitor(card, emit)
+        self.slm = SlmBridge(advisor, card, emit, subtree_ok=self.subtrees.ok)
+        self.perception = FastPerception(
+            source, classifier or RuleClassifier(card.data['states']), self._on_observation,
+            clock=clock, emit=emit, hz=hz, extra_signals=extra_signals)
+        self.services = {
+            'card': card, 'world': self.world, 'expect': self.expect, 'probe': self.director,
+            'slm': self.slm, 'frame_source': source, 'subtrees': self.subtrees,
+            'plan_choices': sorted(n for n in library if n.startswith('task_')),
+        }
+        self.ticks = 0
+        self._last_tick_ns: Optional[int] = None
+        self._last_status = Status.FAILURE
+
+    # ------------------------------------------------------------ 지각 → 믿음
+
+    def _on_observation(self, obs: Observation) -> None:
+        """지각 스레드(또는 인라인)에서 불린다. 믿음 갱신은 여기서만 한다."""
+        hint = self.bb.get('slm_hint')
+        if hint and obs.t_ns <= hint['until_ns'] and (obs.state == 'unknown' or obs.confidence < 0.5):
+            obs = Observation(obs.t_ns, obs.frame_id, hint['state'], 0.9, obs.signals)
+        belief = self.beliefs.update(obs)
+        self.bb.update({'obs': obs, 'belief': belief})
+
+    # ------------------------------------------------------------ 한 틱
+
+    def tick(self) -> Status:
+        now = self.clock()
+        if self.inline_perception:
+            self.perception.step()
+        frame = self.source.latest()
+        obs = self.bb.get('obs')
+        # 눈먼 상태는 캡처가 멎었을 때만이 아니다. 지각이 멎어 관측이 낡아도 행동의 근거가 없다(I7)
+        capture_age = frame.age_ms(now) if frame is not None else BLIND_AGE_MS
+        obs_age = (now - obs.t_ns) / 1e6 if obs is not None else BLIND_AGE_MS
+        self.bb.set('frame_age_ms', max(capture_age, obs_age))
+
+        snap = self.bb.snapshot()
+        belief = snap['belief']
+        try:
+            self._monitors(snap, belief, now)
+        except Exception as exc:                  # noqa: BLE001  감시자 하나가 틀려도 게임 진행은 이어 간다
+            self.monitor_errors += 1
+            self.last_monitor_error = f'{type(exc).__name__}: {exc}'
+
+        snap = self.bb.snapshot()
+        if self.director is not None:
+            try:
+                self.director.update(snap, now)
+            except Exception as exc:              # noqa: BLE001
+                self.monitor_errors += 1
+                self.last_monitor_error = f'{type(exc).__name__}: {exc}'
+        ctx = TickContext(self.bb, snap, now, self.actuator, self.emit, self.services)
+        status = self.tree.tick(ctx)
+
+        end = self.clock()
+        dt_ms = (now - self._last_tick_ns) / 1e6 if self._last_tick_ns is not None else 0.0
+        self.emit('runtime', 'tick_stats', {
+            'dt_ms': dt_ms, 'tick_ms': (end - now) / 1e6,
+            'frame_age_ms': min(snap['frame_age_ms'], BLIND_REPORT_MS)})
+        self._last_tick_ns = now
+        self._last_status = status
+        self.ticks += 1
+        return status
+
+    def _monitors(self, snap: Mapping[str, Any], belief, now: int) -> None:
+        forbidden = self.card.is_forbidden(belief.state)
+        if forbidden:
+            self.forbidden_entered = True         # 세션 실행기가 이것을 보고 세션을 멈춘다
+        self.bb.set('forbidden', forbidden)
+        self.expect.observe(belief, now)
+        stuck = self.stuck.update(snap, self.actuator, now)
+        over = self.recovery.update(belief, stuck, now)
+        if over == 'stuck':
+            self.stuck.give_up(now)
+            stuck = False
+        self.bb.set('stuck', stuck)
+        self.progress.update(snap, self.actuator, now)
+        self.bb.set('last_progress_ns', self.progress.last_progress_ns)
+        self.slm.poll(self.bb, now)
+
+    # ------------------------------------------------------------ 실행
+
+    def run(self, stop: threading.Event, seconds: Optional[float] = None) -> None:
+        """hz로 틱을 돈다. stop이 서거나 seconds가 지나면 끝낸다. 끝날 때 전부 뗀다."""
+        period_ns = int(1e9 / self.hz)
+        t_end = self.clock() + int(seconds * 1e9) if seconds is not None else None
+        if not self.inline_perception:
+            self.perception.start()
+        try:
+            next_ns = self.clock()
+            while not stop.is_set():
+                now = self.clock()
+                if t_end is not None and now >= t_end:
+                    break
+                self.tick()
+                next_ns += period_ns
+                wait = (next_ns - self.clock()) / 1e9
+                if wait > 0:
+                    stop.wait(wait)
+                else:
+                    next_ns = self.clock()        # 밀렸으면 따라잡으려 하지 않는다
+        finally:
+            self.shutdown()
+
+    def shutdown(self) -> None:
+        if not self.inline_perception:
+            self.perception.stop()
+        ctx = TickContext(self.bb, self.bb.snapshot(), self.clock(), self.actuator, self.emit, self.services)
+        self.tree.halt(ctx)
+        self.actuator.release_all()
+
+    def report(self) -> dict:
+        return {
+            'ticks': self.ticks,
+            'world_model': self.world_model,
+            'tree_errors': self.tree.error_count,
+            'monitor_errors': self.monitor_errors,
+            'last_monitor_error': self.last_monitor_error,
+            'forbidden_entered': self.forbidden_entered,
+            'last_error': self.tree.last_error,
+            'missing_defaults': self.missing_defaults,
+            'recovery_failed': list(self.recovery.failed),
+            'intents_sent': self.actuator.sent,
+            'intents_refused': self.actuator.refused,
+            'slm': {'asked': self.slm.asked, 'applied': self.slm.applied, 'discarded': self.slm.discarded},
+            'probe': self.director.stats() if self.director is not None else None,
+            'perception': self.perception.stats(),
+        }

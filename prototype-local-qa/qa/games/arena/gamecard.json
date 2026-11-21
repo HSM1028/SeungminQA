@@ -1,0 +1,49 @@
+{
+  "game": "arena",
+  "title": "SeungminQA Arena v0",
+  "build": {
+    "executable": null,
+    "process": "Arena.exe",
+    "window_title": "SeungminQA Arena",
+    "build_id": null
+  },
+  "capabilities": {"pausable": false, "jump": false},
+  "controls": {
+    "forward": {"key": "w"},
+    "back": {"key": "s"},
+    "left": {"key": "a"},
+    "right": {"key": "d"},
+    "interact": {"key": "e", "ms": 1200},
+    "look": {"units_per_degree": null},
+    "jump": null,
+    "pause": null
+  },
+  "states": {
+    "gameplay": {"class": "gameplay", "detect": [{"default": true}]}
+  },
+  "transitions": [],
+  "objective_types": {
+    "activate_terminal": {"progress": ["prompt"]},
+    "reach_exit": {"progress": ["motion"]}
+  },
+  "default_actions": {"gameplay": "explore_forward"},
+  "rules": {
+    "budgets_ms": {
+      "loading": 120000,
+      "cutscene": 180000,
+      "menu": 10000,
+      "dialog": 30000,
+      "dead": 60000,
+      "stuck": 60000,
+      "unknown": 30000
+    },
+    "forbidden_states": [],
+    "not_bugs": [],
+    "probe": {
+      "allowed": ["wall_rub", "corner_wedge", "interact_spam"],
+      "session_ratio": 0.2,
+      "max_ms": 20000,
+      "cooldown_ms": 120000
+    }
+  }
+}

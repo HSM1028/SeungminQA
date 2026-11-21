@@ -1,0 +1,309 @@
+"""틱마다 도는 감시자들. 신호를 만들고 사건을 남긴다. 행동은 BT가 한다.
+
+TrackingActuator  보낸 의도를 기록하고 무엇이 눌려 있는지 안다.
+StuckMonitor      움직이려는데 화면이 안 변하면 bb.stuck을 세운다.
+RecoveryMonitor   끼어드는 상태와 막힘의 시작·끝을 사건으로 남기고 예산 초과를 본다.
+ProgressMonitor   진행 사건을 낸다.
+SlmBridge         SLM 요청과 응답 적용. 응답은 검증을 통과해야 쓰인다(불변식 I5).
+"""
+from __future__ import annotations
+
+from typing import Any, Mapping, Optional
+
+from agent.contracts import Actuator, Belief, Blackboard, Emit, Intent, Observation
+from agent.slm import requests as slm_requests
+
+MOVE_CONTROLS = ('forward', 'back', 'left', 'right')
+
+
+class TrackingActuator:
+    """Actuator를 감싸 의도를 타임라인에 남기고 눌린 키를 추적한다."""
+
+    def __init__(self, inner: Actuator, emit: Emit, clock) -> None:
+        self._inner = inner
+        self._emit = emit
+        self._clock = clock
+        self._held: dict[str, int] = {}          # key -> 기한(ns)
+        self._last_sent: dict[str, int] = {}     # key -> 마지막으로 누른 시각(ns)
+        self.last_look_ns = -10**18
+        self.sent = 0
+        self.refused = 0
+
+    def send(self, intent: Intent) -> bool:
+        now = self._clock()
+        ok = self._inner.send(intent)
+        if not ok:
+            self.refused += 1
+            return False
+        self.sent += 1
+        fresh = True
+        if intent.kind in ('tap', 'hold') and intent.key:
+            fresh = intent.kind == 'tap' or self._held.get(intent.key, 0) <= now
+            self._held[intent.key] = now + int(intent.ms * 1e6)
+            self._last_sent[intent.key] = now
+        elif intent.kind == 'release' and intent.key:
+            fresh = intent.key in self._held
+            self._held.pop(intent.key, None)
+        elif intent.kind == 'release_all':
+            fresh = bool(self._held)
+            self._held.clear()
+        elif intent.kind == 'move':
+            self.last_look_ns = now
+        if fresh:                                # 기한만 늘리는 hold는 다시 적지 않는다
+            self._emit('bt', 'intent', {
+                'kind': intent.kind, 'key': intent.key, 'ms': intent.ms, 'dx': intent.dx,
+                'dy': intent.dy, 'x': intent.x, 'y': intent.y, 'tag': intent.tag})
+        return True
+
+    def release_all(self) -> None:
+        self._held.clear()
+        self._inner.release_all()
+
+    def stopped(self) -> bool:
+        return self._inner.stopped()
+
+    def held(self, now_ns: int) -> set[str]:
+        return {k for k, until in self._held.items() if until > now_ns}
+
+    def holding_any(self, keys, now_ns: int) -> bool:
+        held = self.held(now_ns)
+        return any(k in held for k in keys)
+
+    def active_recently(self, keys, now_ns: int, grace_ms: float = 600) -> bool:
+        """keys 중 하나를 누르고 있거나 방금까지 눌렀는가. 단계 사이의 짧은 틈을 메운다."""
+        if self.holding_any(keys, now_ns):
+            return True
+        grace = int(grace_ms * 1e6)
+        return any(now_ns - self._last_sent.get(k, -10**18) <= grace for k in keys)
+
+
+def _move_keys(card) -> list[str]:
+    out = []
+    for name in MOVE_CONTROLS:
+        control = card.control(name)
+        if control and control.get('key'):
+            out.append(control['key'])
+    return out
+
+
+def _motion(obs: Optional[Observation]) -> Optional[float]:
+    if obs is None:
+        return None
+    value = obs.signals.get('motion')
+    return float(value) if isinstance(value, (int, float)) else None
+
+
+class StuckMonitor:
+    """이동 키를 누르고 있는데 화면 변화가 없으면 막힘으로 본다.
+
+    탐침 중에는 보지 않는다(벽에 미는 것이 탐침의 목적이다).
+    시점을 돌리면 제자리에서도 화면이 변하므로, 최근에 시점을 돌렸으면 '움직였다'로 치지 않는다.
+    """
+
+    def __init__(self, card, stuck_after_ms: float = 3000, motion_low: float = 0.01,
+                 motion_ok: float = 0.03, look_grace_ms: float = 400) -> None:
+        self._keys = _move_keys(card)
+        self.stuck_after_ms = stuck_after_ms
+        self.motion_low = motion_low
+        self.motion_ok = motion_ok
+        self.look_grace_ms = look_grace_ms
+        self._low_since: Optional[int] = None
+        self._suppress_until = 0
+        self.stuck = False
+
+    def give_up(self, now_ns: int, quiet_ms: float = 10_000) -> None:
+        """사다리로도 못 빠져나왔다. 잠시 막힘 판정을 쉬고 기본 진행으로 돌아간다."""
+        self.stuck = False
+        self._low_since = None
+        self._suppress_until = now_ns + int(quiet_ms * 1e6)
+
+    def update(self, snap: Mapping[str, Any], tracker: TrackingActuator, now_ns: int) -> bool:
+        belief: Belief = snap.get('belief')
+        motion = _motion(snap.get('obs'))
+        if belief is None or belief.state_class != 'gameplay' or motion is None \
+                or snap.get('mode') == 'probe' or now_ns < self._suppress_until:
+            self._low_since = None
+            if belief is not None and belief.state_class != 'gameplay':
+                self.stuck = False
+            return self.stuck
+        if (now_ns - tracker.last_look_ns) / 1e6 < self.look_grace_ms:
+            return self.stuck                     # 방금 시점을 돌렸다. 이 표본으로는 판단하지 않는다
+        moving = tracker.active_recently(self._keys, now_ns)
+        if self.stuck:
+            if moving and motion > self.motion_ok:
+                self.stuck = False
+                self._low_since = None
+            return self.stuck
+        if not moving or motion >= self.motion_low:
+            self._low_since = None
+        elif self._low_since is None:
+            self._low_since = now_ns
+        elif (now_ns - self._low_since) / 1e6 >= self.stuck_after_ms:
+            self.stuck = True
+        return self.stuck
+
+
+class RecoveryMonitor:
+    """게임플레이를 벗어난 구간과 막힘 구간을 recovery_start/recovery_end로 남긴다.
+
+    예산(게임 카드 rules.budgets_ms)을 넘기면 ok=false로 한 번 닫는다.
+    """
+
+    def __init__(self, card, emit: Emit) -> None:
+        self._card = card
+        self._emit = emit
+        self._state: Optional[dict] = None        # {'cls', 't0', 'failed'}
+        self._stuck: Optional[dict] = None
+        self.failed: list[str] = []
+
+    def update(self, belief: Belief, stuck: bool, now_ns: int) -> Optional[str]:
+        """예산을 넘긴 부류가 있으면 그 이름을 돌려준다(이번 틱에 처음 넘긴 것만)."""
+        over = None
+        if belief.version > 0:                    # 첫 관측 전의 unknown은 세지 않는다
+            cls = belief.state_class
+            if self._state is not None and cls != self._state['cls']:
+                # 부류가 바뀌면(메뉴 → 로딩 등) 그 구간은 끝난 것이다. 부류마다 예산을 따로 잰다
+                if not self._state['failed']:
+                    self._end(self._state, True, now_ns)
+                self._state = None
+            if cls != 'gameplay' and self._state is None:
+                self._state = {'cls': cls, 't0': now_ns, 'failed': False}
+                self._emit('runtime', 'recovery_start', {'class': cls, 'cause': belief.state})
+            if self._state is not None and self._over(self._state, now_ns):
+                over = self._state['cls']
+        if stuck and self._stuck is None:
+            self._stuck = {'cls': 'stuck', 't0': now_ns, 'failed': False}
+            self._emit('runtime', 'recovery_start', {'class': 'stuck', 'cause': 'no_motion'})
+        elif not stuck and self._stuck is not None:
+            if not self._stuck['failed']:
+                self._end(self._stuck, True, now_ns)
+            self._stuck = None
+        if self._stuck is not None and self._over(self._stuck, now_ns):
+            over = 'stuck'
+        return over
+
+    def _over(self, episode: dict, now_ns: int) -> bool:
+        budget = self._card.budget_ms(episode['cls'])
+        if episode['failed'] or budget <= 0 or (now_ns - episode['t0']) / 1e6 <= budget:
+            return False
+        episode['failed'] = True
+        self.failed.append(episode['cls'])
+        self._end(episode, False, now_ns)
+        return True
+
+    def _end(self, episode: dict, ok: bool, now_ns: int) -> None:
+        self._emit('runtime', 'recovery_end',
+                   {'class': episode['cls'], 'ok': ok, 'ms': (now_ns - episode['t0']) / 1e6})
+
+    def close(self, now_ns: int) -> None:
+        """세션이 끝날 때 열려 있는 구간은 닫지 않는다(지표가 실패로 센다)."""
+
+
+class ProgressMonitor:
+    """진행 사건을 낸다. 게임별 신호(route_remaining)가 있으면 그것을, 없으면 이동을 진행으로 본다."""
+
+    def __init__(self, card, emit: Emit, every_ms: float = 1000, motion_ok: float = 0.03) -> None:
+        self._keys = _move_keys(card)
+        self._emit = emit
+        self.every_ms = every_ms
+        self.motion_ok = motion_ok
+        self._last_ns = -10**18
+        self._route: Optional[float] = None
+        self.route_step = 0.005                   # 남은 경로 비율이 이만큼 줄면 진행
+        self.last_progress_ns = -10**18
+
+    def update(self, snap: Mapping[str, Any], tracker: TrackingActuator, now_ns: int) -> None:
+        belief: Belief = snap.get('belief')
+        obs: Optional[Observation] = snap.get('obs')
+        if belief is None or obs is None or belief.state_class != 'gameplay' or snap.get('mode') == 'probe':
+            return
+        route = obs.signals.get('route_remaining')
+        if isinstance(route, (int, float)):
+            # 마지막으로 진행을 알린 때의 값과 비교한다. 틱마다 비교하면 느린 진행을 영영 놓친다
+            if self._route is None or route > self._route:
+                self._route = float(route)
+            elif route < self._route - self.route_step:
+                self._route = float(route)
+                self._fire('route_remaining', float(route), now_ns)
+            return
+        if (now_ns - self._last_ns) / 1e6 < self.every_ms:
+            return
+        motion = _motion(obs)
+        turned = (now_ns - tracker.last_look_ns) / 1e6 < 400
+        if motion is not None and motion > self.motion_ok and not turned \
+                and tracker.active_recently(self._keys, now_ns):
+            self._fire('motion', motion, now_ns)
+
+    def _fire(self, signal: str, value: float, now_ns: int) -> None:
+        self._last_ns = now_ns
+        self.last_progress_ns = now_ns
+        self._emit('runtime', 'progress', {'signal': signal, 'value': value})
+
+
+class SlmBridge:
+    """BT와 SLM 조언자 사이. 묻는 것은 막히지 않고, 답은 검증을 거쳐야 블랙보드에 들어간다."""
+
+    HINT_MS = 3000
+
+    def __init__(self, advisor, card, emit: Emit, subtree_ok=None) -> None:
+        self._advisor = advisor
+        self._card = card
+        self._emit = emit
+        self._subtree_ok = subtree_ok or (lambda name: False)
+        self._plan_version = 0
+        self.asked = 0
+        self.applied = 0
+        self.discarded = 0
+
+    def ask(self, kind: str, ctx) -> bool:
+        if self._advisor is None or self._advisor.busy():
+            return False
+        belief: Belief = ctx.snap.get('belief')
+        source = ctx.services.get('frame_source')
+        frame = source.latest() if source is not None else None
+        image = frame.image if frame is not None else None
+        if kind == 'classify_screen':
+            system, text, schema, validate = slm_requests.classify_screen(list(self._card.states()))
+        elif kind == 'choose_subtree':
+            names = ctx.services.get('plan_choices') or []
+            if not names:
+                return False
+            system, text, schema, validate = slm_requests.choose_subtree(
+                list(names), f'state={belief.state}')
+        else:
+            return False
+        self._advisor.request(kind, system, text, schema, belief.version, image=image, validate=validate)
+        self.asked += 1
+        return True
+
+    def poll(self, bb: Blackboard, now_ns: int) -> None:
+        if self._advisor is None:
+            return
+        result = self._advisor.poll()
+        if result is None or not result.ok or not result.data:
+            return
+        belief: Belief = bb.get('belief')
+        if result.belief_version != belief.version:            # 묻던 때와 상황이 달라졌다
+            self.discarded += 1
+            self._emit('runtime', 'plan_rejected', {'reason': 'stale'})
+            return
+        if result.kind == 'classify_screen':
+            state = result.data.get('state')
+            if state in self._card.states():
+                bb.set('slm_hint', {'state': state, 'until_ns': now_ns + int(self.HINT_MS * 1e6)})
+                self.applied += 1
+            else:
+                self.discarded += 1
+        elif result.kind == 'choose_subtree':
+            name = result.data.get('subtree')
+            if isinstance(name, str) and self._subtree_ok(name):
+                self._plan_version += 1
+                bb.set('plan', {'version': self._plan_version, 'belief_version': belief.version,
+                                'subtrees': [name]})
+                self._emit('runtime', 'plan_adopted', {'version': self._plan_version,
+                                                      'belief_version': belief.version,
+                                                      'subtrees': [name]})
+                self.applied += 1
+            else:
+                self.discarded += 1
+                self._emit('runtime', 'plan_rejected', {'reason': f'invalid subtree: {name}'})

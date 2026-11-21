@@ -1,0 +1,89 @@
+"""명령줄. prototype-local-qa/qa 에서 `python -m agent <명령>` 으로 실행한다.
+
+run        게임 창에 붙어 에이전트를 돌린다.
+research   이해 연구의 케이스·테스트케이스·군을 보고 실행한다(list, show, run, eval, status).
+doctor     환경을 점검한다.
+summarize  세션 폴더의 타임라인으로 지표를 다시 계산한다.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog='agent', description='SeungminQA 에이전트')
+    sub = parser.add_subparsers(dest='command', required=True)
+
+    run = sub.add_parser('run', help='게임 창에 붙어 에이전트를 돌린다')
+    run.add_argument('--game', required=True, help='qa/games/<game>/gamecard.json 의 게임 이름')
+    run.add_argument('--seconds', type=float, default=60.0)
+    run.add_argument('--exe', help='게임 실행 파일. 주면 실행하고 세션이 끝날 때 종료시킨다. '
+                                   '안 주면 이미 떠 있는 창에 붙는다')
+    run.add_argument('--exe-args', default='', help='게임 실행 인자(한 문자열)')
+    run.add_argument('--title', help='창 제목. 기본은 게임 카드의 window_title')
+    run.add_argument('--backend', default='wgc', choices=['wgc', 'dxcam', 'gdi'])
+    run.add_argument('--dry-input', action='store_true', help='입력을 보내지 않는다(캡처·지각·BT만 확인)')
+    run.add_argument('--input', default='os', choices=['os', 'virtual'],
+                     help='os: SendInput(창이 전경이어야 함). virtual: 게임 안 수신기로 보냄(전경 불필요)')
+    run.add_argument('--input-port', type=int, help='가상 입력 포트. --exe를 주면 자동으로 고른다')
+    run.add_argument('--input-token', help='가상 입력 토큰')
+    run.add_argument('--no-slm', action='store_true')
+    run.add_argument('--no-probe', action='store_true')
+    run.add_argument('--out', help='세션 폴더. 기본은 artifacts/sessions/<game>/<시각>')
+    run.add_argument('--seed', type=int, default=0)
+
+    sub.add_parser('doctor', help='환경 점검')
+
+    multi = sub.add_parser('multi', help='같은 게임을 여러 개 띄워 가상 입력으로 동시에 돌린다')
+    multi.add_argument('--game', required=True)
+    multi.add_argument('--count', type=int, default=2)
+    multi.add_argument('--seconds', type=float, default=30.0)
+    multi.add_argument('--exe', required=True)
+    multi.add_argument('--exe-args', default='',
+                       help='실행 인자. {i}는 인스턴스 번호, {out}은 그 인스턴스의 결과 폴더로 바뀐다')
+    multi.add_argument('--out', help='결과 폴더. 기본은 artifacts/multi/<game>/<시각>')
+    multi.add_argument('--no-slm', action='store_true')
+    multi.add_argument('--no-probe', action='store_true')
+
+    from agent.research import cli as research_cli
+    research_cli.add_parser(sub)
+
+    summ = sub.add_parser('summarize', help='세션 폴더의 지표를 다시 계산한다')
+    summ.add_argument('session_dir')
+
+    args = parser.parse_args(argv)
+    if args.command == 'research':
+        return research_cli.handle(args)
+    if args.command == 'multi':
+        from agent.runtime.multi import run_multi
+        report = run_multi(args.game, args.count, args.seconds, args.exe, args.exe_args,
+                           out=args.out, slm=not args.no_slm, probe=not args.no_probe)
+        print(json.dumps(report['brief'], ensure_ascii=False, indent=2))
+        return 0 if report['ok'] else 1
+    if args.command == 'doctor':
+        from agent.runtime.session import doctor
+        print(json.dumps(doctor(), ensure_ascii=False, indent=2))
+        return 0
+    if args.command == 'summarize':
+        from agent.metrics import continuity
+        from agent.timeline.store import read_events
+        events = read_events(str(Path(args.session_dir) / 'timeline.jsonl'))
+        print(json.dumps(continuity.summarize(events), ensure_ascii=False, indent=2, default=str))
+        return 0
+    from agent.runtime.session import SessionOptions, run_session
+    summary = run_session(SessionOptions(
+        game=args.game, seconds=args.seconds, exe=args.exe, exe_args=args.exe_args, title=args.title,
+        backend=args.backend, dry_input=args.dry_input, slm=not args.no_slm, probe=not args.no_probe,
+        out=args.out, seed=args.seed, input=args.input, input_port=args.input_port,
+        input_token=args.input_token))
+    brief = {k: summary[k] for k in ('session', 'out', 'end_reason', 'notes', 'events', 'incidents')}
+    print(json.dumps(brief, ensure_ascii=False, indent=2))
+    # crash, hang, forbidden, error는 1을 돌려준다
+    return 0 if summary['end_reason'] in ('done', 'stopped', 'game_exit', 'interrupted') else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

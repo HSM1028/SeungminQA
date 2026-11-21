@@ -1,0 +1,287 @@
+"""구성요소 사이의 공용 계약.
+
+모든 패키지가 이 파일만 공유한다. 표준 라이브러리만 쓴다.
+구조와 불변식은 plans/2026-11-21_QA머신_계획/10_아키텍처.md 를 따른다.
+"""
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Callable, Mapping, Optional, Protocol, runtime_checkable
+
+# ---------------------------------------------------------------- 시계와 사건
+
+Clock = Callable[[], int]
+"""호출하면 단조 증가하는 나노초 정수를 준다. 기본은 time.perf_counter_ns."""
+
+default_clock: Clock = time.perf_counter_ns
+
+Emit = Callable[[str, str, Mapping[str, Any]], None]
+"""emit(src, kind, data): 타임라인에 사건을 낸다. 막히지 않고 예외를 던지지 않는다."""
+
+
+def null_emit(src: str, kind: str, data: Mapping[str, Any]) -> None:
+    """사건을 버린다. 타임라인이 없는 시험에서 쓴다."""
+
+
+EVENT_FIELDS = ('t_ns', 'src', 'kind', 'session', 'data')
+"""타임라인 사건 한 줄: {t_ns:int, src:str, kind:str, session:str, data:dict}."""
+
+EVENT_KINDS = frozenset({
+    # 세션
+    'session_start', 'session_end', 'clock_pair',
+    # 캡처
+    'frame', 'capture_stale', 'capture_error',
+    # 입력
+    'intent', 'input_sent', 'input_released', 'input_rejected', 'input_ack',
+    'stop_latched', 'heartbeat_lost', 'operator_input', 'intervention_mark',
+    # 지각과 월드모델
+    'observation', 'belief_change', 'transition', 'expectation_violation',
+    # BT
+    'tick_stats', 'subtree_enter', 'subtree_exit', 'plan_adopted', 'plan_rejected',
+    'recovery_start', 'recovery_end', 'objective_start', 'objective_done',
+    'objective_blocked', 'progress',
+    # SLM
+    'slm_request', 'slm_response', 'slm_timeout', 'slm_rejected',
+    # 비정상 플레이
+    'probe_start', 'probe_action', 'probe_end',
+    # 교란 주입과 QA
+    'disruption_injected', 'incident_candidate', 'bundle_written',
+    # 타임라인 자체
+    'drop',
+})
+
+EVENT_DATA = {
+    # kind: data에 들어가는 키. 내는 쪽과 읽는 쪽(지표, 탐지기)이 이 표를 함께 따른다.
+    'session_start': 'game, started_utc',
+    'session_end': 'reason',
+    'clock_pair': 'perf_ns, qpc, qpc_freq, utc',
+    'frame': 'frame_id, backend, grab_ms',                 # 10 Hz로 표본만 낸다
+    'capture_stale': 'age_ms',
+    'capture_error': 'error',
+    'intent': 'kind, key, ms, dx, dy, x, y, tag',
+    'input_sent': 'key, down, dx, dy, tag',                # 실제 SendInput 한 번. key가 None이면 마우스 이동
+    'input_released': 'keys, reason',
+    'input_rejected': 'reason, kind, key',
+    'input_ack': 'seq, frame, latency_ms',                 # 가상 입력: 게임이 그 입력을 적용했다
+    'stop_latched': 'source',                              # f8 | file | api
+    'heartbeat_lost': 'gap_ms',
+    'operator_input': 'device',                            # keyboard | mouse (사람의 물리 입력)
+    'intervention_mark': '',
+    'observation': 'frame_id, state, confidence, signals',
+    'belief_change': 'from, to, state_class, version, confidence',
+    'transition': 'from, to, action, ms, expected',
+    'expectation_violation': 'state, action, expected, observed, waited_ms',
+    'tick_stats': 'dt_ms, tick_ms, frame_age_ms',          # 틱마다
+    'subtree_enter': 'name',
+    'subtree_exit': 'name, status',
+    'plan_adopted': 'version, belief_version, subtrees',
+    'plan_rejected': 'reason',
+    'recovery_start': 'class, cause',                      # class는 STATE_CLASSES 또는 'stuck'
+    'recovery_end': 'class, ok, ms',
+    'objective_start': 'id, type, text',
+    'objective_done': 'id, ok, ms',
+    'objective_blocked': 'id, reason',
+    'progress': 'signal, value',                           # 진행 사건
+    'slm_request': 'id, kind, belief_version',
+    'slm_response': 'id, kind, ms, ok',
+    'slm_timeout': 'id, kind, ms',
+    'slm_rejected': 'id, kind, reason',
+    'probe_start': 'id, kind, place, budget_ms',
+    'probe_action': 'id, step, kind, key',
+    'probe_end': 'id, kind, ms, returned, reason',         # returned: 예산 안에 진행으로 돌아갔는가
+    'disruption_injected': 'id, class',
+    'incident_candidate': 'id, kind, severity, t0_ns, t1_ns, during_probe, detail',
+    'bundle_written': 'id, path',
+    'drop': 'subscriber, count',
+}
+
+
+# ---------------------------------------------------------------- 프레임
+
+@dataclass(frozen=True)
+class Frame:
+    """캡처한 게임 창 한 장. image는 numpy 배열(H, W, 3) uint8 RGB."""
+    frame_id: int
+    t_ns: int
+    image: Any
+
+    def age_ms(self, now_ns: int) -> float:
+        return (now_ns - self.t_ns) / 1e6
+
+
+@runtime_checkable
+class FrameSource(Protocol):
+    def latest(self) -> Optional[Frame]:
+        """가장 최근 프레임. 아직 없으면 None. 막히지 않는다."""
+
+
+# ---------------------------------------------------------------- 입력 의도
+
+INTENT_KINDS = ('tap', 'hold', 'release', 'move', 'point', 'release_all')
+
+MOUSE_KEYS = ('mouse_left', 'mouse_right', 'mouse_middle')
+"""마우스 버튼도 키 이름으로 다룬다."""
+
+MAX_HOLD_MS = 6000
+"""hold가 release 없이 유지되는 최대 시간. 넘으면 입력 프로세스가 스스로 뗀다."""
+
+MAX_MOVE = 2000
+"""상대 이동 한 번의 최대 크기(마우스 단위)."""
+
+
+@dataclass(frozen=True)
+class Intent:
+    """BT가 입력 프로세스에 보내는 의도.
+
+    tap         key를 ms 동안 눌렀다 뗀다(ms 20..MAX_HOLD_MS).
+    hold        key를 누른다. ms 뒤 자동으로 뗀다(기본 MAX_HOLD_MS). 같은 키의 hold는 기한만 늘린다.
+    release     key를 뗀다.
+    move        마우스를 (dx, dy)만큼 상대 이동한다.
+    point       커서를 게임 창 클라이언트 영역의 비율 좌표 (x, y) (0..1)로 옮긴다.
+    release_all 눌린 것을 전부 뗀다.
+    """
+    kind: str
+    key: Optional[str] = None
+    ms: int = 0
+    dx: int = 0
+    dy: int = 0
+    x: Optional[float] = None
+    y: Optional[float] = None
+    tag: str = ''
+
+    def problem(self) -> Optional[str]:
+        """형식이 잘못됐으면 이유를, 맞으면 None을 준다. 키 이름이 실제로 있는지는 입력 프로세스가 본다."""
+        if self.kind not in INTENT_KINDS:
+            return f'unknown intent kind: {self.kind}'
+        if self.kind in ('tap', 'hold', 'release'):
+            if not self.key:
+                return f'{self.kind} needs key'
+        if self.kind == 'tap' and not 20 <= self.ms <= MAX_HOLD_MS:
+            return f'tap ms must be 20..{MAX_HOLD_MS}'
+        if self.kind == 'hold' and not 0 <= self.ms <= MAX_HOLD_MS:
+            return f'hold ms must be 0..{MAX_HOLD_MS}'
+        if self.kind == 'move':
+            if type(self.dx) is not int or type(self.dy) is not int:
+                return 'move needs integer dx, dy'
+            if abs(self.dx) > MAX_MOVE or abs(self.dy) > MAX_MOVE:
+                return f'move delta must be within {MAX_MOVE}'
+        if self.kind == 'point':
+            if self.x is None or self.y is None or not (0.0 <= self.x <= 1.0 and 0.0 <= self.y <= 1.0):
+                return 'point needs x, y in 0..1'
+        return None
+
+
+@runtime_checkable
+class Actuator(Protocol):
+    def send(self, intent: Intent) -> bool:
+        """의도를 보낸다. 막히지 않는다. 받아들였으면 True, 정지 상태거나 형식이 틀리면 False."""
+
+    def release_all(self) -> None:
+        """눌린 것을 전부 뗀다."""
+
+    def stopped(self) -> bool:
+        """비상 정지가 걸려 있으면 True."""
+
+
+# ---------------------------------------------------------------- 관측과 믿음
+
+STATE_CLASSES = ('gameplay', 'loading', 'cutscene', 'menu', 'dialog', 'dead', 'forbidden', 'unknown')
+"""화면 상태의 부류. 게임 카드의 모든 상태는 이 중 하나에 속한다."""
+
+UNKNOWN_STATE = 'unknown'
+
+
+@dataclass(frozen=True)
+class Observation:
+    """빠른 지각이 프레임 한 장에서 읽은 것.
+
+    state      게임 카드의 상태 이름 또는 'unknown'.
+    confidence 0..1.
+    signals    숫자·불리언·문자열 신호. 약속된 이름:
+               motion(0..1 화면 변화), dark(0..1), letterbox(bool),
+               route_bearing(도, 왼쪽 음수), route_remaining(0..1), prompt(str).
+    """
+    t_ns: int
+    frame_id: int
+    state: str
+    confidence: float
+    signals: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Belief:
+    """월드모델이 지금 어떤 상태라고 믿는가. version은 상태가 바뀔 때마다 1씩 오른다."""
+    state: str
+    state_class: str
+    since_ns: int
+    version: int
+    confidence: float
+
+    def held_ms(self, now_ns: int) -> float:
+        return (now_ns - self.since_ns) / 1e6
+
+
+INITIAL_BELIEF = Belief(UNKNOWN_STATE, 'unknown', 0, 0, 0.0)
+
+
+# ---------------------------------------------------------------- BT
+
+class Status(Enum):
+    SUCCESS = 'success'
+    FAILURE = 'failure'
+    RUNNING = 'running'
+
+
+# ---------------------------------------------------------------- 블랙보드
+
+class Blackboard:
+    """구성요소가 최신 값을 주고받는 칸. 스레드 안전하다. 값은 통째로 바꿔 넣는다.
+
+    약속된 키:
+      obs            Observation   빠른 지각이 쓴다
+      belief         Belief        월드모델이 쓴다
+      frame_age_ms   float         런타임이 틱마다 쓴다
+      plan           dict | None   검증을 통과한 SLM 계획 {'version', 'belief_version', 'subtrees': [...]}
+      objective      dict | None   현재 목표 {'type', 'params', 'text'}
+      probe          dict | None   탐침 감독이 고른 탐침 {'kind', 'place', 'budget_ms'}
+      mode           str           'progress' | 'probe'
+    """
+
+    def __init__(self, initial: Optional[Mapping[str, Any]] = None) -> None:
+        self._lock = threading.Lock()
+        self._data: dict[str, Any] = dict(initial or {})
+        self._data.setdefault('belief', INITIAL_BELIEF)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        with self._lock:
+            return self._data.get(key, default)
+
+    def set(self, key: str, value: Any) -> None:
+        with self._lock:
+            self._data[key] = value
+
+    def update(self, values: Mapping[str, Any]) -> None:
+        with self._lock:
+            self._data.update(values)
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._data)
+
+
+def resolve(snapshot: Mapping[str, Any], path: str, default: Any = None) -> Any:
+    """'belief.state_class'나 'obs.signals.motion' 같은 점 경로로 값을 꺼낸다."""
+    cur: Any = snapshot
+    for part in path.split('.'):
+        if isinstance(cur, Mapping):
+            if part not in cur:
+                return default
+            cur = cur[part]
+        elif hasattr(cur, part):
+            cur = getattr(cur, part)
+        else:
+            return default
+    return cur

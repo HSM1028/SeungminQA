@@ -1,0 +1,176 @@
+"""공통 서브트리와 루트 트리.
+
+루트의 우선순위: 안전 > 눈먼 상태 > 금지 상태 > 복귀 > 막힘 > 탐침 > 계획 > 과제 > 기본 진행.
+모든 상태 부류에 기본 행동이 있다(불변식 I2). 복귀가 과제를 선점한다(I4).
+"""
+from __future__ import annotations
+
+from typing import Any, Mapping, Optional
+
+from agent.contracts import STATE_CLASSES
+
+RECOVER_CLASSES = ('loading', 'cutscene', 'dialog', 'menu', 'dead', 'unknown')
+DEFAULT_LOOK = 200
+"""시점 보정값이 없을 때 한 번에 돌리는 마우스 단위."""
+PLAN_TIMEOUT_MS = 60_000
+
+
+# ---------------------------------------------------------------- 스펙 조각
+
+def seq(name: str, *children: dict) -> dict:
+    return {'type': 'Sequence', 'name': name, 'children': list(children)}
+
+
+def guard(name: str, condition: dict, body: dict) -> dict:
+    """조건이 참인 동안만 body를 돈다. 조건을 매 틱 다시 보고, 거짓이 되면 body를 halt한다."""
+    return {'type': 'ReactiveSequence', 'name': name, 'children': [condition, body]}
+
+
+def fallback(name: str, *children: dict) -> dict:
+    return {'type': 'Fallback', 'name': name, 'children': list(children)}
+
+
+def cond(condition: str, **args: Any) -> dict:
+    return {'type': 'Condition', 'condition': condition, 'args': args}
+
+
+def act(action: str, **args: Any) -> dict:
+    return {'type': 'Action', 'action': action, 'args': args}
+
+
+def timeout(ms: float, child: dict) -> dict:
+    return {'type': 'Timeout', 'ms': ms, 'child': child}
+
+
+def cooldown(ms: float, child: dict) -> dict:
+    return {'type': 'Cooldown', 'ms': ms, 'child': child}
+
+
+def subtree(ref: str) -> dict:
+    return {'type': 'Subtree', 'ref': ref}
+
+
+# ---------------------------------------------------------------- 공통 서브트리
+
+def _look_units(card, degrees: float) -> int:
+    look = card.control('look') or {}
+    per_degree = look.get('units_per_degree')
+    return int(degrees * per_degree) if per_degree else int(DEFAULT_LOOK * degrees / 45)
+
+
+def _unstuck(card) -> dict:
+    """막힘 사다리: 뒤로+회전 → 앞으로 → 점프 → 옆걸음 → 반대 방향."""
+    steps = [
+        act('hold_control', name='back', ms=700),
+        act('look', dx=_look_units(card, 60)),
+        act('hold_control', name='forward', ms=1200),
+    ]
+    if card.control('jump'):
+        steps += [act('control', name='jump'), act('hold_control', name='forward', ms=800)]
+    if card.control('left') and card.control('right'):
+        steps += [
+            act('hold_control', name='left', ms=700),
+            act('hold_control', name='forward', ms=1000),
+            act('hold_control', name='right', ms=1400),
+            act('hold_control', name='forward', ms=1000),
+        ]
+    steps += [act('look', dx=_look_units(card, 180)), act('hold_control', name='forward', ms=1500)]
+    budget = card.budget_ms('stuck') or 60_000
+    return timeout(budget, seq('unstuck_ladder', *steps))
+
+
+def _explore_forward(card) -> dict:
+    """목표가 없을 때의 기본 진행: 앞으로 걷다가 조금씩 방향을 바꾼다."""
+    turn = _look_units(card, 35)
+    return timeout(20_000, seq(
+        'explore_forward_steps',
+        act('hold_control', name='forward', ms=2500),
+        act('look', dx=turn),
+        act('hold_control', name='forward', ms=2500),
+        act('look', dx=-2 * turn),
+        act('hold_control', name='forward', ms=2500),
+        act('look', dx=turn),
+    ))
+
+
+def core_library(card) -> dict[str, dict]:
+    """게임과 무관한 서브트리. 게임 카드의 조작과 예산으로 만든다."""
+    menu_budget = card.budget_ms('menu') or 10_000
+    dead_budget = card.budget_ms('dead') or 60_000
+    return {
+        'recover_loading': act('noop'),
+        'recover_cutscene': fallback('cutscene', cooldown(3000, act('control', name='skip')), act('noop')),
+        'recover_dialog': fallback(
+            'dialog',
+            cooldown(1200, act('control', name='advance')),
+            cooldown(1200, act('control', name='interact')),
+            act('noop')),
+        'recover_menu': fallback(
+            'menu',
+            timeout(menu_budget, act('follow_path', cls='gameplay')),
+            cooldown(2000, act('control', name='menu_back')),
+            act('noop')),
+        'recover_dead': fallback(
+            'dead', timeout(dead_budget, act('follow_path', cls='gameplay')), act('noop')),
+        # 첫 관측 전의 unknown이나 잠깐의 unknown에는 묻지 않는다. 1초 넘게 모를 때만 SLM에 묻는다.
+        'recover_unknown': fallback(
+            'unknown',
+            seq('ask_when_really_unknown',
+                cond('bb_gt', path='belief.version', value=0),
+                cond('belief_held_longer_than', ms=1000),
+                cooldown(10_000, act('ask_slm', kind='classify_screen'))),
+            act('noop')),
+        'recover_forbidden': fallback(
+            'forbidden',
+            timeout(10_000, act('follow_path', cls='gameplay')),
+            cooldown(1500, act('control', name='menu_back')),
+            act('noop')),
+        'unstuck': _unstuck(card),
+        'explore_forward': _explore_forward(card),
+        'wait_idle': act('noop'),
+    }
+
+
+# ---------------------------------------------------------------- 루트
+
+def default_subtree(card, cls: str, library: Mapping[str, dict]) -> str:
+    """상태 부류의 기본 행동 서브트리 이름. 카드가 정한 이름이 라이브러리에 있으면 그것을 쓴다."""
+    name = card.default_action(cls)
+    if name and name in library:
+        return name
+    if cls == 'gameplay':
+        return 'explore_forward'
+    return f'recover_{cls}' if f'recover_{cls}' in library else 'wait_idle'
+
+
+def missing_defaults(card, library: Mapping[str, dict]) -> list[str]:
+    """카드가 기본 행동으로 지정했지만 라이브러리에 없는 서브트리 이름."""
+    out = []
+    for cls in STATE_CLASSES:
+        name = card.default_action(cls)
+        if name and name not in library:
+            out.append(f'{cls}: {name}')
+    return out
+
+
+def build_root(card, library: Mapping[str, dict], probe_branch: Optional[dict] = None,
+               task_subtrees: Optional[Mapping[str, str]] = None) -> dict:
+    """루트 트리 스펙. task_subtrees는 목표 유형 → 서브트리 이름."""
+    children = [
+        guard('safety_stop', cond('actuator_stopped'), act('noop')),
+        guard('blind', cond('frame_stale', ms=200), act('release_all')),
+        guard('forbidden', cond('bb_true', path='forbidden'), subtree('recover_forbidden')),
+    ]
+    for cls in RECOVER_CLASSES:
+        children.append(guard(f'recover_{cls}_branch', cond('state_class_is', cls=cls),
+                              subtree(default_subtree(card, cls, library))))
+    children.append(guard('stuck', cond('bb_true', path='stuck'), subtree('unstuck')))
+    if probe_branch is not None:
+        children.append(probe_branch)
+    children.append(guard('plan', cond('bb_true', path='plan'), timeout(PLAN_TIMEOUT_MS, act('run_plan'))))
+    for objective_type, name in (task_subtrees or {}).items():
+        children.append(guard(f'task_{objective_type}',
+                              cond('bb_equals', path='objective.type', value=objective_type),
+                              subtree(name)))
+    children.append(subtree(default_subtree(card, 'gameplay', library)))
+    return {'type': 'ReactiveFallback', 'name': 'root', 'children': children}
