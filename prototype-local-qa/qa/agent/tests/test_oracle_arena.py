@@ -163,6 +163,73 @@ class OracleTest(unittest.TestCase):
         poses = walk(3); poses[2]['qpc'] = 1
         with self.assertRaisesRegex(ValueError, 'qpc'): oa.load(self.write([header(), *poses]))
 
+    # ---------- 시계 ----------
+    def test_clock_from_header(self):
+        evs = [event(0.5, 'terminal_on'), event(1.0, 'session_end')]
+        r = self.run_score(header(clock='qpc_raw', qpc_freq=10000000), walk(3), evs)
+        self.assertEqual(r['clock'], 'qpc_raw')
+        self.assertEqual(r['first_event_qpc'], 5000000); self.assertEqual(r['last_event_qpc'], 10000000)
+
+    def test_old_header_without_clock_is_stopwatch(self):
+        h = header(); self.assertNotIn('clock', h)
+        r = self.run_score(h, walk(3), [event(0.5, 'session_end')])
+        self.assertEqual(r['clock'], 'stopwatch')
+        self.assertEqual(r['inputs'], 0); self.assertEqual(r['bugs_unplaced'], [])
+
+    def test_no_events_qpc_none(self):
+        r = self.run_score(header(), walk(3), [])
+        self.assertIsNone(r['first_event_qpc']); self.assertIsNone(r['last_event_qpc'])
+
+    def test_qpc_to_ns(self):
+        h = header(qpc_freq=10000000)
+        self.assertEqual(oa.qpc_to_ns(33641667, h), 3364166700)
+        self.assertEqual(oa.qpc_to_ns(0, h), 0)
+        # 큰 원시 값도 정수로 정확히 변환한다
+        self.assertEqual(oa.qpc_to_ns(123456789012345, h), 12345678901234500)
+        self.assertEqual(oa.qpc_to_ns(3, header(qpc_freq=3)), 1000000000)
+        with self.assertRaises(ValueError): oa.qpc_to_ns(1, header(qpc_freq=0))
+
+    # ---------- 입력 ----------
+    def input_events(self):
+        return [event(0.30, 'input', key='w', down=True), event(0.40, 'input', mouse=[12, -3]),
+                event(0.90, 'input', key='w', down=False), event(1.0, 'session_end')]
+
+    def test_inputs_counted_by_default(self):
+        r = self.run_score(header(clock='qpc_raw'), walk(3), self.input_events())
+        self.assertEqual(r['inputs'], 3)
+        self.assertNotIn('input_events', r)
+
+    def test_inputs_listed_on_request(self):
+        r = self.run_score(header(clock='qpc_raw'), walk(3), self.input_events(), include_inputs=True)
+        lst = r['input_events']
+        self.assertEqual(len(lst), 3)
+        self.assertEqual(lst[0], {'t': 0.3, 'qpc': int(0.3 * 1e7), 'key': 'w', 'down': True})
+        self.assertEqual(lst[1], {'t': 0.4, 'qpc': int(0.4 * 1e7), 'mouse': [12, -3]})
+        self.assertEqual(lst[2]['down'], False)
+
+    def test_input_does_not_affect_other_metrics(self):
+        base = self.run_score(header(), walk(6), [event(1.0, 'task_complete'), event(1.1, 'session_end')])
+        with_in = self.run_score(header(), walk(6), [event(0.2, 'input', key='e', down=True), event(1.0, 'task_complete'), event(1.1, 'session_end')])
+        for k in ('completed', 'time_to_complete_s', 'path_length_m', 'spl', 'bug_triggers', 'bugs_not_encountered'):
+            self.assertEqual(base[k], with_in[k])
+
+    # ---------- 배치되지 않은 버그 ----------
+    def test_bug_unplaced_separated(self):
+        evs = [event(0.0, 'bug_unplaced', bug='B07'), event(1.5, 'bug_trigger', bug='B04', ms=800), event(4.0, 'session_end')]
+        r = self.run_score(header(bugs=['B04', 'B07', 'B09']), walk(3), evs)
+        self.assertEqual(r['bugs_unplaced'], ['B07'])
+        self.assertEqual(r['bugs_not_encountered'], ['B09'])
+        self.assertEqual(r['bugs_enabled'], ['B04', 'B07', 'B09'])
+        self.assertEqual(r['bugs_triggered'], ['B04'])
+
+    def test_bug_trigger_without_t(self):
+        evs = [{'type': 'event', 'qpc': 5, 'name': 'bug_trigger', 'detail': {'bug': 'B04'}},
+               event(2.0, 'bug_trigger', bug='B04'), event(3.0, 'session_end')]
+        r = self.run_score(header(), walk(3), evs)
+        self.assertEqual(r['bug_triggers'], [{'bug': 'B04', 'count': 2, 'first_t': 2.0}])
+        r = self.run_score(header(), walk(3), [evs[0], event(3.0, 'session_end')])
+        self.assertEqual(r['bug_triggers'], [{'bug': 'B04', 'count': 1, 'first_t': None}])
+
     # ---------- CLI ----------
     def cli(self, *args):
         return subprocess.run([sys.executable, '-m', 'agent.eval.oracle_arena', *args], cwd=QA_DIR, capture_output=True, text=True, encoding='utf-8')
@@ -179,6 +246,13 @@ class OracleTest(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(json.loads(res.stdout)['seed'], 7)
         self.assertEqual(json.loads(out.read_text(encoding='utf-8'))['map_hash'], 'abc')
+
+    def test_cli_inputs_flag(self):
+        p = self.write([header(), *walk(3), *self.input_events()])
+        plain = json.loads(self.cli(str(p)).stdout)
+        self.assertEqual(plain['inputs'], 3); self.assertNotIn('input_events', plain)
+        listed = json.loads(self.cli(str(p), '--inputs').stdout)
+        self.assertEqual(len(listed['input_events']), 3)
 
 if __name__ == '__main__':
     unittest.main()

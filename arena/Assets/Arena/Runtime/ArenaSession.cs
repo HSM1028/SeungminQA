@@ -2,9 +2,51 @@ using System;
 using System.Text;
 using System.Threading;
 using UnityEngine;
+using UnityEngine.InputSystem;
 
 namespace SeungminQA.Arena
 {
+    /// <summary>
+    /// 받은 입력을 정답 로그 사건의 detail로 바꾼다. 키는 눌림·뗌 전환마다,
+    /// 마우스는 이동량을 모아 MouseIntervalSeconds에 한 번 이하로, 0이 아닐 때만 낸다.
+    /// </summary>
+    public sealed class InputTracker
+    {
+        public const double MouseIntervalSeconds = 0.1;
+        public static readonly string[] KeyNames = { "w", "a", "s", "d", "e", "escape" };
+
+        readonly bool[] down = new bool[KeyNames.Length];
+        float accX;
+        float accY;
+        long lastMouseQpc;
+        bool mouseEmitted;
+
+        public static string KeyDetail(string key, bool isDown) =>
+            "\"key\":" + Json.Str(key) + ",\"down\":" + Json.Bool(isDown);
+
+        public static string MouseDetail(float dx, float dy) =>
+            "\"mouse\":[" + Json.Num(dx) + "," + Json.Num(dy) + "]";
+
+        /// <summary>keys는 KeyNames 순서의 현재 눌림 상태. 낼 사건마다 emit(detail)을 부른다.</summary>
+        public void Sample(long now, long frequency, bool[] keys, float dx, float dy, Action<string> emit)
+        {
+            for (int i = 0; i < KeyNames.Length; i++)
+            {
+                if (keys[i] == down[i]) continue;
+                down[i] = keys[i];
+                emit(KeyDetail(KeyNames[i], keys[i]));
+            }
+            accX += dx;
+            accY += dy;
+            if (accX == 0f && accY == 0f) return;
+            if (mouseEmitted && now - lastMouseQpc < (long)(frequency * MouseIntervalSeconds)) return;
+            emit(MouseDetail(accX, accY));
+            accX = accY = 0f;
+            lastMouseQpc = now;
+            mouseEmitted = true;
+        }
+    }
+
     /// <summary>
     /// 한 판의 상태와 정답 로그. 위치 기반 판정(출구, B01 구덩이, B04 정지 구역)도 여기서 한다.
     /// 물리 트리거 대신 좌표로 판정해 결과가 프레임 순서에 흔들리지 않게 한다.
@@ -20,6 +62,8 @@ namespace SeungminQA.Arena
         readonly Bounds b01Zone;
         readonly bool b04Active;
         readonly bool b01Active;
+        readonly InputTracker inputTracker = new InputTracker();
+        readonly bool[] inputKeys = new bool[InputTracker.KeyNames.Length];
         long lastPoseQpc = long.MinValue;
         bool inB04;
         bool inB01;
@@ -97,7 +141,7 @@ namespace SeungminQA.Arena
             sb.Append(",\"B07\":").Append(Map.B07CellId >= 0 ? "{\"room\":" + Json.Int(Map.B07CellId) + "}" : "null");
             sb.Append(",\"B08\":{\"door\":").Append(Json.Int(Map.B08ConnectionId)).Append("}}");
             sb.Append(",\"build\":").Append(Json.Str(build));
-            sb.Append(",\"qpc_freq\":").Append(Json.Int(log.Frequency));
+            sb.Append(',').Append(log.Clock.HeaderFields());
             sb.Append(",\"utc_start\":").Append(Json.Str(DateTime.UtcNow.ToString("o")));
             sb.Append('}');
             log.Write(sb.ToString());
@@ -132,6 +176,8 @@ namespace SeungminQA.Arena
 
         public void Tick(Vector3 position, float yaw)
         {
+            SampleInput();
+
             bool inside = b04Active && b04Zone.Contains(position);
             if (inside && !inB04)
             {
@@ -166,6 +212,26 @@ namespace SeungminQA.Arena
                     + ",\"task\":{\"terminal_on\":" + Json.Bool(TerminalOn) + ",\"complete\":" + Json.Bool(Complete) + "}}");
             }
         }
+
+        /// <summary>OS 키보드·마우스 상태를 읽어 받은 입력을 정답 로그에 남긴다. 이동·판정에는 쓰지 않는다.</summary>
+        void SampleInput()
+        {
+            var keyboard = Keyboard.current;
+            var mouse = Mouse.current;
+            if (keyboard != null)
+            {
+                inputKeys[0] = keyboard.wKey.isPressed;
+                inputKeys[1] = keyboard.aKey.isPressed;
+                inputKeys[2] = keyboard.sKey.isPressed;
+                inputKeys[3] = keyboard.dKey.isPressed;
+                inputKeys[4] = keyboard.eKey.isPressed;
+                inputKeys[5] = keyboard.escapeKey.isPressed;
+            }
+            Vector2 delta = mouse != null ? mouse.delta.ReadValue() : Vector2.zero;
+            inputTracker.Sample(log.Now(), log.Frequency, inputKeys, delta.x, delta.y, LogInput);
+        }
+
+        void LogInput(string detail) => LogEvent("input", detail);
 
         public void ActivateTerminal()
         {

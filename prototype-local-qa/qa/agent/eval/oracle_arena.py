@@ -70,8 +70,30 @@ def _stuck_spans(poses, window_s, dist_m, complete_t):
         spans.append({'start_t': s, 'end_t': e, 'room': poses[j].get('room'), 'pos': poses[j]['pos']})
     return [s for s in spans if s['end_t'] - s['start_t'] >= window_s]
 
-def score(header, poses, events, stuck_window_s=2.0, stuck_dist_m=0.2):
-    """에피소드 지표 dict. poses는 qpc 순서(=시간 순서)로 들어온다고 본다."""
+def header_clock(header):
+    """로그 시계 종류. 'qpc_raw'는 에이전트의 time.perf_counter_ns()와 같은 눈금, 'stopwatch'는 프로세스 시작 기준(옛 로그는 clock이 없어 이쪽)."""
+    return header.get('clock') or 'stopwatch'
+
+def qpc_to_ns(qpc, header):
+    """로그의 qpc 값을 나노초로 바꾼다(qpc × 1e9 ÷ qpc_freq). clock이 qpc_raw일 때만 에이전트 perf_counter_ns와 직접 비교할 수 있다."""
+    freq = header['qpc_freq']
+    if not isinstance(freq, (int, float)) or freq <= 0: raise ValueError(f'qpc_freq가 올바르지 않습니다: {freq!r}')
+    if isinstance(qpc, int) and isinstance(freq, int): return qpc * 1_000_000_000 // freq
+    return int(round(qpc * 1e9 / freq))
+
+def _input_events(events):
+    """input 사건을 {'t','qpc','key','down'} 또는 {'t','qpc','mouse'} 목록으로. detail에 없는 필드는 뺀다."""
+    out = []
+    for e in events:
+        if e.get('name') != 'input': continue
+        d = e.get('detail') or {}
+        item = {k: e[k] for k in ('t', 'qpc') if k in e}
+        item.update({k: d[k] for k in ('key', 'down', 'mouse') if k in d})
+        out.append(item)
+    return out
+
+def score(header, poses, events, stuck_window_s=2.0, stuck_dist_m=0.2, include_inputs=False):
+    """에피소드 지표 dict. poses는 qpc 순서(=시간 순서)로 들어온다고 본다. include_inputs면 input_events 목록도 넣는다."""
     t_on = _first_t(events, 'terminal_on')
     if t_on is None: t_on = _first_pose_t(poses, 'terminal_on')
     t_done = _first_t(events, 'task_complete')
@@ -91,12 +113,19 @@ def score(header, poses, events, stuck_window_s=2.0, stuck_dist_m=0.2):
         if e.get('name') != 'bug_trigger': continue
         bug = (e.get('detail') or {}).get('bug')
         if bug is None: continue
-        c = triggers.setdefault(bug, {'bug': bug, 'count': 0, 'first_t': e['t']})
+        c = triggers.setdefault(bug, {'bug': bug, 'count': 0, 'first_t': None})
         c['count'] += 1
-        c['first_t'] = min(c['first_t'], e['t'])
+        t = e.get('t')  # t가 없는 사건은 횟수만 센다
+        if t is not None and (c['first_t'] is None or t < c['first_t']): c['first_t'] = t
     enabled = list(header['bugs'])
-    return {
+    unplaced = {(e.get('detail') or {}).get('bug') for e in events if e.get('name') == 'bug_unplaced'}
+    input_events = _input_events(events)
+    event_qpcs = [e['qpc'] for e in events if isinstance(e.get('qpc'), (int, float))]
+    result = {
         'seed': header['seed'], 'bugs': enabled, 'map_hash': header['map_hash'],
+        'clock': header_clock(header), 'qpc_freq': header['qpc_freq'],
+        'first_event_qpc': min(event_qpcs) if event_qpcs else None,
+        'last_event_qpc': max(event_qpcs) if event_qpcs else None,
         'duration_s': poses[-1]['t'] - poses[0]['t'] if len(poses) >= 2 else 0,
         'terminal_on': t_on is not None, 'time_to_terminal_s': t_on,
         'completed': completed, 'time_to_complete_s': t_done,
@@ -104,17 +133,22 @@ def score(header, poses, events, stuck_window_s=2.0, stuck_dist_m=0.2):
         'rooms_visited': visited, 'coverage': len(visited) / len(rooms) if rooms else 0.0,
         'bug_triggers': [triggers[b] for b in sorted(triggers)],
         'bugs_enabled': enabled, 'bugs_triggered': sorted(triggers),
-        'bugs_not_encountered': [b for b in enabled if b not in triggers],
+        'bugs_unplaced': [b for b in enabled if b in unplaced],  # 시드에 자리가 없어 배치되지 않은 버그
+        'bugs_not_encountered': [b for b in enabled if b not in triggers and b not in unplaced],
+        'inputs': len(input_events),
         'stuck_spans': _stuck_spans(poses, stuck_window_s, stuck_dist_m, t_done),
         'truncated': bool(header.get(TAIL_KEY)) or not any(e.get('name') == 'session_end' for e in events),
     }
+    if include_inputs: result['input_events'] = input_events
+    return result
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='oracle_arena', description='arena 정답 로그 채점')
     ap.add_argument('truth', help='truth.jsonl 경로')
     ap.add_argument('--out', help='결과 JSON을 저장할 경로')
+    ap.add_argument('--inputs', action='store_true', help='받은 입력 목록(input_events)도 출력')
     args = ap.parse_args(argv)
-    try: result = score(*load(args.truth))
+    try: result = score(*load(args.truth), include_inputs=args.inputs)
     except ValueError as ex:
         print(f'오류: {ex}', file=sys.stderr)
         return 2
