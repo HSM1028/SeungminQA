@@ -8,6 +8,11 @@
     "build_id": null
   },
   "capabilities": {"pausable": false, "jump": false},
+  "input": {
+    "modes": ["os", "virtual"],
+    "default": "os",
+    "virtual_args": ["-qa-input-port", "{port}", "-qa-input-token", "{token}"]
+  },
   "controls": {
     "forward": {"key": "w"},
     "back": {"key": "s"},

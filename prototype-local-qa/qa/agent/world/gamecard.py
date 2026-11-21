@@ -192,6 +192,33 @@ def _check_controls(controls: Any, out: list[str]) -> None:
                 out.append(f'{w}.units_per_degree: null 또는 양수여야 함')
 
 
+INPUT_MODES = ('os', 'virtual')
+"""입력 모드. os는 SendInput(전경 필요, 한 번에 게임 하나), virtual은 게임 안 수신기(전경 불필요, 동시 실행)."""
+
+DEFAULT_VIRTUAL_ARGS = ['-qa-input-port', '{port}', '-qa-input-token', '{token}']
+
+
+def _check_input(spec: Any, out: list[str]) -> None:
+    if not isinstance(spec, dict):
+        out.append('input: 객체가 아님')
+        return
+    modes = spec.get('modes')
+    if not isinstance(modes, list) or not modes or any(m not in INPUT_MODES for m in modes) \
+            or len(set(modes)) != len(modes):
+        out.append(f'input.modes: {list(INPUT_MODES)} 중에서 겹치지 않게 하나 이상')
+        return
+    if 'default' in spec and spec['default'] not in modes:
+        out.append('input.default: input.modes에 있어야 함')
+    args = spec.get('virtual_args')
+    if args is not None:
+        if 'virtual' not in modes:
+            out.append('input.virtual_args: virtual 모드가 없는데 지정됨')
+        if not isinstance(args, list) or not all(_text(a) for a in args):
+            out.append('input.virtual_args: 문자열 목록이어야 함')
+        elif not any('{port}' in a for a in args) or not any('{token}' in a for a in args):
+            out.append('input.virtual_args: {port}와 {token}이 들어 있어야 함')
+
+
 def validate_card(data: Any) -> list[str]:
     """카드의 문제 목록. 비어 있으면 올바른 카드다. 어떤 입력에도 예외를 던지지 않는다."""
     if not isinstance(data, dict):
@@ -213,6 +240,8 @@ def validate_card(data: Any) -> list[str]:
     for f in ('capabilities', 'objective_types'):
         if f in data and not isinstance(data[f], dict):
             out.append(f'{f}: 객체가 아님')
+    if 'input' in data:
+        _check_input(data['input'], out)
     if 'controls' in data:
         _check_controls(data['controls'], out)
     if 'states' in data:
@@ -285,6 +314,27 @@ class GameCard:
         """조작 설정. 없거나 null이면 None(그 게임에 없는 조작)."""
         c = self.data['controls'].get(name)
         return copy.deepcopy(c) if c is not None else None
+
+    def input_modes(self) -> tuple[str, ...]:
+        """이 게임에서 쓸 수 있는 입력 모드. 카드에 적지 않으면 OS 입력만이다."""
+        return tuple((self.data.get('input') or {}).get('modes') or ('os',))
+
+    def default_input(self) -> str:
+        spec = self.data.get('input') or {}
+        return spec.get('default') or self.input_modes()[0]
+
+    def resolve_input(self, requested: Optional[str]) -> str:
+        """요청한 모드(None이면 기본값)를 돌려준다. 이 게임이 지원하지 않으면 ValueError."""
+        mode = requested or self.default_input()
+        if mode not in self.input_modes():
+            raise ValueError(f'{self.game}은(는) 입력 모드 {mode}를 지원하지 않습니다 '
+                             f'(지원: {", ".join(self.input_modes())})')
+        return mode
+
+    def virtual_args(self, port: int, token: str) -> list[str]:
+        """가상 입력 수신기를 켜는 게임 실행 인자."""
+        template = (self.data.get('input') or {}).get('virtual_args') or DEFAULT_VIRTUAL_ARGS
+        return [a.replace('{port}', str(port)).replace('{token}', token) for a in template]
 
     def budget_ms(self, cls: str) -> int:
         """부류별 예산(ms). 카드에 없으면 복귀 표 기본값, 그것도 없으면 0(예산 없음)."""

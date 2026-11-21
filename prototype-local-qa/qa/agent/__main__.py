@@ -26,8 +26,9 @@ def main(argv=None) -> int:
     run.add_argument('--title', help='창 제목. 기본은 게임 카드의 window_title')
     run.add_argument('--backend', default='wgc', choices=['wgc', 'dxcam', 'gdi'])
     run.add_argument('--dry-input', action='store_true', help='입력을 보내지 않는다(캡처·지각·BT만 확인)')
-    run.add_argument('--input', default='os', choices=['os', 'virtual'],
-                     help='os: SendInput(창이 전경이어야 함). virtual: 게임 안 수신기로 보냄(전경 불필요)')
+    run.add_argument('--input', choices=['os', 'virtual'],
+                     help='입력 모드. os: SendInput(창이 전경이어야 함). virtual: 게임 안 수신기로 보냄'
+                          '(전경 불필요). 생략하면 게임 카드의 기본값')
     run.add_argument('--input-port', type=int, help='가상 입력 포트. --exe를 주면 자동으로 고른다')
     run.add_argument('--input-token', help='가상 입력 토큰')
     run.add_argument('--no-slm', action='store_true')
@@ -59,8 +60,12 @@ def main(argv=None) -> int:
         return research_cli.handle(args)
     if args.command == 'multi':
         from agent.runtime.multi import run_multi
-        report = run_multi(args.game, args.count, args.seconds, args.exe, args.exe_args,
-                           out=args.out, slm=not args.no_slm, probe=not args.no_probe)
+        try:
+            report = run_multi(args.game, args.count, args.seconds, args.exe, args.exe_args,
+                               out=args.out, slm=not args.no_slm, probe=not args.no_probe)
+        except ValueError as exc:                 # 가상 입력을 지원하지 않는 게임 등
+            print(str(exc))
+            return 2
         print(json.dumps(report['brief'], ensure_ascii=False, indent=2))
         return 0 if report['ok'] else 1
     if args.command == 'doctor':

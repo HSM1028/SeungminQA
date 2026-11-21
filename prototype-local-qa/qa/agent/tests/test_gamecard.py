@@ -349,3 +349,47 @@ class ArenaCardTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class InputModeTest(unittest.TestCase):
+    """입력 모드: OS 입력과 가상 입력. 게임 카드가 그 게임에서 쓸 수 있는 모드를 정한다."""
+
+    def card(self, spec=None):
+        d = copy.deepcopy(VIRTUAL_CARD)
+        if spec is not None:
+            d['input'] = spec
+        return d
+
+    def test_card_without_input_section_supports_os_only(self):
+        card = GameCard.from_dict(self.card())
+        self.assertEqual(card.input_modes(), ('os',))
+        self.assertEqual(card.default_input(), 'os')
+        self.assertEqual(card.resolve_input(None), 'os')
+        with self.assertRaises(ValueError):
+            card.resolve_input('virtual')              # 수신기가 없는 게임에는 가상 입력을 쓸 수 없다
+
+    def test_card_with_both_modes(self):
+        card = GameCard.from_dict(self.card({'modes': ['os', 'virtual'], 'default': 'virtual'}))
+        self.assertEqual(card.resolve_input(None), 'virtual')
+        self.assertEqual(card.resolve_input('os'), 'os')
+        self.assertEqual(card.virtual_args(40123, 'abcd1234'),
+                         ['-qa-input-port', '40123', '-qa-input-token', 'abcd1234'])
+
+    def test_custom_virtual_args_template(self):
+        card = GameCard.from_dict(self.card({'modes': ['virtual'], 'virtual_args': ['--qa={port}:{token}']}))
+        self.assertEqual(card.virtual_args(5000, 'tok12345'), ['--qa=5000:tok12345'])
+        self.assertEqual(card.default_input(), 'virtual')
+
+    def test_invalid_input_sections(self):
+        for spec in ('os', {}, {'modes': []}, {'modes': ['gamepad']}, {'modes': ['os', 'os']},
+                     {'modes': ['os'], 'default': 'virtual'},
+                     {'modes': ['os'], 'virtual_args': ['-p', '{port}', '{token}']},
+                     {'modes': ['virtual'], 'virtual_args': ['-p', '{port}']},
+                     {'modes': ['virtual'], 'virtual_args': 'x'}):
+            with self.subTest(spec=spec):
+                self.assertTrue(validate_card(self.card(spec)))
+
+    def test_real_cards(self):
+        games = Path(__file__).resolve().parents[2] / 'games'
+        self.assertEqual(GameCard.load(games / 'arena' / 'gamecard.json').input_modes(), ('os', 'virtual'))
+        self.assertEqual(GameCard.load(games / 'stardew' / 'gamecard.json').input_modes(), ('os',))

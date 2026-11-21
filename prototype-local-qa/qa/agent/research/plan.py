@@ -69,7 +69,7 @@ def matrix(research_dir: Any = None) -> list[dict]:
 def session_options(case: dict, tc: dict, group: str, groups: dict, *,
                     seconds: Optional[float] = None, exe: Optional[str] = None, exe_args: str = '',
                     dry_input: bool = False, backend: str = 'wgc',
-                    out_root: Any = None) -> SessionOptions:
+                    out_root: Any = None, input: Optional[str] = None) -> SessionOptions:
     """'live' 테스트케이스와 군을 세션 실행 옵션으로 바꾼다. 못 돌리는 조합이면 ValueError."""
     from agent.runtime.session import SessionOptions
     subject = case.get('subject') if isinstance(case.get('subject'), dict) else {}
@@ -92,7 +92,7 @@ def session_options(case: dict, tc: dict, group: str, groups: dict, *,
     return SessionOptions(
         game=game, exe=exe, exe_args=exe_args, backend=backend, dry_input=dry_input,
         slm=g['slm'], probe=False, world_model=g['world_model'], driver=g['driver'],
-        label=f"{case['case']}/{tc['id']}/{group}", out=str(out), **kwargs)
+        label=f"{case['case']}/{tc['id']}/{group}", out=str(out), input=input, **kwargs)
 
 
 def summarize_runs(out_root: Any = None) -> list[dict]:

@@ -17,6 +17,7 @@
     "build_id": "1.6.15 + SMAPI 4.3.2 (모드 105개)"
   },
   "capabilities": {"pausable": true, "jump": false},
+  "input": {"modes": ["os"], "default": "os"},
   "controls": {
     "forward": {"key": "w"},
     "back": {"key": "s"},

@@ -17,6 +17,16 @@
 - `run`의 선택 인자: `--backend wgc|dxcam|gdi`, `--no-slm`, `--no-probe`, `--exe-args "..."`, `--out <폴더>`.
 - 산출물은 `prototype-local-qa/artifacts/sessions/<game>/<시각>/`에 쌓인다: `timeline.jsonl`, `frames/`, `incidents/`, `summary.json`.
 
+## 입력 모드
+
+| 모드 | 명령 | 쓰는 곳 |
+|---|---|---|
+| OS 입력 | `--input os` (기본) | 모든 게임. 창이 전경이어야 하고 한 번에 게임 하나 |
+| 가상 입력 | `--input virtual` | 수신기를 넣은 직접 만든 게임. 전경이 필요 없고 여러 개를 동시에 돌린다 |
+
+- 게임 카드의 `input.modes`에 있는 모드만 쓸 수 있다.
+- 여러 개 동시 실행: `..\.venv\Scripts\python -m agent multi --game arena --count 2 --exe <Arena.exe>`
+
 ## 실제 입력을 보낼 때
 
 - 세션 동안 게임 창이 전경이어야 한다. 그동안 PC를 쓸 수 없다.

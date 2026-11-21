@@ -55,7 +55,7 @@ EVENT_KINDS = frozenset({
 
 EVENT_DATA = {
     # kind: data에 들어가는 키. 내는 쪽과 읽는 쪽(지표, 탐지기)이 이 표를 함께 따른다.
-    'session_start': 'game, started_utc',
+    'session_start': 'game, input, started_utc',           # input: os | virtual
     'session_end': 'reason',
     'clock_pair': 'perf_ns, qpc, qpc_freq, utc',
     'frame': 'frame_id, backend, grab_ms',                 # 10 Hz로 표본만 낸다

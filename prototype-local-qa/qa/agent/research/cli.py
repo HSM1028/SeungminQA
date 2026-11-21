@@ -34,6 +34,7 @@ def add_parser(subparsers: Any) -> Any:
     run.add_argument('--exe-args', default='', help='게임 실행 인자(한 문자열)')
     run.add_argument('--dry-input', action='store_true', help='입력을 보내지 않는다')
     run.add_argument('--backend', default='wgc', choices=['wgc', 'dxcam', 'gdi'])
+    run.add_argument('--input', choices=['os', 'virtual'], help='입력 모드. 생략하면 게임 카드의 기본값')
 
     ev = sub.add_parser('eval', help='기록된 프레임으로 오프라인 평가')
     ev.add_argument('--case', required=True)
@@ -124,7 +125,8 @@ def _run(args: Any, research_dir: Any, out_root: Any, run_session: Optional[Call
     try:
         opt = plan.session_options(case, tc, args.group, groups, seconds=args.seconds, exe=args.exe,
                                    exe_args=args.exe_args, dry_input=args.dry_input,
-                                   backend=args.backend, out_root=out_root)
+                                   backend=args.backend, out_root=out_root,
+                                   input=getattr(args, 'input', None))
     except ValueError as e:
         return _fail(f'옵션을 만들 수 없음: {e}')
     if run_session is None:

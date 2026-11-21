@@ -67,6 +67,11 @@ def run_multi(game: str, count: int, seconds: float, exe: str, exe_args: str = '
               out: Optional[str] = None, slm: bool = True, probe: bool = True) -> dict:
     if not 1 <= count <= 8:
         raise ValueError('count는 1~8')
+    from agent.world.gamecard import GameCard
+    card = GameCard.load(QA_DIR / 'games' / game / 'gamecard.json')
+    if 'virtual' not in card.input_modes():
+        raise ValueError(f'{game}은(는) 가상 입력을 지원하지 않아 동시에 여러 개를 조작할 수 없습니다. '
+                         'OS 입력은 한 번에 게임 하나만 조작합니다')
     stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
     root = Path(out) if out else PROTOTYPE_DIR / 'artifacts' / 'multi' / game / stamp
     root.mkdir(parents=True, exist_ok=True)

@@ -66,7 +66,7 @@ class SessionOptions:
     world_model: bool = True
     driver: str = 'bt'                # 'bt' | 'slm_only'(비교군: SLM이 직접 행동을 고른다)
     label: str = ''                   # 실험에서 붙이는 이름(케이스·테스트케이스·군)
-    input: str = 'os'                 # 'os'(SendInput, 전경 필요) | 'virtual'(게임 안 수신기, 전경 불필요)
+    input: Optional[str] = None       # 'os'(SendInput, 전경 필요) | 'virtual'(게임 안 수신기, 전경 불필요). None이면 게임 카드의 기본값
     input_port: Optional[int] = None  # 가상 입력 포트. exe를 직접 띄우면 빈 포트를 고른다
     input_token: Optional[str] = None
     out: Optional[str] = None
@@ -160,7 +160,12 @@ def run_session(opt: SessionOptions) -> dict:
     writer = JsonlWriter(str(out / 'timeline.jsonl'), bus.subscribe('writer', maxsize=200_000))
     writer.start()
     emit = bus.emit
-    emit('session', 'session_start', {'game': opt.game,
+    input_mode = None
+    try:
+        input_mode = card.resolve_input(opt.input)
+    except ValueError:
+        pass                                  # 아래 try 안에서 같은 오류로 세션을 끝낸다
+    emit('session', 'session_start', {'game': opt.game, 'input': input_mode,
                                       'started_utc': datetime.now(timezone.utc).isoformat()})
     emit('session', 'clock_pair', clock_pair(clock))
 
@@ -173,13 +178,14 @@ def run_session(opt: SessionOptions) -> dict:
     notes: list[str] = []
     try:
         title = opt.title or card.data['build']['window_title']
-        virtual = opt.input == 'virtual'
+        input_mode = card.resolve_input(opt.input)       # 게임 카드가 허용한 모드만
+        virtual = input_mode == 'virtual'
         port, token = opt.input_port, opt.input_token
         exe_args = shlex.split(opt.exe_args, posix=False)
         if virtual and opt.exe and port is None:
             import secrets
             port, token = _free_port(), secrets.token_hex(8)
-            exe_args += ['-qa-input-port', str(port), '-qa-input-token', token]
+            exe_args += card.virtual_args(port, token)
         if virtual and (port is None or not token):
             raise RuntimeError('가상 입력에는 포트와 토큰이 필요합니다(--input-port, --input-token)')
         if opt.exe:
@@ -316,7 +322,8 @@ def run_session(opt: SessionOptions) -> dict:
         'label': opt.label,
         'config': {'driver': opt.driver, 'slm': opt.slm, 'world_model': opt.world_model,
                    'probe': opt.probe, 'dry_input': opt.dry_input, 'backend': opt.backend,
-                   'input': opt.input},
+                   'input': input_mode},
+        'input_mode': input_mode,
         'input_stats': actuator.stats() if hasattr(actuator, 'stats') else None,
         'out': str(out),
         'end_reason': reason,
