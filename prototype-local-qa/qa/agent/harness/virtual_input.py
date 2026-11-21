@@ -87,6 +87,7 @@ class VirtualLink:
         self._sent = self._heartbeats = self._acks = self._nacks = self._unknown_replies = 0
         self._ready: dict[str, Any] = {}
         self._closing = False
+        self._stop_reading = False          # 수신 스레드에게 그만 읽으라고 알린다(닫기의 마지막 단계)
         self._lost_reason: Optional[str] = None
         self._thread: Optional[threading.Thread] = None
 
@@ -205,7 +206,7 @@ class VirtualLink:
                 return line
             if len(self._buf) > MAX_LINE:
                 raise ConnectionError('line too long')
-            if self._closing:
+            if self._stop_reading:
                 return None
             try:
                 data = self._sock.recv(4096)
@@ -301,9 +302,20 @@ class VirtualLink:
                 pass
         with self._slock:
             self._closing = True
-        self._shutdown_socket()
         t = self._thread
-        if t is not None and t is not threading.current_thread():
+        waitable = t is not None and t is not threading.current_thread()
+        sock = self._sock
+        if sock is not None and waitable:
+            # 보내는 쪽만 닫고(bye 뒤에 FIN) 상대가 읽고 닫기를 잠깐 기다린다. 아직 읽지 않은 ack가 있는
+            # 채로 바로 닫으면 연결이 RST로 끊겨, 마지막 키 뗌과 bye가 상대에게 닿지 않을 수 있다.
+            try:
+                sock.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            t.join(0.5)
+        self._stop_reading = True
+        self._shutdown_socket()
+        if waitable:
             t.join(1.0)
 
     def stats(self) -> dict[str, Any]:
