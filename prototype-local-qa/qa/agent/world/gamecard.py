@@ -219,6 +219,35 @@ def _check_input(spec: Any, out: list[str]) -> None:
             out.append('input.virtual_args: {port}와 {token}이 들어 있어야 함')
 
 
+POSE_SOURCES = ('odometry',)
+"""map.pose_source로 쓸 수 있는 자기 위치 출처. odometry는 보낸 입력(걸음 속도·시선 회전량)으로 추정한다."""
+
+
+def _check_map(spec: Any, controls: Any, out: list[str]) -> None:
+    """map 섹션(선택). 없으면 지도를 끈다는 뜻이라 검사하지 않는다. 모르는 키는 다른 섹션처럼 무시한다."""
+    if spec is None:
+        return
+    if not isinstance(spec, dict):
+        out.append('map: 객체가 아님')
+        return
+    source = spec.get('pose_source')
+    if source not in POSE_SOURCES:
+        out.append(f'map.pose_source: {list(POSE_SOURCES)} 중 하나여야 함')
+        return
+    if source == 'odometry':
+        walk = spec.get('walk_mps')
+        if not _num(walk) or walk <= 0:
+            out.append('map.walk_mps: 양수여야 함')
+        ctl = controls if isinstance(controls, dict) else {}
+        look = ctl.get('look')
+        u = look.get('units_per_degree') if isinstance(look, dict) else None
+        if not _num(u) or u <= 0:
+            out.append('map.pose_source: odometry에는 controls.look.units_per_degree(양수)가 필요함')
+        fwd = ctl.get('forward')
+        if not isinstance(fwd, dict) or 'key' not in fwd:
+            out.append('map.pose_source: odometry에는 controls.forward.key가 필요함')
+
+
 def validate_card(data: Any) -> list[str]:
     """카드의 문제 목록. 비어 있으면 올바른 카드다. 어떤 입력에도 예외를 던지지 않는다."""
     if not isinstance(data, dict):
@@ -244,6 +273,8 @@ def validate_card(data: Any) -> list[str]:
         _check_input(data['input'], out)
     if 'controls' in data:
         _check_controls(data['controls'], out)
+    if 'map' in data:
+        _check_map(data['map'], data.get('controls'), out)
     if 'states' in data:
         _check_states(data['states'], out)
     if 'transitions' in data:
@@ -314,6 +345,11 @@ class GameCard:
         """조작 설정. 없거나 null이면 None(그 게임에 없는 조작)."""
         c = self.data['controls'].get(name)
         return copy.deepcopy(c) if c is not None else None
+
+    def map_config(self) -> Optional[dict]:
+        """map 섹션의 사본. 섹션이 없으면 None(지도를 끈다)."""
+        m = self.data.get('map')
+        return copy.deepcopy(m) if m is not None else None
 
     def input_modes(self) -> tuple[str, ...]:
         """이 게임에서 쓸 수 있는 입력 모드. 카드에 적지 않으면 OS 입력만이다."""

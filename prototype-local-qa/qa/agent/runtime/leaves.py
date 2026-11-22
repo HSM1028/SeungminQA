@@ -8,7 +8,8 @@ import random
 from typing import Any, Optional
 
 from agent.bt.registry import HOLD_LEASE_MS, Registry
-from agent.contracts import Intent, Status
+from agent.contracts import MAX_MOVE, Intent, Status
+from agent.world.spatial import BLOCKED, OPEN, bearing
 
 SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
 
@@ -123,6 +124,126 @@ class TurnAway:
 
     def halt(self, ctx) -> None:
         pass
+
+
+class ExploreUnvisited:
+    """지도(services['map'])에서 안 가 본 쪽을 골라 그쪽으로 걷는다. 지도와 자세는 다른 곳이 틱마다 갱신한다.
+
+    hop은 고른 목표 하나를 향해 가는 한 구간이다. 지도의 현재 노드가 바뀌면(here) 또는 목표 노드에 닿으면(path)
+    끝나고 새로 고른다. 막힘 신호가 새로 서거나 hop_ms가 지나면 실패다(path면 그 간선을 막는다).
+    연속 2회 실패하면 FAILURE, ms가 지나면 SUCCESS. 크게 돌 때는 키를 떼고 돈다(걸으며 돌면 위치 추정이 틀어진다).
+    """
+
+    MAX_FAILS = 2
+    WALK_TURN_DEG = 45.0
+    """전진 중에 이보다 크게 돌아야 하면 먼저 키를 뗀다."""
+
+    WALK_MARK_MS = 300
+    """이 hop에서 이만큼은 걸은 뒤에 노드를 벗어나야 고른 칸을 열림으로 적는다. 위치는 프레임이 올 때
+    한두 틱 늦게 더해져서, 방향을 새로 고른 직후에 앞 구간의 이동으로 노드를 벗어난 것처럼 보일 수 있다."""
+
+    def __init__(self, ms: float = 15000, hop_ms: float = 5000, turn_tol_deg: float = 25) -> None:
+        self.ms = ms
+        self.hop_ms = hop_ms
+        self.turn_tol_deg = turn_tol_deg
+        self._pressed: Optional[str] = None   # 전진 키를 눌러 둔 상태면 그 키
+        self._reset(0)
+
+    def _reset(self, now_ns: int) -> None:
+        self._t0 = now_ns
+        self._hop = None
+        self._origin: Optional[int] = None
+        self._hop_t0 = 0
+        self._walk_t0: Optional[int] = None   # 이 hop에서 처음 전진 키를 누른 시각
+        self._prev_blocked = False
+        self._fails = 0
+
+    def start(self, ctx) -> None:
+        self._pressed = None
+        self._reset(ctx.now_ns)
+
+    def tick(self, ctx) -> Status:
+        smap, pose, key = ctx.services.get('map'), ctx.snap.get('pose'), _key(ctx, 'forward')
+        if smap is None or pose is None or key is None:
+            self._release(ctx)
+            return FAILURE
+        if (ctx.now_ns - self._t0) / 1e6 >= self.ms:
+            self._release(ctx)
+            return SUCCESS
+        blocked = bool(ctx.snap.get('blocked'))
+        rising = blocked and not self._prev_blocked
+        self._prev_blocked = blocked
+        if self._hop is not None:
+            cur = smap.current
+            cur_id = cur.id if cur is not None else None
+            if cur_id is not None and (cur_id == self._hop.node if self._hop.mode == 'path'
+                                       else cur_id != self._origin):
+                self._done(smap, ctx.now_ns)
+            elif rising or (ctx.now_ns - self._hop_t0) / 1e6 >= self.hop_ms:
+                return self._fail_hop(ctx, smap)
+        if self._hop is None:
+            target = smap.choose(pose, ctx.now_ns)
+            if target is None:
+                self._release(ctx)
+                return FAILURE
+            cur = smap.current
+            self._hop, self._origin = target, (cur.id if cur is not None else None)
+            self._hop_t0, self._prev_blocked, self._walk_t0 = ctx.now_ns, blocked, None
+            ctx.emit('bt', 'explore_target', {'mode': target.mode, 'node': target.node,
+                                              'dir': target.dir, 'goal': target.goal})
+        if self._hop.mode == 'here':
+            want = self._hop.heading
+        else:
+            nxt = smap.node(self._hop.node)
+            if nxt is None:
+                return self._fail_hop(ctx, smap)
+            want = bearing(pose.x, pose.z, nxt.x, nxt.z)
+        err = (want - pose.yaw + 180.0) % 360.0 - 180.0
+        if abs(err) > self.turn_tol_deg:
+            if self._pressed is not None and abs(err) > self.WALK_TURN_DEG:
+                self._release(ctx)
+                return RUNNING
+            dx = max(-MAX_MOVE, min(MAX_MOVE, look_units(ctx.services.get('card'), err)))
+            if not ctx.actuator.send(Intent('move', dx=dx, dy=0, tag='look')):
+                self._release(ctx)
+                return FAILURE
+            return RUNNING
+        if not ctx.actuator.send(Intent('hold', key=key, ms=HOLD_LEASE_MS, tag='forward')):
+            self._release(ctx)
+            return FAILURE
+        self._pressed = key
+        if self._walk_t0 is None:
+            self._walk_t0 = ctx.now_ns
+        return RUNNING
+
+    def halt(self, ctx) -> None:
+        self._release(ctx)
+        self._hop = None
+
+    def _done(self, smap, now_ns: int) -> None:
+        if self._walk_t0 is not None and (now_ns - self._walk_t0) / 1e6 >= self.WALK_MARK_MS:
+            self._mark(smap, OPEN)
+        self._fails = 0
+        self._hop = None
+
+    def _mark(self, smap, state: str) -> None:
+        """지금 노드에서 고른 칸(here)의 결과를 지도에 적는다. 같은 칸을 다시 고르지 않게 한다."""
+        if self._hop.mode == 'here' and self._origin is not None:
+            smap.set_dir(self._origin, self._hop.dir, state)
+
+    def _fail_hop(self, ctx, smap) -> Status:
+        if self._hop.mode == 'path':
+            smap.fail_edge(self._origin, self._hop.node, ctx.now_ns)
+        self._mark(smap, BLOCKED)
+        self._release(ctx)
+        self._hop = None
+        self._fails += 1
+        return FAILURE if self._fails >= self.MAX_FAILS else RUNNING
+
+    def _release(self, ctx) -> None:
+        if self._pressed is not None:
+            ctx.actuator.send(Intent('release', key=self._pressed, tag='forward'))
+            self._pressed = None
 
 
 class FollowPath:
@@ -268,5 +389,6 @@ def register_runtime_leaves(registry: Registry) -> None:
     registry.register_action('ask_slm', ask_slm, instant=True)
     registry.register_action('hold_control', HoldControl)
     registry.register_action('turn_away', TurnAway)
+    registry.register_action('explore_unvisited', ExploreUnvisited)
     registry.register_action('follow_path', FollowPath)
     registry.register_action('run_plan', RunPlan)

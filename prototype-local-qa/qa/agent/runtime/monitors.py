@@ -4,25 +4,33 @@ TrackingActuator  보낸 의도를 기록하고 무엇이 눌려 있는지 안�
 StuckMonitor      움직이려는데 화면이 안 변하면 bb.stuck을 세운다.
 RecoveryMonitor   끼어드는 상태와 막힘의 시작·끝을 사건으로 남기고 예산 초과를 본다.
 ProgressMonitor   진행 사건을 낸다.
-SlmBridge         SLM 요청과 응답 적용. 응답은 검증을 통과해야 쓰인다(불변식 I5).
+MapMonitor        화면이 멈췄는지로 자세 추정을 굴리고, 지도를 갱신하고, 지도 사건을 낸다.
+SlmBridge        SLM 요청과 응답 적용. 응답은 검증을 통과해야 쓰인다(불변식 I5).
 """
 from __future__ import annotations
 
 from typing import Any, Mapping, Optional
 
-from agent.contracts import Actuator, Belief, Blackboard, Emit, Intent, Observation
+from agent.contracts import Actuator, Belief, Blackboard, Emit, Intent, Observation, Pose
 from agent.slm import requests as slm_requests
+from agent.world.odometry import STILL_MOTION
 
 MOVE_CONTROLS = ('forward', 'back', 'left', 'right')
 
 
 class TrackingActuator:
-    """Actuator를 감싸 의도를 타임라인에 남기고 눌린 키를 추적한다."""
+    """Actuator를 감싸 의도를 타임라인에 남기고 눌린 키를 추적한다.
 
-    def __init__(self, inner: Actuator, emit: Emit, clock) -> None:
+    on_intent(now_ns, data)가 있으면 안쪽이 받아들인 의도마다 부른다(기한만 늘린 hold도).
+    훅이 던진 예외는 삼키고 hook_errors로 센다. 훅은 나중에 바꿔 끼울 수 있다.
+    """
+
+    def __init__(self, inner: Actuator, emit: Emit, clock, on_intent=None) -> None:
         self._inner = inner
         self._emit = emit
         self._clock = clock
+        self.on_intent = on_intent
+        self.hook_errors = 0
         self._held: dict[str, int] = {}          # key -> 기한(ns)
         self._last_sent: dict[str, int] = {}     # key -> 마지막으로 누른 시각(ns)
         self.last_look_ns = -10**18
@@ -49,15 +57,29 @@ class TrackingActuator:
             self._held.clear()
         elif intent.kind == 'move':
             self.last_look_ns = now
+        data = {'kind': intent.kind, 'key': intent.key, 'ms': intent.ms, 'dx': intent.dx,
+                'dy': intent.dy, 'x': intent.x, 'y': intent.y, 'tag': intent.tag}
         if fresh:                                # 기한만 늘리는 hold는 다시 적지 않는다
-            self._emit('bt', 'intent', {
-                'kind': intent.kind, 'key': intent.key, 'ms': intent.ms, 'dx': intent.dx,
-                'dy': intent.dy, 'x': intent.x, 'y': intent.y, 'tag': intent.tag})
+            self._emit('bt', 'intent', data)
+        self._call_hook(now, data)
         return True
 
     def release_all(self) -> None:
+        had = bool(self._held)
         self._held.clear()
         self._inner.release_all()
+        if had:                                   # 타임라인에도 남긴다. 재생한 자세 추정이 실행 중과 같아야 한다
+            self._emit('bt', 'intent', {'kind': 'release_all', 'key': None, 'ms': 0, 'dx': 0, 'dy': 0,
+                                        'x': None, 'y': None, 'tag': None})
+        self._call_hook(self._clock(), {'kind': 'release_all'})
+
+    def _call_hook(self, now_ns: int, data: dict) -> None:
+        if self.on_intent is None:
+            return
+        try:
+            self.on_intent(now_ns, data)
+        except Exception:                        # 훅 때문에 BT가 멈추면 안 된다
+            self.hook_errors += 1
 
     def stopped(self) -> bool:
         return self._inner.stopped()
@@ -269,6 +291,65 @@ class ProgressMonitor:
         self._last_ns = now_ns
         self.last_progress_ns = now_ns
         self._emit('runtime', 'progress', {'signal': signal, 'value': value})
+
+
+class MapMonitor:
+    """틱마다 관측을 '화면이 멈췄는가'로 바꿔 자세 추정에 넣고, 지도를 갱신하고, 지도 사건을 낸다.
+
+    게임플레이일 때만 지도를 건드린다. 자세 사건(pose_est)은 아닐 때도 every_ms마다 낸다.
+    예외를 삼키지 않는다(부르는 쪽이 감싸서 센다). 틱 스레드에서만 부른다.
+    """
+
+    def __init__(self, odometry, space, emit: Emit, motion_low: float = STILL_MOTION,
+                 every_ms: float = 500) -> None:
+        self._odo = odometry
+        self._space = space
+        self._emit = emit
+        self.motion_low = motion_low
+        self.every_ms = every_ms
+        self._frame_id: Optional[int] = None      # 마지막으로 넣은 프레임
+        self._last_pose_ns: Optional[int] = None
+        self._frames = 0
+        self._still = 0
+        self._pose_events = 0
+        self._node_events = 0
+
+    def update(self, snap: Mapping[str, Any], blocked: bool, now_ns: int) -> Pose:
+        belief: Optional[Belief] = snap.get('belief')
+        active = belief is not None and belief.state_class == 'gameplay'
+        self._odo.set_active(active, now_ns)
+        obs: Optional[Observation] = snap.get('obs')
+        if obs is not None and obs.frame_id != self._frame_id:
+            self._frame_id = obs.frame_id
+            motion = obs.signals.get('motion')
+            still = isinstance(motion, (int, float)) and not isinstance(motion, bool) \
+                and motion < self.motion_low
+            self._odo.on_frame(obs.t_ns, still)
+            self._frames += 1
+            self._still += 1 if still else 0
+        pose = self._odo.pose()
+        if active:
+            cur = self._space.current
+            prev = cur.id if cur is not None else None
+            for cause, node in self._space.update(pose, bool(blocked), now_ns):
+                self._node_events += 1
+                self._emit('world', 'map_node', {
+                    'id': node.id, 'prev': None if cause == 'dir' else prev,
+                    'x': round(node.x, 2), 'z': round(node.z, 2), 'visits': node.visits,
+                    'dirs': node.dirs_text(), 'cause': cause})
+        if self._last_pose_ns is None or (now_ns - self._last_pose_ns) / 1e6 >= self.every_ms:
+            self._last_pose_ns = now_ns
+            cur = self._space.current
+            self._pose_events += 1
+            self._emit('world', 'pose_est', {
+                'x': round(pose.x, 2), 'z': round(pose.z, 2), 'yaw': round(pose.yaw, 1),
+                'node': cur.id if cur is not None else None,
+                'lag_ms': round((now_ns - pose.t_ns) / 1e6, 1)})
+        return pose
+
+    def stats(self) -> dict:
+        return {'frames': self._frames, 'still': self._still,
+                'pose_events': self._pose_events, 'node_events': self._node_events}
 
 
 class SlmBridge:

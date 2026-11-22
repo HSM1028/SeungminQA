@@ -23,6 +23,7 @@
     "jump": null,
     "pause": null
   },
+  "map": {"pose_source": "odometry", "walk_mps": 4.0},
   "screen": {
     "text_rois": {
       "task": [0.008, 0.015, 0.24, 0.085],
@@ -38,7 +39,7 @@
     "activate_terminal": {"progress": ["prompt"]},
     "reach_exit": {"progress": ["motion"]}
   },
-  "default_actions": {"gameplay": "explore_roam"},
+  "default_actions": {"gameplay": "explore_map"},
   "rules": {
     "budgets_ms": {
       "loading": 120000,

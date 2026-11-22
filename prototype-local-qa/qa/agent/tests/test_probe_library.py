@@ -99,6 +99,7 @@ class TestBuild(unittest.TestCase):
         self.assertIsNone(build_probe('corner_wedge', card2, 6000))
         self.assertIsNotNone(build_probe('wall_rub', card2, 6000))
         d['controls']['forward'] = None
+        d.pop('map', None)                       # 지도(자기 입력으로 위치 추정)는 전진 키가 있어야 한다
         card3 = GameCard.from_dict(d)
         self.assertIsNone(build_probe('wall_rub', card3, 6000))
         self.assertIsNotNone(build_probe('interact_spam', card3, 6000))

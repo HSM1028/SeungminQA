@@ -68,7 +68,7 @@
             {"type": "Timeout", "ms": 2500, "child":
               {"type": "Action", "action": "walk_until_text", "args": {"roi": "prompt", "pattern": "hold e", "ms": 2000}}}
           ]},
-          {"type": "Subtree", "ref": "explore_roam"}
+          {"type": "Subtree", "ref": "explore_map"}
         ]}
       ]
     },
@@ -106,7 +106,7 @@
             {"type": "Action", "action": "turn_to_target", "args": {"units": 200}},
             {"type": "Timeout", "ms": 2500, "child": {"type": "Action", "action": "hold_control", "args": {"name": "forward", "ms": 1500}}}
           ]},
-          {"type": "Subtree", "ref": "explore_roam"}
+          {"type": "Subtree", "ref": "explore_map"}
         ]}
       ]
     }

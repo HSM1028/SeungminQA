@@ -20,9 +20,11 @@ from agent.perception.slow import SlowPerception
 from agent.runtime.leaves import register_runtime_leaves
 from agent.runtime.skills import register_skill_leaves
 from agent.runtime.monitors import (
-    BumpMonitor, ProgressMonitor, RecoveryMonitor, SlmBridge, StuckMonitor, TrackingActuator,
+    BumpMonitor, MapMonitor, ProgressMonitor, RecoveryMonitor, SlmBridge, StuckMonitor, TrackingActuator,
 )
 from agent.world.model import BeliefUpdater, ExpectationTracker, WorldModel
+from agent.world.odometry import Odometry
+from agent.world.spatial import SpatialMap
 
 BLIND_AGE_MS = 1e9
 """프레임이 한 장도 없을 때의 프레임 나이."""
@@ -53,6 +55,11 @@ class SubtreeCache:
             self._nodes[name] = load_tree(spec, self._registry, self._library)
         return self._nodes[name]
 
+MAP_RADIUS_M = 5.0
+"""지도 노드의 반경. 2 m로 하면 12 m 방 하나에 노드가 수십 개 생겨 방 안만 훑는다(실측: 3분에 방 3개)."""
+MAP_TRUST_MS = 120_000
+"""이보다 오래 확인하지 못한 노드는 위치를 믿지 않는다. 실측(아레나, 과제와 SLM을 켠 7분 실행 2회):
+추정 위치의 오차 중앙값이 60초 구간에서 3.4~6.0 m, 120초 구간에서 4.5~8.0 m로 노드 반경과 비슷해진다."""
 
 class Agent:
     def __init__(self, card, source: FrameSource, actuator: Actuator, *,
@@ -70,7 +77,7 @@ class Agent:
         self.emit = emit
         self.hz = hz
         self.inline_perception = inline_perception
-        self.bb = Blackboard({'mode': 'progress', 'stuck': False, 'blocked': False, 'plan': None,
+        self.bb = Blackboard({'mode': 'progress', 'stuck': False, 'blocked': False, 'plan': None, 'pose': None,
                               'forbidden': False,
                               'goal': dict(goal) if goal else None, 'goal_done': None,
                               'text': {}, 'target': None,
@@ -126,6 +133,15 @@ class Agent:
         self.recovery = RecoveryMonitor(card, emit)
         self.progress = ProgressMonitor(card, emit)
         self.slm = SlmBridge(advisor, card, emit, subtree_ok=self.subtrees.ok)
+        # 지도(구조형 월드모델의 공간 부분). 게임 카드에 map이 있고 월드모델을 켰을 때만 만든다.
+        # 자기 입력으로 자세를 추정하고, 다닌 곳을 노드와 방향 칸으로 남긴다. 틱 스레드만 만진다
+        self.space = None
+        self.mapper = None
+        if world_model and card.map_config() is not None:
+            odometry = Odometry.from_card(card, clock())
+            self.space = SpatialMap(radius_m=MAP_RADIUS_M, trust_ms=MAP_TRUST_MS)
+            self.mapper = MapMonitor(odometry, self.space, emit)
+            self.actuator.on_intent = odometry.on_intent
         self.perception = FastPerception(
             source, classifier or RuleClassifier(card.data['states']), self._on_observation,
             clock=clock, emit=emit, hz=hz, extra_signals=extra_signals)
@@ -141,6 +157,7 @@ class Agent:
         self.services = {
             'card': card, 'world': self.world, 'expect': self.expect, 'probe': self.director,
             'slm': self.slm, 'frame_source': source, 'subtrees': self.subtrees, 'seed': seed,
+            'map': self.space,
             'plan_choices': sorted(n for n in library if n.startswith('task_')),
         }
         self.ticks = 0
@@ -179,6 +196,12 @@ class Agent:
         except Exception as exc:                  # noqa: BLE001  감시자 하나가 틀려도 게임 진행은 이어 간다
             self.monitor_errors += 1
             self.last_monitor_error = f'{type(exc).__name__}: {exc}'
+        if self.mapper is not None:
+            try:                                  # 지도가 틀려도 다른 감시자와 게임 진행은 이어 간다
+                self.bb.set('pose', self.mapper.update(snap, self.bb.get('blocked'), now))
+            except Exception as exc:              # noqa: BLE001
+                self.monitor_errors += 1
+                self.last_monitor_error = f'{type(exc).__name__}: {exc}'
 
         snap = self.bb.snapshot()
         if self.director is not None:
@@ -256,6 +279,8 @@ class Agent:
         return {
             'ticks': self.ticks,
             'world_model': self.world_model,
+            'map': {**self.space.stats(), **self.mapper.stats(), 'hook_errors': self.actuator.hook_errors}
+            if self.mapper is not None else None,
             'tree_errors': self.tree.error_count,
             'monitor_errors': self.monitor_errors,
             'last_monitor_error': self.last_monitor_error,

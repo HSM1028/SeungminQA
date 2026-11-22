@@ -339,12 +339,119 @@ class ArenaCardTest(unittest.TestCase):
         self.assertEqual(card.control('interact')['key'], 'e')
         self.assertGreaterEqual(card.control('interact')['ms'], 1000)   # E를 1초 이상 누른다
         self.assertIsNone(card.control('jump'))
-        self.assertEqual(card.default_action('gameplay'), 'explore_roam')
+        self.assertEqual(card.default_action('gameplay'), 'explore_map')
         self.assertFalse(card.data['capabilities']['pausable'])
         self.assertFalse(card.data['capabilities']['jump'])
         self.assertEqual(card.state_class('gameplay'), 'gameplay')
         for cls in card.data['rules']['budgets_ms']:
             self.assertIn(cls, STATE_CLASSES + ('stuck',))
+
+
+class MapSectionTest(unittest.TestCase):
+    """선택 섹션 map: 있으면 에이전트가 지도를 만든다. 없으면 지도를 끈다(기본값 없음)."""
+
+    GOOD = {'pose_source': 'odometry', 'walk_mps': 4.0}
+
+    def card(self, spec=None, look=10):
+        """map 섹션과 오도메트리에 필요한 조작(forward 키, look 회전량)을 갖춘 카드. look이 None이면 회전량이 null."""
+        d = copy.deepcopy(VIRTUAL_CARD)
+        if spec is not None:
+            d['map'] = copy.deepcopy(spec)
+        d['controls']['look'] = {'units_per_degree': look}
+        return d
+
+    def test_card_without_map_section_is_valid_and_map_is_off(self):
+        d = copy.deepcopy(VIRTUAL_CARD)
+        self.assertNotIn('map', d)
+        self.assertEqual(validate_card(d), [])
+        self.assertIsNone(GameCard.from_dict(d).map_config())
+
+    def test_valid_section(self):
+        d = self.card(self.GOOD)
+        self.assertEqual(validate_card(d), [])
+        card = GameCard.from_dict(d)
+        self.assertEqual(card.map_config(), {'pose_source': 'odometry', 'walk_mps': 4.0})
+
+    def test_map_config_is_a_copy(self):
+        card = GameCard.from_dict(self.card(self.GOOD))
+        cfg = card.map_config()
+        cfg['walk_mps'] = 99
+        cfg['extra'] = 1
+        self.assertEqual(card.map_config(), {'pose_source': 'odometry', 'walk_mps': 4.0})
+        self.assertEqual(card.data['map'], {'pose_source': 'odometry', 'walk_mps': 4.0})
+
+    def test_integer_walk_speed_and_unknown_keys_are_accepted(self):
+        # 다른 섹션처럼 모르는 키는 무시한다
+        self.assertEqual(validate_card(self.card({'pose_source': 'odometry', 'walk_mps': 4})), [])
+        self.assertEqual(validate_card(self.card(dict(self.GOOD, note='x'))), [])
+
+    def test_map_must_be_an_object(self):
+        for spec in ('odometry', [], 4, True):
+            with self.subTest(spec=spec):
+                d = self.card()
+                d['map'] = spec
+                self.assertTrue(any(p.startswith('map:') for p in validate_card(d)))
+
+    def test_pose_source_must_be_known(self):
+        for spec in ({'walk_mps': 4.0}, {'pose_source': 'gps', 'walk_mps': 4.0},
+                     {'pose_source': None, 'walk_mps': 4.0}, {'pose_source': 1, 'walk_mps': 4.0},
+                     {}):
+            with self.subTest(spec=spec):
+                problems = validate_card(self.card(spec))
+                self.assertTrue(any(p.startswith('map.pose_source') for p in problems), problems)
+
+    def test_walk_mps_must_be_a_positive_number(self):
+        for bad in (None, 0, -1, -0.5, '4', True, False, float('nan'), float('inf') * -1):
+            with self.subTest(walk_mps=bad):
+                problems = validate_card(self.card({'pose_source': 'odometry', 'walk_mps': bad}))
+                self.assertTrue(any(p.startswith('map.walk_mps') for p in problems), problems)
+        problems = validate_card(self.card({'pose_source': 'odometry'}))     # 키 자체가 없음
+        self.assertTrue(any(p.startswith('map.walk_mps') for p in problems), problems)
+
+    def test_odometry_needs_units_per_degree(self):
+        for look in (None, 0, -3, '10', True):
+            with self.subTest(units_per_degree=look):
+                problems = validate_card(self.card(self.GOOD, look=look))
+                self.assertTrue(any('units_per_degree' in p for p in problems), problems)
+        d = self.card(self.GOOD)
+        d['controls']['look'] = {}                                          # look는 있으나 값이 없음
+        self.assertTrue(any('units_per_degree' in p for p in validate_card(d)))
+        del d['controls']['look']                                           # look 조작 자체가 없음
+        self.assertTrue(any('units_per_degree' in p for p in validate_card(d)))
+
+    def test_odometry_needs_forward_key(self):
+        d = self.card(self.GOOD)
+        d['controls']['forward'] = None                                     # 그 게임에 없는 조작
+        self.assertTrue(any('controls.forward.key' in p for p in validate_card(d)))
+        d['controls']['forward'] = {}                                       # key 없음
+        self.assertTrue(any('controls.forward.key' in p for p in validate_card(d)))
+        del d['controls']['forward']                                        # forward 항목 자체가 없음
+        self.assertTrue(any('controls.forward.key' in p for p in validate_card(d)))
+
+    def test_missing_look_and_forward_are_not_required_without_map(self):
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['controls']['look'] = None
+        del d['controls']['forward']
+        self.assertEqual(validate_card(d), [])
+
+    def test_invalid_map_card_is_rejected_by_from_dict(self):
+        for spec in ('odometry', {'pose_source': 'gps', 'walk_mps': 4.0},
+                     {'pose_source': 'odometry', 'walk_mps': 0}):
+            with self.subTest(spec=spec):
+                d = self.card()
+                d['map'] = spec
+                with self.assertRaises(CardError) as cm:
+                    GameCard.from_dict(d)
+                self.assertTrue(any('map' in p for p in cm.exception.problems))
+        with self.assertRaises(CardError):
+            GameCard.from_dict(self.card(self.GOOD, look=0))
+
+    def test_validate_card_never_raises_on_odd_controls(self):
+        for controls in (None, [], 'x', {'look': 'x', 'forward': 'x'}):
+            with self.subTest(controls=controls):
+                d = self.card(self.GOOD)
+                d['controls'] = controls
+                self.assertTrue(validate_card(d))
 
 
 if __name__ == '__main__':

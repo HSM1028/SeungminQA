@@ -53,6 +53,8 @@ EVENT_KINDS = frozenset({
     'perf_frame', 'perf_sys', 'perf_missing',
     # 느린 지각(글자 읽기)
     'text_read',
+    # 지도
+    'pose_est', 'map_node', 'explore_target',
     # 타임라인 자체
     'drop',
 })
@@ -103,6 +105,9 @@ EVENT_DATA = {
     'perf_frame': 'n, ft_p50, ft_p95, ft_p99, ft_max, spikes, cpu_busy_ms, gpu_busy_ms, window_ms, t0_ns, t1_ns',  # 0.5초 창. t0·t1은 프레임 자신의 시각
     'perf_sys': 'cpu_percent, rss_mb, private_mb, handles, gpu_percent, vram_mb',     # 1 Hz. 못 얻은 값은 None
     'perf_missing': 'metric, reason',
+    'pose_est': 'x, z, yaw, node, lag_ms',             # 추정 자세(2 Hz). x·z는 lag_ms만큼 앞선 프레임 시각의 값
+    'map_node': 'id, prev, x, z, visits, dirs, cause',  # cause: new|enter|dir. dirs는 8글자(? 모름, o 열림, x 막힘)
+    'explore_target': 'mode, node, dir, goal',          # 탐색이 고른 다음 목표. mode: here|path
     'text_read': 'roi, text, ms',                          # OCR이 읽은 글자. 바뀔 때만 낸다
     'drop': 'subscriber, count',
 }
@@ -236,6 +241,23 @@ class Belief:
 INITIAL_BELIEF = Belief(UNKNOWN_STATE, 'unknown', 0, 0, 0.0)
 
 
+@dataclass(frozen=True)
+class Pose:
+    """추정한 자세. 게임의 좌표가 아니라 에이전트가 자기 입력과 화면으로 추정한 값이다.
+
+    좌표 규약: 원점은 추정을 시작한 곳, +z는 그때 바라본 쪽, +x는 그 오른쪽. 단위는 미터(걷는 속도로 환산).
+    yaw는 도, 처음 바라본 쪽이 0이고 오른쪽으로 돌면 커진다(감지 않는다). 앞 방향은 (sin yaw, cos yaw).
+    move_yaw는 마지막으로 실제로 움직인 방향(도), 움직인 적이 없으면 None.
+    fix_ns는 위치를 마지막으로 바깥 근거(돌아온 곳 확인 등)로 고친 시각. 고친 적이 없으면 0.
+    """
+    t_ns: int
+    x: float
+    z: float
+    yaw: float
+    move_yaw: Optional[float] = None
+    fix_ns: int = 0
+
+
 # ---------------------------------------------------------------- BT
 
 class Status(Enum):
@@ -258,6 +280,7 @@ class Blackboard:
       probe          dict | None   탐침 감독이 고른 탐침 {'kind', 'place', 'budget_ms'}
       mode           str           'progress' | 'probe'
       blocked        bool          이동 키를 누르는데 화면이 안 변한다(앞이 막힘). 탐색이 방향을 바꾼다
+      pose           Pose | None   추정한 자세. 게임 카드에 map이 있을 때 런타임이 틱마다 쓴다
       goal           dict | None   세션의 목표 {'type': ...}. 루트가 이것으로 과제 가지를 고른다
       goal_done      dict | None   끝낸 목표 {'type', 'ok', 't_ns'}
       pitch_units    int           set_pitch가 지금까지 보낸 세로 시점 이동의 합(마우스 단위, 아래가 양수)
