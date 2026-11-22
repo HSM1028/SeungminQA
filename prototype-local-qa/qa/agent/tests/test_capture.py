@@ -117,6 +117,23 @@ class StepTests(unittest.TestCase):
         self.assertEqual(ct.stats()['unchanged'], 1)
         self.assertEqual(ct.stats()['grabbed'], 1)
 
+    def test_without_reissue_an_unchanged_grab_makes_no_frame_and_the_last_one_ages(self):
+        # 세션이 "게임은 그리는데 캡처가 멎었다"고 보면 reissue를 끈다. 낡은 화면이 새 시각을 달고 나가면 안 된다
+        ct, _, clock, ev = make([img(1), None, None, img(2)], stale_ms=200)
+        first = ct.step()
+        ct.reissue = False
+        clock.advance(150)
+        self.assertIsNone(ct.step())
+        clock.advance(150)
+        self.assertIsNone(ct.step())
+        self.assertEqual(ct.latest().t_ns, first.t_ns)              # 마지막 프레임이 그대로라 나이가 든다
+        self.assertEqual(len(ev.of('capture_stale')), 1)
+        clock.advance(33)
+        again = ct.step()                                           # 새 이미지는 그대로 나간다
+        self.assertIsNotNone(again)
+        self.assertGreater(again.t_ns, first.t_ns)
+        self.assertEqual(ct.stats()['unchanged'], 2)
+
     def test_unchanged_before_any_image_is_skipped(self):
         ct, _, clock, _ = make([None])
         self.assertIsNone(ct.step())

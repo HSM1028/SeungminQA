@@ -111,12 +111,82 @@ def _wait_window(title: str, timeout_s: float, match: str = 'exact') -> int:
 
 
 def _window_state(hwnd: int) -> str:
-    """'ok' | 'gone' | 'hung'. 창이 살아 있고 응답하는지 본다."""
+    """'ok' | 'gone' | 'minimized' | 'hung'. 창이 살아 있고 보이고 응답하는지 본다."""
     import ctypes
     user32 = ctypes.windll.user32
     if not user32.IsWindow(ctypes.c_void_p(hwnd)):
         return 'gone'
+    if user32.IsIconic(ctypes.c_void_p(hwnd)):
+        return 'minimized'                        # 최소화된 창은 캡처가 새 프레임을 주지 않는다
     return 'hung' if user32.IsHungAppWindow(ctypes.c_void_p(hwnd)) else 'ok'
+
+
+class _HangWatch:
+    """창이 응답 없음으로 보고된 검사가 몇 번 이어졌는지 센다. 프레임이 계속 나오고 있으면 멎은 것으로 치지 않는다.
+
+    실측: 게임이 60 fps로 그리고 입력에 답하는 중에도 IsHungAppWindow가 5초 넘게 참이었다(창이 뒤에 있을 때).
+    놓치는 경우: 메시지 처리와 게임 논리는 멎었는데 다른 스레드가 계속 그리는 게임. 그것은 로딩 예산 쪽이 잡는다.
+    """
+
+    def __init__(self, checks: int = HANG_CHECKS) -> None:
+        self._need = checks
+        self._hung = 0
+        self._shown = 0
+        self.overruled = False                    # 프레임 근거로 응답 없음 보고를 뒤집은 적이 있다
+
+    def check(self, state: str, shown: Optional[int]) -> bool:
+        """검사 한 번. state는 'ok'|'hung', shown은 지금까지 나온 프레임 수(모르면 None). 멎었다고 볼 때 True."""
+        if state == 'hung' and shown is not None and shown > self._shown:
+            state = 'ok'
+            self.overruled = True
+        if shown is not None:
+            self._shown = shown
+        self._hung = self._hung + 1 if state == 'hung' else 0
+        return self._hung >= self._need
+
+
+class _CaptureWatch:
+    """게임은 프레임을 내는데 캡처가 새 화면을 받지 못하는지 본다(약 1초마다 한 번 부른다).
+
+    WGC는 게임이 프레임을 낼 때마다 새 이미지를 준다. 화면 내용이 그대로여도 준다(실측: 벽만 보고 선 구간이
+    있는 10분 실행에서 18,070장 중 변화 없음 12~35장). 그래서 게임이 그리는 동안 새 이미지가 몇 초째 없으면
+    캡처가 멎은 것이다. 프레임 수는 파이프로 0.4~1.8초씩 묶여 오므로 SPAN_S초 구간으로 본다.
+    성능 수집이 없으면(shown이 None) 판단하지 않는다.
+    """
+    SPAN_S = 4
+
+    def __init__(self) -> None:
+        self._grabbed: list = []
+        self._shown: list = []
+        self.lost = False
+
+    def check(self, grabbed: Optional[int], shown: Optional[int]) -> bool:
+        if grabbed is None or shown is None:
+            self._grabbed, self._shown = [], []
+            return self.lost
+        self._grabbed = (self._grabbed + [grabbed])[-(self.SPAN_S + 1):]
+        self._shown = (self._shown + [shown])[-(self.SPAN_S + 1):]
+        if self.lost:
+            if grabbed > self._grabbed[0]:        # 새 화면이 다시 온다
+                self.lost = False
+        elif len(self._grabbed) > self.SPAN_S and grabbed == self._grabbed[0] and shown > self._shown[0]:
+            self.lost = True
+        return self.lost
+
+
+def _frames_shown(perf_sources) -> Optional[int]:
+    """성능 수집기가 지금까지 본 프레임 수. 프레임 수를 주는 수집기가 없으면 None."""
+    for src in perf_sources:
+        stats = getattr(src, 'stats', None)
+        if stats is None:
+            continue
+        try:
+            frames = stats().get('frames')
+        except Exception:                         # noqa: BLE001
+            continue
+        if isinstance(frames, int):
+            return frames
+    return None
 
 
 def _free_port() -> int:
@@ -275,7 +345,9 @@ def run_session(opt: SessionOptions) -> dict:
 
         def watch() -> None:
             nonlocal reason
-            hung = 0
+            hang = _HangWatch()
+            blind = _CaptureWatch()
+            noted = blind_noted = False
             checks = 0
             while not stop.wait(0.2):
                 checks += 1
@@ -287,15 +359,30 @@ def run_session(opt: SessionOptions) -> dict:
                     stop.set()
                 elif checks % 5 == 0:             # 약 1초마다 창이 살아 있고 응답하는지 본다
                     state = _window_state(hwnd)
-                    hung = hung + 1 if state == 'hung' else 0
                     if state == 'gone':
                         # 런처는 게임을 띄우고 0으로 끝난다. 그래서 프로세스가 아니라 창을 본다
                         code = process.poll() if process is not None else None
                         reason = 'crash' if code else 'game_exit'
                         stop.set()
-                    elif hung >= HANG_CHECKS:
+                    elif state == 'minimized':
+                        # 실측: 창이 최소화되자 캡처가 마지막 화면만 되풀이해 줬고, 에이전트는 눈먼 줄 모른 채
+                        # 10분을 돌았다(프레임 18,070장 중 새 것 242장). 그런 기록은 쓸 수 없으니 세션을 끝낸다
+                        reason = 'minimized'
+                        stop.set()
+                    elif hang.check(state, _frames_shown(perf_sources)):
                         reason = 'hang'
                         stop.set()
+                    if hang.overruled and not noted:
+                        noted = True
+                        notes.append('창이 응답 없음으로 보고됐지만 프레임이 계속 나와 멎은 것으로 보지 않았습니다')
+                    lost = blind.check(capture.stats().get('grabbed'), _frames_shown(perf_sources))
+                    # 멎었으면 낡은 화면을 새것처럼 넘기지 않게 한다. 프레임이 낡아 에이전트가 눈먼 상태로 가서
+                    # 키를 놓고(캡처 스레드가 capture_stale을 낸다), 새 화면이 다시 오면 이어 간다
+                    capture.reissue = not lost
+                    if lost and not blind_noted:
+                        blind_noted = True
+                        notes.append('게임은 프레임을 내는데 캡처가 새 화면을 받지 못한 구간이 있습니다'
+                                     '(창이 다른 가상 데스크톱에 있거나 전체 화면 앱이 앞에 있을 때 생깁니다)')
 
         threading.Thread(target=watch, name='session-watch', daemon=True).start()
         try:
@@ -318,6 +405,10 @@ def run_session(opt: SessionOptions) -> dict:
                 closer()
             except Exception as exc:              # noqa: BLE001
                 notes.append(f'close: {type(exc).__name__}: {exc}')
+        stats = capture.stats() if capture is not None else {}
+        if stats.get('frames') and stats.get('grabbed', 0) / stats['frames'] < 0.9:
+            # 캡처가 마지막 화면만 되풀이해 준 구간이 길었다. 에이전트는 멈춘 화면을 보고 돌았으니 측정에 쓸 수 없다
+            notes.append(f"캡처가 새 프레임을 {stats.get('grabbed', 0)}/{stats['frames']}장만 받았습니다. 이 실행은 무효입니다")
         emit('session', 'session_end', {'reason': reason})
         incident_sub = locals().get('incident_sub')
         deadline = time.monotonic() + 3.0         # 탐지기가 마지막 사건까지 읽고 후보를 낼 때까지 기다린다

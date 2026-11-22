@@ -301,7 +301,10 @@ def _percentile(sorted_values: list[float], q: float) -> Optional[float]:
 class CaptureThread:
     """백엔드를 fps로 돌려 최신 프레임 ring장을 보관한다(FrameSource).
 
-    grab()이 None(변화 없음)이면 직전 이미지를 새 t_ns와 frame_id로 다시 낸다.
+    grab()이 None(변화 없음)이면 직전 이미지를 새 t_ns와 frame_id로 다시 낸다(reissue가 참일 때).
+    정지 화면에서는 그것이 맞지만, 캡처가 멎은 것과 구분되지 않는다. 실측: 창이 있는 가상 데스크톱을 떠나거나
+    전체 화면 앱이 앞에 있으면 WGC가 새 이미지를 주지 않았고, 에이전트는 멈춘 화면을 보며 10분을 돌았다.
+    구분은 세션이 한다(게임이 프레임을 내는지 성능 수집으로 안다). 멎었다고 보면 reissue를 끈다.
     백엔드의 소유는 호출한 쪽이다. stop()은 백엔드를 닫지 않는다.
     """
     ERROR_INTERVAL_MS = 1000
@@ -318,6 +321,9 @@ class CaptureThread:
         self._period_ns = int(1e9 / fps)
         self._event_ns = int(1e9 / event_hz)
         self._stale_ns = int(stale_ms * 1e6)
+        # 변화가 없을 때 직전 이미지를 다시 낼지. 세션이 "게임은 그리고 있는데 캡처에 새 이미지가 없다"를
+        # 확인하면 False로 바꾼다. 그러면 프레임이 낡아 에이전트가 눈먼 상태로 간다(불변식 I7)
+        self.reissue = True
         self._lock = threading.Lock()
         self._ring: deque[Frame] = deque(maxlen=max(1, ring))
         self._frame_id = 0
@@ -363,7 +369,7 @@ class CaptureThread:
                 self._grab_ms.append(grab_ms)
             else:
                 self._unchanged += 1
-            if self._last_image is not None:
+            if self._last_image is not None and (image is not None or self.reissue):
                 self._frame_id += 1
                 frame = Frame(self._frame_id, now, self._last_image)
                 self._ring.append(frame)
