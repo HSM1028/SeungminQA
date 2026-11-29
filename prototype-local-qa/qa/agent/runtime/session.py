@@ -121,6 +121,24 @@ def _window_state(hwnd: int) -> str:
     return 'hung' if user32.IsHungAppWindow(ctypes.c_void_p(hwnd)) else 'ok'
 
 
+def _nudge_window(hwnd: int, timeout_ms: int = 50) -> bool:
+    """창에 빈 메시지(WM_NULL)를 보내 답하는지 본다. 답하면 True. 게임 상태는 바뀌지 않는다.
+
+    실측(11-28): 아레나(Unity 6000.3) 창은 정상으로 그리는 중에도 5초마다 응답 없음으로 표시된다. 그 상태에서
+    Windows가 창을 대체 창(Ghost)으로 바꾸면 WGC가 새 화면을 주지 않는다(600초 실행에서 16~160초 구간).
+    빈 메시지를 보내자 대체 창이 사라지고 캡처가 돌아왔고, 1초마다 보내는 동안에는 응답 없음 표시가 한 번도
+    붙지 않았다(21초 동안 0회, 안 보낼 때 4회). 정말 멎은 창은 답하지 않으므로 hang 판정은 그대로다.
+    """
+    import ctypes
+    from ctypes import wintypes
+    send = ctypes.windll.user32.SendMessageTimeoutW
+    send.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM, wintypes.UINT, wintypes.UINT,
+                     ctypes.POINTER(ctypes.c_size_t)]
+    send.restype = wintypes.LPARAM
+    result = ctypes.c_size_t()                # 64비트에서 8바이트(PDWORD_PTR)
+    return bool(send(hwnd, 0, 0, 0, 0x0002, timeout_ms, ctypes.byref(result)))   # WM_NULL, SMTO_ABORTIFHUNG
+
+
 class _HangWatch:
     """창이 응답 없음으로 보고된 검사가 몇 번 이어졌는지 센다. 프레임이 계속 나오고 있으면 멎은 것으로 치지 않는다.
 
@@ -372,6 +390,8 @@ def run_session(opt: SessionOptions) -> dict:
                     elif hang.check(state, _frames_shown(perf_sources)):
                         reason = 'hang'
                         stop.set()
+                    else:
+                        _nudge_window(hwnd)       # 응답 없음 표시와 대체 창을 막는다(_nudge_window의 실측)
                     if hang.overruled and not noted:
                         noted = True
                         notes.append('창이 응답 없음으로 보고됐지만 프레임이 계속 나와 멎은 것으로 보지 않았습니다')
@@ -382,7 +402,8 @@ def run_session(opt: SessionOptions) -> dict:
                     if lost and not blind_noted:
                         blind_noted = True
                         notes.append('게임은 프레임을 내는데 캡처가 새 화면을 받지 못한 구간이 있습니다'
-                                     '(창이 다른 가상 데스크톱에 있거나 전체 화면 앱이 앞에 있을 때 생깁니다)')
+                                     '(창이 응답 없음 대체 창으로 바뀌었거나, 다른 가상 데스크톱에 있거나, '
+                                     '전체 화면 앱이 앞에 있을 때 생깁니다)')
 
         threading.Thread(target=watch, name='session-watch', daemon=True).start()
         try:

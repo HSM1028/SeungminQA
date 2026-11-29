@@ -8,7 +8,7 @@ import unittest
 from agent.contracts import Pose
 from agent.eval import map_eval
 from agent.runtime.agent import MAP_RADIUS_M, MAP_TRUST_MS, Agent
-from agent.runtime.session import HANG_CHECKS, _CaptureWatch, _HangWatch, _frames_shown
+from agent.runtime.session import HANG_CHECKS, _CaptureWatch, _HangWatch, _frames_shown, _nudge_window
 from agent.tests.simgame import FakeClock, SimGame, sim_card
 from agent.timeline.bus import TimelineBus
 from agent.world.gamecard import GameCard
@@ -245,6 +245,13 @@ class CaptureValidityTest(unittest.TestCase):
             self.assertLess(map_eval.capture_fresh(self.write(tmp, 18070, 242)), map_eval.CAPTURE_FRESH_MIN)
             self.assertIsNone(map_eval.capture_fresh(self.write(tmp, 0, 0)))
         self.assertIsNone(map_eval.capture_fresh('no/such/folder'))
+
+
+class NudgeWindowTest(unittest.TestCase):
+    """빈 메시지로 창이 답하는지 본다. 없는 창에는 거짓을 돌려주고 예외를 내지 않는다."""
+
+    def test_a_missing_window_does_not_answer(self):
+        self.assertFalse(_nudge_window(0x7FFFFFF0))
 
 
 if __name__ == '__main__':
