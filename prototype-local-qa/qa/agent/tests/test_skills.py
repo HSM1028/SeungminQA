@@ -528,6 +528,100 @@ class TestLocate(unittest.TestCase):
         self.assertEqual(slm.calls, [])
 
 
+class TestDoubtTarget(unittest.TestCase):
+    def harness(self, objective='terminal', slm=None):
+        h = Harness({'slm': slm} if slm is not None else None)
+        h.bb.set('objective', {'id': objective, 'type': 't', 'text': '', 't_ns': 0})
+        return h
+
+    def test_registered_as_instant_with_no_required_args(self):
+        spec = REG.get_action('doubt_target')
+        self.assertTrue(spec.instant)
+        self.assertEqual(spec.required, set())
+
+    def test_first_call_clears_target_and_records_doubt(self):
+        h = self.harness()
+        h.put_target('left', 1000)
+        self.assertIs(act(h, 'doubt_target', 1000), S)
+        self.assertIsNone(h.bb.get('target'))
+        self.assertEqual(h.bb.get('target_doubt'),
+                         {'objective': 'terminal', 'fails': 1, 'until_ns': 6_000_000_000})
+        self.assertEqual(h.events, [('bt', 'target_doubt', {'objective': 'terminal', 'fails': 1, 'block_ms': 5000})])
+
+    def test_consecutive_failures_back_off_exponentially_to_the_cap(self):
+        h = self.harness()
+        blocks = []
+        for i in range(6):
+            act(h, 'doubt_target', 1000 * i)
+            blocks.append(h.events[-1][2]['block_ms'])
+        self.assertEqual(blocks, [5000, 10000, 20000, 40000, 60000, 60000])
+        self.assertEqual([e[2]['fails'] for e in h.events], [1, 2, 3, 4, 5, 6])
+        self.assertEqual(h.bb.get('target_doubt')['until_ns'], 5_000_000_000 + 60_000_000_000)
+
+    def test_custom_base_and_max(self):
+        h = self.harness()
+        for _ in range(3):
+            act(h, 'doubt_target', 0, base_ms=1000, max_ms=3000)
+        self.assertEqual([e[2]['block_ms'] for e in h.events], [1000, 2000, 3000])
+
+    def test_doubt_hides_a_fresh_answer_until_it_expires(self):
+        h = self.harness()
+        act(h, 'doubt_target', 1000)                              # until 6000 ms
+        h.put_target('left', 5000)
+        self.assertFalse(cond(h, 'target_seen', 5500))
+        self.assertFalse(cond(h, 'target_seen', 5999, max_age_ms=5000))
+        self.assertTrue(cond(h, 'target_seen', 6000, max_age_ms=5000))
+
+    def test_doubt_does_not_change_calls_with_where(self):
+        h = self.harness()
+        act(h, 'doubt_target', 1000)
+        h.put_target('left', 2000)
+        self.assertTrue(cond(h, 'target_seen', 2500, where='left'))
+        self.assertFalse(cond(h, 'target_seen', 2500, where='right'))
+        h.put_target('none', 2000)
+        self.assertTrue(cond(h, 'target_seen', 2500, where='none'))
+
+    def test_locate_does_not_ask_while_doubted(self):
+        slm = FakeSlm(True)
+        h = self.harness(slm=slm)
+        act(h, 'doubt_target', 1000)                              # until 6000 ms
+        self.assertIs(act(h, 'locate', 2000, target='terminal'), F)
+        self.assertIs(act(h, 'locate', 5999, target='terminal'), F)
+        self.assertEqual(slm.calls, [])
+        self.assertIs(act(h, 'locate', 6000, target='terminal'), S)
+        self.assertEqual(len(slm.calls), 1)
+
+    def test_changed_objective_ignores_and_restarts_the_doubt(self):
+        h = self.harness('terminal')
+        act(h, 'doubt_target', 1000)
+        act(h, 'doubt_target', 1100)                              # fails=2
+        h.put_target('left', 1200)
+        self.assertFalse(cond(h, 'target_seen', 1200))
+        h.bb.set('objective', {'id': 'exit', 'type': 'reach', 'text': '', 't_ns': 0})
+        self.assertTrue(cond(h, 'target_seen', 1200))
+        slm = FakeSlm(True)
+        h.services['slm'] = slm
+        self.assertIs(act(h, 'locate', 1200, target='exit'), S)
+        act(h, 'doubt_target', 1300)
+        self.assertEqual(h.events[-1][2], {'objective': 'exit', 'fails': 1, 'block_ms': 5000})
+        self.assertEqual(h.bb.get('target_doubt')['objective'], 'exit')
+
+    def test_no_objective_is_a_valid_scope(self):
+        h = Harness()
+        act(h, 'doubt_target', 0)
+        h.put_target('center', 100)
+        self.assertFalse(cond(h, 'target_seen', 100))
+        self.assertEqual(h.events[-1][2]['objective'], None)
+
+    def test_malformed_doubt_is_ignored(self):
+        h = self.harness()
+        h.bb.set('target_doubt', 'x')
+        h.put_target('left', 0)
+        self.assertTrue(cond(h, 'target_seen', 0))
+        act(h, 'doubt_target', 0)
+        self.assertEqual(h.events[-1][2]['fails'], 1)
+
+
 class TestLocateTargetRequest(unittest.TestCase):
     def test_schema_is_closed_and_strict_shaped(self):
         system, text, schema, validate = locate_target('exit door')

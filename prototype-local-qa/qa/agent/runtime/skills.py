@@ -4,6 +4,7 @@
 틱 안에서 OCR·하위 프로세스·파일·sleep을 쓰지 않는다.
   bb['text']   {영역: {'text', 'raw', 't_ns'}}
   bb['target'] {'target': str, 'where': 'left'|'center'|'right'|'none', 't_ns': int}
+  bb['target_doubt'] {'objective': 현재 목표 id|None, 'fails': int, 'until_ns': int}  (doubt_target이 씀)
 서비스(ctx.services): card(조작 이름 → 키), slm(ask(kind, ctx, **kw) -> bool).
 """
 from __future__ import annotations
@@ -56,6 +57,20 @@ def _target(ctx, max_age_ms: float) -> Optional[dict]:
     return None
 
 
+def _objective_id(ctx) -> Optional[str]:
+    cur = ctx.bb.get('objective')
+    return cur.get('id') if isinstance(cur, dict) else None
+
+
+def _doubted(ctx) -> bool:
+    """지금 목표에서 SLM의 답을 믿지 않는 기간이다(doubt_target이 적은 until_ns 전).
+    이 키와 목표는 틱을 도는 쪽만 쓰므로 틱 시작 때 찍은 ctx.snap이 아니라 ctx.bb를 읽는다.
+    그래야 같은 틱에 방금 적은 불신이나 방금 바뀐 목표가 바로 보인다."""
+    d = ctx.bb.get('target_doubt')
+    return (isinstance(d, dict) and d.get('objective') == _objective_id(ctx)
+            and isinstance(d.get('until_ns'), (int, float)) and ctx.now_ns < d['until_ns'])
+
+
 def _key(ctx, name: str) -> Optional[str]:
     card = ctx.services.get('card')
     control = card.control(name) if card is not None else None
@@ -76,11 +91,14 @@ def text_any(ctx, roi: str, max_age_ms: float = TEXT_FRESH_MS) -> bool:
 
 
 def target_seen(ctx, where: Optional[str] = None, max_age_ms: float = TARGET_FRESH_MS) -> bool:
-    """신선한 target이 있고, where가 주어지면 같은 쪽, 없으면 none이 아닌 것."""
+    """신선한 target이 있고, where가 주어지면 같은 쪽, 없으면 none이 아닌 것.
+    where가 없을 때는 불신 중(doubt_target)이면 그 답을 믿지 않아 False."""
     t = _target(ctx, max_age_ms)
     if t is None:
         return False
-    return t['where'] == where if where is not None else t['where'] != 'none'
+    if where is not None:
+        return t['where'] == where
+    return t['where'] != 'none' and not _doubted(ctx)
 
 
 def objective_text_is(ctx, pattern: str) -> bool:
@@ -91,9 +109,10 @@ def objective_text_is(ctx, pattern: str) -> bool:
 # ---------------------------------------------------------------- 즉시형 행동
 
 def locate(ctx, target: str) -> Status:
-    """target이 어느 쪽에 보이는지 SLM에 묻는다. 기다리지 않는다. 요청을 넣었으면 SUCCESS."""
+    """target이 어느 쪽에 보이는지 SLM에 묻는다. 기다리지 않는다. 요청을 넣었으면 SUCCESS.
+    불신 중(doubt_target)에는 묻지 않고 FAILURE(그동안은 GPU를 쓰지 않는다)."""
     bridge = ctx.services.get('slm')
-    if bridge is None or not str(target).strip():
+    if bridge is None or not str(target).strip() or _doubted(ctx):
         return FAILURE
     return SUCCESS if bridge.ask('locate_target', ctx, target=target) else FAILURE
 
@@ -110,6 +129,22 @@ def turn_to_target(ctx, units: int = LOOK_UNITS) -> Status:
     if not ctx.actuator.send(Intent('move', dx=dx, dy=0, tag='look')):
         return FAILURE
     ctx.bb.set('target', None)      # 돌기 전의 답이다. 같은 답으로 또 돌지 않게 새 답을 기다린다
+    return SUCCESS
+
+
+def doubt_target(ctx, base_ms: float = 5000, max_ms: float = 60000) -> Status:
+    """답을 따라 접근했는데 기대한 결과가 안 났다. 그 답을 한동안 믿지 않는다(지수 백오프).
+    같은 목표에서 연달아 헛걸음할수록 base_ms, 2배, 4배...로 늘고 max_ms에서 멈춘다.
+    목표가 바뀌면 처음부터 센다. 지금 답은 지운다."""
+    objective = _objective_id(ctx)
+    prev = ctx.bb.get('target_doubt')
+    fails = prev.get('fails', 0) if isinstance(prev, dict) and prev.get('objective') == objective else 0
+    fails += 1
+    block_ms = min(max_ms, base_ms * 2 ** (fails - 1))
+    ctx.bb.set('target_doubt', {'objective': objective, 'fails': fails,
+                                'until_ns': ctx.now_ns + int(block_ms * 1_000_000)})
+    ctx.bb.set('target', None)
+    ctx.emit('bt', 'target_doubt', {'objective': objective, 'fails': fails, 'block_ms': block_ms})
     return SUCCESS
 
 
@@ -242,6 +277,7 @@ def register_skill_leaves(registry: Registry) -> None:
     registry.register_condition('objective_text_is', objective_text_is)
     registry.register_action('locate', locate, instant=True)
     registry.register_action('turn_to_target', turn_to_target, instant=True)
+    registry.register_action('doubt_target', doubt_target, instant=True)
     registry.register_action('mark_objective', mark_objective, instant=True)
     registry.register_action('complete_objective', complete_objective, instant=True)
     registry.register_action('finish_goal', finish_goal, instant=True)

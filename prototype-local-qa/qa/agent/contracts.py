@@ -44,7 +44,7 @@ EVENT_KINDS = frozenset({
     'recovery_start', 'recovery_end', 'objective_start', 'objective_done',
     'objective_blocked', 'progress',
     # SLM
-    'slm_request', 'slm_response', 'slm_timeout', 'slm_rejected', 'target_located',
+    'slm_request', 'slm_response', 'slm_timeout', 'slm_rejected', 'target_located', 'target_doubt',
     # 비정상 플레이
     'probe_start', 'probe_action', 'probe_end',
     # 교란 주입과 QA
@@ -96,6 +96,7 @@ EVENT_DATA = {
     'slm_timeout': 'id, kind, ms',
     'slm_rejected': 'id, kind, reason',
     'target_located': 'target, where',                 # SLM이 답한 대상의 방향(left|center|right|none)
+    'target_doubt': 'objective, fails, block_ms',       # 접근했는데 기대한 결과가 없어 SLM의 방향 답을 block_ms 동안 믿지 않는다
     'probe_start': 'id, kind, place, budget_ms',
     'probe_action': 'id, step, kind, key',
     'probe_end': 'id, kind, ms, returned, reason',         # returned: 예산 안에 진행으로 돌아갔는가
@@ -286,6 +287,7 @@ class Blackboard:
       pitch_units    int           set_pitch가 지금까지 보낸 세로 시점 이동의 합(마우스 단위, 아래가 양수)
       text           dict          느린 지각이 읽은 글자 {영역: {'text', 'raw', 't_ns'}}
       target         dict | None   SLM이 답한 대상의 방향 {'target', 'where', 't_ns'}
+      target_doubt   dict | None   그 답을 믿지 않는 기간 {'objective', 'fails', 'until_ns'}. doubt_target이 쓴다
     """
 
     def __init__(self, initial: Optional[Mapping[str, Any]] = None) -> None:
