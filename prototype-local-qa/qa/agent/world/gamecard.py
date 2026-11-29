@@ -223,6 +223,67 @@ POSE_SOURCES = ('odometry',)
 """map.pose_source로 쓸 수 있는 자기 위치 출처. odometry는 보낸 입력(걸음 속도·시선 회전량)으로 추정한다."""
 
 
+EXPLORERS = ('sectors', 'visual')
+"""map.explorer로 쓸 수 있는 탐색 방식. sectors는 지금의 탐색, visual은 깊이 지각을 쓰는 새 탐색."""
+
+DEFAULT_EXPLORER = 'sectors'
+
+DEFAULT_CAMERA = {'hfov_deg': 107.5, 'vfov_deg': 75, 'eye_m': 1.6}
+"""map.camera가 없을 때의 값(아레나 기준). 화각은 도, eye_m은 눈높이(미터)."""
+
+DEFAULT_NEAR_WALL = {'stop': 0.7, 'frames': 2}
+"""perception.near_wall이 없을 때의 값. 문턱은 자리만 잡은 값이다."""
+
+DEFAULT_DEPTH = {'model': 'depth-anything/Depth-Anything-V2-Small-hf', 'short_side': 308, 'hz': 5, 'strips': 16}
+"""perception.depth가 없을 때의 값."""
+
+
+def _check_camera(cam: Any, out: list[str]) -> None:
+    if not isinstance(cam, dict):
+        out.append('map.camera: 객체가 아님')
+        return
+    for k in DEFAULT_CAMERA:
+        if k in cam and (not _num(cam[k]) or cam[k] <= 0):
+            out.append(f'map.camera.{k}: 양수여야 함')
+
+
+def _check_perception(spec: Any, out: list[str]) -> None:
+    """perception 섹션(선택). 있는 항목만 검사하고, 모르는 키는 무시한다."""
+    if not isinstance(spec, dict):
+        out.append('perception: 객체가 아님')
+        return
+    for name in ('near_wall', 'depth', 'door'):
+        if name in spec and not isinstance(spec[name], dict):
+            out.append(f'perception.{name}: 객체가 아님')
+    nw = spec.get('near_wall')
+    if isinstance(nw, dict):
+        if 'stop' in nw and (not _num(nw['stop']) or not 0 <= nw['stop'] <= 1):
+            out.append('perception.near_wall.stop: 0..1이어야 함')
+        if 'frames' in nw and (not _int(nw['frames']) or nw['frames'] < 1):
+            out.append('perception.near_wall.frames: 1 이상 정수여야 함')
+    depth = spec.get('depth')
+    if isinstance(depth, dict):
+        if 'model' in depth and not _text(depth['model']):
+            out.append('perception.depth.model: 비어 있지 않은 문자열이어야 함')
+        if 'hz' in depth and (not _num(depth['hz']) or depth['hz'] <= 0):
+            out.append('perception.depth.hz: 양수여야 함')
+        for k in ('short_side', 'strips', 'near_frames', 'near_strips'):     # 픽셀 수, 띠 수, 장 수는 정수다
+            if k in depth and (not _int(depth[k]) or depth[k] < 1):
+                out.append(f'perception.depth.{k}: 1 이상 정수여야 함')
+        for k in ('open_min', 'near_stop'):
+            if k in depth and (not _num(depth[k]) or not 0 <= depth[k] <= 1):
+                out.append(f'perception.depth.{k}: 0..1이어야 함')
+    door = spec.get('door')
+    if isinstance(door, dict):
+        for k in ('hsv_lo', 'hsv_hi'):
+            if k in door and (not isinstance(door[k], (list, tuple)) or len(door[k]) != 3
+                              or not all(_num(c) for c in door[k])):
+                out.append(f'perception.door.{k}: 길이 3의 숫자 목록이어야 함')
+        for k in ('min_width', 'min_height'):
+            if k in door and (not _num(door[k]) or not 0 <= door[k] <= 1):
+                out.append(f'perception.door.{k}: 0..1이어야 함')
+
+
 def _check_map(spec: Any, controls: Any, out: list[str]) -> None:
     """map 섹션(선택). 없으면 지도를 끈다는 뜻이라 검사하지 않는다. 모르는 키는 다른 섹션처럼 무시한다."""
     if spec is None:
@@ -230,6 +291,10 @@ def _check_map(spec: Any, controls: Any, out: list[str]) -> None:
     if not isinstance(spec, dict):
         out.append('map: 객체가 아님')
         return
+    if 'explorer' in spec and spec['explorer'] not in EXPLORERS:
+        out.append(f'map.explorer: {list(EXPLORERS)} 중 하나여야 함')
+    if 'camera' in spec:
+        _check_camera(spec['camera'], out)
     source = spec.get('pose_source')
     if source not in POSE_SOURCES:
         out.append(f'map.pose_source: {list(POSE_SOURCES)} 중 하나여야 함')
@@ -275,6 +340,8 @@ def validate_card(data: Any) -> list[str]:
         _check_controls(data['controls'], out)
     if 'map' in data:
         _check_map(data['map'], data.get('controls'), out)
+    if 'perception' in data:
+        _check_perception(data['perception'], out)
     if 'states' in data:
         _check_states(data['states'], out)
     if 'transitions' in data:
@@ -350,6 +417,34 @@ class GameCard:
         """map 섹션의 사본. 섹션이 없으면 None(지도를 끈다)."""
         m = self.data.get('map')
         return copy.deepcopy(m) if m is not None else None
+
+    def explorer(self) -> str:
+        """탐색 방식 'sectors' | 'visual'. map 섹션이나 map.explorer가 없으면 'sectors'."""
+        return (self.data.get('map') or {}).get('explorer', DEFAULT_EXPLORER)
+
+    def camera(self) -> dict:
+        """카메라 {'hfov_deg', 'vfov_deg', 'eye_m'}. 카드에 적지 않은 값은 기본값. 사본."""
+        c = copy.deepcopy(DEFAULT_CAMERA)
+        c.update(copy.deepcopy((self.data.get('map') or {}).get('camera') or {}))
+        return c
+
+    def near_wall(self) -> dict:
+        """벽 가까움 설정 {'stop', 'frames'}. 카드에 적지 않은 값은 기본값. 사본."""
+        return self._perception('near_wall', DEFAULT_NEAR_WALL)
+
+    def depth(self) -> dict:
+        """깊이 지각 설정 {'model', 'short_side', 'hz', 'strips'}. 카드에 적지 않은 값은 기본값. 사본."""
+        return self._perception('depth', DEFAULT_DEPTH)
+
+    def door(self) -> Optional[dict]:
+        """문 규칙. 카드의 perception.door 사본(hsv_lo, hsv_hi, min_width 중 적은 것). 없으면 None(문을 찾지 않는다)."""
+        d = (self.data.get('perception') or {}).get('door')
+        return copy.deepcopy(d) if d is not None else None
+
+    def _perception(self, name: str, defaults: dict) -> dict:
+        p = copy.deepcopy(defaults)
+        p.update(copy.deepcopy((self.data.get('perception') or {}).get(name) or {}))
+        return p
 
     def input_modes(self) -> tuple[str, ...]:
         """이 게임에서 쓸 수 있는 입력 모드. 카드에 적지 않으면 OS 입력만이다."""

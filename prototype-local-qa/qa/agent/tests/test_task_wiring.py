@@ -10,8 +10,9 @@ from pathlib import Path
 from agent.bt.loader import TreeError, load_tree, validate_tree
 from agent.bt.nodes import TickContext
 from agent.bt.registry import default_registry
-from agent.contracts import Belief, Blackboard, Status
+from agent.contracts import Belief, Blackboard, Intent, Status
 from agent.incidents.pipeline import IncidentPipeline
+from agent.perception.ocr import normalize
 from agent.runtime.agent import Agent
 from agent.runtime.monitors import SlmBridge
 from agent.tests.simgame import FakeClock, SimGame, sim_card
@@ -177,6 +178,120 @@ class ArenaTaskTreeTest(unittest.TestCase):
         self.assertEqual([(d['id'], d['ok']) for d in rig.kinds('objective_done')],
                          [('terminal', True), ('exit', True)])
         self.assertIsNone(rig.agent.bb.get('goal'))
+
+
+class ScriptedSlm:
+    """services['slm'] 자리에 끼우는 가짜. 묻는 즉시 정한 쪽으로 target을 쓴다(where가 None이면 요청을 거절한다)."""
+
+    def __init__(self, where) -> None:
+        self.where = where
+        self.asks: list = []
+
+    def ask(self, kind, ctx, **kw) -> bool:
+        if self.where is None or kind != 'locate_target':
+            return False
+        self.asks.append(ctx.now_ns)
+        ctx.bb.set('target', {'target': kw.get('target'), 'where': self.where, 't_ns': ctx.now_ns})
+        return True
+
+
+class ArenaTreeReactionsTest(unittest.TestCase):
+    """실제 아레나 과제 트리 위에서 SLM 답 → 접근 → 불신 → 탐색, 그리고 문 앞의 E를 본다."""
+
+    def make(self, where='center', task='Find the terminal') -> TaskRig:
+        rig = TaskRig()
+        rig.ocr.screen['task'] = task
+        rig.game.x = 0.0                                        # 몇 초를 걸어도 벽(100)에 닿지 않게 한다
+        self.slm = ScriptedSlm(where)
+        rig.agent.services['slm'] = self.slm
+        return rig
+
+    def run_until(self, rig, done, limit=80) -> None:
+        for _ in range(limit):
+            rig.run(1)
+            if done():
+                return
+        self.fail(f'{limit}틱 안에 일어나지 않았다')
+
+    @staticmethod
+    def entered(events) -> list:
+        return [e['data']['name'] for e in events if e['kind'] == 'subtree_enter']
+
+    @staticmethod
+    def taps(rig) -> list:
+        return [i for i in rig.game.intents if i.kind == 'tap' and i.key == 'e']
+
+    def test_terminal_answer_never_confirmed_is_doubted_once_then_the_map_is_explored(self):
+        rig = self.make('center')
+        self.run_until(rig, lambda: rig.kinds('target_doubt'))      # 2초 걸어도 Hold E가 안 뜬다
+        self.assertEqual(rig.kinds('target_doubt'), [{'objective': 'terminal', 'fails': 1, 'block_ms': 5000}])
+        mark, asked = len(rig.events), len(self.slm.asks)
+
+        rig.run(40)                                             # 불신은 5초다
+        self.assertEqual(len(rig.kinds('target_doubt')), 1)
+        self.assertIn('explore_map', self.entered(rig.events[mark:]))
+        self.assertEqual(len(self.slm.asks), asked)             # 불신 중에는 SLM에 묻지 않는다
+
+    def test_locate_is_asked_again_after_the_doubt_expires(self):
+        rig = self.make('center')
+        self.run_until(rig, lambda: rig.kinds('target_doubt'))
+        asked = len(self.slm.asks)
+        rig.run(40)
+        self.assertEqual(len(self.slm.asks), asked)
+        self.run_until(rig, lambda: len(self.slm.asks) > asked, limit=60)
+        self.assertEqual(len(rig.kinds('target_doubt')), 1)     # 다시 묻기 전까지 새 불신은 없다
+
+    def test_hold_e_read_while_walking_activates_without_doubt(self):
+        rig = self.make('center')
+        self.run_until(rig, lambda: self.slm.asks)
+        rig.run(3)
+        self.assertIn('w', rig.game.held())                     # 답을 따라 걷는 중이다
+        rig.ocr.screen['prompt'] = 'Hold E'
+        self.run_until(rig, lambda: 'e' in rig.game.held(), limit=10)
+        rig.run(10)
+        self.assertGreaterEqual(rig.e_held_ticks, 5)            # 단말기를 누르고 있다
+        self.assertEqual(rig.kinds('target_doubt'), [])
+
+    def test_exit_approach_is_doubted_once_per_approach(self):
+        rig = self.make('center', task='Go to the exit')
+        self.run_until(rig, lambda: rig.kinds('target_doubt'))
+        self.assertEqual(rig.kinds('target_doubt'), [{'objective': 'exit', 'fails': 1, 'block_ms': 5000}])
+        rig.run(40)
+        self.assertEqual(len(rig.kinds('target_doubt')), 1)     # 불신 중에는 접근하지 않는다
+        asked = len(self.slm.asks)
+        rig.game.x = 0.0
+        self.run_until(rig, lambda: len(self.slm.asks) > asked, limit=60)
+        self.run_until(rig, lambda: len(rig.kinds('target_doubt')) >= 2, limit=40)
+        rig.run(10)
+        self.assertEqual([d['fails'] for d in rig.kinds('target_doubt')], [1, 2])   # 접근 한 번에 한 번씩
+
+    def test_press_e_read_after_the_turn_is_tapped_without_doubt(self):
+        rig = self.make('left')                                 # 왼쪽이라는 답: 돌고 나서 걷는다
+        self.run_until(rig, lambda: [i for i in rig.game.intents if i.kind == 'move' and i.dx == -200])
+        rig.ocr.screen['prompt'] = 'Press E'                    # 돈 뒤에 읽히는 문 앞 안내
+        rig.run(3)
+        self.assertTrue(self.taps(rig))
+        self.assertEqual(rig.kinds('target_doubt'), [])
+
+    def test_press_e_read_before_a_turn_is_not_tapped(self):
+        rig = self.make(None)                                   # SLM 답이 없다. 탐색만 한다
+        self.run_until(rig, lambda: rig.kinds('objective_start'))
+        rig.run(2)
+        rig.agent.slow = None                                   # 글자를 읽은 프레임의 시각을 직접 정하려고 대본으로 쓴다
+
+        def script_prompt(t_ns):
+            rig.agent.bb.set('text', {
+                'task': {'text': 'find the terminal', 'raw': 'Find the terminal', 't_ns': t_ns},
+                'prompt': {'text': normalize('Press E'), 'raw': 'Press E', 't_ns': t_ns}})
+
+        def read_then_turn():
+            script_prompt(rig.clock() - 100 * MS)               # 100 ms 전 프레임에서 안내를 읽고
+            rig.agent.actuator.send(Intent('move', dx=300, dy=0, tag='look'))   # 그 뒤에 돌아섰다
+        rig.run(1, each=read_then_turn)
+        self.assertEqual(self.taps(rig), [])                    # 돌아선 뒤의 E는 쓸모없다
+
+        rig.run(1, each=lambda: script_prompt(rig.clock()))     # 돈 뒤의 프레임에서 읽은 안내
+        self.assertEqual(len(self.taps(rig)), 1)
 
 
 class FakeAdvisor:

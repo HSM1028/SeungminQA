@@ -454,6 +454,31 @@ class MapSectionTest(unittest.TestCase):
                 self.assertTrue(validate_card(d))
 
 
+class DepthStopConfigTest(unittest.TestCase):
+    """깊이 근접 멈춤과 문 높이의 카드 값 검사(11-29 독립 리뷰: near_frames 0이면 hop마다 바로 멈춘다)."""
+
+    def card_with(self, section, key, value):
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['perception'] = {section: {key: value}}
+        return d
+
+    def test_bad_values_are_rejected(self):
+        for section, key, bad in (('depth', 'near_frames', 0), ('depth', 'near_frames', 1.5),
+                                  ('depth', 'near_strips', 0), ('depth', 'near_stop', 1.2),
+                                  ('depth', 'near_stop', -0.1), ('depth', 'open_min', 2),
+                                  ('door', 'min_height', 1.5), ('door', 'min_height', 'x')):
+            with self.subTest(section=section, key=key, bad=bad):
+                errors = validate_card(self.card_with(section, key, bad))
+                self.assertTrue(any(f'perception.{section}.{key}' in e for e in errors), errors)
+
+    def test_good_values_pass(self):
+        for section, key, good in (('depth', 'near_frames', 1), ('depth', 'near_strips', 2),
+                                   ('depth', 'near_stop', 0.8), ('depth', 'open_min', 0.4),
+                                   ('door', 'min_height', 0.25)):
+            with self.subTest(section=section, key=key):
+                self.assertEqual(validate_card(self.card_with(section, key, good)), [])
+
+
 if __name__ == '__main__':
     unittest.main()
 
@@ -500,3 +525,142 @@ class InputModeTest(unittest.TestCase):
         games = Path(__file__).resolve().parents[2] / 'games'
         self.assertEqual(GameCard.load(games / 'arena' / 'gamecard.json').input_modes(), ('os', 'virtual'))
         self.assertEqual(GameCard.load(games / 'stardew' / 'gamecard.json').input_modes(), ('os',))
+
+
+class VisualExplorationConfigTest(unittest.TestCase):
+    """시각 탐색 설정: map.explorer, map.camera, perception. 모두 선택 항목이다."""
+
+    def card(self, map_changes=None, perception=None):
+        """오도메트리가 가능한 카드에 map·perception 항목을 더한다."""
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['map'] = {'pose_source': 'odometry', 'walk_mps': 4.0}
+        d['map'].update(copy.deepcopy(map_changes or {}))
+        if perception is not None:
+            d['perception'] = copy.deepcopy(perception)
+        return d
+
+    def assertProblem(self, data, text):
+        problems = validate_card(data)
+        self.assertTrue(any(text in p for p in problems), f'{text!r} not in {problems}')
+
+    def test_real_cards_pass_validation(self):
+        games = Path(__file__).resolve().parents[2] / 'games'
+        for name in ('arena', 'stardew'):
+            with self.subTest(game=name):
+                data = json.loads((games / name / 'gamecard.json').read_text(encoding='utf-8'))
+                self.assertEqual(validate_card(data), [])
+
+    def test_arena_card_values(self):
+        card = GameCard.load(ARENA_CARD)
+        self.assertEqual(card.explorer(), 'visual')
+        self.assertEqual(card.camera(), {'hfov_deg': 107.5, 'vfov_deg': 75, 'eye_m': 1.6})
+        self.assertEqual(card.near_wall(), {'stop': 0.7, 'frames': 2})
+        self.assertEqual(card.depth()['strips'], 16)
+        door = card.door()
+        self.assertEqual(door['hsv_lo'], [5, 45, 30])
+        self.assertEqual(door['hsv_hi'], [16, 90, 125])
+        self.assertEqual(door['min_width'], 0.04)
+
+    def test_defaults_when_items_are_absent(self):
+        for d in (copy.deepcopy(VIRTUAL_CARD), self.card()):
+            with self.subTest(has_map='map' in d):
+                self.assertEqual(validate_card(d), [])
+                card = GameCard.from_dict(d)
+                self.assertEqual(card.explorer(), 'sectors')
+                self.assertEqual(card.camera(), {'hfov_deg': 107.5, 'vfov_deg': 75, 'eye_m': 1.6})
+                self.assertEqual(card.near_wall(), {'stop': 0.7, 'frames': 2})
+                self.assertEqual(card.depth(), {'model': 'depth-anything/Depth-Anything-V2-Small-hf',
+                                                'short_side': 308, 'hz': 5, 'strips': 16})
+                self.assertIsNone(card.door())
+
+    def test_partial_items_fill_in_defaults(self):
+        card = GameCard.from_dict(self.card({'explorer': 'visual', 'camera': {'hfov_deg': 90}},
+                                            {'near_wall': {'stop': 0.5}, 'depth': {'hz': 10}}))
+        self.assertEqual(card.explorer(), 'visual')
+        self.assertEqual(card.camera(), {'hfov_deg': 90, 'vfov_deg': 75, 'eye_m': 1.6})
+        self.assertEqual(card.near_wall(), {'stop': 0.5, 'frames': 2})
+        self.assertEqual(card.depth()['hz'], 10)
+        self.assertEqual(card.depth()['short_side'], 308)
+
+    def test_accessors_return_copies(self):
+        card = GameCard.from_dict(self.card({}, {'door': {'hsv_lo': [1, 2, 3], 'hsv_hi': [4, 5, 6]}}))
+        card.camera()['eye_m'] = 99
+        card.near_wall()['stop'] = 99
+        card.depth()['hz'] = 99
+        card.door()['hsv_lo'][0] = 99
+        self.assertEqual(card.camera()['eye_m'], 1.6)
+        self.assertEqual(card.near_wall()['stop'], 0.7)
+        self.assertEqual(card.depth()['hz'], 5)
+        self.assertEqual(card.door()['hsv_lo'], [1, 2, 3])
+
+    def test_unknown_keys_are_ignored(self):
+        d = self.card({'camera': {'note': 'x'}}, {'extra': 1, 'near_wall': {'note': 'x'}})
+        self.assertEqual(validate_card(d), [])
+
+    def test_bad_explorer(self):
+        for bad in ('grid', '', None, 1, ['visual']):
+            with self.subTest(explorer=bad):
+                self.assertProblem(self.card({'explorer': bad}), 'map.explorer')
+
+    def test_bad_camera(self):
+        for key in ('hfov_deg', 'vfov_deg', 'eye_m'):
+            for bad in (0, -1, '90', None, True, float('nan')):
+                with self.subTest(key=key, value=bad):
+                    self.assertProblem(self.card({'camera': {key: bad}}), f'map.camera.{key}')
+        self.assertProblem(self.card({'camera': 'wide'}), 'map.camera')
+
+    def test_bad_near_wall(self):
+        for key, bad in (('stop', 1.5), ('stop', -0.1), ('stop', 'x'), ('stop', True),
+                         ('frames', 0), ('frames', 1.5), ('frames', '2'), ('frames', True)):
+            with self.subTest(key=key, value=bad):
+                self.assertProblem(self.card({}, {'near_wall': {key: bad}}), f'perception.near_wall.{key}')
+        self.assertEqual(validate_card(self.card({}, {'near_wall': {'stop': 1, 'frames': 1}})), [])
+
+    def test_bad_depth(self):
+        for key, bad in (('model', ''), ('model', 3), ('short_side', 0), ('hz', 0), ('hz', -5),
+                         ('strips', 0), ('strips', 'x'), ('hz', None)):
+            with self.subTest(key=key, value=bad):
+                self.assertProblem(self.card({}, {'depth': {key: bad}}), f'perception.depth.{key}')
+
+    def test_bad_door(self):
+        for key, bad in (('hsv_lo', [5, 60]), ('hsv_hi', [1, 2, 3, 4]), ('hsv_lo', 'abc'),
+                         ('hsv_hi', [1, 2, 'x']), ('hsv_lo', None), ('hsv_hi', [1, 2, True]),
+                         ('min_width', 1.5), ('min_width', -0.1), ('min_width', 'x')):
+            with self.subTest(key=key, value=bad):
+                self.assertProblem(self.card({}, {'door': {key: bad}}), f'perception.door.{key}')
+
+    def test_bad_section_shapes(self):
+        for spec in ('x', [], 4, True):
+            with self.subTest(perception=spec):
+                self.assertProblem(self.card({}, spec), 'perception:')
+        for name in ('near_wall', 'depth', 'door'):
+            for bad in ('x', [], 4):
+                with self.subTest(section=name, value=bad):
+                    self.assertProblem(self.card({}, {name: bad}), f'perception.{name}')
+
+    def test_invalid_visual_config_is_rejected_by_from_dict(self):
+        with self.assertRaises(CardError):
+            GameCard.from_dict(self.card({'explorer': 'grid'}))
+        with self.assertRaises(CardError):
+            GameCard.from_dict(self.card({}, {'depth': {'hz': 0}}))
+
+    def test_garbage_does_not_raise(self):
+        for g in (None, 1, 'x', [], {}, [[]], {'a': []}):
+            for spec in ({'camera': g}, {'explorer': g}):
+                validate_card(self.card(spec))
+            validate_card(self.card({}, g))
+            for name in ('near_wall', 'depth', 'door'):
+                validate_card(self.card({}, {name: g}))
+
+    def test_event_kinds_and_data(self):
+        from agent.contracts import EVENT_DATA, EVENT_KINDS
+        want = {
+            'view': ['frame_id', 'strips', 'ms'],
+            'scan': ['node', 'step', 'steps', 'yaw'],
+            'explore_stop': ['node', 'reason'],
+            'door_seen': ['node', 'bearing', 'width'],
+        }
+        for kind, keys in want.items():
+            with self.subTest(kind=kind):
+                self.assertIn(kind, EVENT_KINDS)
+                self.assertEqual([k.strip() for k in EVENT_DATA[kind].split(',')], keys)

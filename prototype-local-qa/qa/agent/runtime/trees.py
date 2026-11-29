@@ -133,9 +133,11 @@ def core_library(card) -> dict[str, dict]:
         'unstuck': _unstuck(card),
         'explore_forward': _explore_forward(card),
         'explore_roam': _explore_roam(card),
-        # 지도에서 안 가 본 방향을 먼저 간다. 지도가 없거나 두 번 연달아 실패하면 explore_roam을 한 번 돈다
+        # 지도에서 안 가 본 방향을 먼저 간다(카드의 map.explorer가 visual이면 화면으로 본 열린 쪽을 간다).
+        # 지도가 없거나 두 번 연달아 실패하면 explore_roam을 한 번 돈다
         'explore_map': timeout(20_000, fallback(
-            'explore_map', act('explore_unvisited', ms=15_000), subtree('explore_roam'))),
+            'explore_map', act('explore_visual' if card.explorer() == 'visual' else 'explore_unvisited', ms=15_000),
+            subtree('explore_roam'))),
         'wait_idle': act('noop'),
     }
 

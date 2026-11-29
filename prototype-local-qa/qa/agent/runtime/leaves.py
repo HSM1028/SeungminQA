@@ -382,6 +382,7 @@ class RunPlan:
 
 
 def register_runtime_leaves(registry: Registry) -> None:
+    from agent.runtime.explore import ExploreVisual     # explore가 이 모듈을 가져오므로 늦게 가져온다
     registry.register_condition('has_control', has_control)
     registry.register_action('noop', noop, instant=True)
     registry.register_action('control', control, instant=True)
@@ -390,5 +391,6 @@ def register_runtime_leaves(registry: Registry) -> None:
     registry.register_action('hold_control', HoldControl)
     registry.register_action('turn_away', TurnAway)
     registry.register_action('explore_unvisited', ExploreUnvisited)
+    registry.register_action('explore_visual', ExploreVisual)
     registry.register_action('follow_path', FollowPath)
     registry.register_action('run_plan', RunPlan)

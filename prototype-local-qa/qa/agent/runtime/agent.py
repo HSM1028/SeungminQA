@@ -71,7 +71,9 @@ class Agent:
                  register: Optional[Callable] = None,
                  hz: float = 10.0, inline_perception: bool = False, seed: int = 0,
                  world_model: bool = True, goal: Optional[Mapping[str, Any]] = None,
-                 ocr: Any = None) -> None:
+                 ocr: Any = None, depth: Any = None) -> None:
+        """depth: 화면 탐색(map.explorer가 visual)일 때의 깊이 지각. None이면 카드로 스스로 만들고,
+        False면 만들지 않고, 객체면 그것을 쓴다(start·stop·stats·available을 가진 것). 그 밖의 구성에서는 쓰지 않는다."""
         self.card = card
         self.clock = clock
         self.emit = emit
@@ -137,11 +139,30 @@ class Agent:
         # 자기 입력으로 자세를 추정하고, 다닌 곳을 노드와 방향 칸으로 남긴다. 틱 스레드만 만진다
         self.space = None
         self.mapper = None
+        visual = world_model and card.map_config() is not None and card.explorer() == 'visual'
         if world_model and card.map_config() is not None:
             odometry = Odometry.from_card(card, clock())
-            self.space = SpatialMap(radius_m=MAP_RADIUS_M, trust_ms=MAP_TRUST_MS)
+            if visual:
+                self.space = SpatialMap(radius_m=MAP_RADIUS_M, trust_ms=MAP_TRUST_MS,
+                                        open_min=card.depth().get('open_min', 0.5))
+            else:
+                self.space = SpatialMap(radius_m=MAP_RADIUS_M, trust_ms=MAP_TRUST_MS)
             self.mapper = MapMonitor(odometry, self.space, emit)
             self.actuator.on_intent = odometry.on_intent
+        # 화면 탐색: 화면에서 벽·안내·문 신호를 더 읽고, 별도 스레드의 깊이 지각이 블랙보드 view를 채운다
+        self.depth = None
+        self._depth_started = False                  # run()이 깊이 지각의 스레드를 시작했다
+        if visual:
+            from agent.perception import freespace
+            extra_signals = [*(extra_signals or []), freespace.make_signals(card.data)]
+            if depth is None:
+                from agent.perception.depth import DepthPerception
+                cfg = card.depth()
+                self.depth = DepthPerception(
+                    source, self.bb, clock=clock, emit=emit, hz=cfg['hz'], strips=cfg['strips'],
+                    hfov_deg=card.camera()['hfov_deg'], model_name=cfg['model'], short_side=cfg['short_side'])
+            elif depth is not False:
+                self.depth = depth
         self.perception = FastPerception(
             source, classifier or RuleClassifier(card.data['states']), self._on_observation,
             clock=clock, emit=emit, hz=hz, extra_signals=extra_signals)
@@ -158,6 +179,9 @@ class Agent:
             'card': card, 'world': self.world, 'expect': self.expect, 'probe': self.director,
             'slm': self.slm, 'frame_source': source, 'subtrees': self.subtrees, 'seed': seed,
             'map': self.space,
+            # 깊이 지각이 올라오는 중이면 탐색이 첫 view를 기다린다. 없거나 쓸 수 없게 되면 기다리지 않는다
+            'view_pending': lambda: (self._depth_started and self.depth is not None
+                                     and bool(getattr(self.depth, 'available', False))),
             'plan_choices': sorted(n for n in library if n.startswith('task_')),
         }
         self.ticks = 0
@@ -250,6 +274,9 @@ class Agent:
             self.perception.start()
             if self.slow is not None:
                 self.slow.start()
+            if self.depth is not None:
+                self.depth.start()
+                self._depth_started = True
         try:
             next_ns = self.clock()
             while not stop.is_set():
@@ -274,6 +301,8 @@ class Agent:
             self.perception.stop()
             if self.slow is not None:
                 self.slow.stop()
+            if self.depth is not None:
+                self.depth.stop()
 
     def report(self) -> dict:
         return {
@@ -294,6 +323,7 @@ class Agent:
             'probe': self.director.stats() if self.director is not None else None,
             'perception': self.perception.stats(),
             'slow_perception': self.slow.stats() if self.slow is not None else None,
+            'depth_perception': self.depth.stats() if self.depth is not None else None,
             'goal': self.bb.get('goal'),
             'bumps': self.bump.count,
             'goal_done': self.bb.get('goal_done'),
