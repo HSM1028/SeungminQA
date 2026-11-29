@@ -21,6 +21,9 @@ SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
 TEXT_FRESH_MS = 1500
 """글자를 읽은 지 이 안이면 신선하다(지속형 행동과 objective_text_is의 기본)."""
 
+PROMPT_FRESH_MS = 700
+"""prompt_now의 기본 신선도. 안내는 2 Hz로 읽으므로 한두 번 읽은 안이다."""
+
 TARGET_FRESH_MS = 2500
 TASK_ROI = 'task'
 LOOK_UNITS = 120
@@ -82,6 +85,18 @@ def _key(ctx, name: str) -> Optional[str]:
 def text_seen(ctx, roi: str, pattern: str, max_age_ms: float = TEXT_FRESH_MS) -> bool:
     """그 영역의 글자가 pattern과 맞고 읽은 지 max_age_ms 안."""
     return _has(ctx, roi, pattern, max_age_ms)
+
+
+def prompt_now(ctx, roi: str, pattern: str, max_age_ms: float = PROMPT_FRESH_MS) -> bool:
+    """text_seen이면서, 그 글자를 읽은 프레임이 마지막 시점 회전보다 뒤다.
+    돌기 전에 읽은 안내는 지금 화면의 것이 아니다(돌아선 뒤의 E는 쓸모없다).
+    마지막 회전 시각(actuator.last_look_ns)을 알 수 없으면 신선도만 본다."""
+    if not _has(ctx, roi, pattern, max_age_ms):
+        return False
+    looked = getattr(ctx.actuator, 'last_look_ns', None)
+    if not isinstance(looked, (int, float)):
+        return True
+    return _entry(ctx, roi, max_age_ms)['t_ns'] > looked
 
 
 def text_any(ctx, roi: str, max_age_ms: float = TEXT_FRESH_MS) -> bool:
@@ -272,6 +287,7 @@ class WaitForText(_UntilText):
 
 def register_skill_leaves(registry: Registry) -> None:
     registry.register_condition('text_seen', text_seen)
+    registry.register_condition('prompt_now', prompt_now)
     registry.register_condition('text_any', text_any)
     registry.register_condition('target_seen', target_seen)
     registry.register_condition('objective_text_is', objective_text_is)

@@ -7,7 +7,8 @@
     "탐색은 Repeat로 되풀이한다. Retry와 달리 시도 사이에 Cooldown이 유지되어, 위치 질문은 2초마다, E는 1.5초마다만 나간다.",
     "복귀(막힘, 메뉴 등)가 과제를 끊으면 과제는 처음부터 다시 돈다. 그래서 각 단계는 과제 문구로 이미 지난 단계인지 먼저 본다.",
     "단말기는 높이 1.4 m라 눈높이(1.6 m)의 조준점이 그 위로 지나간다. 단말기를 찾는 동안은 시점을 25도 내려 둔다(set_pitch는 쌓이지 않는다).",
-    "답을 따라 접근했는데 기대한 결과(단말기는 안내 글자, 출구는 과제 문구 변경)가 안 나오면 doubt_target이 그 답을 5초부터 두 배씩 최대 60초 동안 믿지 않는다(같은 목표 안에서 연속 실패할수록 길어진다). 불신 중에는 locate도 SLM에 묻지 않고 지도 탐색으로 간다. 11-28 측정에서 '보인다' 277건 중 맞을 수 있는 것은 4건이었다."
+    "답을 따라 접근했는데 기대한 결과(단말기는 안내 글자, 출구는 과제 문구 변경)가 안 나오면 doubt_target이 그 답을 5초부터 두 배씩 최대 60초 동안 믿지 않는다(같은 목표 안에서 연속 실패할수록 길어진다). 불신 중에는 locate도 SLM에 묻지 않고 지도 탐색으로 간다. 11-28 측정에서 '보인다' 277건 중 맞을 수 있는 것은 4건이었다.",
+    "문 앞의 E(open_what_is_in_front)는 prompt_now로 건다. 안내를 읽은 프레임이 마지막 시점 회전보다 뒤여야 누른다. 읽은 뒤에 돌아섰다면 그 안내는 지금 화면의 것이 아니다. 11-28 측정에서 안 열린 E 3건이 모두 돌아선 뒤에 나갔다."
   ],
   "default_goal": {"type": "arena_run"},
   "tasks": {"arena_run": "task_arena_run"},
@@ -79,7 +80,7 @@
     "open_what_is_in_front": {
       "type": "Sequence", "name": "press_e_prompt",
       "children": [
-        {"type": "Condition", "condition": "text_seen", "args": {"roi": "prompt", "pattern": "press e"}},
+        {"type": "Condition", "condition": "prompt_now", "args": {"roi": "prompt", "pattern": "press e"}},
         {"type": "Cooldown", "ms": 1500, "child": {"type": "Action", "action": "control", "args": {"name": "interact", "ms": 120}}}
       ]
     },

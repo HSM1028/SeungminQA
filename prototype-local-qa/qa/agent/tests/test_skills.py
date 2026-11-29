@@ -112,7 +112,7 @@ def node(name, **args):
 
 class TestRegistration(unittest.TestCase):
     def test_all_leaves_are_registered(self):
-        conds = {'text_seen', 'text_any', 'target_seen', 'objective_text_is'}
+        conds = {'text_seen', 'text_any', 'target_seen', 'objective_text_is', 'prompt_now'}
         insts = {'locate', 'turn_to_target', 'mark_objective', 'complete_objective'}
         persistent = {'walk_until_text', 'hold_until_text', 'wait_for_text'}
         self.assertTrue(conds <= set(REG.condition_names()))
@@ -133,6 +133,7 @@ class TestRegistration(unittest.TestCase):
         self.assertEqual(REG.get_action('mark_objective').required, {'id', 'type'})
         self.assertEqual(REG.get_action('complete_objective').required, set())
         self.assertEqual(REG.get_condition('text_seen').required, {'roi', 'pattern'})
+        self.assertEqual(REG.get_condition('prompt_now').required, {'roi', 'pattern'})
         self.assertEqual(REG.get_condition('target_seen').required, set())
 
     def test_double_registration_is_an_error(self):
@@ -169,6 +170,49 @@ class TestConditions(unittest.TestCase):
         self.assertFalse(cond(h, 'text_seen', 0, roi='prompt', pattern='hold e'))
         h.bb.set('text', {'prompt': {'text': 'hold e'}})                                  # t_ns 없음
         self.assertFalse(cond(h, 'text_seen', 0, roi='prompt', pattern='hold e'))
+
+    def test_prompt_now_ignores_a_prompt_read_before_the_last_turn(self):
+        h = Harness()
+        h.put_text('prompt', 'Press E', 1000)
+        h.act.last_look_ns = 1200 * 1_000_000                   # 읽은 뒤에 시점을 돌렸다
+        self.assertFalse(cond(h, 'prompt_now', 1300, roi='prompt', pattern='press e'))
+        self.assertTrue(cond(h, 'text_seen', 1300, roi='prompt', pattern='press e'))   # 낡은 안내도 text_seen은 참이다
+        h.act.last_look_ns = 1000 * 1_000_000                   # 읽은 프레임과 같은 시각이면 돌기 전의 프레임이다
+        self.assertFalse(cond(h, 'prompt_now', 1300, roi='prompt', pattern='press e'))
+
+    def test_prompt_now_accepts_a_prompt_read_after_the_last_turn(self):
+        h = Harness()
+        h.act.last_look_ns = 1000 * 1_000_000
+        h.put_text('prompt', 'Press E', 1200)
+        self.assertTrue(cond(h, 'prompt_now', 1300, roi='prompt', pattern='press e'))
+        h.put_text('prompt', 'prass E', 1250)                    # 오독 한 글자는 text_seen처럼 받는다
+        self.assertTrue(cond(h, 'prompt_now', 1300, roi='prompt', pattern='press e'))
+
+    def test_prompt_now_age_limit(self):
+        h = Harness()
+        h.act.last_look_ns = 0
+        h.put_text('prompt', 'press e', 1000)
+        self.assertTrue(cond(h, 'prompt_now', 1700, roi='prompt', pattern='press e'))    # 700 ms: 경계 포함
+        self.assertFalse(cond(h, 'prompt_now', 1701, roi='prompt', pattern='press e'))
+        self.assertTrue(cond(h, 'prompt_now', 2500, roi='prompt', pattern='press e', max_age_ms=1500))
+        self.assertFalse(cond(h, 'prompt_now', 2501, roi='prompt', pattern='press e', max_age_ms=1500))
+
+    def test_prompt_now_needs_the_pattern(self):
+        h = Harness()
+        h.act.last_look_ns = 0
+        h.put_text('prompt', 'Hold E', 1000)
+        self.assertFalse(cond(h, 'prompt_now', 1000, roi='prompt', pattern='press e'))
+        self.assertFalse(cond(h, 'prompt_now', 1000, roi='hud', pattern='hold e'))       # 다른 영역
+        self.assertFalse(cond(Harness(), 'prompt_now', 0, roi='prompt', pattern='press e'))   # 읽은 적 없음
+
+    def test_prompt_now_checks_only_freshness_when_the_turn_time_is_unknown(self):
+        h = Harness()
+        h.put_text('prompt', 'Press E', 1000)
+        self.assertFalse(hasattr(h.act, 'last_look_ns'))         # FakeActuator에는 그 속성이 없다
+        self.assertTrue(cond(h, 'prompt_now', 1300, roi='prompt', pattern='press e'))
+        self.assertFalse(cond(h, 'prompt_now', 1701, roi='prompt', pattern='press e'))
+        h.act.last_look_ns = None
+        self.assertTrue(cond(h, 'prompt_now', 1300, roi='prompt', pattern='press e'))
 
     def test_text_any(self):
         h = Harness()
