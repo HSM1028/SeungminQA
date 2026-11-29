@@ -55,6 +55,8 @@ EVENT_KINDS = frozenset({
     'text_read',
     # 지도
     'pose_est', 'map_node', 'explore_target',
+    # 시각 탐색(깊이 지각, 둘러보기, 문)
+    'view', 'scan', 'explore_stop', 'door_seen',
     # 타임라인 자체
     'drop',
 })
@@ -109,6 +111,10 @@ EVENT_DATA = {
     'pose_est': 'x, z, yaw, node, lag_ms',             # 추정 자세(2 Hz). x·z는 lag_ms만큼 앞선 프레임 시각의 값
     'map_node': 'id, prev, x, z, visits, dirs, cause',  # cause: new|enter|dir. dirs는 8글자(? 모름, o 열림, x 막힘)
     'explore_target': 'mode, node, dir, goal',          # 탐색이 고른 다음 목표. mode: here|path
+    'view': 'frame_id, strips, ms',                    # 깊이 지각(B2)이 2 Hz로 줄여 낸다. strips는 왼쪽부터 띠별 먼 정도(0..1)
+    'scan': 'node, step, steps, yaw',                  # 탐색(D1)이 제자리에서 둘러본다. step번째/steps, yaw는 도
+    'explore_stop': 'node, reason',                    # 탐색(D1)이 걷기를 멈춘 까닭. reason: near_wall|blocked|prompt|door
+    'door_seen': 'node, bearing, width',               # 탐색(D1)이 문을 봤다. bearing은 정면 기준 도, width는 화면 폭 비율(0..1)
     'text_read': 'roi, text, ms',                          # OCR이 읽은 글자. 바뀔 때만 낸다
     'drop': 'subscriber, count',
 }
@@ -217,7 +223,9 @@ class Observation:
     confidence 0..1.
     signals    숫자·불리언·문자열 신호. 약속된 이름:
                motion(0..1 화면 변화), dark(0..1), letterbox(bool),
-               route_bearing(도, 왼쪽 음수), route_remaining(0..1), prompt(str).
+               route_bearing(도, 왼쪽 음수), route_remaining(0..1), prompt(str),
+               near_wall(0..1, 1이 바로 앞), prompt_on(bool, 안내 상자가 떠 있다),
+               door_seen(bool), door_bearing(도, 정면 0·왼쪽 음수), door_width(0..1 화면 폭 비율).
     """
     t_ns: int
     frame_id: int
@@ -288,6 +296,8 @@ class Blackboard:
       text           dict          느린 지각이 읽은 글자 {영역: {'text', 'raw', 't_ns'}}
       target         dict | None   SLM이 답한 대상의 방향 {'target', 'where', 't_ns'}
       target_doubt   dict | None   그 답을 믿지 않는 기간 {'objective', 'fails', 'until_ns'}. doubt_target이 쓴다
+      view           dict | None   깊이 지각이 쓰는 최신 깊이 {'t_ns', 'frame_id', 'strips': [float × 16], 'hfov_deg'}.
+                                   strips[k]는 왼쪽부터 k번째 세로 띠에서 가장 먼 곳의 점수(0..1, 클수록 멀다)
     """
 
     def __init__(self, initial: Optional[Mapping[str, Any]] = None) -> None:
