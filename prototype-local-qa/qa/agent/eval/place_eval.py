@@ -169,10 +169,11 @@ def _encode_rows(encoders, rows, images):
                 r[f'{name}:{kind}'] = vec
 
 
-def _rows(session_dir, truth_path, step, encoders=()):
+def _rows(session_dir, truth_path, step, encoders=(), keep_unroomed=False):
     """쓸 프레임마다 {'t','room','x','z','yaw', 서술자...}를 시각순으로 만든다.
 
-    encoders는 [(이름, encode)]. 있으면 인코더 서술자도 넣는다(배치 단위로 인코딩해 프레임을 오래 쥐지 않는다)."""
+    encoders는 [(이름, encode)]. 있으면 인코더 서술자도 넣는다(배치 단위로 인코딩해 프레임을 오래 쥐지 않는다).
+    room이 null인 프레임(문간·통로)은 버린다. keep_unroomed가 True면 room이 None인 행으로 남긴다."""
     header, poses, _ = oracle_arena.load(truth_path)
     if oracle_arena.header_clock(header) != 'qpc_raw':
         raise ValueError('정답 로그의 시계가 qpc_raw가 아니다. 프레임 시각과 맞출 수 없다')
@@ -186,7 +187,7 @@ def _rows(session_dir, truth_path, step, encoders=()):
         if i <= 0 or i >= len(pt):
             continue
         p = poses[i]
-        if p.get('room') is None:
+        if p.get('room') is None and not keep_unroomed:
             continue
         with Image.open(f) as im:
             arr = np.asarray(im.convert('RGB'))

@@ -147,6 +147,16 @@ class ScoreTest(unittest.TestCase):
         r = place_eval.score(sess, truth, step=1)
         self.assertEqual(r['frames'], 117)
 
+    def test_keep_unroomed_keeps_null_room_rows(self):
+        def sched(sec):
+            return (None if 10 <= sec <= 12 else 0), 0.0, 0.0, RED
+        sess, truth = make_session(self.root, sched, 120)
+        self.assertEqual(len(place_eval._rows(sess, truth, 1)), 117)            # 기본값은 버린다
+        rows = place_eval._rows(sess, truth, 1, keep_unroomed=True)
+        self.assertEqual(len(rows), 120)
+        self.assertEqual(sum(1 for r in rows if r['room'] is None), 3)
+        self.assertEqual([r['t'] for r in rows], sorted(r['t'] for r in rows))
+
     def test_no_frames_gives_none_result(self):
         sess, truth = make_session(self.root, single_room, 5)
         for p in (sess / 'frames').iterdir():
