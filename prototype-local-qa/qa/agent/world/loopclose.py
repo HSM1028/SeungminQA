@@ -14,6 +14,10 @@
 - 더 확실한 기억(숫자): 기억의 u + fix_noise_m이 지금의 u 이하인 기억만 후보다. 받으면 u를
   (1 − gain) × u + gain × (맞은 기억의 u + fix_noise_m)로 바꾼다. 틀어진 채 적힌 최근 기억으로
   옮겨 가며 오차가 번지는 것을 막으려는 방식이다.
+
+기억의 위치는 적힌 뒤 고치지 않는 것이 기본이다. LoopConfig.refit을 켜면 보정을 받을 때 드러난 표류를
+그 표류가 쌓이는 동안 적은 기억들에 나눠 되돌린다(직선으로 나누는 것은 표류가 시간에 고르게 쌓였다는 가정이다).
+이미 낸 Closure와 지나간 correct() 값은 바뀌지 않는다. 기억만 고친다.
 """
 from __future__ import annotations
 
@@ -51,6 +55,9 @@ class LoopConfig:
     fix_noise_m: Optional[float] = None
     """None이면 아무 기억으로나 고친다. 숫자(0 이상)면 더 확실한 기억으로만 고친다: 기억의 u + fix_noise_m이
     지금의 u 이하인 기억만 후보이고, 받으면 u = (1 − gain) × u + gain × (맞은 기억의 u + fix_noise_m)."""
+    refit: bool = False
+    """True면 보정을 받을 때 지난 보정(또는 맞은 기억) 뒤에 적힌 기억들의 위치와 불확실도도 고친다
+    (표류가 시간에 고르게 쌓였다는 가정으로 보정량을 시각 비율로 나눈다). False면 기억을 고치지 않는다."""
 
     def __post_init__(self) -> None:
         if self.fix_noise_m is not None and not (self.fix_noise_m >= 0):
@@ -86,6 +93,11 @@ class LoopCloser:
       fix_noise_m이 숫자면 기억의 u + fix_noise_m이 지금의 u 이하여야 한다.
       후보 가운데 서술자 거리가 가장 작은 것이 문턱 안이면 그 기억에 지금 위치를 맞추자고 제안한다.
     - confirm번 연속으로 비슷한 제안이 와야 받는다. 받으면 보정량에 gain × 제안을 더한다.
+    - refit이 켜져 있으면 받을 때 지나간 기억의 위치도 고친다. 맞은 기억의 시각과 지난 보정 시각 가운데
+      늦은 쪽 t_s부터 지금 t_i까지 표류가 시간에 고르게 쌓였다고 보고, t_s보다 나중에 적힌 기억 k의 위치에
+      (t_k − t_s)/(t_i − t_s) × (실제로 더한 보정량)을 더하고 불확실도를 min(지금 값, 받은 뒤의 u +
+      gate_rate_mps × (t_i − t_k))로 줄인다. t_s 이전의 기억과 맞은 기억은 건드리지 않는다.
+      이미 낸 Closure와 지나간 correct() 값은 바뀌지 않는다(지나간 추정은 그대로이고 기억만 고친다).
     """
 
     def __init__(self, config: LoopConfig) -> None:
@@ -93,6 +105,7 @@ class LoopCloser:
         self._ox = 0.0
         self._oz = 0.0
         self._u = 0.0                        # 지금의 불확실도(미터)
+        self._t_fix = 0                      # 마지막으로 보정을 받은 시각(처음에는 첫 observe의 시각)
         self._last_t: Optional[int] = None
         self._streak = 0
         self._last_proposal = (0.0, 0.0)
@@ -120,6 +133,14 @@ class LoopCloser:
         """지금의 위치 불확실도 u(미터)."""
         return self._u
 
+    def positions(self) -> np.ndarray:
+        """지금 기억에 적힌 위치의 사본. (N, 2) float64, 넣은 순서."""
+        return self._pos[:self._n].copy()
+
+    def uncertainties(self) -> np.ndarray:
+        """지금 기억에 적힌 불확실도의 사본. (N,) float64, 넣은 순서."""
+        return self._umem[:self._n].copy()
+
     def correct(self, x: float, z: float) -> tuple[float, float]:
         """오도메트리 위치에 지금 보정량을 더한 위치."""
         return x + self._ox, z + self._oz
@@ -142,6 +163,7 @@ class LoopCloser:
         if self._last_t is None:
             self._dim = v.shape[0]
             self._vecs = np.zeros((self._pos.shape[0], self._dim), dtype=np.float32)
+            self._t_fix = t_ns
         else:
             self._u += cfg.gate_rate_mps * (t_ns - self._last_t) / _NS_PER_S
         self._last_t = t_ns
@@ -196,9 +218,28 @@ class LoopCloser:
             self._streak = 0
             closure = Closure(t_ns=t_ns, keyframe=best, keyframe_t_ns=int(self._t[best]),
                               dist=best_dist, dx=dx, dz=dz, radius_m=radius)
+            if cfg.refit:
+                self._refit(t_ns, best, dx, dz)
+            self._t_fix = t_ns
 
         self._remember(t_ns, x + self._ox, z + self._oz, yaw, v32)
         return closure
+
+    def _refit(self, t_ns: int, best: int, dx: float, dz: float) -> None:
+        """보정으로 드러난 표류를 지난 보정(또는 맞은 기억) 뒤에 적힌 기억들에 시각 비율로 나눠 되돌린다.
+        이번 장면은 아직 기억에 없다. self._u는 받은 뒤의 값이다."""
+        t_s = max(self._t_fix, int(self._t[best]))
+        if t_ns <= t_s:
+            return
+        n = self._n
+        idx = np.flatnonzero(self._t[:n] > t_s)
+        if not idx.size:
+            return
+        w = (self._t[idx] - t_s) / (t_ns - t_s)
+        self._pos[idx, 0] += w * dx
+        self._pos[idx, 1] += w * dz
+        self._umem[idx] = np.minimum(self._umem[idx],
+                                     self._u + self._cfg.gate_rate_mps * (t_ns - self._t[idx]) / _NS_PER_S)
 
     def _remember(self, t_ns: int, x: float, z: float, yaw: float, v32: np.ndarray) -> None:
         n = self._n

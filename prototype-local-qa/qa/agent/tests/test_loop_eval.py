@@ -45,8 +45,9 @@ def make_line_run(n=200):
 class ReplayScoreTest(unittest.TestCase):
     def test_baseline_track_is_odo_and_end_m_is_bias(self):
         run = make_loop_run(2.0)
-        track, closures = loop_eval.replay(run, KEY, BASELINE)
+        track, closures, kf = loop_eval.replay(run, KEY, BASELINE)
         self.assertEqual(track.shape, (2 * LAP, 2))
+        self.assertTrue(np.array_equal(kf, track))                  # refit이 꺼져 있으면 기억 위치는 track과 같다
         self.assertTrue(np.array_equal(track, run['odo'][:, :2]))
         self.assertEqual(closures, [])
         s = loop_eval.score(run, track, closures)
@@ -56,8 +57,9 @@ class ReplayScoreTest(unittest.TestCase):
 
     def test_correction_creates_closures_and_shrinks_error(self):
         run = make_loop_run(2.0)
-        base_track, base_closures = loop_eval.replay(run, KEY, BASELINE)
-        track, closures = loop_eval.replay(run, KEY, CORRECT)
+        base_track, base_closures, _ = loop_eval.replay(run, KEY, BASELINE)
+        track, closures, kf = loop_eval.replay(run, KEY, CORRECT)
+        self.assertTrue(np.array_equal(kf, track))
         self.assertGreater(len(closures), 0)
         for c in closures:
             self.assertEqual(c['i'] - c['keyframe'], LAP)           # 둘째 바퀴는 첫째 바퀴의 같은 자리에 맞는다
@@ -85,7 +87,7 @@ class ReplayScoreTest(unittest.TestCase):
     def test_correct_is_taken_after_observe(self):
         # 첫 보정이 일어나는 프레임의 track은 이미 보정된 위치다
         run = make_loop_run(2.0)
-        track, closures = loop_eval.replay(run, KEY, CORRECT)
+        track, closures, _ = loop_eval.replay(run, KEY, CORRECT)
         i = closures[0]['i']
         self.assertAlmostEqual(float(np.hypot(*(track[i] - run['truth'][i, :2]))), 0.0, places=6)
 
@@ -198,10 +200,11 @@ class ReplayScoreTest(unittest.TestCase):
         # 정답은 true_m 채점에만 쓴다. 정답을 무작위로 바꿔도 track과 보정(i, keyframe, dist, dx, dz)은 같아야 한다.
         run = make_loop_run(2.0)
         other = {**run, 'truth': np.random.default_rng(0).uniform(-50, 50, run['truth'].shape)}
-        t1, c1 = loop_eval.replay(run, KEY, CORRECT)
-        t2, c2 = loop_eval.replay(other, KEY, CORRECT)
+        t1, c1, k1 = loop_eval.replay(run, KEY, CORRECT)
+        t2, c2, k2 = loop_eval.replay(other, KEY, CORRECT)
         self.assertGreater(len(c1), 0)
         self.assertTrue(np.array_equal(t1, t2))
+        self.assertTrue(np.array_equal(k1, k2))
         pick = lambda cs: [(c['i'], c['keyframe'], c['dist'], c['dx'], c['dz']) for c in cs]
         self.assertEqual(pick(c1), pick(c2))
         self.assertNotEqual([c['true_m'] for c in c1], [c['true_m'] for c in c2])
@@ -216,6 +219,106 @@ class LerpPoseTest(unittest.TestCase):
     def test_exact_first_time_and_midpoint(self):
         self.assertEqual(loop_eval._lerp_pose([0, 10], self.TRACK, 0), (1.0, 2.0, 3.0))
         self.assertEqual(loop_eval._lerp_pose([0, 10], self.TRACK, 5), (3.0, 4.0, 5.0))
+
+
+def make_drift_run(b, name='drift', bz=0.0):
+    """make_loop_run의 두 바퀴 원. 오도메트리 x 치우침이 둘째 바퀴 동안 0에서 b까지 직선으로 커진다(둘째 바퀴의 j번째 프레임은
+    b·j/125). bz가 있으면 z 치우침도 0에서 bz까지 같은 모양으로 커진다. 서술자는 프레임마다 다른 단위 벡터이고
+    마지막 프레임(251)만 첫째 바퀴의 같은 자리(125)와 같아서, 보정은 마지막 프레임에서 한 번만 받는다(기억 125에 맞추려고 -b, -bz만큼)."""
+    run = make_loop_run(0.0, name)
+    run['odo'][LAP:, 0] += b * np.arange(LAP) / (LAP - 1)
+    run['odo'][LAP:, 1] += bz * np.arange(LAP) / (LAP - 1)
+    vecs = np.eye(2 * LAP, dtype=np.float32)
+    vecs[2 * LAP - 1] = vecs[LAP - 1]
+    run['vecs'] = {KEY: vecs}
+    return run
+
+
+class MapScoreTest(unittest.TestCase):
+    OFF = LoopConfig(accept_dist=0.5)
+
+    def test_refit_off_map_equals_track_metrics(self):
+        run = make_drift_run(6.0)
+        track, closures, kf = loop_eval.replay(run, KEY, self.OFF)
+        self.assertEqual([(c['i'], c['keyframe']) for c in closures], [(2 * LAP - 1, LAP - 1)])
+        self.assertTrue(np.array_equal(kf, track))
+        s = loop_eval.score(run, track, closures, kf)
+        self.assertEqual((s['map']['p50_m'], s['map']['p90_m'], s['map']['within_4m']),
+                         (s['p50_m'], s['p90_m'], s['within_4m']))
+        self.assertEqual(s['map']['revisit'], s['revisit'])
+        self.assertEqual(loop_eval.score(run, track, closures)['map'], s['map'])     # kf가 None이면 track
+
+    def test_refit_on_fixes_past_map_but_not_track_metrics(self):
+        # 보정은 프레임 251에서 한 번(기억 125에 맞춰 x로 -6 m). refit이 켜지면 기억 125 이후의 위치도 직선으로 고쳐진다고 본다
+        # (기억 126+j는 -6(j+1)/126 m). 맞는 치우침은 6j/125라 남는 오차는 6|j-125|/15750 <= 0.048 m이다.
+        # 꺼져 있으면 기억 위치가 보정 전 값 그대로라 오차가 6j/125이고 p90은 약 4.7 m다(루프 프레임 252장 중 125장이 0 초과).
+        run = make_drift_run(6.0)
+        off = loop_eval.replay(run, KEY, self.OFF)
+        on = loop_eval.replay(run, KEY, LoopConfig(accept_dist=0.5, refit=True))
+        self.assertEqual([c['i'] for c in on[1]], [2 * LAP - 1])
+        self.assertTrue(np.allclose(on[0], off[0]))                 # track(그때그때의 추정)은 refit과 무관하다
+        s_off, s_on = loop_eval.score(run, *off), loop_eval.score(run, *on)
+        for k in ('end_m', 'p50_m', 'p90_m', 'within_4m'):
+            self.assertAlmostEqual(s_on[k], s_off[k], places=9, msg=k)
+        self.assertAlmostEqual(s_on['revisit']['p90_m'], s_off['revisit']['p90_m'], places=9)
+        self.assertGreater(s_off['map']['p90_m'], 3.0)
+        self.assertLess(s_on['map']['p90_m'], 0.1)
+        self.assertGreater(s_off['map']['revisit']['p90_m'], 3.0)   # 쌍 거리는 치우침 6k/125 근처
+        self.assertLess(s_on['map']['revisit']['p90_m'], 1.2)       # 쌍 거리는 정답의 칸 간격 약 1 m
+        self.assertEqual(s_on['map']['within_4m'], 1.0)
+
+    def test_refit_on_fixes_both_axes_with_different_drift(self):
+        # 치우침이 x로 6 m, z로 3 m까지 직선으로 커진다. 보정은 프레임 251에서 (-6, -3) 한 번.
+        # 꺼져 있으면 기억 126+j의 오차는 hypot(6, 3)·j/125 = 6.71j/125라 map p90은 약 5.3 m다(j ~ 99).
+        # 켜지면 x, z 모두 직선으로 고쳐져 남는 오차는 0.054 m 이하다(x는 0.048, z는 그 절반).
+        # z축 보정을 빠뜨린 구현이면 z 오차 3j/125가 남아 p90이 약 2.4 m, revisit p90이 약 2.5 m라 아래 단언이 실패한다.
+        run = make_drift_run(6.0, bz=3.0)
+        off = loop_eval.replay(run, KEY, self.OFF)
+        on = loop_eval.replay(run, KEY, LoopConfig(accept_dist=0.5, refit=True))
+        self.assertEqual([(c['i'], c['keyframe']) for c in on[1]], [(2 * LAP - 1, LAP - 1)])
+        self.assertAlmostEqual(on[1][0]['dx'], -6.0, places=6)
+        self.assertAlmostEqual(on[1][0]['dz'], -3.0, places=6)
+        s_off, s_on = loop_eval.score(run, *off), loop_eval.score(run, *on)
+        self.assertGreater(s_off['map']['p90_m'], 4.5)
+        self.assertLess(s_on['map']['p90_m'], 0.1)
+        self.assertGreater(s_off['map']['revisit']['p90_m'], 3.0)
+        self.assertLess(s_on['map']['revisit']['p90_m'], 1.2)
+
+    def test_map_alignment_is_anchored_at_track_first_point(self):
+        run = make_line_run()                                       # 오도메트리 좌표계가 정답과 90도 돌아 있다
+        track = run['odo'][:, :2]
+        zero = loop_eval.score(run, track, [], track)['map']
+        self.assertAlmostEqual(zero['p90_m'], 0.0, places=6)
+        # 기억 위치가 모두 odo z로 4 m 어긋나면(정답 +x로 4 m) 오차는 어디서나 4 m다. 기준이 kf[0]이면 0이 되었을 것이다.
+        shifted = loop_eval.score(run, track, [], track + np.array([0.0, 4.0]))
+        self.assertAlmostEqual(shifted['map']['p50_m'], 4.0, places=6)
+        self.assertAlmostEqual(shifted['map']['p90_m'], 4.0, places=6)
+        self.assertAlmostEqual(shifted['p50_m'], 0.0, places=6)     # track 기준 지표는 그대로
+
+    def test_pooled_map(self):
+        run = make_drift_run(6.0)
+        off = loop_eval.evaluate([run], KEY, self.OFF)
+        on = loop_eval.evaluate([run], KEY, LoopConfig(accept_dist=0.5, refit=True))
+        self.assertIs(off['config']['refit'], False)
+        self.assertIs(on['config']['refit'], True)
+        again = loop_eval.replay(run, KEY, LoopConfig(accept_dist=0.5, refit=True))
+        self.assertEqual(on['runs'][0]['map'], loop_eval.score(run, *again)['map'])    # 녹화별 결과에 score의 map이 그대로 든다
+        self.assertEqual(off['pooled']['map']['within_4m'], off['pooled']['within_4m'])
+        self.assertEqual(off['pooled']['map']['revisit'], off['pooled']['revisit'])
+        self.assertLess(off['pooled']['map']['within_4m'], 1.0)
+        self.assertLess(off['pooled']['map']['revisit']['within_5m'], 1.0)
+        self.assertEqual(on['pooled']['map']['within_4m'], 1.0)
+        self.assertEqual(on['pooled']['map']['revisit']['within_5m'], 1.0)
+        self.assertEqual(on['pooled']['map']['revisit']['n'], off['pooled']['revisit']['n'])
+        json.dumps(on)
+
+    def test_pooled_map_sums_runs(self):
+        runs = [make_drift_run(6.0, 'a'), make_loop_run(0.0, 'b')]
+        runs[1]['vecs'] = {KEY: np.eye(2 * LAP, dtype=np.float32)}
+        p = loop_eval.evaluate(runs, KEY, self.OFF)['pooled']['map']
+        a, b = (loop_eval.evaluate([r], KEY, self.OFF)['pooled']['map'] for r in runs)
+        self.assertAlmostEqual(p['within_4m'], (a['within_4m'] + b['within_4m']) / 2)    # 두 녹화 모두 252프레임
+        self.assertEqual(p['revisit']['n'], a['revisit']['n'] + b['revisit']['n'])
 
 
 class EvaluateGridTest(unittest.TestCase):
@@ -283,7 +386,51 @@ class EvaluateGridTest(unittest.TestCase):
         self.assertEqual(self._pick({1.0: (1.0, 1), 2.0: (1.0, 1), 3.0: (1.0, 1)}), 0)
 
     def test_empty_configs_has_no_best(self):
-        self.assertEqual(loop_eval.grid([], KEY, []), {'results': [], 'best': None})
+        self.assertEqual(loop_eval.grid([], KEY, []), {'results': [], 'best': None, 'select': 'end'})
+
+    @staticmethod
+    def _pooled(within4=None, map5=None, wrong=0, end=1.0):
+        return {'end_m_median': end, 'within_4m': within4, 'map': {'revisit': {'within_5m': map5}},
+                'closures': {'wrong_5m': wrong}}
+
+    def _pick_select(self, pooled_by_accept, select):
+        def fake(runs, key, config):
+            return {'config': {'accept_dist': config.accept_dist}, 'pooled': pooled_by_accept[config.accept_dist]}
+        with mock.patch.object(loop_eval, 'evaluate', fake):
+            g = loop_eval.grid([], KEY, [LoopConfig(accept_dist=a) for a in pooled_by_accept], select)
+        self.assertEqual(g['select'], select)
+        return g['best']
+
+    def test_select_within4_picks_largest_then_fewer_wrong_then_earlier(self):
+        p = self._pooled
+        self.assertEqual(self._pick_select({1.0: p(0.5), 2.0: p(0.8, end=9.0), 3.0: p(0.7)}, 'within4'), 1)
+        self.assertEqual(self._pick_select({1.0: p(0.5), 2.0: p(0.9, wrong=3), 3.0: p(0.9, wrong=1), 4.0: p(0.9, wrong=2)},
+                                           'within4'), 2)
+        self.assertEqual(self._pick_select({1.0: p(0.9, wrong=1), 2.0: p(0.9, wrong=1)}, 'within4'), 0)
+        self.assertEqual(self._pick_select({1.0: p(None), 2.0: p(0.1)}, 'within4'), 1)   # None은 가장 나쁘다
+
+    def test_select_map_picks_largest_revisit_within_5m_then_fewer_wrong_then_earlier(self):
+        p = self._pooled
+        self.assertEqual(self._pick_select({1.0: p(map5=0.4), 2.0: p(map5=0.9, within4=0.1), 3.0: p(map5=0.5)}, 'map'), 1)
+        self.assertEqual(self._pick_select({1.0: p(map5=None), 2.0: p(map5=0.5, wrong=2), 3.0: p(map5=0.5, wrong=1),
+                                            4.0: p(map5=0.4)}, 'map'), 2)
+        self.assertEqual(self._pick_select({1.0: p(map5=0.5), 2.0: p(map5=0.5)}, 'map'), 0)
+        self.assertEqual(self._pick_select({1.0: p(wrong=2), 2.0: p(wrong=1)}, 'map'), 1)   # 모두 None이면 wrong_5m으로
+
+    def test_select_end_is_default_and_ignores_other_metrics(self):
+        p = self._pooled
+        table = {1.0: p(within4=0.9, map5=0.9, end=3.0), 2.0: p(within4=0.1, map5=0.1, end=1.0)}
+        self.assertEqual(self._pick_select(table, 'end'), 1)
+        self.assertEqual(self._pick_select(table, 'within4'), 0)
+        self.assertEqual(self._pick_select(table, 'map'), 0)
+
+    def test_unknown_select_raises(self):
+        with self.assertRaises(ValueError):
+            loop_eval.grid(self.runs, KEY, [BASELINE], 'nope')
+
+    def test_grid_with_real_replay_reports_select(self):
+        self.assertEqual(loop_eval.grid(self.runs, KEY, [BASELINE, CORRECT])['select'], 'end')
+        self.assertEqual(loop_eval.grid(self.runs, KEY, [BASELINE, CORRECT], 'within4')['best'], 1)
 
 
 class SaveReadTest(unittest.TestCase):
@@ -450,9 +597,12 @@ class CliTest(unittest.TestCase):
         self.assertEqual(r['result']['config']['accept_dist'], 0.5)
         self.assertEqual(r['result']['config']['min_age_ns'], 10_000_000_000)
         self.assertIsNone(r['result']['config']['fix_noise_m'])
+        self.assertIs(r['result']['config']['refit'], False)
+        self.assertEqual(set(r['result']['pooled']['map']), {'within_4m', 'revisit'})
+        self.assertEqual(set(r['result']['runs'][0]['map']), {'p50_m', 'p90_m', 'within_4m', 'revisit'})
         self.assertEqual([x['name'] for x in r['result']['runs']], ['sess', 'sess2'])
         self.assertEqual(set(r['result']['runs'][0]), {'name', 'end_m', 'p50_m', 'p90_m', 'within_4m', 'drift',
-                                                       'revisit', 'closures'})
+                                                       'revisit', 'closures', 'map'})
 
         code, out, err = self.run_cli('replay', *paths, '--key', KEY, '--accept', '0.5', '--fix-noise', '2')
         self.assertEqual(code, 0, err)
@@ -465,7 +615,7 @@ class CliTest(unittest.TestCase):
         self.assertEqual(out, '')                                   # --out이 있으면 표준 출력에는 찍지 않는다
         g = json.loads(out_path.read_text(encoding='utf-8'))
         self.assertEqual(set(g), {'baseline', 'grid'})
-        self.assertEqual(set(g['grid']), {'results', 'best'})
+        self.assertEqual(set(g['grid']), {'results', 'best', 'select'})
         self.assertEqual(len(g['grid']['results']), 3 * 2 * 2 * 2)
         self.assertIn(g['grid']['best'], range(24))
         self.assertEqual(g['baseline']['config']['accept_dist'], -1.0)
@@ -493,6 +643,31 @@ class CliTest(unittest.TestCase):
         self.assertEqual((code, out), (0, ''))
         self.assertEqual(set(json.loads(out_path.read_text(encoding='utf-8'))), {'baseline', 'result'})
 
+    def test_replay_refit_on_goes_into_config(self):
+        self.cache()
+        code, out, err = self.run_cli('replay', *self.npz(), '--key', KEY, '--accept', '0.5', '--refit', 'on')
+        self.assertEqual(code, 0, err)
+        r = json.loads(out)
+        self.assertIs(r['result']['config']['refit'], True)
+        self.assertIs(r['baseline']['config']['refit'], True)       # baseline은 accept_dist만 바꾼다
+
+    def test_grid_refit_is_innermost_and_select_is_reported(self):
+        self.cache()
+        out_path = self.root / 'grid.json'
+        code, out, err = self.run_cli('grid', *self.npz(), '--key', KEY, '--accept', '0.1,0.5', '--confirm', '1,2',
+                                      '--fix-noise', 'none,2', '--refit', 'off,on', '--select', 'within4', '--out', out_path)
+        self.assertEqual(code, 0, err)
+        g = json.loads(out_path.read_text(encoding='utf-8'))
+        got = [(c['config']['accept_dist'], c['config']['confirm'], c['config']['fix_noise_m'], c['config']['refit'])
+               for c in g['grid']['results']]
+        want = list(itertools.product((0.1, 0.5), (1, 2), (None, 2.0), (False, True)))
+        self.assertEqual(len(got), 16)
+        self.assertEqual(got, want)                                 # fix-noise 다음, 가장 안쪽이 refit
+        self.assertEqual(g['grid']['select'], 'within4')
+        self.assertIn(g['grid']['best'], range(16))
+        code, out, err = self.run_cli('grid', *self.npz(), '--key', KEY, '--accept', '0.5', '--out', out_path)
+        self.assertEqual(json.loads(out_path.read_text(encoding='utf-8'))['grid']['select'], 'end')
+
     def test_bad_arguments_exit_2(self):
         self.cache()
         paths = self.npz()
@@ -510,6 +685,10 @@ class CliTest(unittest.TestCase):
             ('replay', paths[0], *base, '--fix-noise', 'none,2'),             # replay는 값이 하나
             ('grid', paths[0], *base, '--fix-noise', 'none,x'),
             ('grid', paths[0], *base, '--gate-max', '24,x'),
+            ('replay', paths[0], *base, '--refit', 'maybe'),
+            ('replay', paths[0], *base, '--refit', 'off,on'),                 # replay는 값이 하나
+            ('grid', paths[0], *base, '--refit', 'off,x'),
+            ('grid', paths[0], *base, '--select', 'nope'),
             ('cache', 'nonsense', '--encoders', 'fake', '--out-dir', self.out_dir),
             ('cache', *self.pairs, '--encoders', ' ', '--out-dir', self.out_dir),
         ]

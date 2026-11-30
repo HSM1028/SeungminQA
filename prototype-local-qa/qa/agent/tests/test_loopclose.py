@@ -2,6 +2,8 @@
 import math
 import unittest
 
+import numpy as np
+
 from agent.world.loopclose import Closure, LoopCloser, LoopConfig
 
 S = 1_000_000_000
@@ -254,6 +256,175 @@ class UncertaintyTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             LoopConfig(accept_dist=0.5, fix_noise_m=-0.1)
         LoopConfig(accept_dist=0.5, fix_noise_m=0.0)
+
+
+def unit(i, dim=6):
+    return [1.0 if j == i else 0.0 for j in range(dim)]
+
+
+def drift_run(**kw):
+    """기억 0~3(x = 0~3, 시각 0~3초, 서술자가 모두 다르다)을 쌓고 6초에 2번과 맞춰 보정(-2)을 받는다."""
+    c = LoopCloser(cfg(min_age_ns=2 * S, **kw))
+    for i in range(4):
+        assert c.observe(i * S, float(i), 0.0, 0.0, unit(i)) is None
+    r = c.observe(6 * S, 4.0, 0.0, 0.0, unit(2))
+    assert r is not None and r.keyframe == 2
+    return c, r
+
+
+class RefitTest(unittest.TestCase):
+    def assertPositions(self, c, expected):
+        np.testing.assert_allclose(c.positions(), np.array(expected, dtype=np.float64), atol=1e-12)
+
+    def test_refit_off_keeps_remembered_places(self):
+        c, r = drift_run()
+        self.assertAlmostEqual(r.dx, -2.0)
+        self.assertPositions(c, [[0, 0], [1, 0], [2, 0], [3, 0], [2, 0]])
+        self.assertEqual(c.positions().shape, (5, 2))
+        self.assertEqual(c.positions().dtype, np.float64)
+
+    def test_refit_moves_memories_by_time_ratio(self):
+        c = LoopCloser(cfg(refit=True))
+        c.observe(0, 0.0, 0.0, 0.0, unit(0))
+        c.observe(2 * S, 1.0, 0.0, 0.0, unit(1))
+        c.observe(5 * S, 2.0, 0.0, 0.0, unit(2))
+        r = c.observe(10 * S, 4.0, 0.0, 0.0, unit(0))                    # 0번에 받는다. 보정 -4, t_s = 0
+        self.assertAlmostEqual(r.dx, -4.0)
+        # 2초 기억은 20 %, 5초 기억은 50 %. 맞은 기억(0번)은 그대로, 이번 장면은 보정된 위치 (0, 0).
+        self.assertPositions(c, [[0, 0], [0.2, 0], [0, 0], [0, 0]])
+
+    def test_matched_memory_later_than_last_fix_sets_start(self):
+        c, r = drift_run(refit=True)
+        self.assertAlmostEqual(r.dx, -2.0)
+        # t_s = 2번 기억의 시각(2초). 3초 기억만 (3 - 2)/(6 - 2) = 25 %: 3 - 0.5.
+        self.assertPositions(c, [[0, 0], [1, 0], [2, 0], [2.5, 0], [2, 0]])
+
+    def test_second_fix_moves_only_memories_after_first_fix(self):
+        c, _ = drift_run(refit=True)                                     # 첫 보정 6초
+        self.assertIsNone(c.observe(7 * S, 5.0, 0.0, 0.0, unit(4)))      # 위치 (3, 0)
+        r = c.observe(8 * S, 6.0, 0.0, 0.0, unit(1))                     # 1번(x = 1)에 받는다. 보정 -3
+        self.assertEqual(r.keyframe, 1)
+        self.assertAlmostEqual(r.dx, -3.0)
+        # t_s = 6초(지난 보정). 7초 기억만 50 %. 3초 기억은 두 번째 보정에서 다시 옮겨지지 않는다.
+        self.assertPositions(c, [[0, 0], [1, 0], [2, 0], [2.5, 0], [2, 0], [1.5, 0], [1, 0]])
+
+    def test_refit_uses_actual_gain_applied_correction(self):
+        c = LoopCloser(cfg(refit=True, gain=0.5))
+        c.observe(0, 0.0, 0.0, 0.0, unit(0))
+        c.observe(5 * S, 1.0, 0.0, 0.0, unit(1))
+        r = c.observe(10 * S, 4.0, 0.0, 0.0, unit(0))
+        self.assertAlmostEqual(r.dx, -2.0)                               # 제안 -4의 절반
+        self.assertPositions(c, [[0, 0], [0, 0], [2, 0]])                # 5초 기억: 1 + 0.5 * (-2)
+
+    def test_refit_lowers_uncertainty_with_min_rule(self):
+        def run(**kw):
+            c = LoopCloser(cfg(gate_rate_mps=0.5, refit=True, **kw))
+            c.observe(0, 0.0, 0.0, 0.0, unit(0))
+            c.observe(4 * S, 1.0, 0.0, 0.0, unit(1))                     # u = 2
+            c.observe(9 * S, 2.0, 0.0, 0.0, unit(2))                     # u = 4.5
+            self.assertIsNotNone(c.observe(10 * S, 3.0, 0.0, 0.0, unit(0)))
+            return c.uncertainties()
+        # u_new = 0: 4초 기억은 min(2, 0 + 3) = 2(이미 더 작다), 9초 기억은 min(4.5, 0 + 0.5) = 0.5.
+        np.testing.assert_allclose(run(), [0.0, 2.0, 0.5, 0.0])
+        # u_new = 1: 4초 기억은 min(2, 1 + 3) = 2, 9초 기억은 min(4.5, 1 + 0.5) = 1.5.
+        np.testing.assert_allclose(run(fix_noise_m=1.0), [0.0, 2.0, 1.5, 1.0])
+
+    def test_refit_off_keeps_uncertainty(self):
+        c = LoopCloser(cfg(gate_rate_mps=0.5))
+        c.observe(0, 0.0, 0.0, 0.0, unit(0))
+        c.observe(9 * S, 2.0, 0.0, 0.0, unit(2))
+        c.observe(10 * S, 3.0, 0.0, 0.0, unit(0))
+        np.testing.assert_allclose(c.uncertainties(), [0.0, 4.5, 0.0])
+
+    def test_refitted_memory_is_used_by_next_observe(self):
+        # 3번 기억(x = 3)이 (2.5, 0)으로 옮겨졌다. 지금 위치 (4, 0)에서 그 기억에 맞추면 제안이 -1.5다.
+        c, _ = drift_run(refit=True)
+        r = c.observe(10 * S, 6.0, 0.0, 0.0, unit(3))
+        self.assertEqual(r.keyframe, 3)
+        self.assertAlmostEqual(r.dx, -1.5)
+        c, _ = drift_run()
+        r = c.observe(10 * S, 6.0, 0.0, 0.0, unit(3))
+        self.assertAlmostEqual(r.dx, -1.0)
+
+    def test_refitted_uncertainty_makes_memory_a_candidate(self):
+        def run(**kw):
+            c = LoopCloser(cfg(gate_rate_mps=0.5, fix_noise_m=1.0, min_age_ns=1 * S, **kw))
+            c.observe(0, 0.0, 0.0, 0.0, unit(0))
+            c.observe(4 * S, 1.0, 0.0, 0.0, unit(1))
+            c.observe(9 * S, 2.0, 0.0, 0.0, unit(2))                     # u = 4.5, 위치 (2, 0)
+            c.observe(10 * S, 3.0, 0.0, 0.0, unit(0))                    # 0번에 받는다. 보정 -3, u = 1
+            # 13초: u = 2.5. 2번 기억이 refit으로 u = 1.5, 위치 -0.7이 되면 1.5 + 1 <= 2.5라 후보다.
+            return c.observe(13 * S, 2.0, 0.0, 0.0, unit(2))             # 지금 위치 (-1, 0)
+        r = run(refit=True)
+        self.assertEqual(r.keyframe, 2)
+        self.assertAlmostEqual(r.dx, 0.3)
+        self.assertIsNone(run())                                         # 고치지 않으면 u = 4.5라 후보가 아니다
+
+    def test_refit_moves_both_axes_with_own_component(self):
+        # 틀리게 구현하면(z에 dx를 더하거나 z를 빼면) 2초·5초 기억의 z가 어긋나 실패한다.
+        c = LoopCloser(cfg(refit=True))
+        c.observe(0, 0.0, 0.0, 0.0, unit(0))
+        c.observe(2 * S, 1.0, 2.0, 0.0, unit(2))
+        c.observe(5 * S, 4.0, -2.0, 0.0, unit(1))
+        r = c.observe(10 * S, 2.0, -3.0, 0.0, unit(0))                   # 0번 (0, 0)에 맞춘다. 제안 (-2, +3)
+        self.assertAlmostEqual(r.dx, -2.0)
+        self.assertAlmostEqual(r.dz, 3.0)
+        # 2초(20 %): (1, 2) + (-0.4, 0.6). 5초(50 %): (4, -2) + (-1, 1.5). 이번 장면: (2 - 2, -3 + 3).
+        self.assertPositions(c, [[0, 0], [0.6, 2.6], [3, -0.5], [0, 0]])
+
+    def _late_match_run(self):
+        """gate_rate_mps=1이라 u = 시각(초). 6초 기억(2번)에 8초에 맞춘다. 지난 보정이 없어 t_f = 0, 맞은 기억이 더 늦어 t_s = 6초."""
+        c = LoopCloser(cfg(min_age_ns=2 * S, gate_rate_mps=1.0, refit=True))
+        for t, x, i in ((0, 0.0, 0), (5, 5.0, 3), (6, 1.0, 1), (7, 2.0, 2)):
+            self.assertIsNone(c.observe(t * S, x, 0.0, 0.0, unit(i)))
+        r = c.observe(8 * S, 3.0, 0.0, 0.0, unit(1))
+        self.assertEqual(r.keyframe, 2)
+        return c
+
+    def test_uncertainty_before_start_time_is_untouched_when_match_is_later_than_last_fix(self):
+        # t_s를 0(지난 보정)으로 잡거나 t_k <= t_s까지 고치면 5초 기억(u 5 -> 3)과 맞은 6초 기억(u 6 -> 2)이 줄어 실패한다.
+        c = self._late_match_run()
+        # 7초 기억만 min(7, 0 + (8 - 7)) = 1로 줄고(위치는 50 %: 2 - 1 = 1), 5초·6초 기억은 u 5, 6 그대로다.
+        np.testing.assert_allclose(c.uncertainties(), [0.0, 5.0, 6.0, 1.0, 0.0])
+        self.assertPositions(c, [[0, 0], [5, 0], [1, 0], [1, 0], [1, 0]])
+
+    def test_uncertainty_before_start_time_is_untouched_in_second_fix(self):
+        # 두 번째 보정에서 t_s를 맞은 기억(0초)의 시각으로 잡으면 6초 기억의 u가 min(6, 0 + (10 - 6)) = 4로 줄어 실패한다.
+        c = self._late_match_run()                                       # 첫 보정 8초, 이후 u는 0에서 다시 자란다
+        self.assertIsNone(c.observe(9 * S, 4.0, 0.0, 0.0, unit(4)))      # u = 1, 위치 (2, 0)
+        r = c.observe(10 * S, 5.0, 0.0, 0.0, unit(0))                    # 0번 (0, 0)에 맞춘다. 제안 (-3, 0), t_s = 8초
+        self.assertAlmostEqual(r.dx, -3.0)
+        # 9초 기억만 50 %(2 - 1.5 = 0.5)이고 u는 min(1, 0 + 1) = 1이다. 8초 이전 기억은 위치와 u가 그대로다.
+        np.testing.assert_allclose(c.uncertainties(), [0.0, 5.0, 6.0, 1.0, 0.0, 1.0, 0.0])
+        self.assertPositions(c, [[0, 0], [5, 0], [1, 0], [1, 0], [1, 0], [0.5, 0], [0, 0]])
+
+    def test_nothing_moves_when_now_equals_start_time(self):
+        # t_i <= t_s 검사를 빼고 t_k >= t_s로 쓰면 같은 시각 기억이 0/0(NaN)으로 옮겨지거나 u가 줄어 실패한다.
+        c = LoopCloser(cfg(min_age_ns=0, gate_rate_mps=1.0, refit=True))
+        self.assertIsNone(c.observe(0, 0.0, 0.0, 0.0, unit(0)))
+        self.assertIsNone(c.observe(5 * S, 2.0, 0.0, 0.0, unit(2)))      # 5초 기억 둘(u = 5)
+        self.assertIsNone(c.observe(5 * S, 1.0, 0.0, 0.0, unit(1)))
+        # 같은 5초에 방금 적은 2번 기억에 맞춘다. t_s = max(0, 5초) = t_i. 제안 (-2, 0).
+        r = c.observe(5 * S, 3.0, 0.0, 0.0, unit(1))
+        self.assertEqual(r.keyframe, 2)
+        self.assertAlmostEqual(r.dx, -2.0)
+        # 보정을 받은 같은 시각에 또 0번 기억에 맞춘다. t_s = max(t_f = 5초, 0) = t_i. 제안 (-1, 0).
+        r = c.observe(5 * S, 3.0, 0.0, 0.0, unit(0))
+        self.assertEqual(r.keyframe, 0)
+        self.assertAlmostEqual(r.dx, -1.0)
+        self.assertTrue(np.all(np.isfinite(c.positions())))
+        self.assertPositions(c, [[0, 0], [2, 0], [1, 0], [1, 0], [0, 0]])
+        np.testing.assert_allclose(c.uncertainties(), [0.0, 5.0, 5.0, 0.0, 0.0])
+
+    def test_positions_and_uncertainties_are_copies(self):
+        c = LoopCloser(cfg())
+        self.assertEqual(c.positions().shape, (0, 2))
+        self.assertEqual(c.uncertainties().shape, (0,))
+        c.observe(0, 1.0, 2.0, 0.0, unit(0))
+        c.positions()[0, 0] = 99.0
+        c.uncertainties()[0] = 99.0
+        self.assertPositions(c, [[1.0, 2.0]])
+        np.testing.assert_allclose(c.uncertainties(), [0.0])
 
 
 class MemoryTest(unittest.TestCase):

@@ -11,6 +11,10 @@ LoopCloser에는 주지 않는다. 인코딩이 오래 걸려서 녹화마다 �
 - drift: 창 60, 120초마다 구간 처음에서 정답에 다시 맞춘 뒤의 끝 위치 오차(map_eval.drift_windows).
 - revisit: 같은 곳(정답 1.5 m 이내)에 120초 넘게 지나 다시 왔을 때 보정된 위치 사이 거리.
 - closures: 받은 보정의 수와 분당 수, 맞은 기억이 실제로 3 m, 5 m 이내인 비율, 5 m 넘게 틀린 수.
+- map: 재생이 끝난 뒤 기억에 적힌 위치(LoopCloser.positions())의 채점. 위의 end_m 등은 그때그때의 추정(track)이고,
+  --refit on이면 보정을 받을 때 지나간 기억의 위치도 고쳐져 둘이 달라진다. 기억 위치를 track과 같은 정렬(track의 첫 점 기준)로
+  정답 좌표계에 옮겨 p50_m, p90_m, within_4m(기억에 적힌 위치와 그 프레임의 정답 위치 사이)과 revisit(revisit과 같은 쌍의
+  기억 위치 사이 거리)을 낸다. refit이 꺼져 있으면 map은 track 기준 값과 같다.
 baseline은 accept_dist를 음수로 해 아무것도 받지 않는 재생이다(오도메트리 그대로).
 
 실행: qa 폴더에서
@@ -18,9 +22,11 @@ baseline은 accept_dist를 음수로 해 아무것도 받지 않는 재생이다
   python -m agent.eval.loop_eval replay runs/a.npz runs/b.npz --key dinov2_vits14:cls --accept 0.3 [--out path]
   python -m agent.eval.loop_eval grid runs/a.npz runs/b.npz --key dinov2_vits14:cls --accept 0.2,0.3,0.4 --gain 0.5,1 [--out path]
 replay의 옵션: --yaw-deg 22.5 --min-age-s 20 --gate-base 4 --gate-rate 0.15 --gate-max 24 --gain 1 --confirm 1
-  --confirm-m 3 --fix-noise none(또는 0 이상의 숫자).
-grid는 --accept, --gate-rate, --gate-max, --gain, --confirm, --fix-noise에 쉼표로 여러 값을 받아 모든 조합을 돌린다
-(바깥부터 이 순서). --out이 있으면 표준 출력에는 JSON을 찍지 않는다.
+  --confirm-m 3 --fix-noise none(또는 0 이상의 숫자) --refit off(또는 on).
+grid는 --accept, --gate-rate, --gate-max, --gain, --confirm, --fix-noise, --refit에 쉼표로 여러 값을 받아 모든 조합을
+돌린다(바깥부터 이 순서). --select end|within4|map으로 best를 고르는 기준을 바꾼다(기본 end: pooled end_m 중앙값 최소,
+within4: pooled within_4m 최대, map: pooled map.revisit.within_5m 최대. 어느 것이든 같으면 wrong_5m 최소, 그다음 앞선 것).
+--out이 있으면 표준 출력에는 JSON을 찍지 않는다.
 주의: confirm은 연속 프레임 수라 --step(프레임 간격)에 따라 뜻이 달라진다. 실행 중에 부르는 빈도와 맞춰야 한다.
 """
 import argparse
@@ -109,11 +115,12 @@ def read_run(path):
 # ------------------------------------------------------------------ 재생
 
 def replay(run, key, config):
-    """프레임 순서대로 LoopCloser에 흘려 (track, closures)를 낸다.
+    """프레임 순서대로 LoopCloser에 흘려 (track, closures, kf)를 낸다.
 
     track은 float64 (N,2): 프레임마다 observe 뒤의 correct(오도메트리 x, z). closures는 Closure마다 dict
     {'i', 'keyframe', 't_ns', 'dist', 'dx', 'dz', 'radius_m', 'true_m'}. 모든 프레임을 observe하므로
-    keyframe 번호가 곧 프레임 번호이고, true_m은 두 프레임의 정답 위치 사이 거리다."""
+    keyframe 번호가 곧 프레임 번호이고, true_m은 두 프레임의 정답 위치 사이 거리다.
+    kf는 재생이 끝난 뒤 기억에 적힌 위치(LoopCloser.positions(), (N,2)). refit이 꺼져 있으면 track과 같다."""
     if key not in run['vecs']:
         raise ValueError(f'서술자 키가 없습니다: {key!r} (있는 것: {", ".join(run["vecs"]) or "없음"})')
     vecs, odo, truth = run['vecs'][key], run['odo'], run['truth']
@@ -127,7 +134,7 @@ def replay(run, key, config):
                              'radius_m': c.radius_m,
                              'true_m': float(math.hypot(*(truth[i, :2] - truth[c.keyframe, :2])))})
         track[i] = closer.correct(odo[i, 0], odo[i, 1])
-    return track, closures
+    return track, closures, closer.positions()
 
 
 # ------------------------------------------------------------------ 채점
@@ -146,12 +153,28 @@ def _revisit_dists(t, truth, track):
     return np.concatenate(out) if out else np.zeros(0)
 
 
-def score(run, track, closures):
-    """보정된 궤적을 정답과 대조한 dict. 정렬은 첫 프레임에서 한다(map_eval.align과 같은 규약)."""
+def _dist_summary(d):
+    """거리 목록의 {'n', 'p50_m', 'p90_m', 'within_5m'}. 비었으면 n 0과 None."""
+    return ({'n': len(d), 'p50_m': float(np.percentile(d, 50)), 'p90_m': float(np.percentile(d, 90)),
+             'within_5m': _fraction(d, 5.0)} if len(d) else
+            {'n': 0, 'p50_m': None, 'p90_m': None, 'within_5m': None})
+
+
+def score(run, track, closures, kf=None):
+    """보정된 궤적을 정답과 대조한 dict. 정렬은 첫 프레임에서 한다(map_eval.align과 같은 규약).
+
+    map은 기억에 적힌 위치(kf. None이면 track)의 채점이다. kf도 track의 첫 점을 기준으로 같은 각, 같은 이동으로
+    정답 좌표계에 옮긴다(kf[0]이 기준이 아니다)."""
     t, truth, odo = run['t'], run['truth'], run['odo']
     track = np.asarray(track, dtype=np.float64)
-    dx, dz = map_eval._rot(track[:, 0] - track[0, 0], track[:, 1] - track[0, 1], truth[0, 2] - odo[0, 2])
-    err = np.hypot(truth[0, 0] + dx - truth[:, 0], truth[0, 1] + dz - truth[:, 1])
+    kf = track if kf is None else np.asarray(kf, dtype=np.float64)
+
+    def align(p):
+        dx, dz = map_eval._rot(p[:, 0] - track[0, 0], p[:, 1] - track[0, 1], truth[0, 2] - odo[0, 2])
+        return np.stack([truth[0, 0] + dx, truth[0, 1] + dz], axis=1)
+
+    aligned = align(track)
+    err = np.hypot(aligned[:, 0] - truth[:, 0], aligned[:, 1] - truth[:, 1])
     out = {'end_m': float(np.median(err[t >= t[-1] - _END_WINDOW_NS])),
            'p50_m': float(np.percentile(err, 50)), 'p90_m': float(np.percentile(err, 90)),
            'within_4m': _fraction(err, 4.0)}
@@ -163,10 +186,7 @@ def score(run, track, closures):
     dw = map_eval.drift_windows(est, ref, _DRIFT_WINDOWS_S)
     out['drift'] = {str(w): {k: dw[w][k] for k in ('p50', 'p90', 'n')} for w in _DRIFT_WINDOWS_S}
 
-    d = _revisit_dists(t, truth, track)
-    out['revisit'] = ({'n': len(d), 'p50_m': float(np.percentile(d, 50)), 'p90_m': float(np.percentile(d, 90)),
-                       'within_5m': _fraction(d, 5.0)} if len(d) else
-                      {'n': 0, 'p50_m': None, 'p90_m': None, 'within_5m': None})
+    out['revisit'] = _dist_summary(_revisit_dists(t, truth, track))
 
     n = len(closures)
     true_m = [c['true_m'] for c in closures]
@@ -177,6 +197,11 @@ def score(run, track, closures):
                        if n else
                        {'n': 0, 'per_min': 0.0, 'within_3m': None, 'within_5m': None, 'wrong_5m': 0,
                         'true_m_p50': None})
+
+    placed = align(kf)
+    merr = np.hypot(placed[:, 0] - truth[:, 0], placed[:, 1] - truth[:, 1])
+    out['map'] = {'p50_m': float(np.percentile(merr, 50)), 'p90_m': float(np.percentile(merr, 90)),
+                  'within_4m': _fraction(merr, 4.0), 'revisit': _dist_summary(_revisit_dists(t, truth, kf))}      # 쌍 사이 거리는 회전·이동에 변하지 않아 정렬 전 값을 쓴다
     return out
 
 
@@ -189,8 +214,8 @@ def evaluate(runs, key, config):
     """녹화들을 같은 설정으로 재생해 채점한다. {'config', 'key', 'runs': [{'name', **score}], 'pooled'}."""
     results = []
     for run in runs:
-        track, closures = replay(run, key, config)
-        results.append({'name': run['name'], **score(run, track, closures)})
+        track, closures, kf = replay(run, key, config)
+        results.append({'name': run['name'], **score(run, track, closures, kf)})
     ends = [r['end_m'] for r in results]
     frames = [len(run['t']) for run in runs]
     cn = sum(r['closures']['n'] for r in results)
@@ -199,27 +224,48 @@ def evaluate(runs, key, config):
     rn = sum(r['revisit']['n'] for r in results)
     r5 = sum(_count(r['revisit']['within_5m'], r['revisit']['n']) for r in results)
     f4 = sum(_count(r['within_4m'], n) for r, n in zip(results, frames))
+    m4 = sum(_count(r['map']['within_4m'], n) for r, n in zip(results, frames))
+    mn = sum(r['map']['revisit']['n'] for r in results)
+    m5 = sum(_count(r['map']['revisit']['within_5m'], r['map']['revisit']['n']) for r in results)
     pooled = {'end_m_median': statistics.median(ends) if ends else None, 'end_m_runs': ends,
               'runs_within_4m': sum(1 for v in ends if v <= 4.0), 'runs': len(results),
               'closures': {'n': cn, 'within_3m': c3 / cn if cn else None, 'within_5m': c5 / cn if cn else None,
                            'wrong_5m': sum(r['closures']['wrong_5m'] for r in results)},
               'revisit': {'n': rn, 'within_5m': r5 / rn if rn else None},
-              'within_4m': f4 / sum(frames) if frames else None}
+              'within_4m': f4 / sum(frames) if frames else None,
+              'map': {'within_4m': m4 / sum(frames) if frames else None,
+                      'revisit': {'n': mn, 'within_5m': m5 / mn if mn else None}}}
     return {'config': dataclasses.asdict(config), 'key': key, 'runs': results, 'pooled': pooled}
 
 
-def grid(runs, key, configs):
-    """설정마다 evaluate를 돌려 {'results': [{'config', 'pooled'}], 'best': 번호}.
+def _higher_is_better(v):
+    """None은 가장 나쁜 값으로 치고, 클수록 앞서도록 부호를 바꾼 정렬 값."""
+    return math.inf if v is None else -v
 
-    고르는 규칙: pooled의 end_m_median이 가장 작은 것, 같으면 closures.wrong_5m이 작은 것, 그래도 같으면 앞선 것."""
+
+_SELECT = {
+    'end': lambda p: p['end_m_median'],
+    'within4': lambda p: _higher_is_better(p['within_4m']),
+    'map': lambda p: _higher_is_better(p['map']['revisit']['within_5m']),
+}
+
+
+def grid(runs, key, configs, select='end'):
+    """설정마다 evaluate를 돌려 {'results': [{'config', 'pooled'}], 'best': 번호, 'select': select}.
+
+    고르는 규칙(어느 것이든 같으면 closures.wrong_5m이 작은 것, 그래도 같으면 앞선 것):
+    end는 pooled의 end_m_median이 가장 작은 것, within4는 pooled within_4m이 가장 큰 것,
+    map은 pooled map.revisit.within_5m이 가장 큰 것(None은 가장 나쁜 것). 모르는 select는 ValueError."""
+    if select not in _SELECT:
+        raise ValueError(f'--select는 {", ".join(_SELECT)} 중 하나여야 합니다: {select!r}')
     results = []
     for config in configs:
         r = evaluate(runs, key, config)
         results.append({'config': r['config'], 'pooled': r['pooled']})
     best = min(range(len(results)),
-               key=lambda i: (results[i]['pooled']['end_m_median'], results[i]['pooled']['closures']['wrong_5m'], i),
+               key=lambda i: (_SELECT[select](results[i]['pooled']), results[i]['pooled']['closures']['wrong_5m'], i),
                default=None)
-    return {'results': results, 'best': best}
+    return {'results': results, 'best': best, 'select': select}
 
 
 # ------------------------------------------------------------------ CLI
@@ -245,8 +291,16 @@ def _fix_noise(text):
     return v
 
 
+def _refit(text):
+    """'off'면 False, 'on'이면 True."""
+    v = {'off': False, 'on': True}.get(text.strip().lower())
+    if v is None:
+        raise ValueError(text)
+    return v
+
+
 def _configs(args, many):
-    """CLI 옵션에서 LoopConfig 목록. many면 accept, gate-rate, gate-max, gain, confirm, fix-noise의 모든 조합을
+    """CLI 옵션에서 LoopConfig 목록. many면 accept, gate-rate, gate-max, gain, confirm, fix-noise, refit의 모든 조합을
     (앞의 것이 바깥으로) 만든다."""
     one = lambda text, cast, name: _values(text, cast, name, False)[0]
     accepts = _values(args.accept, float, '--accept', many)
@@ -255,12 +309,13 @@ def _configs(args, many):
     gains = _values(args.gain, float, '--gain', many)
     confirms = _values(args.confirm, int, '--confirm', many)
     noises = _values(args.fix_noise, _fix_noise, '--fix-noise', many)
+    refits = _values(args.refit, _refit, '--refit', many)
     fixed = {'yaw_deg': one(args.yaw_deg, float, '--yaw-deg'),
              'min_age_ns': int(round(one(args.min_age_s, float, '--min-age-s') * _NS)),
              'gate_base_m': one(args.gate_base, float, '--gate-base'),
              'confirm_m': one(args.confirm_m, float, '--confirm-m')}
-    return [LoopConfig(accept_dist=a, gate_rate_mps=r, gate_max_m=m, gain=g, confirm=c, fix_noise_m=n, **fixed)
-            for a, r, m, g, c, n in itertools.product(accepts, rates, maxes, gains, confirms, noises)]
+    return [LoopConfig(accept_dist=a, gate_rate_mps=r, gate_max_m=m, gain=g, confirm=c, fix_noise_m=n, refit=f, **fixed)
+            for a, r, m, g, c, n, f in itertools.product(accepts, rates, maxes, gains, confirms, noises, refits)]
 
 
 def _emit(result, out):
@@ -317,8 +372,8 @@ def _grid_cmd(args):
     try:
         runs = _load_runs(args.runs)
         configs = _configs(args, True)
-        result = {'baseline': evaluate(runs, args.key, dataclasses.replace(configs[0], accept_dist=-1.0)),
-                  'grid': grid(runs, args.key, configs)}
+        g = grid(runs, args.key, configs, args.select)
+        result = {'baseline': evaluate(runs, args.key, dataclasses.replace(configs[0], accept_dist=-1.0)), 'grid': g}
     except ValueError as ex:
         return map_eval._fail(ex)
     _emit(result, args.out)
@@ -339,6 +394,8 @@ def _add_config_args(p, accept_help, many):
     p.add_argument('--confirm-m', default='3', help='연속 제안의 보정량 차이 한계(m, 기본 3)')
     p.add_argument('--fix-noise', default='none',
                    help='none 또는 0 이상의 숫자(더 확실한 기억으로만 고친다. 기본 none)' + (' 쉼표 가능' if many else ''))
+    p.add_argument('--refit', default='off',
+                   help='off | on(보정을 받을 때 지나간 기억의 위치도 고친다. 기본 off)' + (' 쉼표 가능' if many else ''))
     p.add_argument('--out', help='결과 JSON을 저장할 경로(있으면 표준 출력에는 찍지 않는다)')
 
 
@@ -352,8 +409,10 @@ def main(argv=None):
     c.add_argument('--out-dir', required=True, help='<세션 폴더 이름>.npz를 쓸 폴더')
     _add_config_args(sub.add_parser('replay', help='설정 하나로 재생해 baseline과 함께 채점'),
                      '서술자 거리 문턱(제곱 L2)', False)
-    _add_config_args(sub.add_parser('grid', help='쉼표 값들의 모든 조합을 재생해 채점'),
-                     '서술자 거리 문턱들(쉼표)', True)
+    g = sub.add_parser('grid', help='쉼표 값들의 모든 조합을 재생해 채점')
+    _add_config_args(g, '서술자 거리 문턱들(쉼표)', True)
+    g.add_argument('--select', default='end',
+                   help='best를 고르는 기준: end(end_m 중앙값 최소) | within4(within_4m 최대) | map(map.revisit.within_5m 최대). 기본 end')
     args = ap.parse_args(argv)
     if args.cmd == 'cache':
         return _cache_cmd(args)
