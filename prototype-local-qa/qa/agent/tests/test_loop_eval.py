@@ -12,6 +12,7 @@ import numpy as np
 
 from agent.eval import loop_eval, map_eval, place_eval
 from agent.tests.test_place_eval import BASE_NS, RED as ROOM_RED, make_fake_factory, make_session, three_rooms
+from agent.timeline.store import read_events
 from agent.world.loopclose import LoopConfig
 
 KEY = 'fake:cls'
@@ -546,6 +547,218 @@ class LoadRunTest(unittest.TestCase):
         write_timeline(sess, [(200, 0.0, 0.0, 0.0), (210, 1.0, 1.0, 0.0)])
         with self.assertRaises(ValueError):
             loop_eval.load_run(sess, truth, step=1, encoders=('fake',), encoder_factory=make_fake_factory())
+
+
+def write_live_session(sess, pose_est, closed=(), summary=None):
+    """실행이 남긴 세션처럼 timeline.jsonl(pose_est, loop_closed)과 summary.json을 쓴다.
+
+    pose_est: [(초, x, z, yaw, ox, oz)]. x, z는 보정된 값이고 ox가 None이면 옛 녹화처럼 ox, oz 키를 넣지 않는다.
+    closed: [(frame_ns, key_ns)]. summary가 None이면 summary.json을 쓰지 않는다."""
+    lines = [{'t_ns': BASE_NS, 'src': 'harness', 'kind': 'session_start', 'data': {}}]
+    for s, x, z, yaw, ox, oz in pose_est:
+        data = {'x': x, 'z': z, 'yaw': yaw, 'node': 1, 'lag_ms': 0}
+        if ox is not None:
+            data.update(ox=ox, oz=oz)
+        lines.append({'t_ns': BASE_NS + int(round(s * 1_000_000_000)), 'src': 'world', 'kind': 'pose_est', 'data': data})
+    for k, (frame_ns, key_ns) in enumerate(closed):
+        lines.append({'t_ns': BASE_NS + 61_000_000_000 + k, 'src': 'world', 'kind': 'loop_closed',
+                      'data': {'frame_ns': frame_ns, 'key_ns': key_ns, 'keyframe': k, 'dist': 0.1, 'dx': -4.0, 'dz': 0.0,
+                               'radius_m': 6.0}})
+    (Path(sess) / 'timeline.jsonl').write_text('\n'.join(json.dumps(r) for r in lines) + '\n', encoding='utf-8')
+    if summary is not None:
+        (Path(sess) / 'summary.json').write_text(json.dumps(summary), encoding='utf-8')
+
+
+def good_summary(observed=150, available=True, frames=100, grabbed=99):
+    return {'capture': {'frames': frames, 'grabbed': grabbed},
+            'agent': {'place_perception': {'available': available}, 'map': {'loop': {'observed': observed}}}}
+
+
+def x_line():
+    """정답은 x가 초와 같고(z 0, yaw 0) 프레임은 sec - 0.5초. make_session의 sched."""
+    return lambda sec: (0, 0.0, float(sec), ROOM_RED)
+
+
+# 보정된 x는 초와 같고(정답과 같다), 보정 전 x는 40초부터 4 m 앞선다. ox = 보정된 x - 보정 전 x
+RAW_X = [(0, 0.0), (10, 10.0), (20, 20.0), (30, 30.0), (40, 44.0), (50, 54.0), (60, 64.0)]
+CORRECTED_POSES = [(s, float(s), 0.0, 0.0, s - raw, 0.0) for s, raw in RAW_X]
+_S = 1_000_000_000
+CLOSED = [(BASE_NS + 49 * _S + _S // 2, BASE_NS + 9 * _S + _S // 2),        # 정답 x 50과 10: 40 m
+          (BASE_NS + 59 * _S + _S // 2, BASE_NS + 29 * _S + _S // 2),       # 정답 x 60과 30: 30 m
+          (BASE_NS + 500 * _S, BASE_NS + 9 * _S),                           # 장면 시각이 정답 범위 밖
+          (BASE_NS + 20 * _S, BASE_NS - 5 * _S)]                            # 기억 시각이 정답 범위 밖
+
+
+class LiveOffsetTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def session(self, sub, pose_est=CORRECTED_POSES, closed=CLOSED, summary=good_summary()):
+        sess, truth = make_session(self.root / sub, x_line(), 60)
+        write_live_session(sess, pose_est, closed, summary)
+        return sess, truth
+
+
+class LoadRunOffsetTest(LiveOffsetTest):
+    def test_odo_is_pose_est_minus_offset(self):
+        sess, truth = self.session('a')
+        run = loop_eval.load_run(sess, truth, step=1)
+        self.assertEqual(run['t'].shape, (60,))
+        np.testing.assert_allclose(run['odo'][0], [0.5, 0.0, 0.0])                  # 0.5초: 보정 전 x 0.5
+        np.testing.assert_allclose(run['odo'][34], [30.0 + 1.4 * 4.5, 0.0, 0.0])      # 34.5초: 30~40초 구간(30 -> 44)
+        np.testing.assert_allclose(run['odo'][-1][0], 59.5 + 4.0)
+
+    def test_old_session_without_offsets_keeps_pose_est(self):
+        poses = [(s, raw, 0.0, 0.0, None, None) for s, raw in RAW_X]
+        sess, truth = self.session('a', poses, closed=(), summary=None)
+        run = loop_eval.load_run(sess, truth, step=1)
+        np.testing.assert_allclose(run['odo'][34], [30.0 + 1.4 * 4.5, 0.0, 0.0])
+
+
+class ScoreAnchorTest(unittest.TestCase):
+    def test_anchor_replaces_first_point(self):
+        run = make_line_run()
+        shifted = run['odo'][:, :2] + np.array([0.0, 3.0])                          # 첫 점부터 odo z로 3 m(정답 +x로 3 m) 어긋난다
+        self.assertAlmostEqual(loop_eval.score(run, shifted, [])['end_m'], 0.0, places=6)     # 기본은 track[0] 기준이라 가려진다
+        s = loop_eval.score(run, shifted, [], anchor=run['odo'][0, :2])
+        self.assertAlmostEqual(s['end_m'], 3.0, places=6)
+        self.assertAlmostEqual(s['map']['p50_m'], 3.0, places=6)                    # map도 같은 기준
+
+
+class LiveRunTest(LiveOffsetTest):
+    def test_corrected_error_baseline_and_true_m(self):
+        sess, truth = self.session('a')
+        r = loop_eval.live_run(sess, truth, step=1)
+        self.assertEqual((r['name'], r['valid'], r['reasons']), ('sess', True, []))
+        # 보정된 궤적은 정답과 같다
+        for k in ('end_m', 'p50_m', 'p90_m'):
+            self.assertAlmostEqual(r['result'][k], 0.0, places=6, msg=k)
+        self.assertEqual(r['result']['within_4m'], 1.0)
+        # 기준선(보정 전): 프레임 0.5 ~ 29.5초는 0, 30.5 ~ 39.5초는 0.4(t - 30) = 0.2 ... 3.8, 40.5초부터 20장은 4.
+        # 60장 중앙값은 30번째(0)와 31번째(0.2)의 평균 0.1, 90 백분위는 4
+        self.assertAlmostEqual(r['baseline']['end_m'], 0.1, places=6)
+        self.assertAlmostEqual(r['baseline']['p50_m'], 0.1, places=6)
+        self.assertAlmostEqual(r['baseline']['p90_m'], 4.0, places=6)
+        self.assertEqual(r['baseline']['closures']['n'], 0)
+        # 보정: 4개 중 정답 범위 안의 둘만 true_m이 있다(40 m, 30 m)
+        self.assertEqual(r['loop_closed'], {'events': 4, 'scored': 2, 'unscored': 2})
+        cl = r['result']['closures']
+        self.assertEqual((cl['n'], cl['wrong_5m'], cl['within_5m']), (2, 2, 0.0))
+        self.assertAlmostEqual(cl['true_m_p50'], 35.0, places=6)
+        self.assertAlmostEqual(r['meta']['observed_hz'], 150 / 60.0, places=6)
+        self.assertEqual((r['meta']['frames'], r['meta']['run_s'], r['meta']['observed']), (60, 60.0, 150))
+        json.dumps(r)
+
+    def test_live_closures_true_m_is_truth_distance(self):
+        sess, truth = self.session('a')
+        closures, seen = loop_eval._live_closures(read_events(str(sess / 'timeline.jsonl')), truth)
+        self.assertEqual(seen, 4)
+        self.assertEqual([c['true_m'] for c in closures], [40.0, 30.0])
+        self.assertEqual([c['keyframe'] for c in closures], [0, 1])
+
+    def test_old_session_without_corrections_equals_baseline(self):
+        poses = [(s, raw, 0.0, 0.0, None, None) for s, raw in RAW_X]
+        sess, truth = self.session('a', poses, closed=())
+        r = loop_eval.live_run(sess, truth, step=1)
+        self.assertEqual(r['result'], r['baseline'])
+        self.assertEqual(r['loop_closed'], {'events': 0, 'scored': 0, 'unscored': 0})
+        self.assertAlmostEqual(r['baseline']['p90_m'], 4.0, places=6)
+
+    def test_invalid_reasons(self):
+        cases = {
+            'available': good_summary(available=False),
+            'observed': good_summary(observed=0),
+            'no_loop_key': {'capture': {'frames': 100, 'grabbed': 99}, 'agent': {}},
+            'stale': good_summary(grabbed=50),
+            'no_capture': {'agent': good_summary()['agent']},
+        }
+        want = {'available': 'available', 'observed': 'observed가 0', 'no_loop_key': 'available', 'stale': 'capture_fresh',
+                'no_capture': 'capture'}
+        for name, summary in cases.items():
+            sess, truth = self.session(name, summary=summary)
+            r = loop_eval.live_run(sess, truth, step=1)
+            self.assertFalse(r['valid'], name)
+            self.assertTrue(any(want[name] in x for x in r['reasons']), (name, r['reasons']))
+        sess, truth = self.session('none', summary=None)
+        r = loop_eval.live_run(sess, truth, step=1)
+        self.assertEqual((r['valid'], len(r['reasons'])), (False, 1))
+        self.assertIn('summary.json', r['reasons'][0])
+        self.assertIsNone(r['meta']['observed_hz'])
+
+    def test_missing_timeline_raises(self):
+        sess, truth = make_session(self.root, x_line(), 60)
+        with self.assertRaisesRegex(ValueError, 'timeline'):
+            loop_eval.live_run(sess, truth, step=1)
+
+
+class LiveEvaluateTest(LiveOffsetTest):
+    def test_invalid_runs_are_left_out_of_pooled(self):
+        pairs = [self.session('good'),
+                 self.session('unavailable', summary=good_summary(available=False)),
+                 self.session('unobserved', summary=good_summary(observed=0)),
+                 self.session('nosummary', summary=None),
+                 (self.root / 'x', self.root / 'x-truth.jsonl')]
+        # 없는 폴더의 짝은 timeline이 없어 ValueError -> 무효 항목으로 남는다
+        r = loop_eval.live_evaluate(pairs, step=1)
+        self.assertEqual((r['valid_runs'], r['total_runs']), (1, 5))
+        self.assertEqual([x['valid'] for x in r['runs']], [True, False, False, False, False])
+        self.assertEqual(len(r['invalid']), 4)
+        self.assertTrue(all(x['reasons'] for x in r['invalid']))
+        self.assertTrue(any('available' in s for s in r['invalid'][0]['reasons']))
+        self.assertTrue(any('observed' in s for s in r['invalid'][1]['reasons']))
+        self.assertIsNone(r['runs'][4]['result'])
+        # pooled는 유효한 한 실행뿐이다
+        self.assertEqual(r['pooled']['runs'], 1)
+        self.assertAlmostEqual(r['pooled']['end_m_median'], 0.0, places=6)
+        self.assertEqual(r['baseline']['runs'], 1)
+        self.assertAlmostEqual(r['baseline']['end_m_median'], 0.1, places=6)
+        self.assertEqual(r['pooled']['closures']['n'], 2)
+        self.assertEqual(r['baseline']['closures']['n'], 0)
+        json.dumps(r)
+
+    def test_pooled_matches_evaluate_pooled_for_same_scores(self):
+        sess, truth = self.session('good')
+        r = loop_eval.live_evaluate([(sess, truth)], step=1)
+        one = loop_eval.live_run(sess, truth, step=1)
+        self.assertEqual(r['pooled'], loop_eval._pooled([one['result']], [60]))
+
+    def test_all_invalid_gives_empty_pooled(self):
+        r = loop_eval.live_evaluate([self.session('a', summary=None)], step=1)
+        self.assertEqual((r['valid_runs'], r['total_runs']), (0, 1))
+        self.assertEqual((r['pooled']['runs'], r['pooled']['end_m_median']), (0, None))
+
+
+class LiveCliTest(LiveOffsetTest):
+    def run_cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = loop_eval.main([str(a) for a in argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_out_writes_file_and_prints_one_line(self):
+        sess, truth = self.session('a')
+        out_path = self.root / 'live.json'
+        code, out, err = self.run_cli('live', f'{sess}:{truth}', '--step', '1', '--out', out_path)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(out.strip().splitlines()), 1)
+        self.assertNotIn('{', out)
+        self.assertIn('1/1', out)
+        res = json.loads(out_path.read_text(encoding='utf-8'))
+        self.assertEqual(set(res), {'runs', 'valid_runs', 'total_runs', 'invalid', 'pooled', 'baseline'})
+        self.assertEqual(res['valid_runs'], 1)
+
+    def test_without_out_prints_json(self):
+        sess, truth = self.session('a')
+        code, out, err = self.run_cli('live', f'{sess}:{truth}', '--step', '1')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)['total_runs'], 1)
+
+    def test_bad_pair_exits_2(self):
+        code, out, err = self.run_cli('live', 'nonsense')
+        self.assertEqual((code, out), (2, ''))
+        self.assertIn('오류', err)
 
 
 class CliTest(unittest.TestCase):

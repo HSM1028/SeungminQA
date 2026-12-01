@@ -284,6 +284,20 @@ def _check_perception(spec: Any, out: list[str]) -> None:
                 out.append(f'perception.door.{k}: 0..1이어야 함')
 
 
+def _check_loop(loop: Any, out: list[str]) -> None:
+    """map.loop(돌아온 곳 확인)의 형태. 그 밖의 키 값은 실행 쪽 LoopConfig가 검증한다."""
+    if not isinstance(loop, dict):
+        out.append('map.loop: 객체가 아님')
+        return
+    if not _text(loop.get('encoder')):
+        out.append('map.loop.encoder: 비어 있지 않은 문자열이어야 함')
+    hz = loop.get('hz')
+    if not _num(hz) or hz <= 0:
+        out.append('map.loop.hz: 양수여야 함')
+    if not _num(loop.get('accept_dist')):
+        out.append('map.loop.accept_dist: 숫자여야 함')
+
+
 def _check_map(spec: Any, controls: Any, out: list[str]) -> None:
     """map 섹션(선택). 없으면 지도를 끈다는 뜻이라 검사하지 않는다. 모르는 키는 다른 섹션처럼 무시한다."""
     if spec is None:
@@ -295,6 +309,8 @@ def _check_map(spec: Any, controls: Any, out: list[str]) -> None:
         out.append(f'map.explorer: {list(EXPLORERS)} 중 하나여야 함')
     if 'camera' in spec:
         _check_camera(spec['camera'], out)
+    if 'loop' in spec:
+        _check_loop(spec['loop'], out)
     source = spec.get('pose_source')
     if source not in POSE_SOURCES:
         out.append(f'map.pose_source: {list(POSE_SOURCES)} 중 하나여야 함')
@@ -417,6 +433,11 @@ class GameCard:
         """map 섹션의 사본. 섹션이 없으면 None(지도를 끈다)."""
         m = self.data.get('map')
         return copy.deepcopy(m) if m is not None else None
+
+    def loop(self) -> Optional[dict]:
+        """map.loop 섹션(돌아온 곳 확인)의 사본. map이나 loop가 없으면 None(확인을 끈다)."""
+        lp = (self.data.get('map') or {}).get('loop')
+        return copy.deepcopy(lp) if lp is not None else None
 
     def explorer(self) -> str:
         """탐색 방식 'sectors' | 'visual'. map 섹션이나 map.explorer가 없으면 'sectors'."""

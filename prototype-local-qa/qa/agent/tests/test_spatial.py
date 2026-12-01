@@ -803,5 +803,92 @@ class SeenAlongTest(unittest.TestCase):
         self.assertEqual((t.dir, t.why, t.heading), (4, 'door', 180.0))
 
 
+class RelocateTest(unittest.TestCase):
+    """보정으로 추정 위치가 튄 것은 걸어서 간 것이 아니므로 간선과 열림 칸을 만들지 않는다."""
+
+    def build(self):
+        """A(0,0) - B(0,2.5) - C(5,2.5). 지금 C. 간선 2개, A는 0번 칸, B는 4·2번 칸, C는 6번 칸이 열림."""
+        m = SpatialMap()
+        for i, (x, z) in enumerate([(0, 0), (0, 2.5), (5, 2.5)]):
+            m.update(P(x, z), False, i * S)
+        self.assertEqual((m.current.id, m.stats()['nodes'], m.stats()['edges']), (2, 3, 2))
+        return m, m.node(0), m.node(1), m.node(2)
+
+    def test_empty_spot_makes_new_node_without_edge_or_open_dirs(self):
+        m, a, b, c = self.build()
+        before = (a.dirs_text(), b.dirs_text(), c.dirs_text())
+        out = m.relocate(P(20.0, 20.0), 3 * S)
+        d = m.current
+        self.assertEqual(out, [('new', d)])
+        self.assertEqual((d.id, d.x, d.z, d.visits), (3, 20.0, 20.0, 1))
+        self.assertEqual(d.dirs_text(), UNKNOWN * SECTORS)
+        self.assertEqual((a.dirs_text(), b.dirs_text(), c.dirs_text()), before)
+        st = m.stats()
+        self.assertEqual((st['nodes'], st['edges'], st['current']), (4, 2, 3))
+
+    def test_near_trusted_node_is_entered_without_edge(self):
+        m, a, b, c = self.build()
+        before = (a.dirs_text(), b.dirs_text(), c.dirs_text())
+        out = m.relocate(P(0.3, 0.2), 3 * S)
+        self.assertEqual(out, [('enter', a)])
+        self.assertIs(m.current, a)
+        self.assertEqual((a.visits, a.anchor_ns), (2, 3 * S))
+        self.assertEqual((a.dirs_text(), b.dirs_text(), c.dirs_text()), before)
+        st = m.stats()
+        self.assertEqual((st['nodes'], st['edges'], st['visits'], st['current']), (3, 2, 4, 0))
+
+    def test_inside_radius_only_refreshes_anchor(self):
+        m, a, b, c = self.build()
+        before = (a.dirs_text(), b.dirs_text(), c.dirs_text())
+        self.assertEqual(m.relocate(P(5.5, 2.0), 3 * S), [])
+        self.assertIs(m.current, c)
+        self.assertEqual((c.visits, c.anchor_ns), (1, 3 * S))
+        self.assertEqual((a.dirs_text(), b.dirs_text(), c.dirs_text()), before)
+        st = m.stats()
+        self.assertEqual((st['nodes'], st['edges'], st['visits']), (3, 2, 3))
+
+    def test_node_older_than_trust_is_not_entered(self):
+        m, a, b, c = self.build()
+        out = m.relocate(P(0.3, 0.2), 70 * S)            # A의 앵커는 0초라 70초 뒤에는 믿지 않는다
+        d = m.current
+        self.assertEqual(out, [('new', d)])
+        self.assertNotIn(d.id, (0, 1, 2))
+        self.assertEqual((a.visits, m.stats()['edges']), (1, 2))
+
+    def test_without_any_node_does_nothing_and_next_update_makes_the_first_node(self):
+        m = SpatialMap()
+        self.assertEqual(m.relocate(P(1.0, 2.0), 0), [])
+        self.assertEqual(m.stats(), {'nodes': 0, 'trusted': 0, 'edges': 0, 'visits': 0, 'unknown': 0, 'current': None})
+        out = m.update(P(1.0, 2.0), False, S)
+        node = m.current
+        self.assertEqual(out, [('new', node)])
+        self.assertEqual((node.id, node.x, node.z, node.visits), (0, 1.0, 2.0, 1))
+
+    def test_update_at_the_same_pose_changes_nothing_then_walking_makes_edge_and_open_dirs(self):
+        m, a, b, c = self.build()
+        m.relocate(P(20.0, 20.0), 3 * S)
+        d = m.current
+        self.assertEqual(m.update(P(20.0, 20.0), False, 3 * S), [])
+        self.assertIs(m.current, d)
+        self.assertEqual(m.stats()['edges'], 2)
+        self.assertEqual(d.dirs_text(), UNKNOWN * SECTORS)
+        out = m.update(P(20.0, 23.0), False, 4 * S)       # 걸어서 반경을 넘었다
+        e = m.current
+        self.assertEqual(out, [('new', e), ('dir', d)])
+        self.assertEqual((d.dirs[0], e.dirs[4]), (OPEN, OPEN))
+        self.assertEqual(m.stats()['edges'], 3)
+
+    def test_without_relocate_the_same_jump_makes_edge_and_open_dir(self):
+        m, a, b, c = self.build()
+        out = m.update(P(20.0, 20.0), False, 3 * S)
+        d = m.current
+        self.assertEqual(out, [('new', d), ('dir', c)])
+        self.assertEqual(c.dirs[sector_of(bearing(c.x, c.z, d.x, d.z))], OPEN)
+        self.assertEqual(m.stats()['edges'], 3)
+        m2, a2, b2, c2 = self.build()
+        m2.update(P(0.3, 0.2), False, 3 * S)             # 믿는 노드로 돌아와도 같다
+        self.assertEqual(m2.stats()['edges'], 3)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -61,8 +61,12 @@ def frame_motion(frames_dir):
     return out
 
 
-def live_track(events):
-    """pose_est 사건에서 [(t_ns - lag_ms, x, z, yaw)]. 값이 숫자가 아닌 사건은 건너뛴다."""
+def live_track(events, raw=False):
+    """pose_est 사건에서 [(t_ns - lag_ms, x, z, yaw)]. 값이 숫자가 아닌 사건은 건너뛴다.
+
+    pose_est의 x, z는 위치 보정(돌아온 곳 확인)이 반영된 값이고 ox, oz는 그때의 보정량이다.
+    raw가 참이면 보정 전 오도메트리 위치(x - ox, z - oz)를 돌려준다. ox, oz가 없거나 숫자가 아니면 0으로 본다
+    (옛 녹화는 보정이 없어 두 값이 같다). 거짓이면 사건의 x, z 그대로(보정된 값)다."""
     out = []
     for e in events:
         d = e.get('data')
@@ -72,7 +76,12 @@ def live_track(events):
         lag = d.get('lag_ms', 0) or 0
         if not all(_num(v) for v in vals) or not _num(lag):
             continue
-        out.append((e['t_ns'] - int(round(lag * 1e6)), float(vals[0]), float(vals[1]), float(vals[2])))
+        x, z = float(vals[0]), float(vals[1])
+        if raw:
+            ox, oz = d.get('ox'), d.get('oz')
+            x -= float(ox) if _num(ox) else 0.0
+            z -= float(oz) if _num(oz) else 0.0
+        out.append((e['t_ns'] - int(round(lag * 1e6)), x, z, float(vals[2])))
     out.sort(key=lambda r: r[0])
     return out
 
@@ -419,6 +428,8 @@ def _pose_cmd(args):
             methods['still_10hz'] = _evaluate(replay(events, card, samples=fm), truth, _HORIZONS) if fm else None
             live = live_track(events)
             methods['live'] = _evaluate(live, truth, _HORIZONS) if live else None
+            if any(e.get('kind') == 'pose_est' and isinstance(e.get('data'), dict) and 'ox' in e['data'] for e in events):
+                methods['live_raw'] = _evaluate(live_track(events, raw=True), truth, _HORIZONS)     # 보정 전 궤적(live가 보정된 것)
     except ValueError as ex:
         return _fail(ex)
     result['methods'] = methods

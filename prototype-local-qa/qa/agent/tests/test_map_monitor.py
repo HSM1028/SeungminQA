@@ -193,6 +193,19 @@ class MapMonitorTest(unittest.TestCase):
                 self.assertEqual(set(e[2]), {n.strip() for n in EVENT_DATA[e[1]].split(',')})
                 json.dumps(e[2])
 
+    def test_without_a_closer_pose_is_the_odometry_pose_with_zero_offset(self):
+        rig = Rig()
+        rig.act.send(Intent('hold', key='w', ms=5000))
+        for _ in range(10):
+            pose = rig.tick()
+        self.assertEqual(pose, rig.odo.pose())
+        self.assertEqual(pose.fix_ns, 0)
+        for e in rig.of('pose_est'):
+            self.assertEqual((e['ox'], e['oz']), (0.0, 0.0))
+        self.assertTrue(rig.of('pose_est'))
+        self.assertEqual(rig.of('loop_closed'), [])
+        self.assertIsNone(rig.mon.stats()['loop'])
+
     def test_blocked_rising_edge_gives_a_dir_event_without_prev(self):
         rig = Rig()
         rig.tick()

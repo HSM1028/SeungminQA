@@ -3,7 +3,7 @@
 60초 블록을 번갈아 기억(짝수)과 질문(홀수)으로 쓴다. 질문 앞뒤 20초의 기억 프레임은 후보에서 뺀다.
 가장 가까운 기억 프레임이 같은 방인지, 몇 m 떨어져 있는지를 정답 로그로 채점한다.
 방법은 11-21 임시 스크립트(spikes/place_check_1121.py, 46_맵_학습_설계.md §3)와 같다.
-서술자는 채택 전이라 이 파일 안에만 둔다.
+기존 서술자 넷은 이 파일 안에만 두고, 인코더 서술자의 인코더 부분은 실행 코드와 공유하는 perception.encoder를 쓴다.
 
 방식마다 기존 키(same_room, within_3m, median_m, n)에 더해 아래를 낸다.
 - within_5m: 가장 가까운 기억이 실제로 5 m 이내인 질문의 비율.
@@ -21,9 +21,10 @@
 ImageNet 정규화, fp16)을 인코딩해 이름마다 `<이름>:cls`(CLS 토큰)와 `<이름>:mean`(패치 토큰 평균)을 만든다.
 둘 다 L2 정규화하고 거리는 제곱 L2다. 방식은 기존 8개 뒤에 인코더마다 cls/mean 각각 방향 제한 없음과 +-22.5도로 붙는다.
 `extra_compass=True`면 'color histogram, compass +-22.5'를 기존 8개 뒤, 인코더 방식 앞에 넣는다.
+인코더 입력 만들기와 모델 올리기, 행 정규화는 agent.perception.encoder의 함수를 그대로 쓴다(재생과 실행이 같은 함수).
 torch/timm은 인코더를 요청했을 때만 늦게 불러온다. CUDA나 torch/timm이 없으면 ValueError.
 시험에서는 `encoder_factory(name)`로 인코더를 갈아 끼운다. 인코더는 (N,224,224,3) uint8 RGB를 받아
-{'cls': (N,D), 'mean': (N,D)}를 돌려주는 함수다(정규화는 이 파일이 한다).
+{'cls': (N,D), 'mean': (N,D)}를 돌려주는 함수다(정규화는 encoder.normalize_rows로 이 파일이 부른다).
 
 `score_many(runs, ...)`는 [(session_dir, truth_path), ...]를 채점해 {'sessions': [...], 'pooled': {...}}를 낸다.
 pooled는 녹화마다의 질문별 기록(질문은 자기 녹화의 기억하고만 비교)을 이어 붙여 다시 계산한다. 인코더는 한 번만 올린다.
@@ -44,9 +45,10 @@ from PIL import Image
 
 from agent.eval import oracle_arena
 from agent.harness.recorder import list_frames
+from agent.perception import encoder
 
 DESCRIPTORS = ('ahash', 'gray', 'color', 'hist')
-_HUD_FRAC = 0.14                       # 위쪽 HUD 띠
+_HUD_FRAC = encoder.HUD_FRAC           # 위쪽 HUD 띠
 _BLOCK_NS = 60_000_000_000             # 기억/질문 블록 길이
 _EXCLUDE_NS = 20_000_000_000           # 질문 앞뒤로 기억에서 뺄 시간
 _LUMA = np.array([0.299, 0.587, 0.114], dtype=np.float32)
@@ -66,13 +68,6 @@ _EXTRA_COMPASS = ('color histogram, compass +-22.5', 'hist', 22.5)
 _ENCODER_COMPASS = 22.5
 _CEILING_YAW = 22.5                    # 천장의 방향 차 한계
 _ENCODER_BATCH = 32
-_ENCODER_SIZE = 224
-_TIMM_NAMES = {
-    'dinov2_vits14': 'vit_small_patch14_dinov2.lvd142m',
-    'dinov2_vitb14': 'vit_base_patch14_dinov2.lvd142m',
-}
-_IMAGENET_MEAN = (0.485, 0.456, 0.406)
-_IMAGENET_STD = (0.229, 0.224, 0.225)
 _ACCEPT_MIN_K = 20                     # 수락 곡선에서 보는 최소 수락 수
 _ACCEPT_LINES = (('p90_5m', 0.90, 5), ('p95_5m', 0.95, 5), ('p90_3m', 0.90, 3))
 
@@ -115,29 +110,7 @@ def _l1(M, v):
 _DIST = {'ahash': _ham, 'gray': _l2, 'color': _l2, 'hist': _l1}
 
 
-def _load_encoder(name):
-    """timm DINOv2를 fp16으로 올려 encode((N,224,224,3) uint8 RGB) -> {'cls': (N,D), 'mean': (N,D)}를 돌려준다."""
-    if name not in _TIMM_NAMES:
-        raise ValueError(f'모르는 인코더: {name!r} (가능: {", ".join(_TIMM_NAMES)})')
-    try:
-        import timm
-        import torch
-    except ImportError as ex:
-        raise ValueError(f'인코더를 쓰려면 torch와 timm이 필요합니다: {ex}')
-    if not torch.cuda.is_available():
-        raise ValueError('인코더를 쓰려면 CUDA가 필요합니다: torch.cuda.is_available()이 False')
-    model = timm.create_model(_TIMM_NAMES[name], pretrained=True, num_classes=0,
-                              img_size=_ENCODER_SIZE).eval().cuda().half()
-    mean = torch.tensor(_IMAGENET_MEAN, device='cuda').view(1, 3, 1, 1)
-    std = torch.tensor(_IMAGENET_STD, device='cuda').view(1, 3, 1, 1)
-
-    def encode(batch):
-        with torch.inference_mode():
-            x = torch.from_numpy(np.ascontiguousarray(batch)).cuda().permute(0, 3, 1, 2).float() / 255.0
-            f = model.forward_features(((x - mean) / std).half())
-            return {'cls': f[:, 0].float().cpu().numpy(),
-                    'mean': f[:, model.num_prefix_tokens:].float().mean(dim=1).cpu().numpy()}
-    return encode
+_load_encoder = encoder.load_encoder      # 시험이 이 이름을 바꿔 끼운다. _load_encoders가 부를 때마다 이 이름을 찾는다.
 
 
 def _load_encoders(names, factory):
@@ -146,11 +119,7 @@ def _load_encoders(names, factory):
     return [(n, factory(n)) for n in names]
 
 
-def _encoder_input(arr):
-    """HUD 띠를 자르고 224x224로 줄인 (224,224,3) uint8."""
-    h, w = arr.shape[:2]
-    im = Image.fromarray(np.ascontiguousarray(arr, dtype=np.uint8)).crop((0, int(h * _HUD_FRAC), w, h))
-    return np.asarray(im.resize((_ENCODER_SIZE, _ENCODER_SIZE), Image.Resampling.BOX), dtype=np.uint8)
+_encoder_input = encoder.encoder_input
 
 
 def _encode_rows(encoders, rows, images):
@@ -162,7 +131,7 @@ def _encode_rows(encoders, rows, images):
             v = np.asarray(out[kind], dtype=np.float32)
             if not np.isfinite(v).all():
                 raise ValueError(f'인코더 {name!r}의 {kind} 출력에 NaN/inf가 있습니다')
-            v = v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-12)
+            v = encoder.normalize_rows(v)
             if not np.isfinite(v).all():
                 raise ValueError(f'인코더 {name!r}의 {kind} 출력을 정규화하면 NaN/inf가 됩니다')
             for r, vec in zip(rows, v):

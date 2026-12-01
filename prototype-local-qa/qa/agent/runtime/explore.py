@@ -107,6 +107,7 @@ class ExploreVisual:
         self._origin: Optional[int] = None
         self._hop_t0 = 0
         self._walk_t0: Optional[int] = None          # 이 hop에서 처음 전진 키를 누른 시각
+        self._hop_fix = 0                            # 이 hop을 고를 때 pose.fix_ns(달라지면 보정이 있었다)
         self._prev_blocked = False
         self._fails = 0
         self._near_n = 0                             # near_wall이 stop 이상인 새 관측이 이어진 수(view가 없을 때만)
@@ -150,6 +151,8 @@ class ExploreVisual:
         blocked = bool(ctx.snap.get('blocked'))
         rising = blocked and not self._prev_blocked
         self._prev_blocked = blocked
+        if self._hop is not None and getattr(pose, 'fix_ns', 0) != self._hop_fix:
+            self._drop_hop()                         # 보정으로 노드가 바뀐 것은 걸어서 간 것이 아니다: 아무것도 적지 않는다
         if self._hop is not None and self._arrived(smap):
             self._done(smap, now)
         self._observe(ctx, smap, pose)
@@ -168,6 +171,7 @@ class ExploreVisual:
             cur = smap.current
             self._hop, self._origin = target, (cur.id if cur is not None else None)
             self._hop_t0, self._prev_blocked, self._walk_t0 = now, blocked, None
+            self._hop_fix = getattr(pose, 'fix_ns', 0)
             self._near_n = self._depth_n = self._prompt_n = 0
             ctx.emit('bt', 'explore_target', {'mode': target.mode, 'node': target.node,
                                               'dir': target.dir, 'goal': target.goal})
@@ -394,6 +398,11 @@ class ExploreVisual:
         if self._walk_t0 is not None and (now_ns - self._walk_t0) / 1e6 >= self.WALK_MARK_MS:
             self._mark(smap, OPEN)
         self._fails = 0
+        self._hop = None
+        self._prompt_since = None
+
+    def _drop_hop(self) -> None:
+        """열림·막힘·실패 횟수·간선 실패를 적지 않고 hop을 버린다. 키는 _done처럼 두고 다음 걸음이 정한다."""
         self._hop = None
         self._prompt_since = None
 

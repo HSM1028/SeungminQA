@@ -168,6 +168,29 @@ class SpatialMap:
         self._prune(now_ns)
         return out
 
+    def relocate(self, pose: Pose, now_ns: int) -> list[tuple[str, Node]]:
+        """추정 위치가 보정으로 튄 뒤에 부른다. 걸어서 온 것이 아니므로 간선과 열림 칸을 만들지 않고 지금 노드만 옮긴다.
+
+        지금 노드가 없으면 아무것도 하지 않는다(다음 update가 처음 노드를 만든다). 반경 안이면 앵커만 갱신한다.
+        반경 밖이면 update와 같게 가장 가까운 믿는 노드로 들어가거나('enter') 새 노드를 만든다('new').
+        떠난 노드의 칸은 그대로다. _prune은 이어서 부르는 update가 맡는다.
+        """
+        if self._cur is None:
+            return []
+        if math.hypot(pose.x - self._cur.x, pose.z - self._cur.z) <= self._radius:
+            self._cur.anchor_ns = now_ns
+            return []
+        near = self._nearest_trusted(pose, now_ns, self._cur.id)
+        if near is None:
+            return [('new', self._make(pose, now_ns))]
+        near.visits += 1
+        self._visits += 1
+        near.anchor_ns = now_ns
+        self._trusted.pop(near.id, None)
+        self._trusted[near.id] = near   # 지금 노드를 맨 뒤로
+        self._cur = near
+        return [('enter', near)]
+
     def set_dir(self, id: int, k: int, state: str) -> bool:
         """탐색이 그 노드에서 k칸으로 가 본 결과를 적는다. 모르는 칸만 바꾼다. 바꿨으면 True.
 

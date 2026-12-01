@@ -342,6 +342,24 @@ class LiveTrackTest(unittest.TestCase):
         self.assertEqual(map_eval.live_track(ev),
                          [(T0 + S - 500_000_000, 1.0, 2.0, 3.0), (T0 + 3 * S, 4.0, 5.0, 6.0)])
 
+    EV = [{'t_ns': T0 + S, 'kind': 'pose_est', 'data': {'x': 10.0, 'z': 20.0, 'yaw': 3.0, 'lag_ms': 0, 'ox': 1.5, 'oz': -2.0}},
+          {'t_ns': T0 + 2 * S, 'kind': 'pose_est', 'data': {'x': 11.0, 'z': 21.0, 'yaw': 4.0, 'lag_ms': 0}},
+          {'t_ns': T0 + 3 * S, 'kind': 'pose_est',
+           'data': {'x': 12.0, 'z': 22.0, 'yaw': 5.0, 'lag_ms': 0, 'ox': 'bad', 'oz': None}}]
+
+    def test_corrected_is_default_and_raw_subtracts_offset(self):
+        self.assertEqual(map_eval.live_track(self.EV),
+                         [(T0 + S, 10.0, 20.0, 3.0), (T0 + 2 * S, 11.0, 21.0, 4.0), (T0 + 3 * S, 12.0, 22.0, 5.0)])
+        self.assertEqual(map_eval.live_track(self.EV, raw=False), map_eval.live_track(self.EV))
+        self.assertEqual(map_eval.live_track(self.EV, raw=True),
+                         [(T0 + S, 8.5, 22.0, 3.0),                     # x - ox, z - oz
+                          (T0 + 2 * S, 11.0, 21.0, 4.0),                # ox, oz가 없으면 0
+                          (T0 + 3 * S, 12.0, 22.0, 5.0)])               # 숫자가 아니어도 0
+
+    def test_raw_without_offsets_equals_corrected(self):
+        ev = [{'t_ns': T0 + S, 'kind': 'pose_est', 'data': {'x': 1.0, 'z': 2.0, 'yaw': 3.0, 'lag_ms': 500}}]
+        self.assertEqual(map_eval.live_track(ev, raw=True), map_eval.live_track(ev))
+
 
 class FrameMotionTest(unittest.TestCase):
     def test_three_solid_frames(self):
@@ -403,6 +421,26 @@ class MainTest(unittest.TestCase):
         res = json.loads(text)
         self.assertIsNotNone(res['methods']['still_10hz'])
         self.assertLess(res['methods']['live']['pose_error']['horizons'][0]['pos_m'], 0.01)
+
+    def test_pose_adds_live_raw_only_when_offsets_exist(self):
+        def add_pose_est(sess, offset):
+            with open(sess / 'timeline.jsonl', 'a', encoding='utf-8') as f:
+                for s in range(0, 41):
+                    data = {'x': 0.0, 'z': 4.0 * s, 'yaw': 0.0, 'node': 1, 'lag_ms': 0}
+                    if offset:
+                        data.update(ox=0.0, oz=0.1 * s)             # 보정 전 z는 3.9 s라 30초에 정답보다 3 m 모자란다
+                    f.write(json.dumps({'t_ns': T0 + s * S, 'src': 'agent', 'kind': 'pose_est', 'session': 's',
+                                        'data': data}) + '\n')
+        old, truth_old = make_run(self.root, 'old', last_sec=40)
+        add_pose_est(old, False)
+        new, truth_new = make_run(self.root, 'new', last_sec=40)
+        add_pose_est(new, True)
+        res_old = json.loads(run_main(['pose', str(old), str(truth_old), '--card', str(self.card)])[1])
+        self.assertEqual(list(res_old['methods']), ['raw', 'still_2hz', 'still_10hz', 'live'])
+        res = json.loads(run_main(['pose', str(new), str(truth_new), '--card', str(self.card)])[1])
+        self.assertEqual(list(res['methods']), ['raw', 'still_2hz', 'still_10hz', 'live', 'live_raw'])
+        self.assertLess(res['methods']['live']['pose_error']['horizons'][0]['pos_m'], 0.01)
+        self.assertAlmostEqual(res['methods']['live_raw']['pose_error']['horizons'][0]['pos_m'], 3.0, places=2)
 
     def test_card_looked_up_by_game_and_missing_card_is_2(self):
         sess, truth = make_run(self.root, 'run1')

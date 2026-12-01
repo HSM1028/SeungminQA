@@ -27,7 +27,10 @@
     "pose_source": "odometry",
     "walk_mps": 4.0,
     "explorer": "visual",
-    "camera": {"hfov_deg": 107.5, "vfov_deg": 75, "eye_m": 1.6}
+    "camera": {"hfov_deg": 107.5, "vfov_deg": 75, "eye_m": 1.6},
+    "loop": {"encoder": "dinov2_vitb14", "hz": 2.76, "accept_dist": 0.08, "gate_rate_mps": 0.1, "gate_max_m": 10,
+             "confirm": 2, "fix_noise_m": 2.0, "refit": false,
+             "note": "돌아온 곳 확인(D37, 12-01). 값은 녹화 재생(research/experiments/EXP-005-맵학습M3-지나간기억고치기)에서 골랐다. hz는 재생에서 장면을 넣던 간격(362 ms)과 맞춘 값이라 confirm과 함께 바꿔야 한다"}
   },
   "perception": {
     "near_wall": {"stop": 0.7, "frames": 2},

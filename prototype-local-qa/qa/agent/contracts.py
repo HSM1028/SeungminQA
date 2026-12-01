@@ -54,7 +54,7 @@ EVENT_KINDS = frozenset({
     # 느린 지각(글자 읽기)
     'text_read',
     # 지도
-    'pose_est', 'map_node', 'explore_target',
+    'pose_est', 'map_node', 'explore_target', 'loop_closed',
     # 시각 탐색(깊이 지각, 둘러보기, 문)
     'view', 'scan', 'explore_stop', 'door_seen',
     # 타임라인 자체
@@ -108,7 +108,9 @@ EVENT_DATA = {
     'perf_frame': 'n, ft_p50, ft_p95, ft_p99, ft_max, spikes, cpu_busy_ms, gpu_busy_ms, window_ms, t0_ns, t1_ns',  # 0.5초 창. t0·t1은 프레임 자신의 시각
     'perf_sys': 'cpu_percent, rss_mb, private_mb, handles, gpu_percent, vram_mb',     # 1 Hz. 못 얻은 값은 None
     'perf_missing': 'metric, reason',
-    'pose_est': 'x, z, yaw, node, lag_ms',             # 추정 자세(2 Hz). x·z는 lag_ms만큼 앞선 프레임 시각의 값
+    'pose_est': 'x, z, yaw, node, lag_ms, ox, oz',     # 추정 자세(2 Hz). x·z는 lag_ms만큼 앞선 프레임 시각의 값이고 보정된 값이다.
+                                                       # ox·oz는 그때의 보정량(보정 전 = x − ox). 보정을 쓰지 않으면 0
+    'loop_closed': 'frame_ns, key_ns, keyframe, dist, dx, dz, radius_m',   # 돌아온 곳 확인이 위치를 고쳤다. 맞은 기억(keyframe, 그 시각 key_ns)과 서술자 거리(dist), 더한 보정량(dx, dz, m), 그때의 좁히기 반경(radius_m)
     'map_node': 'id, prev, x, z, visits, dirs, cause',  # cause: new|enter|dir. dirs는 8글자(? 모름, o 열림, x 막힘)
     'explore_target': 'mode, node, dir, goal',          # 탐색이 고른 다음 목표. mode: here|path
     'view': 'frame_id, strips, ms',                    # 깊이 지각(B2)이 2 Hz로 줄여 낸다. strips는 왼쪽부터 띠별 먼 정도(0..1)
@@ -298,6 +300,7 @@ class Blackboard:
       target_doubt   dict | None   그 답을 믿지 않는 기간 {'objective', 'fails', 'until_ns'}. doubt_target이 쓴다
       view           dict | None   깊이 지각이 쓰는 최신 깊이 {'t_ns', 'frame_id', 'strips': [float × 16], 'hfov_deg'}.
                                    strips[k]는 왼쪽부터 k번째 세로 띠에서 가장 먼 곳의 점수(0..1, 클수록 멀다)
+      place_vec      dict | None   장면 서술자 {'t_ns', 'frame_id', 'vec': float32 (D,)}. 지각 스레드가 쓰고 MapMonitor가 읽는다
     """
 
     def __init__(self, initial: Optional[Mapping[str, Any]] = None) -> None:

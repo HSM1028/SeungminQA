@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import dataclasses
 import threading
 from typing import Any, Callable, Mapping, Optional
 
@@ -23,6 +24,7 @@ from agent.runtime.monitors import (
     BumpMonitor, MapMonitor, ProgressMonitor, RecoveryMonitor, SlmBridge, StuckMonitor, TrackingActuator,
 )
 from agent.world.model import BeliefUpdater, ExpectationTracker, WorldModel
+from agent.world.loopclose import LoopCloser, LoopConfig
 from agent.world.odometry import Odometry
 from agent.world.spatial import SpatialMap
 
@@ -71,9 +73,11 @@ class Agent:
                  register: Optional[Callable] = None,
                  hz: float = 10.0, inline_perception: bool = False, seed: int = 0,
                  world_model: bool = True, goal: Optional[Mapping[str, Any]] = None,
-                 ocr: Any = None, depth: Any = None) -> None:
+                 ocr: Any = None, depth: Any = None, place: Any = None) -> None:
         """depth: 화면 탐색(map.explorer가 visual)일 때의 깊이 지각. None이면 카드로 스스로 만들고,
-        False면 만들지 않고, 객체면 그것을 쓴다(start·stop·stats·available을 가진 것). 그 밖의 구성에서는 쓰지 않는다."""
+        False면 만들지 않고, 객체면 그것을 쓴다(start·stop·stats·available을 가진 것). 그 밖의 구성에서는 쓰지 않는다.
+        place: 돌아온 곳 확인(map.loop)을 켠 카드일 때의 장소 지각. depth와 같은 규약이고,
+        지도나 map.loop가 없으면 객체를 받아도 쓰지 않는다."""
         self.card = card
         self.clock = clock
         self.emit = emit
@@ -139,6 +143,8 @@ class Agent:
         # 자기 입력으로 자세를 추정하고, 다닌 곳을 노드와 방향 칸으로 남긴다. 틱 스레드만 만진다
         self.space = None
         self.mapper = None
+        self.place = None
+        loop_cfg = card.loop() if world_model and card.map_config() is not None else None
         visual = world_model and card.map_config() is not None and card.explorer() == 'visual'
         if world_model and card.map_config() is not None:
             odometry = Odometry.from_card(card, clock())
@@ -147,7 +153,13 @@ class Agent:
                                         open_min=card.depth().get('open_min', 0.5))
             else:
                 self.space = SpatialMap(radius_m=MAP_RADIUS_M, trust_ms=MAP_TRUST_MS)
-            self.mapper = MapMonitor(odometry, self.space, emit)
+            closer = None
+            if loop_cfg is not None:
+                # 돌아온 곳 확인: 카드 섹션 가운데 LoopConfig의 이름과 같은 키만 문턱이다(encoder·hz·note는 아니다).
+                # 값이 틀리면 LoopConfig가 던지는 예외가 그대로 나가 조립 때 바로 실패한다
+                names = {f.name for f in dataclasses.fields(LoopConfig)}
+                closer = LoopCloser(LoopConfig(**{k: v for k, v in loop_cfg.items() if k in names}))
+            self.mapper = MapMonitor(odometry, self.space, emit, closer=closer)
             self.actuator.on_intent = odometry.on_intent
         # 화면 탐색: 화면에서 벽·안내·문 신호를 더 읽고, 별도 스레드의 깊이 지각이 블랙보드 view를 채운다
         self.depth = None
@@ -163,6 +175,14 @@ class Agent:
                     hfov_deg=card.camera()['hfov_deg'], model_name=cfg['model'], short_side=cfg['short_side'])
             elif depth is not False:
                 self.depth = depth
+        # 돌아온 곳 확인: 따로 도는 장소 지각이 블랙보드 place_vec를 채운다. 생성만으로는 인코더를 올리지 않는다
+        if loop_cfg is not None:
+            if place is None:
+                from agent.perception.place import PlacePerception
+                self.place = PlacePerception(source, self.bb, encoder_name=loop_cfg['encoder'],
+                                             hz=loop_cfg['hz'], clock=clock)
+            elif place is not False:
+                self.place = place
         self.perception = FastPerception(
             source, classifier or RuleClassifier(card.data['states']), self._on_observation,
             clock=clock, emit=emit, hz=hz, extra_signals=extra_signals)
@@ -277,6 +297,8 @@ class Agent:
             if self.depth is not None:
                 self.depth.start()
                 self._depth_started = True
+            if self.place is not None:
+                self.place.start()
         try:
             next_ns = self.clock()
             while not stop.is_set():
@@ -303,6 +325,8 @@ class Agent:
                 self.slow.stop()
             if self.depth is not None:
                 self.depth.stop()
+            if self.place is not None:
+                self.place.stop()
 
     def report(self) -> dict:
         return {
@@ -324,6 +348,7 @@ class Agent:
             'perception': self.perception.stats(),
             'slow_perception': self.slow.stats() if self.slow is not None else None,
             'depth_perception': self.depth.stats() if self.depth is not None else None,
+            'place_perception': self.place.stats() if self.place is not None else None,
             'goal': self.bb.get('goal'),
             'bumps': self.bump.count,
             'goal_done': self.bb.get('goal_done'),

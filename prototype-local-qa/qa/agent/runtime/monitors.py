@@ -9,13 +9,39 @@ SlmBridge        SLM 요청과 응답 적용. 응답은 검증을 통과해야 �
 """
 from __future__ import annotations
 
+from collections import deque
+from dataclasses import replace
 from typing import Any, Mapping, Optional
+
+import numpy as np
 
 from agent.contracts import Actuator, Belief, Blackboard, Emit, Intent, Observation, Pose
 from agent.slm import requests as slm_requests
 from agent.world.odometry import STILL_MOTION
 
 MOVE_CONTROLS = ('forward', 'back', 'left', 'right')
+
+_POSE_KEEP_NS = 3_000_000_000      # 돌아온 곳 확인용 자세 이력을 이만큼만 쥔다
+_LAG_KEEP = 200                    # 서술자 지연 표본은 최근 이만큼만 남긴다
+
+
+def _wrap(deg: float) -> float:
+    return (deg + 180.0) % 360.0 - 180.0
+
+
+def _lerp_pose(hist, t: int):
+    """자세 이력 [(t_ns, x, z, yaw), ...](시각 오름차순)의 시각 t에서의 (x, z, yaw).
+    위치는 직선, yaw는 짧은 쪽으로 도는 직선 보간. eval.loop_eval._lerp_pose와 같은 식이다. t는 이력 범위 안이다."""
+    k = len(hist)
+    while k > 0 and hist[k - 1][0] > t:
+        k -= 1
+    a = hist[k - 1]
+    if k >= len(hist):
+        return a[1], a[2], a[3]
+    b = hist[k]
+    f = (t - a[0]) / (b[0] - a[0])
+    return (a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f,
+            a[3] + _wrap(b[3] - a[3]) * f)
 
 
 class TrackingActuator:
@@ -298,10 +324,15 @@ class MapMonitor:
 
     게임플레이일 때만 지도를 건드린다. 자세 사건(pose_est)은 아닐 때도 every_ms마다 낸다.
     예외를 삼키지 않는다(부르는 쪽이 감싸서 센다). 틱 스레드에서만 부른다.
+
+    closer(world.loopclose.LoopCloser)가 있으면 돌아온 곳 확인을 이어 쓴다. 지각 스레드가 블랙보드 place_vec에
+    {'t_ns', 'frame_id', 'vec'}로 쓴 장면 서술자를 틱마다 받아, 그 시각의 보정 전 오도메트리 자세(이력에서 보간)와
+    함께 closer.observe에 넣는다. 보정이 나오면 loop_closed 사건을 내고, 돌려주는 자세와 지도에는 보정된 위치를 쓴다.
+    closer는 틱 스레드에서만 만진다. closer가 없으면 이전과 똑같이 돈다.
     """
 
     def __init__(self, odometry, space, emit: Emit, motion_low: float = STILL_MOTION,
-                 every_ms: float = 500) -> None:
+                 every_ms: float = 500, closer=None) -> None:
         self._odo = odometry
         self._space = space
         self._emit = emit
@@ -313,6 +344,53 @@ class MapMonitor:
         self._still = 0
         self._pose_events = 0
         self._node_events = 0
+        self._closer = closer
+        self._hist: deque = deque()               # 보정 전 자세 이력 (t_ns, x, z, yaw). closer가 있을 때만 쌓는다
+        self._place_id: Optional[int] = None      # 마지막으로 받은 서술자의 frame_id
+        self._pending: Optional[dict] = None      # 처리를 기다리는 서술자(하나)
+        self._fix_ns = 0                          # 마지막 보정 시각
+        self._observed = 0
+        self._closures = 0
+        self._stale = 0
+        self._inactive = 0
+        self._lags: deque = deque(maxlen=_LAG_KEEP)
+
+    def _consume_place(self, snap: Mapping[str, Any], active: bool, now_ns: int) -> bool:
+        """대기 칸의 서술자를 처리한다. 이번 틱에 보정이 있었으면 True."""
+        place = snap.get('place_vec')
+        if place is not None and place['frame_id'] != self._place_id:
+            self._place_id = place['frame_id']
+            if self._pending is not None:
+                self._stale += 1
+            self._pending = place
+        pend = self._pending
+        if pend is None:
+            return False
+        t = pend['t_ns']
+        if not active:
+            self._pending = None
+            self._inactive += 1
+            return False
+        if t < self._hist[0][0]:
+            self._pending = None
+            self._stale += 1
+            return False
+        if t > self._hist[-1][0]:
+            return False                          # 아직 그 시각의 자세가 없다. 다음 틱까지 둔다
+        self._pending = None
+        x, z, yaw = _lerp_pose(self._hist, t)
+        closure = self._closer.observe(t, x, z, yaw, pend['vec'])
+        self._observed += 1
+        self._lags.append((now_ns - t) / 1e6)
+        if closure is None:
+            return False
+        self._closures += 1
+        self._fix_ns = closure.t_ns
+        self._emit('world', 'loop_closed', {
+            'frame_ns': closure.t_ns, 'key_ns': closure.keyframe_t_ns, 'keyframe': closure.keyframe,
+            'dist': round(closure.dist, 4), 'dx': round(closure.dx, 3), 'dz': round(closure.dz, 3),
+            'radius_m': round(closure.radius_m, 2)})
+        return True
 
     def update(self, snap: Mapping[str, Any], blocked: bool, now_ns: int) -> Pose:
         belief: Optional[Belief] = snap.get('belief')
@@ -328,10 +406,30 @@ class MapMonitor:
             self._frames += 1
             self._still += 1 if still else 0
         pose = self._odo.pose()
+        closer = self._closer
+        corrected = False
+        pose_c = pose
+        ox = oz = 0.0
+        if closer is not None:
+            if not self._hist or pose.t_ns > self._hist[-1][0]:
+                self._hist.append((pose.t_ns, pose.x, pose.z, pose.yaw))
+                while self._hist[0][0] < pose.t_ns - _POSE_KEEP_NS:
+                    self._hist.popleft()
+            corrected = self._consume_place(snap, active, now_ns)
+            ox, oz = closer.offset
+            x, z = closer.correct(pose.x, pose.z)
+            pose_c = replace(pose, x=x, z=z, fix_ns=self._fix_ns)
         if active:
+            if corrected:
+                for cause, node in self._space.relocate(pose_c, now_ns):
+                    self._node_events += 1
+                    self._emit('world', 'map_node', {
+                        'id': node.id, 'prev': None,
+                        'x': round(node.x, 2), 'z': round(node.z, 2), 'visits': node.visits,
+                        'dirs': node.dirs_text(), 'cause': cause})
             cur = self._space.current
             prev = cur.id if cur is not None else None
-            for cause, node in self._space.update(pose, bool(blocked), now_ns):
+            for cause, node in self._space.update(pose_c, bool(blocked), now_ns):
                 self._node_events += 1
                 self._emit('world', 'map_node', {
                     'id': node.id, 'prev': None if cause == 'dir' else prev,
@@ -342,14 +440,23 @@ class MapMonitor:
             cur = self._space.current
             self._pose_events += 1
             self._emit('world', 'pose_est', {
-                'x': round(pose.x, 2), 'z': round(pose.z, 2), 'yaw': round(pose.yaw, 1),
+                'x': round(pose_c.x, 2), 'z': round(pose_c.z, 2), 'yaw': round(pose_c.yaw, 1),
                 'node': cur.id if cur is not None else None,
-                'lag_ms': round((now_ns - pose.t_ns) / 1e6, 1)})
-        return pose
+                'lag_ms': round((now_ns - pose_c.t_ns) / 1e6, 1),
+                'ox': round(ox, 3), 'oz': round(oz, 3)})
+        return pose_c
 
     def stats(self) -> dict:
+        loop = None
+        if self._closer is not None:
+            p50, p95 = np.percentile(self._lags, [50, 95]) if self._lags else (0.0, 0.0)
+            ox, oz = self._closer.offset
+            loop = {'observed': self._observed, 'closures': self._closures,
+                    'stale': self._stale, 'inactive': self._inactive,
+                    'keyframes': self._closer.keyframes, 'ox': ox, 'oz': oz,
+                    'lag_ms_p50': float(p50), 'lag_ms_p95': float(p95)}
         return {'frames': self._frames, 'still': self._still,
-                'pose_events': self._pose_events, 'node_events': self._node_events}
+                'pose_events': self._pose_events, 'node_events': self._node_events, 'loop': loop}
 
 
 class SlmBridge:

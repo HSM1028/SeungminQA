@@ -923,5 +923,107 @@ class PreconditionTest(unittest.TestCase):
         self.assertEqual(rig.step(210), (R, [('release', 'w')]))
 
 
+def with_fix(rig, fix_ns, x=None, z=None) -> None:
+    """자세를 (x, z)로 두고 fix_ns를 fix_ns로 한다. 인자를 안 주면 위치는 그대로."""
+    p = rig.snap['pose']
+    rig.snap['pose'] = Pose(0, p.x if x is None else x, p.z if z is None else z, p.yaw, None, fix_ns)
+
+
+class RelocatedHopTest(unittest.TestCase):
+    """hop 중 보정(pose.fix_ns가 바뀜)으로 지금 노드가 바뀐 것은 걸어서 도착한 것이 아니다."""
+
+    def walk_then_jump(self, fixed: bool):
+        rig = Rig()
+        self.assertEqual(rig.step(0), (R, [('hold', 'w')]))                  # 0번 칸으로 걷는다
+        if fixed:
+            with_fix(rig, 1, x=3.0, z=0.0)
+            rig.map.relocate(rig.snap['pose'], 400 * MS)                     # 보정: 걷지 않고 새 노드 1로 옮겨진다
+        else:
+            with_fix(rig, 0, x=3.0, z=0.0)
+            rig.map.update(rig.snap['pose'], False, 400 * MS)                # 걸어서 새 노드 1로 갔다
+        return rig
+
+    def test_relocation_during_a_here_hop_marks_nothing_and_picks_again(self):
+        rig = self.walk_then_jump(fixed=True)
+        self.assertEqual(rig.node.id, 1)
+        status, _ = rig.step(400)                                            # 300 ms 넘게 걸은 뒤
+        self.assertEqual(status, R)
+        self.assertEqual(rig.map.node(0).dirs[0], '?')                       # 열림도 막힘도 적지 않는다
+        self.assertEqual(rig.of('explore_stop'), [])
+        self.assertEqual(rig.leaf._fails, 0)
+        targets = rig.of('explore_target')
+        self.assertEqual(len(targets), 2)                                    # 같은 틱에 새 hop을 골랐다
+        self.assertEqual(targets[1]['node'], 1)
+
+    def test_the_same_scene_without_a_fix_marks_the_dir_open(self):
+        rig = self.walk_then_jump(fixed=False)
+        rig.step(400)
+        self.assertEqual(rig.map.node(0).dirs[0], OPEN)
+
+    def test_a_fix_before_a_here_hop_is_chosen_does_not_drop_it(self):
+        rig = Rig()
+        with_fix(rig, 3)
+        rig.step(0)
+        with_fix(rig, 3)
+        self.assertEqual(rig.step(100), (R, [('hold', 'w')]))                # 고를 때와 같은 fix_ns
+        self.assertEqual(len(rig.of('explore_target')), 1)
+
+    def path_rig(self):
+        """0번 노드의 칸은 다 알고, 1번 노드에는 모르는 칸이 남아 0 -> 1 path hop을 고르게 한다."""
+        rig = Rig()
+        with_fix(rig, 0, x=3.0, z=0.0)
+        rig.map.update(rig.snap['pose'], False, 0)                           # 새 노드 1
+        with_fix(rig, 0, x=0.0, z=0.0)
+        rig.map.update(rig.snap['pose'], False, 100 * MS)                    # 0번 노드로 돌아왔다
+        for k in range(8):
+            rig.map.set_dir(0, k, BLOCKED)
+        self.assertEqual(rig.node.id, 0)
+        rig.step(100)
+        self.assertEqual((rig.of('explore_target')[0]['mode'], rig.of('explore_target')[0]['node']), ('path', 1))
+        rig.leaf._fails = 1                                                  # 도착으로 세면 0이 된다
+        self.edges = []
+        rig.map.fail_edge = lambda a, b, now: self.edges.append((a, b))
+        return rig
+
+    def test_relocation_into_the_goal_node_of_a_path_hop_is_not_an_arrival(self):
+        rig = self.path_rig()
+        with_fix(rig, 1, x=3.0, z=0.0)
+        rig.map.relocate(rig.snap['pose'], 400 * MS)                         # 보정으로 목표 노드 1에 들어갔다
+        self.assertEqual(rig.node.id, 1)
+        rig.step(400)
+        self.assertEqual(rig.leaf._fails, 1)                                 # 도착(_done)이 아니라 버렸다: 횟수를 건드리지 않는다
+        self.assertEqual(self.edges, [])
+        self.assertEqual(rig.of('explore_stop'), [])
+        self.assertEqual(len(rig.of('explore_target')), 2)
+        self.assertEqual(rig.of('explore_target')[1]['mode'], 'here')
+
+    def test_walking_into_the_goal_node_of_a_path_hop_is_an_arrival(self):
+        rig = self.path_rig()
+        with_fix(rig, 0, x=3.0, z=0.0)
+        rig.map.update(rig.snap['pose'], False, 400 * MS)
+        self.assertEqual(rig.node.id, 1)
+        rig.step(400)
+        self.assertEqual(rig.leaf._fails, 0)
+        self.assertEqual(self.edges, [])
+
+    def test_a_fix_while_no_hop_is_running_changes_nothing(self):
+        rig = Rig()
+        rig.view(0, 1)
+        self.assertEqual(rig.step(0), (R, [('move', None, 900)]))            # 훑는 중: hop이 없다
+        with_fix(rig, 5)
+        rig.view(200, 2)
+        self.assertEqual(rig.step(210), (R, [('move', None, 900)]))
+        rig.view(400, 3)
+        rig.step(410)
+        with_fix(rig, 7)
+        rig.view(600, 4)
+        rig.step(610)                                                        # 훑기가 끝나 hop을 고른다
+        self.assertEqual(len(rig.of('explore_target')), 1)
+        with_fix(rig, 7)                                                     # (Rig의 회전이 fix_ns를 0으로 되돌렸을 수 있다)
+        rig.step(700)
+        self.assertEqual(len(rig.of('explore_target')), 1)                   # 고를 때의 fix_ns라 버리지 않는다
+        self.assertEqual(rig.of('explore_stop'), [])
+
+
 if __name__ == '__main__':
     unittest.main()

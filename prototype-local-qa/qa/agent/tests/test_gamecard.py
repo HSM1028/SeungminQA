@@ -454,6 +454,80 @@ class MapSectionTest(unittest.TestCase):
                 self.assertTrue(validate_card(d))
 
 
+class MapLoopSectionTest(unittest.TestCase):
+    """map.loop(돌아온 곳 확인): 있으면 켜짐, 없으면 꺼짐. 카드는 형태만 검증한다."""
+
+    LOOP = {'encoder': 'dinov2_vitb14', 'hz': 2.76, 'accept_dist': 0.08}
+
+    def card(self, loop=None, with_map=True):
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['controls']['look'] = {'units_per_degree': 10}
+        if with_map:
+            d['map'] = {'pose_source': 'odometry', 'walk_mps': 4.0}
+            if loop is not None:
+                d['map']['loop'] = copy.deepcopy(loop)
+        return d
+
+    def assertProblem(self, data, text):
+        problems = validate_card(data)
+        self.assertTrue(any(text in p for p in problems), f'{text!r} not in {problems}')
+
+    def test_arena_card_loop_values(self):
+        lp = GameCard.load(ARENA_CARD).loop()
+        self.assertEqual(lp['encoder'], 'dinov2_vitb14')
+        self.assertEqual(lp['hz'], 2.76)
+        self.assertEqual(lp['accept_dist'], 0.08)
+        self.assertEqual(lp['gate_max_m'], 10)
+        self.assertEqual(lp['confirm'], 2)
+        self.assertEqual(lp['fix_noise_m'], 2.0)
+        self.assertIs(lp['refit'], False)
+
+    def test_loop_is_off_without_section(self):
+        self.assertIsNone(GameCard.from_dict(self.card()).loop())                     # map은 있고 loop가 없음
+        self.assertIsNone(GameCard.from_dict(self.card(with_map=False)).loop())       # map이 없음
+
+    def test_valid_loop_passes_and_other_keys_are_not_checked(self):
+        self.assertEqual(validate_card(self.card(self.LOOP)), [])
+        self.assertEqual(validate_card(self.card(dict(self.LOOP, confirm='x', note='n', gate_max_m=None))), [])
+
+    def test_loop_is_a_copy(self):
+        card = GameCard.from_dict(self.card(self.LOOP))
+        lp = card.loop()
+        lp['hz'] = 99
+        lp['extra'] = 1
+        self.assertEqual(card.loop(), self.LOOP)
+        self.assertEqual(card.data['map']['loop'], self.LOOP)
+
+    def test_loop_must_be_an_object(self):
+        for bad in ('x', [], 4, True, None):
+            with self.subTest(loop=bad):
+                d = self.card()
+                d['map']['loop'] = bad
+                self.assertProblem(d, 'map.loop')
+
+    def test_encoder_must_be_a_non_empty_string(self):
+        for bad in (3, '', None, ['dinov2_vitb14'], True):
+            with self.subTest(encoder=bad):
+                self.assertProblem(self.card(dict(self.LOOP, encoder=bad)), 'map.loop.encoder')
+        lp = dict(self.LOOP)
+        del lp['encoder']
+        self.assertProblem(self.card(lp), 'map.loop.encoder')
+
+    def test_hz_must_be_a_positive_number(self):
+        for bad in (0, -1, '2', None, True, float('nan')):
+            with self.subTest(hz=bad):
+                self.assertProblem(self.card(dict(self.LOOP, hz=bad)), 'map.loop.hz')
+
+    def test_accept_dist_must_be_a_number(self):
+        for bad in ('0.08', None, True, float('nan')):
+            with self.subTest(accept_dist=bad):
+                self.assertProblem(self.card(dict(self.LOOP, accept_dist=bad)), 'map.loop.accept_dist')
+
+    def test_invalid_loop_is_rejected_by_from_dict(self):
+        with self.assertRaises(CardError):
+            GameCard.from_dict(self.card(dict(self.LOOP, hz=0)))
+
+
 class DepthStopConfigTest(unittest.TestCase):
     """깊이 근접 멈춤과 문 높이의 카드 값 검사(11-29 독립 리뷰: near_frames 0이면 hop마다 바로 멈춘다)."""
 

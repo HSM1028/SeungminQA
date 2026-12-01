@@ -1,7 +1,7 @@
 """돌아온 곳 확인(LoopCloser) 채점 도구. 녹화를 다시 흘려 보정된 궤적이 정답과 얼마나 다른지 잰다.
 
-녹화의 프레임(인코더 서술자)과 실행 중 추정 자세(pose_est 사건, 오도메트리 좌표계)를 시간순으로
-agent.world.loopclose.LoopCloser에 넣고, 프레임마다 보정된 위치를 모은다. 정답 로그는 채점과 true_m에만 쓰고
+녹화의 프레임(인코더 서술자)과 실행 중 추정 자세(pose_est 사건에서 보정량 ox, oz를 뺀 보정 전 오도메트리 좌표계)를
+시간순으로 agent.world.loopclose.LoopCloser에 넣고, 프레임마다 보정된 위치를 모은다. 정답 로그는 채점과 true_m에만 쓰고
 LoopCloser에는 주지 않는다. 인코딩이 오래 걸려서 녹화마다 한 번만 읽어 npz로 저장해 두고(cache),
 설정을 바꿔 가며 되풀이해 재생한다(replay, grid). 설계는 46_맵_학습_설계.md §4.2.
 
@@ -17,16 +17,22 @@ LoopCloser에는 주지 않는다. 인코딩이 오래 걸려서 녹화마다 �
   기억 위치 사이 거리)을 낸다. refit이 꺼져 있으면 map은 track 기준 값과 같다.
 baseline은 accept_dist를 음수로 해 아무것도 받지 않는 재생이다(오도메트리 그대로).
 
+live: 재생이 아니라 실제 실행이 남긴 세션 폴더를 같은 지표(score)로 채점한다. 보정된 궤적은 pose_est의 x, z(보정 반영),
+기준선은 보정 전 궤적(x - ox, z - oz)이고 둘 다 보정 전 궤적의 첫 장면 기준으로 정답에 맞춘다. closures는 loop_closed 사건에서
+읽고 true_m은 frame_ns와 key_ns의 정답 위치 사이 거리다(시각이 정답 범위 밖이면 true_m 없이 세어 loop_closed.unscored에 남긴다).
+유효한 실행은 capture_fresh가 0.9 이상, summary.json의 agent.place_perception.available가 true, agent.map.loop.observed가 0 초과다.
+
 실행: qa 폴더에서
   python -m agent.eval.loop_eval cache <session_dir>:<truth.jsonl> ... --encoders dinov2_vits14 --out-dir runs [--step 3]
   python -m agent.eval.loop_eval replay runs/a.npz runs/b.npz --key dinov2_vits14:cls --accept 0.3 [--out path]
   python -m agent.eval.loop_eval grid runs/a.npz runs/b.npz --key dinov2_vits14:cls --accept 0.2,0.3,0.4 --gain 0.5,1 [--out path]
+  python -m agent.eval.loop_eval live <session_dir>:<truth.jsonl> ... [--step 3] [--out path]
 replay의 옵션: --yaw-deg 22.5 --min-age-s 20 --gate-base 4 --gate-rate 0.15 --gate-max 24 --gain 1 --confirm 1
   --confirm-m 3 --fix-noise none(또는 0 이상의 숫자) --refit off(또는 on).
 grid는 --accept, --gate-rate, --gate-max, --gain, --confirm, --fix-noise, --refit에 쉼표로 여러 값을 받아 모든 조합을
 돌린다(바깥부터 이 순서). --select end|within4|map으로 best를 고르는 기준을 바꾼다(기본 end: pooled end_m 중앙값 최소,
 within4: pooled within_4m 최대, map: pooled map.revisit.within_5m 최대. 어느 것이든 같으면 wrong_5m 최소, 그다음 앞선 것).
---out이 있으면 표준 출력에는 JSON을 찍지 않는다.
+--out이 있으면 표준 출력에는 JSON을 찍지 않는다(live는 유효 수와 end_m 중앙값 한 줄만 찍는다).
 주의: confirm은 연속 프레임 수라 --step(프레임 간격)에 따라 뜻이 달라진다. 실행 중에 부르는 빈도와 맞춰야 한다.
 """
 import argparse
@@ -69,7 +75,7 @@ def _lerp_pose(lt, track, t):
 def load_run(session_dir, truth_path, step=3, encoders=(), encoder_factory=None):
     """녹화 하나를 재생용 dict로 읽는다.
 
-    {'name', 't'(int64 (N,)), 'truth'(float64 (N,3): x, z, yaw), 'odo'(float64 (N,3): 오도메트리 좌표계 x, z, yaw),
+    {'name', 't'(int64 (N,)), 'truth'(float64 (N,3): x, z, yaw), 'odo'(float64 (N,3): 보정 전 오도메트리 좌표계 x, z, yaw),
      'vecs'({'<인코더>:cls'|'<인코더>:mean': float32 (N,D)})}.
     프레임 시각의 오도메트리 자세는 pose_est를 보간해 얻고, pose_est 범위 밖 프레임은 버린다.
     재생의 한계: 보간은 앞뒤 pose_est를 쓰므로 뒤쪽 점은 실행 중 그 시점에는 아직 없던 값이고, 정답 로그가 덮지 않는 시각의 프레임은 _rows가 버린다.
@@ -77,7 +83,7 @@ def load_run(session_dir, truth_path, step=3, encoders=(), encoder_factory=None)
     timeline = Path(session_dir) / 'timeline.jsonl'
     if not timeline.is_file():
         raise ValueError(f'timeline.jsonl이 없습니다: {timeline}')
-    live = map_eval.live_track(read_events(str(timeline)))
+    live = map_eval.live_track(read_events(str(timeline)), raw=True)       # 재생에는 보정 전 오도메트리를 넣는다
     if not live:
         raise ValueError(f'timeline.jsonl에 pose_est가 없습니다: {timeline}')
     rows = place_eval._rows(session_dir, truth_path, step, place_eval._load_encoders(encoders, encoder_factory),
@@ -160,17 +166,19 @@ def _dist_summary(d):
             {'n': 0, 'p50_m': None, 'p90_m': None, 'within_5m': None})
 
 
-def score(run, track, closures, kf=None):
+def score(run, track, closures, kf=None, anchor=None):
     """보정된 궤적을 정답과 대조한 dict. 정렬은 첫 프레임에서 한다(map_eval.align과 같은 규약).
 
     map은 기억에 적힌 위치(kf. None이면 track)의 채점이다. kf도 track의 첫 점을 기준으로 같은 각, 같은 이동으로
-    정답 좌표계에 옮긴다(kf[0]이 기준이 아니다)."""
+    정답 좌표계에 옮긴다(kf[0]이 기준이 아니다). anchor((x, z))를 주면 track의 첫 점 대신 그 점을 기준으로 맞춘다
+    (실행 채점에서 보정된 궤적도 보정 전 궤적의 첫 점으로 맞추려고 쓴다)."""
     t, truth, odo = run['t'], run['truth'], run['odo']
     track = np.asarray(track, dtype=np.float64)
     kf = track if kf is None else np.asarray(kf, dtype=np.float64)
+    a0 = track[0] if anchor is None else np.asarray(anchor, dtype=np.float64)
 
     def align(p):
-        dx, dz = map_eval._rot(p[:, 0] - track[0, 0], p[:, 1] - track[0, 1], truth[0, 2] - odo[0, 2])
+        dx, dz = map_eval._rot(p[:, 0] - a0[0], p[:, 1] - a0[1], truth[0, 2] - odo[0, 2])
         return np.stack([truth[0, 0] + dx, truth[0, 1] + dz], axis=1)
 
     aligned = align(track)
@@ -210,14 +218,9 @@ def _count(fraction, n):
     return int(round(fraction * n)) if n and fraction is not None else 0
 
 
-def evaluate(runs, key, config):
-    """녹화들을 같은 설정으로 재생해 채점한다. {'config', 'key', 'runs': [{'name', **score}], 'pooled'}."""
-    results = []
-    for run in runs:
-        track, closures, kf = replay(run, key, config)
-        results.append({'name': run['name'], **score(run, track, closures, kf)})
+def _pooled(results, frames):
+    """녹화별 score 결과들(results)과 프레임 수들(frames)을 합친 pooled dict. evaluate와 live_evaluate가 같이 쓴다."""
     ends = [r['end_m'] for r in results]
-    frames = [len(run['t']) for run in runs]
     cn = sum(r['closures']['n'] for r in results)
     c3 = sum(_count(r['closures']['within_3m'], r['closures']['n']) for r in results)
     c5 = sum(_count(r['closures']['within_5m'], r['closures']['n']) for r in results)
@@ -235,6 +238,16 @@ def evaluate(runs, key, config):
               'within_4m': f4 / sum(frames) if frames else None,
               'map': {'within_4m': m4 / sum(frames) if frames else None,
                       'revisit': {'n': mn, 'within_5m': m5 / mn if mn else None}}}
+    return pooled
+
+
+def evaluate(runs, key, config):
+    """녹화들을 같은 설정으로 재생해 채점한다. {'config', 'key', 'runs': [{'name', **score}], 'pooled'}."""
+    results = []
+    for run in runs:
+        track, closures, kf = replay(run, key, config)
+        results.append({'name': run['name'], **score(run, track, closures, kf)})
+    pooled = _pooled(results, [len(run['t']) for run in runs])
     return {'config': dataclasses.asdict(config), 'key': key, 'runs': results, 'pooled': pooled}
 
 
@@ -266,6 +279,127 @@ def grid(runs, key, configs, select='end'):
                key=lambda i: (_SELECT[select](results[i]['pooled']), results[i]['pooled']['closures']['wrong_5m'], i),
                default=None)
     return {'results': results, 'best': best, 'select': select}
+
+
+# ------------------------------------------------------------------ 실행(live) 채점
+
+def _read_summary(session_dir):
+    """세션 폴더의 summary.json을 dict로. 없거나 읽을 수 없거나 dict가 아니면 None."""
+    try:
+        d = json.loads((Path(session_dir) / 'summary.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def _dig(d, *keys):
+    """중첩 dict에서 keys를 따라 간 값. 중간에 막히면 None."""
+    for k in keys:
+        if not isinstance(d, dict) or k not in d:
+            return None
+        d = d[k]
+    return d
+
+
+def _live_closures(events, truth_path):
+    """loop_closed 사건들을 score가 읽는 closures 형식으로. 반환: (true_m이 든 closures, 사건 수).
+
+    true_m은 frame_ns와 key_ns의 정답 위치 사이 거리다. 정답 위치는 _rows와 같은 규칙(그 시각 바로 뒤 pose)으로 찾고,
+    시각이 정답 범위 밖이거나 숫자가 아니면 그 보정은 closures에 넣지 않는다(사건 수에는 들어간다)."""
+    _, poses = map_eval.truth_track(truth_path)
+    pt = [p[0] for p in poses]
+
+    def at(ns):
+        i = bisect.bisect_left(pt, ns)
+        return None if i <= 0 or i >= len(pt) else poses[i]
+
+    seen, closures = 0, []
+    for e in events:
+        d = e.get('data')
+        if e.get('kind') != 'loop_closed' or not isinstance(d, dict):
+            continue
+        seen += 1
+        fn, kn = d.get('frame_ns'), d.get('key_ns')
+        if not (map_eval._num(fn) and map_eval._num(kn)):
+            continue
+        a, b = at(int(fn)), at(int(kn))
+        if a is None or b is None:
+            continue
+        closures.append({'keyframe': d.get('keyframe'), 't_ns': int(fn), 'dist': d.get('dist'), 'dx': d.get('dx'),
+                         'dz': d.get('dz'), 'radius_m': d.get('radius_m'),
+                         'true_m': float(math.hypot(a[1] - b[1], a[2] - b[2]))})
+    return closures, seen
+
+
+def live_run(session_dir, truth_path, step=3):
+    """실행이 끝난 세션 폴더를 재생과 같은 지표(score)로 채점한다.
+
+    {'name', 'valid', 'reasons', 'meta', 'loop_closed', 'result', 'baseline'}.
+    result는 보정된 궤적(pose_est의 x, z), baseline은 보정 전 궤적(x - ox, z - oz)의 채점이다. 장면 시각 t, 정답, 오도메트리는
+    load_run이 재생과 같게 만든다. 두 궤적 모두 보정 전 궤적의 첫 장면을 정답에 맞춰(score의 anchor) 같은 정렬을 쓴다.
+    loop_closed는 {'events', 'scored', 'unscored'}: 사건 수와 true_m을 낼 수 있어 closures에 든 수, 시각이 정답 범위 밖이어서
+    빠진 수. valid는 capture_fresh가 0.9 이상이고 summary.json의 agent.place_perception.available가 true이고
+    agent.map.loop.observed가 0 초과일 때만 참이고, 아니면 reasons에 이유가 든다.
+    meta에는 observed를 pose_est가 덮는 실행 초(run_s)로 나눈 observed_hz(장면 빈도, 목표 2.6~2.9 Hz)를 남긴다.
+    timeline.jsonl이나 pose_est가 없거나 쓸 프레임이 없으면 ValueError(load_run과 같다)."""
+    session_dir = Path(session_dir)
+    run = load_run(session_dir, truth_path, step=step, encoders=())
+    events = read_events(str(session_dir / 'timeline.jsonl'))
+    corrected = map_eval.live_track(events)
+    raw = map_eval.live_track(events, raw=True)
+    ct = [p[0] for p in corrected]
+    track = np.array([_lerp_pose(ct, corrected, int(t))[:2] for t in run['t']], dtype=np.float64)
+    odo = run['odo'][:, :2]
+    closures, seen = _live_closures(events, truth_path)
+    result = score(run, track, closures, anchor=odo[0])
+    baseline = score(run, odo, [], anchor=odo[0])
+
+    reasons = []
+    summary = _read_summary(session_dir)
+    fresh = map_eval.capture_fresh(session_dir)
+    avail = _dig(summary, 'agent', 'place_perception', 'available')
+    observed = _dig(summary, 'agent', 'map', 'loop', 'observed')
+    observed = observed if isinstance(observed, int) and not isinstance(observed, bool) else None
+    if summary is None:
+        reasons.append('summary.json이 없거나 읽을 수 없습니다')
+    else:
+        if fresh is None:
+            reasons.append('summary.json에 capture 통계(frames, grabbed)가 없습니다')
+        elif fresh < map_eval.CAPTURE_FRESH_MIN:
+            reasons.append(f'capture_fresh {fresh:.3f}이 {map_eval.CAPTURE_FRESH_MIN} 미만입니다')
+        if avail is not True:
+            reasons.append(f'agent.place_perception.available가 true가 아닙니다: {avail!r}')
+        if observed is None:
+            reasons.append('agent.map.loop.observed가 없거나 정수가 아닙니다')
+        elif observed <= 0:
+            reasons.append('agent.map.loop.observed가 0입니다(장면을 한 번도 보지 못했습니다)')
+    run_s = (raw[-1][0] - raw[0][0]) / _NS
+    meta = {'frames': len(run['t']), 'capture_fresh': fresh, 'place_perception_available': avail, 'observed': observed,
+            'run_s': run_s, 'observed_hz': observed / run_s if observed is not None and run_s > 0 else None}
+    return {'name': run['name'], 'valid': not reasons, 'reasons': reasons, 'meta': meta,
+            'loop_closed': {'events': seen, 'scored': len(closures), 'unscored': seen - len(closures)},
+            'result': result, 'baseline': baseline}
+
+
+def live_evaluate(pairs, step=3):
+    """[(세션 폴더, 정답 로그)]마다 live_run(step)을 돌려 합친다.
+
+    {'runs': [live_run 결과], 'valid_runs', 'total_runs', 'invalid': [{'name', 'reasons'}], 'pooled', 'baseline'}.
+    pooled와 baseline은 유효한 실행만 _pooled한 값(보정된 궤적, 보정 전 궤적)이다. live_run이 ValueError를 내는 세션
+    (pose_est 없음 등)은 무효로 치고 result·baseline이 None인 항목으로 남긴다."""
+    runs = []
+    for sess, truth in pairs:
+        try:
+            runs.append(live_run(sess, truth, step))
+        except ValueError as ex:
+            runs.append({'name': Path(sess).name, 'valid': False, 'reasons': [str(ex)], 'meta': {},
+                         'loop_closed': None, 'result': None, 'baseline': None})
+    ok = [r for r in runs if r['valid']]
+    frames = [r['meta']['frames'] for r in ok]
+    return {'runs': runs, 'valid_runs': len(ok), 'total_runs': len(runs),
+            'invalid': [{'name': r['name'], 'reasons': r['reasons']} for r in runs if not r['valid']],
+            'pooled': _pooled([r['result'] for r in ok], frames),
+            'baseline': _pooled([r['baseline'] for r in ok], frames)}
 
 
 # ------------------------------------------------------------------ CLI
@@ -349,6 +483,24 @@ def _cache_cmd(args):
     return 0
 
 
+def _live_cmd(args):
+    pairs = []
+    for arg in args.runs:
+        pair = map_eval._split_run(arg)
+        if pair is None:
+            return map_eval._fail(f'<session_dir>:<truth.jsonl> 형식이 아니거나 경로가 없습니다: {arg}')
+        pairs.append(pair)
+    try:
+        result = live_evaluate(pairs, args.step)
+    except ValueError as ex:
+        return map_eval._fail(ex)
+    _emit(result, args.out)
+    if args.out:
+        print(f'live: 유효 {result["valid_runs"]}/{result["total_runs"]}, '
+              f'end_m 중앙값 {map_eval._round(result["pooled"]["end_m_median"])}')
+    return 0
+
+
 def _load_runs(paths):
     for p in paths:
         if not Path(p).is_file():
@@ -407,6 +559,10 @@ def main(argv=None):
     c.add_argument('--encoders', required=True, help='인코더 이름을 쉼표로(dinov2_vits14,dinov2_vitb14)')
     c.add_argument('--step', type=int, default=3, help='프레임을 몇 장에 1장씩 쓸지(기본 3)')
     c.add_argument('--out-dir', required=True, help='<세션 폴더 이름>.npz를 쓸 폴더')
+    lv = sub.add_parser('live', help='실행이 끝난 세션 폴더를 재생과 같은 지표로 채점(보정된 궤적과 보정 전 기준선)')
+    lv.add_argument('runs', nargs='+', help='<session_dir>:<truth.jsonl>')
+    lv.add_argument('--step', type=int, default=3, help='프레임을 몇 장에 1장씩 쓸지(기본 3)')
+    lv.add_argument('--out', help='결과 JSON을 저장할 경로(있으면 표준 출력에는 한 줄 요약만 찍는다)')
     _add_config_args(sub.add_parser('replay', help='설정 하나로 재생해 baseline과 함께 채점'),
                      '서술자 거리 문턱(제곱 L2)', False)
     g = sub.add_parser('grid', help='쉼표 값들의 모든 조합을 재생해 채점')
@@ -416,6 +572,8 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.cmd == 'cache':
         return _cache_cmd(args)
+    if args.cmd == 'live':
+        return _live_cmd(args)
     return _replay_cmd(args) if args.cmd == 'replay' else _grid_cmd(args)
 
 
