@@ -115,7 +115,7 @@ EVENT_DATA = {
     'loop_closed': 'frame_ns, key_ns, keyframe, dist, dx, dz, radius_m',   # 돌아온 곳 확인이 위치를 고쳤다. 맞은 기억(keyframe, 그 시각 key_ns)과 서술자 거리(dist), 더한 보정량(dx, dz, m), 그때의 좁히기 반경(radius_m)
     'map_node': 'id, prev, x, z, visits, dirs, cause',  # cause: new|enter|dir. dirs는 8글자(? 모름, o 열림, x 막힘)
     'explore_target': 'mode, node, dir, goal',          # 탐색이 고른 다음 목표. mode: here|path
-    'landmark_seen': 'kind, cause, x, z, dist, heading, frames, episodes, src',   # cause: new|moved|seen(seen은 종류마다 1초에 한 번까지). x·z는 보정된 좌표의 표지 위치, dist·heading은 본 순간의 거리(m)와 방위(도), src는 출처(color)
+    'landmark_seen': 'kind, cause, x, z, dist, heading, frames, episodes, src',   # cause: new|moved|seen(new와 새 에피소드의 첫 관측은 늘, 그 밖의 moved·seen은 종류마다 1초에 한 번까지). x·z는 보정된 좌표의 표지 위치, dist·heading은 본 순간의 거리(m)와 방위(도), src는 출처(color)
     'landmark_refuted': 'kind, refutes, retry_ms',     # 도착해 둘러봐도 단서가 없었다. retry_ms 동안 그 표지로 가지 않는다
     'goto_start': 'kind, x, z, dist, heading',
     'goto_end': 'kind, result, ms, dist',              # result: arrived|no_cue|timeout|failed|halted

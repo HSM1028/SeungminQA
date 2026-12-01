@@ -37,7 +37,10 @@
     "depth": {"model": "depth-anything/Depth-Anything-V2-Small-hf", "short_side": 308, "hz": 10, "strips": 16,
               "open_min": 0.4, "near_stop": 0.8, "near_frames": 1, "near_strips": 2},
     "door": {"hsv_lo": [5, 45, 30], "hsv_hi": [16, 90, 125], "min_width": 0.04, "min_height": 0.25},
-    "note": "값은 11-29 녹화 채점(artifacts/cue/cue_eval-20261129*.json)에서 정했다. 벽 앞 멈춤은 깊이의 가운데 띠(near_stop)로 하고, near_wall은 깊이가 없을 때만 쓴다"
+    "landmarks": {
+      "exit": {"hsv_lo": [50, 120, 60], "hsv_hi": [80, 255, 255], "min_area": 0.0003, "height_m": 0.0}
+    },
+    "note": "값은 11-29 녹화 채점(artifacts/cue/cue_eval-20261129*.json)에서 정했다. 벽 앞 멈춤은 깊이의 가운데 띠(near_stop)로 하고, near_wall은 깊이가 없을 때만 쓴다. landmarks는 표지의 색 단서다(D38, 12-01). 값은 녹화 채점(research/experiments/EXP-007-맵학습M4-표지단서-녹화채점)에서 골랐다. 단말기 단서는 통과선에 못 미쳐 넣지 않았다"
   },
   "screen": {
     "text_rois": {

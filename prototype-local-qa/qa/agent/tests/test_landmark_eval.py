@@ -720,5 +720,412 @@ class CliTest(SessionTestCase):
         self.assertEqual(code, 2)
 
 
+# ------------------------------------------------------------------ live: 실행이 끝난 세션 채점
+
+SUMMARY_OK = {'capture': {'frames': 1000, 'grabbed': 999},
+              'agent': {'place_perception': {'available': True}, 'map': {'loop': {'observed': 7}}}}
+EXIT85 = make_header(ROOMS2, [door(0, 0, 1, [6, 0, 0])], (1, [8.5, 0, 0]))
+# 방 3 - 2 - 0 - 1 로 이어진 사슬. 출구는 방 1(그 이웃은 방 0)
+HEADER_CHAIN = make_header(ROOMS2 + [room(2, (0, 1)), room(3, (0, 2))],
+                           [door(0, 0, 1, [6, 0, 0]), door(1, 0, 2, [0, 0, 6]), door(2, 2, 3, [0, 0, 18])],
+                           (1, [12, 0, 0]))
+NONE_POSE = (0.0, 4.5, 90.0, 0)        # OPEN 헤더: 출구 판(12, 0)이 방 0의 벽 너머라 촘촘한 격자로도 안 보인다
+SEEN_POSE = (7.0, 0.0, 90.0, 1)        # 같은 방에서 판을 정면으로 본다(표본점 25개가 모두 보임)
+
+
+def S(ms):
+    """합성 세션의 ms(프레임 기준 T0 + ms)를 세션의 첫 정답 pose 기준 초로. 정답 로그는 T0 - 1 s에서 시작한다."""
+    return ms / 1000 + 1.0
+
+
+def ev(at_ms, event, /, **data):
+    """사건 한 줄. 시각과 사건 종류는 위치 인자로만 받는다(data에 'kind', 'ms' 필드가 따로 있다)."""
+    return {'t_ns': T0 + at_ms * MS, 'src': 'test', 'kind': event, 'data': data}
+
+
+def seen_ev(ms, kind='exit', cause='seen', frames=4, x=0.0, z=0.0):
+    return ev(ms, 'landmark_seen', kind=kind, cause=cause, x=x, z=z, dist=5.0, heading=0.0, frames=frames,
+              episodes=1, src='color')
+
+
+def make_live_session(root, truth_fn=None, events=(), summary=SUMMARY_OK, t_on_ms=None, t_done_ms=None, end_ms=3000,
+                      n_frames=10, est_fn=None, header=None):
+    """live 채점용 합성 세션. 프레임 n_frames장(100 ms 간격, 작은 회색 그림), pose_est는 100 ms마다 est_fn(ms) -> (x, z, yaw),
+    정답 pose는 50 ms마다 truth_fn(ms) -> (x, z, yaw, 방)(T0 - 1 s ~ T0 + end_ms + 1 s). events는 타임라인에 더할 사건.
+    summary가 None이면 summary.json을 쓰지 않는다. (세션 폴더, 정답 로그 경로)를 돌려준다."""
+    root = Path(root)
+    sess = root / 'sess'
+    (sess / 'frames').mkdir(parents=True)
+    _, buf = cv2.imencode('.jpg', np.full((8, 8, 3), 128, np.uint8))
+    for i in range(n_frames):
+        buf.tofile(str(sess / 'frames' / f'{T0 + i * 100 * MS}_{i}.jpg'))
+    est_fn = est_fn or (lambda ms: (0.0, 0.0, 90.0))
+    lines = [{'t_ns': T0 + k * 100 * MS, 'src': 'world', 'kind': 'pose_est',
+              'data': {'x': est_fn(k * 100)[0], 'z': est_fn(k * 100)[1], 'yaw': est_fn(k * 100)[2], 'lag_ms': 0,
+                       'ox': 0.0, 'oz': 0.0}} for k in range(-5, n_frames + 6)]
+    lines += list(events)
+    lines.sort(key=lambda e: e['t_ns'])
+    (sess / 'timeline.jsonl').write_text('\n'.join(json.dumps(e) for e in lines) + '\n', encoding='utf-8')
+    if summary is not None:
+        (sess / 'summary.json').write_text(json.dumps(summary), encoding='utf-8')
+
+    truth_fn = truth_fn or (lambda ms: (0.0, 0.0, 90.0, 0))
+    rows = [header or OPEN]
+    for t in range(T0 - NS, T0 + end_ms * MS + NS, 50 * MS):
+        x, z, yaw, rm = truth_fn((t - T0) // MS)
+        rows.append({'type': 'pose', 'qpc': t * FREQ // NS, 't': (t - T0) / NS, 'pos': [x, 0.05, z], 'yaw': yaw,
+                     'room': rm, 'task': {'terminal_on': False, 'complete': False}})
+    for name, ms in (('terminal_on', t_on_ms), ('task_complete', t_done_ms)):
+        if ms is not None:
+            rows.append({'type': 'event', 'qpc': (T0 + ms * MS) * FREQ // NS, 't': ms / 1000, 'name': name, 'detail': {}})
+    truth = root / 'sess-truth.jsonl'
+    truth.write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+    return sess, truth
+
+
+class LiveTestCase(SessionTestCase):
+    def live(self, name='a', **kw):
+        root = self.tmp / name
+        root.mkdir()
+        return make_live_session(root, **kw)
+
+    def score(self, limit_s=600.0, **kw):
+        sess, truth = self.live(**kw)
+        return landmark_eval.score_live(sess, truth, self.card, limit_s)
+
+
+class ScoreLiveTaskTest(LiveTestCase):
+    def test_완주한_실행의_과제_시각(self):
+        r = self.score(t_on_ms=2000, t_done_ms=12000, end_ms=13000)
+        self.assertTrue(r['valid'])
+        self.assertEqual(r['reasons'], [])
+        self.assertAlmostEqual(r['task']['terminal_on_s'], 3.0)
+        self.assertAlmostEqual(r['task']['complete_s'], 13.0)
+        self.assertTrue(r['task']['completed'])
+
+    def test_완주하지_못한_실행은_complete_s가_없다(self):
+        r = self.score(t_on_ms=2000)
+        self.assertAlmostEqual(r['task']['terminal_on_s'], 3.0)
+        self.assertIsNone(r['task']['complete_s'])
+        self.assertFalse(r['task']['completed'])
+
+    def test_단말기도_못_켠_실행(self):
+        r = self.score()
+        self.assertEqual((r['task']['terminal_on_s'], r['task']['complete_s'], r['task']['completed']), (None, None, False))
+
+    def test_제한_시간을_넘긴_완주는_완주가_아니다(self):
+        r = self.score(limit_s=10.0, t_on_ms=2000, t_done_ms=12000, end_ms=13000)
+        self.assertAlmostEqual(r['task']['complete_s'], 13.0)
+        self.assertFalse(r['task']['completed'])
+        self.assertTrue(self.score(name='b', limit_s=13.0, t_on_ms=2000, t_done_ms=12000, end_ms=13000)['task']['completed'])
+
+
+class ScoreLiveValidTest(LiveTestCase):
+    def test_summary가_없으면_무효다(self):
+        r = self.score(summary=None)
+        self.assertFalse(r['valid'])
+        self.assertIn('summary.json', r['reasons'][0])
+
+    def test_새_프레임_비율이_0_9_미만이면_무효다(self):
+        r = self.score(summary={**SUMMARY_OK, 'capture': {'frames': 1000, 'grabbed': 300}})
+        self.assertFalse(r['valid'])
+        self.assertIn('capture_fresh', r['reasons'][0])
+        self.assertAlmostEqual(r['meta']['capture_fresh'], 0.3)
+
+    def test_capture_통계가_없으면_무효다(self):
+        r = self.score(summary={'agent': SUMMARY_OK['agent']})
+        self.assertFalse(r['valid'])
+        self.assertIn('capture', r['reasons'][0])
+        self.assertIsNone(r['meta']['capture_fresh'])
+
+    def test_돌아온_곳_확인_값은_유효_판정에_쓰지_않고_meta에_남긴다(self):
+        summary = {'capture': {'frames': 100, 'grabbed': 95},
+                   'agent': {'place_perception': {'available': False}, 'map': {'loop': {'observed': 0}},
+                             'landmarks': {'memory': {'exit': 1}}}}
+        r = self.score(summary=summary)
+        self.assertTrue(r['valid'])
+        self.assertEqual((r['meta']['place_perception_available'], r['meta']['loop_observed']), (False, 0))
+        self.assertEqual(r['meta']['landmarks'], {'memory': {'exit': 1}})
+        self.assertEqual(r['meta']['frames'], 10)
+        self.assertAlmostEqual(r['meta']['capture_fresh'], 0.95)
+
+
+class ScoreLiveEntriesTest(LiveTestCase):
+    @staticmethod
+    def rooms(ms):
+        in_exit = 500 <= ms < 1500 or 4000 <= ms < 20000 or ms >= 30000
+        return 0.0, 0.0, 90.0, 1 if in_exit else 0
+
+    def test_단말기_전의_진입은_세지_않고_뒤의_진입마다_15초_안_완주를_본다(self):
+        r = self.score(truth_fn=self.rooms, t_on_ms=2000, t_done_ms=32000, end_ms=40000)
+        er = r['exit_room']
+        self.assertEqual((er['exit_room_entries'], er['completed_within_15s']), (2, 1))
+        first, second = er['entries']
+        self.assertAlmostEqual(first['enter_s'], S(4000))
+        self.assertAlmostEqual(first['leave_s'], S(20000))
+        self.assertFalse(first['completed_within_15s'])          # 들어가고도 판을 밟지 못하고 나왔다
+        self.assertFalse(first['at_terminal_on'])
+        self.assertAlmostEqual(second['enter_s'], S(30000))
+        self.assertIsNone(second['leave_s'])
+        self.assertTrue(second['completed_within_15s'])
+
+    def test_완주한_뒤에_시작한_진입은_세지_않는다(self):
+        r = self.score(truth_fn=self.rooms, t_on_ms=2000, t_done_ms=12000, end_ms=40000)
+        er = r['exit_room']
+        self.assertEqual((er['exit_room_entries'], er['completed_within_15s']), (1, 1))
+        (only,) = er['entries']
+        self.assertAlmostEqual(only['enter_s'], S(4000))
+        self.assertTrue(only['completed_within_15s'])
+
+    def test_들어간_뒤_15초가_넘어_완주하면_바로_완주가_아니다(self):
+        def rooms(ms):
+            return 0.0, 0.0, 90.0, 1 if ms >= 4000 else 0
+        within = lambda done: self.score(name=f'n{done}', truth_fn=rooms, t_on_ms=2000, t_done_ms=done,
+                                         end_ms=25000)['exit_room']['entries'][0]['completed_within_15s']
+        self.assertTrue(within(19000))         # 정확히 15 s
+        self.assertFalse(within(19001))        # 15.001 s
+
+    def test_단말기를_켤_때_이미_출구_방_안이면_켠_시각부터_센다(self):
+        def rooms(ms):
+            return 0.0, 0.0, 90.0, 1 if ms < 3000 else 0
+        r = self.score(truth_fn=rooms, t_on_ms=2000, t_done_ms=2500)
+        (entry,) = r['exit_room']['entries']
+        self.assertTrue(entry['at_terminal_on'])
+        self.assertAlmostEqual(entry['enter_s'], S(2000))
+        self.assertAlmostEqual(entry['leave_s'], S(3000))
+        self.assertTrue(entry['completed_within_15s'])
+
+    def test_단말기를_안_켰으면_진입은_없다(self):
+        r = self.score(truth_fn=self.rooms, end_ms=40000)
+        self.assertEqual((r['exit_room']['entries'], r['exit_room']['exit_room_entries']), ([], 0))
+
+
+class ScoreLiveLandmarkTest(LiveTestCase):
+    def known(self, kind='exit', **kw):
+        return self.score(**kw)['landmarks'][kind]['known_at_terminal_on']
+
+    def test_단말기_전에_frames_3_이상으로_본_표지는_안_것이다(self):
+        self.assertTrue(self.known(t_on_ms=1000, events=[seen_ev(400, frames=3)]))
+
+    def test_frames가_모자라면_모른다(self):
+        self.assertFalse(self.known(t_on_ms=1000, events=[seen_ev(400, frames=2)]))
+
+    def test_단말기_뒤에만_봤으면_모른다(self):
+        self.assertFalse(self.known(t_on_ms=1000, events=[seen_ev(1500, frames=9)]))
+
+    def test_단말기를_안_켰으면_모른다(self):
+        self.assertFalse(self.known(events=[seen_ev(400, frames=9)]))
+
+    def test_종류별로_처음_본_시각과_사건_수를_센다(self):
+        r = self.score(t_on_ms=1000, events=[seen_ev(700, frames=1), seen_ev(400, frames=3), seen_ev(900, 'terminal', frames=5)])
+        lm = r['landmarks']
+        self.assertAlmostEqual(lm['exit']['first_seen_s'], S(400))
+        self.assertEqual((lm['exit']['seen_events'], lm['exit']['known_at_terminal_on']), (2, True))
+        self.assertAlmostEqual(lm['terminal']['first_seen_s'], S(900))
+        self.assertEqual((lm['terminal']['seen_events'], lm['terminal']['known_at_terminal_on']), (1, True))
+        r = self.score(name='b', events=[])
+        self.assertEqual(r['landmarks']['exit'], {'first_seen_s': None, 'seen_events': 0, 'known_at_terminal_on': False})
+
+    def test_표지_위치_오차는_돌고_옮겨진_추정_좌표계를_정답_좌표계로_옮겨_잰다(self):
+        # 정답: (0, 0) yaw 90에 가만히 서서 출구 (8.5, 0). 추정 좌표계는 yaw 0이고 첫 자세 (5, -3)이 정답 첫 자세에 대응한다(회전 +90도:
+        # 추정의 앞 +z = 정답의 +x, 추정의 오른쪽 +x = 정답의 -z). 추정 위치는 500 ms 뒤 (5, -2)로 1 m 앞으로 옮겨 있다.
+        # 단말기(1000 ms) 직전의 마지막 표지(800 ms)가 추정 좌표 (6, 6.5)다.
+        #   abs: 정답 좌표계로 옮기면 (0 + 9.5, 0 - 1) = (9.5, -1), 출구 (8.5, 0)과의 거리 sqrt(2).
+        #   rel: 추정 자세 (5, -2, yaw 0)에서 표지까지 (1, 8.5) -> (오른쪽 1, 앞 8.5). 정답 자세에서 정답 출구까지 (0, 8.5).
+        #        차 (1, 0)이라 rel_m 1.
+        events = [seen_ev(500, x=99.0, z=99.0), seen_ev(800, cause='new', x=6.0, z=6.5), seen_ev(1500, x=-50.0, z=-50.0)]
+        r = self.score(header=EXIT85, t_on_ms=1000, events=events,
+                       est_fn=lambda ms: (5.0, -3.0, 0.0) if ms < 500 else (5.0, -2.0, 0.0))
+        err = r['landmark_err_m']
+        self.assertAlmostEqual(err['abs_m'], 2 ** 0.5, places=6)
+        self.assertAlmostEqual(err['rel_m'], 1.0, places=6)
+        self.assertAlmostEqual(err['rel_right_m'], 1.0, places=6)
+        self.assertAlmostEqual(err['rel_fwd_m'], 0.0, places=6)
+        self.assertAlmostEqual(err['seen_s'], S(800))
+
+    def test_단말기_전에_본_출구_표지가_없으면_오차는_None이다(self):
+        self.assertIsNone(self.score(header=EXIT85, t_on_ms=1000, events=[seen_ev(1500)])['landmark_err_m'])
+        self.assertIsNone(self.score(name='b', header=EXIT85, events=[seen_ev(500)])['landmark_err_m'])
+
+
+class ScoreLiveFalseLandmarkTest(LiveTestCase):
+    def test_판이_벽_너머인_시각에_정해진_위치는_오탐이다(self):
+        r = self.score(truth_fn=lambda ms: NONE_POSE,
+                       events=[seen_ev(1000, cause='new'), seen_ev(1200, cause='moved'), seen_ev(1400, cause='seen'),
+                               seen_ev(1600, 'terminal', cause='new')])
+        fl = r['false_landmarks']
+        self.assertEqual((fl['events'], fl['false_set'], fl['visible']), (2, 2, 0))
+        self.assertEqual(len(fl['false_set_s']), 2)
+        self.assertAlmostEqual(fl['false_set_s'][0], S(1000))
+
+    def test_판이_보이는_시각의_표지는_오탐이_아니다(self):
+        fl = self.score(truth_fn=lambda ms: SEEN_POSE, events=[seen_ev(1000, cause='new')])['false_landmarks']
+        self.assertEqual((fl['events'], fl['false_set'], fl['visible']), (1, 0, 1))
+
+    def test_앞뒤_150ms_안에_보이는_자세가_있으면_오탐이_아니다(self):
+        # 사건 1000 ms. 1150 ms부터 보이는 자세(정확히 +150 ms)면 오탐이 아니고, 1200 ms부터면(+200 ms) 오탐이다
+        def seen_from(ms0):
+            return lambda ms: SEEN_POSE if ms >= ms0 else NONE_POSE
+        fl = self.score(name='a', truth_fn=seen_from(1150), events=[seen_ev(1000, cause='new')])['false_landmarks']
+        self.assertEqual((fl['false_set'], fl['window_visible']), (0, 1))
+        fl = self.score(name='b', truth_fn=seen_from(1200), events=[seen_ev(1000, cause='new')])['false_landmarks']
+        self.assertEqual((fl['false_set'], fl['window_visible']), (1, 0))
+
+    def test_앞쪽_150ms_안에_보이는_자세가_있어도_오탐이_아니다(self):
+        fl = self.score(truth_fn=lambda ms: NONE_POSE if ms > 850 else SEEN_POSE,      # 850 ms(-150 ms)까지 보이는 자세
+                        events=[seen_ev(1000, cause='new')])['false_landmarks']
+        self.assertEqual((fl['false_set'], fl['window_visible']), (0, 1))
+
+    def test_회전_중인_시각의_표지는_따로_센다(self):
+        fl = self.score(truth_fn=lambda ms: (0.0, 4.5, 90.0 + ms * 0.1, 0),
+                        events=[seen_ev(1000, cause='new')])['false_landmarks']
+        self.assertEqual((fl['false_set'], fl['turning_excluded']), (0, 1))
+
+    def test_정답_로그_밖의_시각은_따로_센다(self):
+        fl = self.score(truth_fn=lambda ms: NONE_POSE, events=[seen_ev(-990, cause='new')])['false_landmarks']
+        self.assertEqual((fl['false_set'], fl['out_of_track']), (0, 1))
+
+
+class ScoreLiveGotoTest(LiveTestCase):
+    def test_goto_시작과_끝을_짝지어_결과별로_센다(self):
+        events = [ev(1000, 'goto_start', kind='exit', x=1.0, z=2.0, dist=12.0, heading=10.0),
+                  ev(4000, 'goto_end', kind='exit', result='arrived', ms=3000, dist=0.8),
+                  ev(5000, 'goto_end', kind='exit', result='failed', ms=10, dist=3.0),         # 시작 없는 끝은 버린다
+                  ev(6000, 'goto_start', kind='exit', x=1.0, z=2.0, dist=9.0, heading=0.0),    # 끝 없이 다음 시작이 왔다
+                  ev(8000, 'goto_start', kind='exit', x=1.0, z=2.0, dist=7.0, heading=0.0),
+                  ev(12000, 'goto_end', kind='exit', result='timeout', ms=4000, dist=2.5),
+                  ev(20000, 'goto_start', kind='terminal', x=1.0, z=2.0, dist=4.0, heading=0.0)]   # 로그가 끝났다
+        g = self.score(events=events, end_ms=21000)['goto']
+        self.assertEqual(g['attempts'][0], {'kind': 'exit', 'start_s': S(1000), 'ms': 3000, 'result': 'arrived',
+                                            'dist_start': 12.0, 'dist_end': 0.8})
+        self.assertEqual([a['result'] for a in g['attempts']], ['arrived', 'unfinished', 'timeout', 'unfinished'])
+        self.assertEqual(g['attempts'][1]['ms'], None)
+        self.assertEqual(g['attempts'][1]['dist_end'], None)
+        self.assertEqual(g['attempts'][1]['dist_start'], 9.0)
+        self.assertEqual(g['attempts'][3]['kind'], 'terminal')
+        self.assertEqual(g['counts'], {'arrived': 1, 'no_cue': 0, 'timeout': 1, 'failed': 0, 'halted': 0, 'unfinished': 2})
+
+    def test_goto가_없으면_모두_0이다(self):
+        g = self.score()['goto']
+        self.assertEqual(g['attempts'], [])
+        self.assertEqual(sum(g['counts'].values()), 0)
+
+
+class ScoreLiveReachedTest(LiveTestCase):
+    @staticmethod
+    def walk(ms):
+        return 0.0, 0.0, 90.0, 3 if ms < 5000 else 2 if ms < 8000 else 0
+
+    def test_표지를_알던_실행은_출구_방_이웃에_닿기까지_걸린_초를_낸다(self):
+        r = self.score(header=HEADER_CHAIN, truth_fn=self.walk, t_on_ms=2000, end_ms=10000, events=[seen_ev(1000, frames=3)])
+        self.assertAlmostEqual(r['reached_exit_side_s'], 6.0)        # 방 0에 든 8000 ms - 단말기 2000 ms
+
+    def test_표지를_몰랐으면_None이다(self):
+        r = self.score(header=HEADER_CHAIN, truth_fn=self.walk, t_on_ms=2000, end_ms=10000,
+                       events=[seen_ev(1000, frames=2)])
+        self.assertIsNone(r['reached_exit_side_s'])
+
+    def test_닿지_못하면_None이고_이미_이웃_방이면_0이다(self):
+        events = [seen_ev(1000, frames=3)]
+        r = self.score(name='a', header=HEADER_CHAIN, truth_fn=lambda ms: (0.0, 0.0, 90.0, 3), t_on_ms=2000, events=events)
+        self.assertIsNone(r['reached_exit_side_s'])
+        r = self.score(name='b', header=HEADER_CHAIN, truth_fn=lambda ms: (0.0, 0.0, 90.0, 0), t_on_ms=2000, events=events)
+        self.assertEqual(r['reached_exit_side_s'], 0.0)
+
+
+class EvaluateLiveTest(LiveTestCase):
+    DONE = {'t_on_ms': 1000, 't_done_ms': 2500}
+    MISS = {'t_on_ms': 1000}
+
+    def evaluate(self, specs, **kw):
+        pairs = [self.live(f'r{i}', **spec) for i, spec in enumerate(specs)]
+        return landmark_eval.evaluate_live(pairs, self.card, **kw)
+
+    def test_완주_3_5는_통과다(self):
+        r = self.evaluate([self.DONE] * 3 + [self.MISS] * 2)
+        self.assertEqual((r['runs'], r['valid_runs'], r['completed']), (5, 5, 3))
+        self.assertTrue(r['gate_pass'])
+        self.assertEqual(r['completed_wilson'], list(landmark_eval.map_eval.wilson(3, 5)))
+        self.assertEqual(r['complete_s'], [S(2500)] * 3)
+        self.assertEqual(r['terminal_on'], {'runs': 5, 'median_s': S(1000)})
+        self.assertEqual(r['invalid'], [])
+
+    def test_완주_2_5는_통과하지_못한다(self):
+        r = self.evaluate([self.DONE] * 2 + [self.MISS] * 3)
+        self.assertEqual(r['completed'], 2)
+        self.assertFalse(r['gate_pass'])
+
+    def test_유효_실행이_4회면_완주가_3회여도_통과하지_못한다(self):
+        r = self.evaluate([self.DONE] * 3 + [self.MISS])
+        self.assertEqual((r['valid_runs'], r['completed']), (4, 3))
+        self.assertFalse(r['gate_pass'])
+
+    def test_무효_실행은_합에서_빠지고_이유가_남는다(self):
+        bad = {**self.DONE, 'summary': {**SUMMARY_OK, 'capture': {'frames': 100, 'grabbed': 10}}}
+        r = self.evaluate([self.DONE] * 3 + [self.MISS] * 2 + [bad])
+        self.assertEqual((r['runs'], r['valid_runs'], r['completed']), (6, 5, 3))     # 무효 실행의 완주는 세지 않는다
+        self.assertTrue(r['gate_pass'])
+        self.assertEqual(len(r['results']), 6)
+        self.assertEqual([i['name'] for i in r['invalid']], ['r5/sess'])
+        self.assertIn('capture_fresh', r['invalid'][0]['reasons'][0])
+
+    def test_timeline이_없는_세션은_무효로_남는다(self):
+        pairs = [self.live('r0', **self.DONE), self.live('r1', **self.DONE)]
+        (pairs[1][0] / 'timeline.jsonl').unlink()
+        r = landmark_eval.evaluate_live(pairs, self.card)
+        self.assertEqual((r['runs'], r['valid_runs'], r['completed']), (2, 1, 1))
+        self.assertEqual(r['invalid'][0]['name'], 'r1/sess')
+        self.assertIn('timeline.jsonl', r['invalid'][0]['reasons'][0])
+
+    def test_합은_유효_실행들의_값을_더한다(self):
+        a = {**self.DONE, 'events': [seen_ev(300, frames=3), ev(500, 'goto_start', kind='exit', dist=5.0),
+                                     ev(900, 'goto_end', kind='exit', result='arrived', ms=400, dist=0.5)],
+             'truth_fn': lambda ms: (0.0, 0.0, 90.0, 0 if ms < 1500 else 1)}
+        b = {**self.MISS, 'truth_fn': lambda ms: (0.0, 0.0, 90.0, 0 if ms < 1500 else 1)}
+        c = {'truth_fn': lambda ms: NONE_POSE, 'events': [seen_ev(1000, cause='new')]}
+        r = self.evaluate([a, b, c])
+        self.assertEqual(r['known_at_terminal_on'], {'exit': 1, 'terminal': 0})
+        self.assertEqual(r['exit_room_entries'], {'entries': 2, 'completed_within_15s': 1, 'ratio': 0.5})
+        self.assertEqual(r['goto']['arrived'], 1)
+        self.assertEqual((r['false_landmarks']['events'], r['false_landmarks']['false_set']), (1, 1))
+        self.assertEqual(r['reached_exit_side'], {'known_runs': 1, 'within_120s': 1})
+        self.assertEqual(r['terminal_on']['runs'], 2)
+
+
+class LiveCliTest(LiveTestCase):
+    def run_cli(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = landmark_eval.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_live는_out에만_쓰고_표준_출력에는_한_줄_요약만_낸다(self):
+        sess, truth = self.live('a', t_on_ms=1000, t_done_ms=2500)
+        out = self.tmp / 'res' / 'live.json'
+        code, stdout, _ = self.run_cli(['live', f'{sess}:{truth}', '--card', str(self.card_path), '--limit-s', '3',
+                                        '--out', str(out)])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(stdout.strip().splitlines()), 1)
+        self.assertNotIn('"results"', stdout)
+        self.assertIn('유효 1/1', stdout)
+        saved = json.loads(out.read_text(encoding='utf-8'))
+        self.assertEqual((saved['limit_s'], saved['valid_runs'], saved['completed'], saved['gate_pass']), (3.0, 1, 0, False))
+        self.assertEqual(len(saved['results']), 1)
+
+    def test_out이_없으면_전체_JSON을_찍는다(self):
+        sess, truth = self.live('a', t_on_ms=1000, t_done_ms=2500)
+        code, stdout, _ = self.run_cli(['live', f'{sess}:{truth}', '--card', str(self.card_path)])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(stdout)['completed'], 1)
+
+    def test_잘못된_인자는_오류_코드를_낸다(self):
+        code, _, err = self.run_cli(['live', 'nowhere:nothing', '--card', str(self.card_path)])
+        self.assertEqual(code, 2)
+        self.assertIn('오류', err)
+        sess, truth = self.live('a')
+        code, _, err = self.run_cli(['live', f'{sess}:{truth}', '--card', 'no_such_game'])
+        self.assertEqual(code, 2)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -803,6 +803,120 @@ class SeenAlongTest(unittest.TestCase):
         self.assertEqual((t.dir, t.why, t.heading), (4, 'door', 180.0))
 
 
+class ChooseTowardTest(unittest.TestCase):
+    """지금 노드에서 목표 좌표 쪽으로 가장 가까운, 갈 수 있는 칸(지도 경로는 쓰지 않는다)."""
+
+    EAST = (10.0, 0.0)             # 지금 노드(0,0)에서 방위 90도 = 2번 칸
+    SOUTH = (0.0, -10.0)           # 방위 180도 = 4번 칸
+
+    def setUp(self):
+        self.m = SpatialMap()
+        self.m.update(P(), False, 0)
+        self.node = self.m.current
+
+    def toward(self, goal, yaw=0.0, avoid=frozenset()):
+        return self.m.choose_toward(P(yaw=yaw), goal[0], goal[1], S, avoid)
+
+    def test_picks_the_open_looking_sector_toward_the_goal(self):
+        self.node.view[2], self.node.view[0] = 0.9, 0.9
+        t = self.toward(self.EAST)
+        self.assertEqual((t.mode, t.node, t.dir, t.goal, t.why), ('here', 0, 2, 0, 'goal'))
+        self.assertEqual(t.heading, 90.0)
+
+    def test_blocked_sector_falls_back_to_the_next_closest(self):
+        self.node.view[:] = [0.9] * SECTORS
+        self.node.dirs[2] = BLOCKED
+        self.assertIn(self.toward(self.EAST).dir, (1, 3))
+        self.node.dirs[1] = BLOCKED
+        self.assertEqual(self.toward(self.EAST).dir, 3)
+        self.node.dirs[3] = BLOCKED
+        self.assertEqual(self.toward(self.EAST).dir, 0)                         # 0번과 4번은 90도 차로 같고 yaw 0에서 덜 도는 0번
+
+    def test_walked_sector_is_a_candidate_unlike_choose(self):
+        self.assertTrue(self.m.set_dir(0, 2, OPEN))
+        self.assertNotEqual(self.m.choose(P(), S).dir, 2)                        # choose는 가 본 칸을 고르지 않는다
+        t = self.toward(self.EAST)
+        self.assertEqual((t.dir, t.why, t.heading), (2, 'goal', 90.0))
+
+    def test_unknown_sector_is_not_chosen(self):
+        self.node.view[2] = 0.4                                                  # open_min(0.5)에 못 미침
+        self.node.view[6] = 0.9
+        t = self.toward(self.EAST)
+        self.assertEqual(t.dir, 6)
+        self.node.view[6] = None
+        self.assertIsNone(self.toward(self.EAST))                                # 모르는 칸(화면 정보 없음)도 아니다
+        self.node.view[:] = [0.4] * SECTORS
+        self.assertIsNone(self.toward(self.EAST))
+
+    def test_open_min_is_the_constructor_value(self):
+        m = SpatialMap(open_min=0.3)
+        m.update(P(), False, 0)
+        m.current.view[2] = 0.4
+        self.assertEqual(m.choose_toward(P(), *self.EAST, S).dir, 2)
+
+    def test_door_sector_is_a_candidate_with_low_view_and_heads_to_the_door(self):
+        self.node.view[2], self.node.door[2], self.node.door_at[2] = 0.1, True, 100.0
+        t = self.toward(self.EAST)
+        self.assertEqual((t.dir, t.why, t.heading), (2, 'door', 100.0))
+        self.node.door_at[2] = None                                              # 방위를 모르면 칸 중심
+        self.assertEqual(self.toward(self.EAST).heading, 90.0)
+
+    def test_door_heading_decides_the_angle_not_the_sector_center(self):
+        self.node.door[1], self.node.door_at[1] = True, 80.0                     # 1번 칸(45도)이지만 문은 80도
+        self.node.view[2], self.node.prefer[2] = 0.9, 110.0                      # 2번 칸은 110도로 트였다
+        t = self.toward(self.EAST)
+        self.assertEqual((t.dir, t.why, t.heading), (1, 'door', 80.0))
+
+    def test_open_sector_heading_is_prefer_when_known(self):
+        self.node.view[3], self.node.prefer[3] = 0.9, 150.0
+        t = self.toward(self.SOUTH)
+        self.assertEqual((t.dir, t.heading), (3, 150.0))
+
+    def test_avoid_skips_that_node_and_sector_only(self):
+        self.node.view[1], self.node.view[2], self.node.view[3] = 0.9, 0.9, 0.9
+        self.assertEqual(self.toward(self.EAST, avoid=frozenset({(1, 2)})).dir, 2)   # 다른 노드의 것은 영향이 없다
+        self.assertEqual(self.toward(self.EAST, avoid=frozenset({(0, 1)})).dir, 2)   # 같은 노드라도 다른 칸이면 영향이 없다
+        self.assertEqual(self.toward(self.EAST, avoid=frozenset({(0, 2)})).dir, 1)
+        self.assertIsNone(self.toward(self.EAST, avoid=frozenset({(0, 1), (0, 2), (0, 3)})))
+
+    def test_equal_angle_prefers_less_turn_then_lower_number(self):
+        self.node.view[3] = self.node.view[5] = 0.9                              # 목표 180도에서 둘 다 45도 차
+        self.assertEqual(self.toward(self.SOUTH, yaw=90).dir, 3)
+        self.assertEqual(self.toward(self.SOUTH, yaw=270).dir, 5)
+        self.assertEqual(self.toward(self.SOUTH, yaw=180).dir, 3)
+
+    def test_angle_difference_comes_before_the_turn(self):
+        self.node.view[2] = self.node.view[6] = 0.9
+        self.assertEqual(self.toward(self.EAST, yaw=270).dir, 2)                 # 지금 보는 방향이 6번 쪽이어도 목표에 가까운 칸
+
+    def test_no_candidate_or_no_node_gives_none(self):
+        self.assertIsNone(self.toward(self.EAST))
+        self.node.dirs[:] = [BLOCKED] * SECTORS
+        self.node.view[:] = [0.9] * SECTORS
+        self.assertIsNone(self.toward(self.EAST))
+        self.assertIsNone(SpatialMap().choose_toward(P(), 1.0, 1.0, S))
+
+    def test_does_not_change_the_map(self):
+        self.node.view[3], self.node.door[2] = 0.9, True
+        self.m.set_dir(0, 4, OPEN)
+        self.m.update(P(), False, S)                                             # set_dir이 쌓은 알림을 비운다
+        before = (self.m.stats(), self.node.dirs_text(), list(self.node.view), list(self.node.door),
+                  list(self.node.scanned))
+        self.toward(self.EAST)
+        self.toward(self.SOUTH, avoid=frozenset({(0, 4)}))
+        self.assertEqual(before, (self.m.stats(), self.node.dirs_text(), self.node.view, self.node.door,
+                                  self.node.scanned))
+        self.assertEqual(self.m.update(P(), False, 2 * S), [])                   # 알릴 변경도 없다
+
+    def test_target_fields_are_all_filled(self):
+        self.node.view[2] = 0.9
+        t = self.toward(self.EAST)
+        self.assertIsInstance(t, Target)
+        self.assertEqual((t.mode, t.node, t.dir, t.heading, t.goal, t.why), ('here', 0, 2, 90.0, 0, 'goal'))
+        self.node.door[2] = True
+        self.assertEqual(self.toward(self.EAST).why, 'door')
+
+
 class RelocateTest(unittest.TestCase):
     """보정으로 추정 위치가 튄 것은 걸어서 간 것이 아니므로 간선과 열림 칸을 만들지 않는다."""
 

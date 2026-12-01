@@ -13,6 +13,8 @@
    R2(정답상 확실히 안 보이는 프레임의 오탐 관측. 회전 중·애매한 프레임은 뺀다), 표지 위치 오차, R3(단말기를 켠 뒤 표지를 향한 방위와 출구 선택)을 잰다.
    프레임은 마지막 시점 이동 뒤 150 ms가 지난 것만 쓰고(explore._fresh와 같다), 같은 종류의 단서가 연속 2장 이어질 때부터
    observe를 부른다. 자세는 추정 자세(pose_est의 보정된 값)이고 정답 자세는 채점에만 쓴다.
+4. live: 실행이 끝난 세션 폴더를 M4 판정(10분 실행 5회 가운데 과제 완주 3회 이상)으로 채점한다. 과제 완주, 출구 방 진입,
+   표지를 안 시점과 위치 오차, 오탐에서 생긴 표지, 돌아가기(goto) 시도를 타임라인 사건과 정답 로그로 잰다.
 
 좌표는 아레나와 같다: x 오른쪽, z 앞, yaw·방위는 위에서 볼 때 시계 방향 도(0이 +z, 90이 +x). 화면 좌표 u는 오른쪽 +, v는 아래 +.
 정렬(추정 좌표 -> 정답 좌표)은 loop_eval.score의 anchor 규약과 같다: 보정 전(raw) 추정의 첫 프레임 자세를 그 프레임의 정답 자세에 맞춘다.
@@ -20,6 +22,7 @@
 실행: qa 폴더에서
   python -m agent.eval.landmark_eval cues <세션>:<정답> ... --card <카드 json 또는 게임 이름> [--step 3] [--min-area a,b,c] [--out 결과.json]
   python -m agent.eval.landmark_eval replay <세션>:<정답> ... --card ... [--update first,latest] [--step 1] [--out 결과.json]
+  python -m agent.eval.landmark_eval live <세션>:<정답> ... --card ... [--limit-s 600] [--out 결과.json]
 시험: python -m unittest agent.tests.test_landmark_eval
 """
 from __future__ import annotations
@@ -35,6 +38,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional
 
 import cv2
@@ -958,6 +962,300 @@ def pool_replay(results) -> dict:
                                    'ceiling': ch['ceiling_n'] / ch['n'] if ch['n'] else None}}}
 
 
+# ------------------------------------------------------------------ live: 실행이 끝난 세션 채점
+
+GATE_MIN_RUNS = 5                            # M4 게이트: 유효 실행이 이만큼은 있어야 하고
+GATE_MIN_COMPLETED = 3                       # 그 가운데 과제 완주가 이만큼 이상이어야 통과한다
+EXIT_ENTRY_WITHIN_S = 15.0                   # 출구 방에 들어간 뒤 이 시간 안에 task_complete가 나면 "바로 완주"
+EXIT_SIDE_WITHIN_S = 120.0                   # 단말기를 켠 뒤 출구 방 쪽에 닿기까지 걸린 시간의 기준
+KNOWN_MIN_FRAMES = 3                         # "표지를 알았다"에 필요한 landmark_seen의 frames
+FALSE_WINDOW_MS = 150                        # 오탐 표지 판정에서 사건 시각 앞뒤로 정답 자세를 살피는 폭
+FALSE_STEP_MS = 50                           # 그 폭 안에서 정답 자세를 보는 간격(정답 로그의 pose 간격)
+GOTO_RESULTS = ('arrived', 'no_cue', 'timeout', 'failed', 'halted', 'unfinished')   # unfinished: 끝 사건이 없는 시도
+
+
+def _sec(ns, t0):
+    return None if ns is None else (ns - t0) / _NS
+
+
+def _timeline_data(tevents, kind):
+    """타임라인의 kind 사건들을 [(t_ns, data)](시각순)로."""
+    out = [(e['t_ns'], e['data']) for e in tevents
+           if e.get('kind') == kind and isinstance(e.get('data'), dict) and isinstance(e.get('t_ns'), int)]
+    out.sort(key=lambda r: r[0])
+    return out
+
+
+def _exit_room_entries(truth, t_on, t_done, exit_room, t0) -> list:
+    """단말기를 켠 뒤 정답 방이 출구 방인 구간마다 {enter_s, leave_s, completed_within_15s}(세션 첫 정답 pose 기준 초).
+
+    단말기 전에 끝난 구간은 세지 않는다. 단말기를 켤 때 이미 출구 방 안이면 그 구간은 단말기를 켠 시각부터 센다
+    (enter_s가 단말기를 켠 시각이고 at_terminal_on이 참). 완주(task_complete)한 뒤에 시작한 구간은 세지 않는다
+    (과제가 끝난 뒤에도 실행은 이어져 출구 방을 드나든다). leave_s는 출구 방이 아닌 첫 정답 pose의 시각(문간처럼 방이
+    없는 pose도 나간 것)이고 로그가 끝날 때까지 나가지 않았으면 None. completed_within_15s는 task_complete가
+    enter 이후 15초 안에 났는가다."""
+    if t_on is None or exit_room is None:
+        return []
+    spans, cur = [], None
+    if truth.room_at(t_on) == exit_room:
+        cur = {'enter': float(t_on), 'leave': None, 'at_on': True}
+    for t, r in zip(truth.t, truth.rooms):
+        if t <= t_on:
+            continue
+        if r == exit_room:
+            if cur is None:
+                cur = {'enter': float(t), 'leave': None, 'at_on': False}
+        elif cur is not None:
+            cur['leave'] = float(t)
+            spans.append(cur)
+            cur = None
+    if cur is not None:
+        spans.append(cur)
+    if t_done is not None:
+        spans = [s for s in spans if s['enter'] <= t_done]
+    return [{'enter_s': _sec(s['enter'], t0), 'leave_s': _sec(s['leave'], t0), 'at_terminal_on': s['at_on'],
+             'completed_within_15s': t_done is not None
+             and s['enter'] <= t_done <= s['enter'] + EXIT_ENTRY_WITHIN_S * _NS} for s in spans]
+
+
+def _landmark_stats(seen, t_on, t0) -> dict:
+    """{종류: {first_seen_s, seen_events, known_at_terminal_on}}. seen은 landmark_seen의 [(t_ns, data)].
+
+    known_at_terminal_on: 단말기를 켠 시각 전에 그 종류의 landmark_seen이 있고 그 frames가 3 이상이었는가
+    (단말기를 켠 일이 없으면 거짓)."""
+    kinds = list(KINDS) + sorted({d.get('kind') for _, d in seen if isinstance(d.get('kind'), str)} - set(KINDS))
+    out = {}
+    for kind in kinds:
+        evs = [(t, d) for t, d in seen if d.get('kind') == kind]
+        out[kind] = {'first_seen_s': _sec(evs[0][0], t0) if evs else None, 'seen_events': len(evs),
+                     'known_at_terminal_on': t_on is not None and any(
+                         t < t_on and _is_num(d.get('frames')) and d['frames'] >= KNOWN_MIN_FRAMES for t, d in evs)}
+    return out
+
+
+def _false_landmarks(seen, header, track, truth, pt, cam, geo, t0) -> dict:
+    """landmark_seen(exit) 사건 가운데 cause가 new·moved인 것(표지 위치를 새로 정한 관측)을 정답 시야로 가른다.
+
+    사건마다 그 시각의 정답 자세(와 pitch_track의 pitch)로 target_truth를 내어 _frame_state(보임 판정은 성긴 격자 3점 이상,
+    거리 제한 없음)로 나눈다. false_set: 확실히 안 보이는 시각에 정해진 위치(오탐에서 생긴 표지).
+    visible: 보이는 시각. ambiguous: 애매한 시각. turning_excluded: 정답상 회전 중(match_poses의 turning)이라 정답 자세를
+    믿을 수 없는 시각. out_of_track: 정답 로그가 앞뒤 150 ms를 덮지 못하는 시각. 이 넷과 아래 window_visible은 서로 겹치지 않는다.
+    한계: 사건의 시각은 사건이 난 시각(t_ns)이지 표지를 정한 프레임의 시각이 아니다. 프레임은 사건보다 100 ms쯤 앞서
+    찍혔을 수 있고(캡처, 지각, 판단 지연) 정답 자세와도 어긋난다. 그래서 사건 시각이 "확실히 안 보임"이어도 앞뒤 150 ms
+    (50 ms 간격)의 정답 자세 가운데 하나라도 보임이나 애매함이면 오탐으로 세지 않고 window_visible로 센다.
+    이 방법은 오탐을 적게 세는 쪽으로 기운다(실제 오탐이 보이는 자세 옆에서 났으면 놓친다).
+    header에 출구 위치가 없으면 모두 0이다."""
+    out = {'events': 0, 'false_set': 0, 'visible': 0, 'ambiguous': 0, 'turning_excluded': 0, 'window_visible': 0,
+           'out_of_track': 0, 'false_set_s': []}
+    if not (header.get('exit') or {}).get('pos'):
+        return out
+    need = _need('exit', 3)
+
+    def state(ns):
+        x, z, yaw = truth.at(ns)
+        return _frame_state(target_truth(geo, header, 'exit', x, z, yaw, pitch_at(pt, ns), ns, cam), need, math.inf)
+
+    for t, d in seen:
+        if d.get('kind') != 'exit' or d.get('cause') not in ('new', 'moved'):
+            continue
+        out['events'] += 1
+        fp = match_poses([(None, t)], track, 0)
+        if not fp:
+            out['out_of_track'] += 1
+            continue
+        if fp[0].turning:
+            out['turning_excluded'] += 1
+            continue
+        vis, none, amb = state(t)
+        if vis:
+            out['visible'] += 1
+        elif amb:
+            out['ambiguous'] += 1
+        else:
+            near = [state(t + k * 1_000_000) for k in range(-FALSE_WINDOW_MS, FALSE_WINDOW_MS + 1, FALSE_STEP_MS) if k]
+            if any(v or a for v, _, a in near):
+                out['window_visible'] += 1
+            else:
+                out['false_set'] += 1
+                out['false_set_s'].append(_sec(t, t0))
+    return out
+
+
+def _goto_attempts(tevents, t0) -> dict:
+    """goto_start와 goto_end를 시각순으로 짝짓는다(종류가 같은 첫 끝 사건). 끝이 없이 다음 시작이 오거나 로그가 끝난 시도는
+    result가 'unfinished'(ms, dist_end는 None). 시작 없는 끝 사건은 버린다.
+
+    {'attempts': [{kind, start_s, ms, result, dist_start, dist_end}], 'counts': {결과: 수}}(counts는 GOTO_RESULTS를 항상 넣는다)."""
+    events = sorted(((t, k, d) for k in ('goto_start', 'goto_end') for t, d in _timeline_data(tevents, k)),
+                    key=lambda r: r[0])
+    attempts, cur = [], None
+
+    def close(start, end):
+        s, e = start[2], (end[2] if end else {})
+        attempts.append({'kind': s.get('kind'), 'start_s': _sec(start[0], t0), 'ms': e.get('ms') if end else None,
+                         'result': e.get('result') if end else 'unfinished', 'dist_start': s.get('dist'),
+                         'dist_end': e.get('dist') if end else None})
+
+    for ev in events:
+        if ev[1] == 'goto_start':
+            if cur is not None:
+                close(cur, None)
+            cur = ev
+        elif cur is not None and ev[2].get('kind') == cur[2].get('kind'):
+            close(cur, ev)
+            cur = None
+    if cur is not None:
+        close(cur, None)
+    counts = {r: 0 for r in GOTO_RESULTS}
+    for a in attempts:
+        counts[a['result']] = counts.get(a['result'], 0) + 1
+    return {'attempts': attempts, 'counts': counts}
+
+
+def _reached_exit_side(truth, graph, exit_room, t_on):
+    """단말기를 켠 뒤(켠 시각 포함) 정답 방이 출구 방이거나 출구 방과 문으로 이어진 방이 된 첫 시각까지 걸린 초. 없으면 None."""
+    near = {r for r, d in graph.distances(exit_room).items() if d <= 1}
+    if truth.room_at(t_on) in near:
+        return 0.0
+    k = int(np.searchsorted(truth.t, t_on, 'right'))
+    for t, r in zip(truth.t[k:], truth.rooms[k:]):
+        if r in near:
+            return float((t - t_on) / _NS)
+    return None
+
+
+def score_live(session_dir, truth_path, card, limit_s=600.0) -> dict:
+    """실행이 끝난 세션 폴더 하나를 M4 판정 지표로 채점한다.
+
+    {'name', 'valid', 'reasons', 'meta', 'task', 'exit_room', 'landmarks', 'landmark_err_m', 'false_landmarks', 'goto',
+    'reached_exit_side_s'}. 시각(_s)은 모두 세션의 첫 정답 pose 기준 초다.
+    valid: summary.json이 있고 capture_fresh(새 프레임 비율)가 0.9 이상일 때만 참이다(map_eval.capture_fresh). 돌아온 곳 확인
+    관련 값(agent.map.loop.observed 등)은 유효 판정에 쓰지 않고 meta에 남긴다.
+    task: terminal_on_s, complete_s(정답 사건 terminal_on, task_complete. 없으면 None), completed(complete_s가 있고 limit_s 이하).
+    exit_room: 단말기를 켠 뒤 출구 방에 들어간 구간들(_exit_room_entries)과 그 수, 15초 안에 완주한 수.
+    landmarks: 종류별 first_seen_s, seen_events, known_at_terminal_on(_landmark_stats).
+    landmark_err_m: 단말기를 켠 시각 직전의 landmark_seen(exit) 위치 오차(replay의 landmark_err_m과 같은 정의, _landmark_err).
+    abs_m은 _align_point로 정답 좌표계에 옮긴 표지와 정답 출구의 거리, rel_m은 추정 자세에서 표지까지의 벡터와 정답
+    자세에서 정답 출구까지의 벡터의 차다. 그런 사건이 없거나 정렬 기준(pose_est 범위의 첫 프레임)이 없으면 None.
+    false_landmarks: 오탐에서 생긴 표지(_false_landmarks). goto: 돌아가기 시도(_goto_attempts).
+    reached_exit_side_s: 단말기를 켤 때 출구 표지를 알던 실행만, 켠 뒤 출구 방 쪽에 닿기까지 걸린 초(없으면 None).
+    timeline.jsonl이 없거나 정답 로그에 pose가 없으면 ValueError."""
+    from agent.eval import loop_eval
+    header, track, events, rooms = load_truth_rooms(truth_path)
+    if not track:
+        raise ValueError(f'정답 로그에 pose가 없습니다: {truth_path}')
+    tevents = _timeline(session_dir)
+    cam = card.camera()
+    truth = _TruthTrack(track, rooms)
+    t0 = track[0][0]
+    t_on = _event_ns(header, events, 'terminal_on')
+    t_done = _event_ns(header, events, 'task_complete')
+    exit_info = header.get('exit') or {}
+    exit_room = exit_info.get('room')
+
+    summary = loop_eval._read_summary(session_dir)
+    fresh = map_eval.capture_fresh(session_dir)
+    reasons = []
+    if summary is None:
+        reasons.append('summary.json이 없거나 읽을 수 없습니다')
+    elif fresh is None:
+        reasons.append('summary.json에 capture 통계(frames, grabbed)가 없습니다')
+    elif fresh < map_eval.CAPTURE_FRESH_MIN:
+        reasons.append(f'capture_fresh {fresh:.3f}이 {map_eval.CAPTURE_FRESH_MIN} 미만입니다')
+
+    complete_s = _sec(t_done, t0)
+    completed = complete_s is not None and complete_s <= limit_s
+    entries = _exit_room_entries(truth, t_on, t_done, exit_room, t0)
+    seen = _timeline_data(tevents, 'landmark_seen')
+    lms = _landmark_stats(seen, t_on, t0)
+
+    est = map_eval.live_track(tevents)
+    listed = list_session_frames(session_dir)
+    est_t = [p[0] for p in est]
+    anchor = None
+    if est:
+        first = next((fp for fp in match_poses(listed, track) if est_t[0] <= fp.t_ns <= est_t[-1]), None)
+        if first is not None:
+            raw0 = loop_eval._lerp_pose(est_t, map_eval.live_track(tevents, raw=True), first.t_ns)
+            anchor = {'raw0': raw0, 'truth0': (first.x, first.z, first.yaw)}
+    landmark_err = None
+    prior = [(t, d) for t, d in seen if d.get('kind') == 'exit' and t_on is not None and t < t_on
+             and _is_num(d.get('x')) and _is_num(d.get('z'))]
+    if exit_info.get('pos') and prior and anchor is not None:
+        t_lm, d = prior[-1]
+        got = _landmark_err(SimpleNamespace(anchor=anchor, est_t=est_t, est=est, truth=truth),
+                            {'x': float(d['x']), 'z': float(d['z']), 'frames': d.get('frames')}, t_on,
+                            float(exit_info['pos'][0]), float(exit_info['pos'][2]))
+        landmark_err = {**got, 'seen_s': _sec(t_lm, t0)}
+
+    geo = ArenaGeometry(header, door_open_times(header, events))
+    false_lm = _false_landmarks(seen, header, track, truth, pitch_track(tevents, look_upd(card)), cam, geo, t0)
+
+    reached = None
+    if t_on is not None and exit_room is not None and lms['exit']['known_at_terminal_on']:
+        reached = _reached_exit_side(truth, RoomGraph(header), exit_room, t_on)
+
+    stamps = [e['t_ns'] for e in tevents if isinstance(e.get('t_ns'), int)]
+    meta = {'frames': len(listed), 'capture_fresh': fresh,
+            'place_perception_available': loop_eval._dig(summary, 'agent', 'place_perception', 'available'),
+            'loop_observed': loop_eval._dig(summary, 'agent', 'map', 'loop', 'observed'),
+            'landmarks': loop_eval._dig(summary, 'agent', 'landmarks'),
+            'run_s': (max(stamps) - min(stamps)) / _NS if stamps else None, 'truth_s': (track[-1][0] - t0) / _NS}
+    return {'name': f'{Path(session_dir).parent.name}/{Path(session_dir).name}', 'valid': not reasons,
+            'reasons': reasons, 'meta': meta,
+            'task': {'terminal_on_s': _sec(t_on, t0), 'complete_s': complete_s, 'completed': completed,
+                     'limit_s': limit_s},
+            'exit_room': {'entries': entries, 'exit_room_entries': len(entries),
+                          'completed_within_15s': sum(1 for e in entries if e['completed_within_15s'])},
+            'landmarks': lms, 'landmark_err_m': landmark_err, 'false_landmarks': false_lm,
+            'goto': _goto_attempts(tevents, t0), 'reached_exit_side_s': reached}
+
+
+def evaluate_live(pairs, card, limit_s=600.0) -> dict:
+    """[(세션 폴더, 정답 로그)]마다 score_live를 돌려 합친다. 합은 유효한 실행만으로 낸다.
+
+    {'limit_s', 'runs'(전체 수), 'valid_runs', 'completed'(완주 수), 'completed_wilson'([하한, 상한] 95 %),
+    'gate_pass'(유효 5회 이상이고 완주 3회 이상), 'terminal_on'({'runs', 'median_s'}), 'complete_s'(완주 시각 목록, 오름차순),
+    'known_at_terminal_on'({종류: 수}), 'exit_room_entries'({'entries', 'completed_within_15s', 'ratio'}),
+    'goto'({결과: 수}), 'false_landmarks'(오탐 표지 집계의 합), 'reached_exit_side'({'known_runs', 'within_120s'}),
+    'invalid'([{'name', 'reasons'}]), 'results'(실행별 score_live 결과)}.
+    score_live가 ValueError를 내는 세션(timeline 없음 등)은 무효로 치고 이유만 남긴 항목이 results에 들어간다."""
+    results = []
+    for sess, truth in pairs:
+        try:
+            results.append(score_live(sess, truth, card, limit_s))
+        except ValueError as ex:
+            results.append({'name': f'{Path(sess).parent.name}/{Path(sess).name}', 'valid': False,
+                            'reasons': [str(ex)], 'meta': {}})
+    ok = [r for r in results if r['valid']]
+    done = sorted(r['task']['complete_s'] for r in ok if r['task']['completed'])
+    on = [r['task']['terminal_on_s'] for r in ok if r['task']['terminal_on_s'] is not None]
+    kinds = sorted({k for r in ok for k in r['landmarks']})
+    entries = sum(r['exit_room']['exit_room_entries'] for r in ok)
+    quick = sum(r['exit_room']['completed_within_15s'] for r in ok)
+    goto = {r_: 0 for r_ in GOTO_RESULTS}
+    for r in ok:
+        for k, n in r['goto']['counts'].items():
+            goto[k] = goto.get(k, 0) + n
+    false_lm = {k: sum(r['false_landmarks'][k] for r in ok)
+                for k in ('events', 'false_set', 'visible', 'ambiguous', 'turning_excluded', 'window_visible',
+                          'out_of_track')}
+    known_exit = [r for r in ok if r['landmarks']['exit']['known_at_terminal_on']]
+    return {'limit_s': limit_s, 'runs': len(results), 'valid_runs': len(ok), 'completed': len(done),
+            'completed_wilson': list(map_eval.wilson(len(done), len(ok))),
+            'gate_pass': len(ok) >= GATE_MIN_RUNS and len(done) >= GATE_MIN_COMPLETED,
+            'terminal_on': {'runs': len(on), 'median_s': _median_of(on)}, 'complete_s': done,
+            'known_at_terminal_on': {k: sum(1 for r in ok if r['landmarks'][k]['known_at_terminal_on']) for k in kinds},
+            'exit_room_entries': {'entries': entries, 'completed_within_15s': quick,
+                                  'ratio': quick / entries if entries else None},
+            'goto': goto, 'false_landmarks': false_lm,
+            'reached_exit_side': {'known_runs': len(known_exit), 'within_120s': sum(
+                1 for r in known_exit if r['reached_exit_side_s'] is not None
+                and r['reached_exit_side_s'] <= EXIT_SIDE_WITHIN_S)},
+            'invalid': [{'name': r['name'], 'reasons': r['reasons']} for r in results if not r['valid']],
+            'results': results}
+
+
 # ------------------------------------------------------------------ CLI
 
 def load_card(arg):
@@ -1080,12 +1378,29 @@ def _replay_cmd(args):
     return 0
 
 
+def _live_line(res):
+    return (f"유효 {res['valid_runs']}/{res['runs']}회, 완주 {res['completed']}회, "
+            f"게이트 {'통과' if res['gate_pass'] else '미달'}")
+
+
+def _live_cmd(args):
+    runs, card = _runs_and_card(args)
+    began = time.perf_counter()
+    res = evaluate_live(runs, card, args.limit_s)
+    result = {'tool': 'agent.eval.landmark_eval live', 'date': time.strftime('%Y-%m-%d %H:%M:%S'),
+              'args': {'runs': args.runs, 'card': args.card, 'limit_s': args.limit_s},
+              'elapsed_s': time.perf_counter() - began, **res}
+    _write_or_print(result, args.out, [_live_line(res)])
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog='landmark_eval', description='표지 기억(출구·단말기 색 단서)을 녹화와 정답 로그로 채점한다')
     sub = ap.add_subparsers(dest='cmd', required=True)
     c = sub.add_parser('cues', help='프레임 단위 단서 채점')
     r = sub.add_parser('replay', help='표지 기억 재생')
-    for p in (c, r):
+    lv = sub.add_parser('live', help='실행이 끝난 세션의 M4 판정(과제 완주) 채점')
+    for p in (c, r, lv):
         p.add_argument('runs', nargs='+', help='<세션 폴더>:<정답 jsonl>')
         p.add_argument('--card', required=True, help='카드 json 경로 또는 게임 이름')
         p.add_argument('--out', help='결과 JSON 경로(있으면 표준 출력에는 요약만 낸다)')
@@ -1096,8 +1411,11 @@ def main(argv=None) -> int:
     r.add_argument('--step', type=int, default=1, help='프레임 N개마다 하나(기본 1)')
     r.add_argument('--update', default='first,latest', help="표지 갱신 규칙 'first', 'latest'(쉼표로 둘 다, 기본 둘 다)")
     r.add_argument('--confirm', type=int, help='LandmarkConfig.confirm_frames(기본은 설정의 기본값)')
+    lv.add_argument('--limit-s', type=float, default=600.0, help='완주로 치는 제한 시간(초, 기본 600)')
     args = ap.parse_args(argv)
     try:
+        if args.cmd == 'live':
+            return _live_cmd(args)
         return _cues_cmd(args) if args.cmd == 'cues' else _replay_cmd(args)
     except ValueError as ex:
         print(f'오류: {ex}', file=sys.stderr)

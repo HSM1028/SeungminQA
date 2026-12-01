@@ -1,4 +1,4 @@
-"""과제 서브트리 연결 시험. 글자 읽기 → 과제 가지 → 입력, SLM 위치 답, 성능 사건의 발생별 보고를 본다.
+"""과제 서브트리 연결 시험. 글자 읽기 → 과제 가지 → 입력, 표지 단서·기억을 따르는 가지, SLM 위치 답(SlmBridge), 성능 사건의 발생별 보고를 본다.
 
 게임 화면의 글자는 가짜 OCR이 대본대로 돌려준다. 아레나의 과제 트리(games/arena/trees.json)를
 가상 게임 위에서 그대로 돌려, 트리 정의가 실제 등록된 잎과 맞는지도 함께 확인한다.
@@ -46,14 +46,14 @@ def task_card() -> dict:
 
 
 class TaskRig:
-    def __init__(self, goal='default') -> None:
+    def __init__(self, goal='default', card=None) -> None:
         trees = json.loads((QA_DIR / 'games' / 'arena' / 'trees.json').read_text(encoding='utf-8'))
         self.clock = FakeClock()
         self.game = SimGame(self.clock)
         self.ocr = ScriptedOcr()
         self.bus = TimelineBus('test', self.clock)
         self.sub = self.bus.subscribe('test', maxsize=200_000)
-        self.agent = Agent(GameCard.from_dict(task_card()), self.game, self.game, clock=self.clock,
+        self.agent = Agent(GameCard.from_dict(card or task_card()), self.game, self.game, clock=self.clock,
                            emit=self.bus.emit, inline_perception=True, probe=False,
                            extra_library=trees['library'], task_subtrees=trees['tasks'],
                            goal=trees['default_goal'] if goal == 'default' else goal, ocr=self.ocr)
@@ -180,29 +180,34 @@ class ArenaTaskTreeTest(unittest.TestCase):
         self.assertIsNone(rig.agent.bb.get('goal'))
 
 
-class ScriptedSlm:
-    """services['slm'] 자리에 끼우는 가짜. 묻는 즉시 정한 쪽으로 target을 쓴다(where가 None이면 요청을 거절한다)."""
+class CountingSlm:
+    """services['slm'] 자리에 끼우는 가짜. 어떤 요청이든 부른 것을 적고 거절한다(아레나 트리는 SLM에 묻지 않아야 한다)."""
 
-    def __init__(self, where) -> None:
-        self.where = where
+    def __init__(self) -> None:
         self.asks: list = []
 
     def ask(self, kind, ctx, **kw) -> bool:
-        if self.where is None or kind != 'locate_target':
-            return False
-        self.asks.append(ctx.now_ns)
-        ctx.bb.set('target', {'target': kw.get('target'), 'where': self.where, 't_ns': ctx.now_ns})
-        return True
+        self.asks.append((kind, kw))
+        return False
+
+
+def landmark_task_card() -> dict:
+    """task_card에 지도와 출구 색 단서를 더한 카드. 단서 접근과 표지 가기는 자세를 읽으므로 지도가 있어야 한다."""
+    card = task_card()
+    card['map'] = {'pose_source': 'odometry', 'walk_mps': 10.0}       # 가상 게임은 초당 10칸을 걷는다
+    card['perception'] = {'landmarks': {'exit': {'hsv_lo': [50, 120, 60], 'hsv_hi': [80, 255, 255],
+                                                 'min_area': 0.0003, 'height_m': 0.0}}}
+    return card
 
 
 class ArenaTreeReactionsTest(unittest.TestCase):
-    """실제 아레나 과제 트리 위에서 SLM 답 → 접근 → 불신 → 탐색, 그리고 문 앞의 E를 본다."""
+    """실제 아레나 과제 트리 위에서 단서 접근 → 표지로 가기 → 탐색, 그리고 문 앞의 E를 본다. SLM에는 묻지 않는다."""
 
-    def make(self, where='center', task='Find the terminal') -> TaskRig:
-        rig = TaskRig()
+    def make(self, task='Find the terminal', landmarks=False) -> TaskRig:
+        rig = TaskRig(card=landmark_task_card() if landmarks else None)
         rig.ocr.screen['task'] = task
         rig.game.x = 0.0                                        # 몇 초를 걸어도 벽(100)에 닿지 않게 한다
-        self.slm = ScriptedSlm(where)
+        self.slm = CountingSlm()
         rig.agent.services['slm'] = self.slm
         return rig
 
@@ -221,60 +226,114 @@ class ArenaTreeReactionsTest(unittest.TestCase):
     def taps(rig) -> list:
         return [i for i in rig.game.intents if i.kind == 'tap' and i.key == 'e']
 
-    def test_terminal_answer_never_confirmed_is_doubted_once_then_the_map_is_explored(self):
-        rig = self.make('center')
-        self.run_until(rig, lambda: rig.kinds('target_doubt'))      # 2초 걸어도 Hold E가 안 뜬다
-        self.assertEqual(rig.kinds('target_doubt'), [{'objective': 'terminal', 'fails': 1, 'block_ms': 5000}])
-        mark, asked = len(rig.events), len(self.slm.asks)
+    @staticmethod
+    def path(rig) -> list:
+        return rig.agent.tree.running_path()
 
-        rig.run(40)                                             # 불신은 5초다
-        self.assertEqual(len(rig.kinds('target_doubt')), 1)
-        self.assertIn('explore_map', self.entered(rig.events[mark:]))
-        self.assertEqual(len(self.slm.asks), asked)             # 불신 중에는 SLM에 묻지 않는다
+    def to_exit_phase(self, rig) -> None:
+        self.run_until(rig, lambda: [d for d in rig.kinds('objective_start') if d['id'] == 'exit'])
+        rig.run(5)                                              # 자세가 잡히게 한다
 
-    def test_locate_is_asked_again_after_the_doubt_expires(self):
-        rig = self.make('center')
-        self.run_until(rig, lambda: rig.kinds('target_doubt'))
-        asked = len(self.slm.asks)
+    @staticmethod
+    def install_cue(rig) -> dict:
+        """표지 감시자가 블랙보드 cues에 넣을 값을 시험이 정한다. on이 참이면 지금 막 본(진행 방향 그대로의) 출구 단서를 낸다."""
+        state = {'on': False}
+
+        def update(snap, pose, last_look_ns, now_ns):
+            if not state['on']:
+                return {}
+            return {'exit': {'t_ns': now_ns, 'x': 0.0, 'z': 20.0, 'dist': 5.0, 'heading': pose.yaw,
+                             'u': 0.0, 'v': 0.0, 'area': 0.01}}
+        rig.agent.landmark_monitor.update = update
+        return state
+
+    def test_arena_trees_have_no_slm_leaves(self):
+        trees = json.loads((QA_DIR / 'games' / 'arena' / 'trees.json').read_text(encoding='utf-8'))
+        text = json.dumps(trees['library'])
+        for leaf in ('"locate"', '"target_seen"', '"turn_to_target"', '"doubt_target"'):
+            self.assertNotIn(leaf, text)
+
+    def test_the_arena_tree_never_asks_the_slm(self):
+        for task in ('Find the terminal', 'Go to the exit'):
+            with self.subTest(task=task):
+                rig = self.make(task, landmarks=True)
+                rig.run(80)
+                self.assertEqual(self.slm.asks, [])
+                self.assertEqual(rig.agent.report()['slm']['asked'], 0)
+                self.assertEqual(rig.agent.report()['tree_errors'], 0)
+
+    def test_terminal_without_a_prompt_is_found_by_exploring(self):
+        rig = self.make('Find the terminal')
         rig.run(40)
-        self.assertEqual(len(self.slm.asks), asked)
-        self.run_until(rig, lambda: len(self.slm.asks) > asked, limit=60)
-        self.assertEqual(len(rig.kinds('target_doubt')), 1)     # 다시 묻기 전까지 새 불신은 없다
+        self.assertIn('explore_map', self.entered(rig.events))
+        self.assertGreater(rig.game.x, 10.0)                    # 안내가 없으면 돌아다닌다
+        self.assertEqual(self.taps(rig), [])
 
-    def test_hold_e_read_while_walking_activates_without_doubt(self):
-        rig = self.make('center')
-        self.run_until(rig, lambda: self.slm.asks)
-        rig.run(3)
-        self.assertIn('w', rig.game.held())                     # 답을 따라 걷는 중이다
+    def test_visible_exit_cue_runs_the_approach_leaf(self):
+        rig = self.make('Go to the exit', landmarks=True)
+        cue = self.install_cue(rig)
+        self.to_exit_phase(rig)
+        self.assertNotIn('approach_cue', self.path(rig))        # 단서가 없으면 접근하지 않는다
+        cue['on'] = True
+        self.run_until(rig, lambda: 'approach_cue' in self.path(rig), limit=20)
+        self.assertIn('approach_exit', self.path(rig))
+        self.assertNotIn('go_to_exit', self.path(rig))
+        rig.run(5)
+        self.assertIn('w', rig.game.held())                     # 단서 쪽으로 걷는다
+        self.assertEqual(rig.agent.report()['tree_errors'], 0)
+
+    def test_known_landmark_without_a_cue_runs_go_to(self):
+        rig = self.make('Go to the exit', landmarks=True)
+        self.to_exit_phase(rig)
+        self.assertEqual(rig.kinds('goto_start'), [])           # 표지를 모르면 가지 않는다
+        for _ in range(3):                                      # 3장을 봐야 확정된다(LandmarkConfig.confirm_frames)
+            rig.agent.landmarks.observe('exit', rig.clock(), 0.0, 40.0, 5.0)
+        self.run_until(rig, lambda: rig.kinds('goto_start'), limit=20)
+        self.assertEqual(rig.kinds('goto_start')[0]['kind'], 'exit')
+        self.assertNotIn('approach_cue', self.path(rig))
+
+    def test_neither_cue_nor_landmark_explores_the_map(self):
+        rig = self.make('Go to the exit', landmarks=True)
+        self.install_cue(rig)
+        self.to_exit_phase(rig)
+        rig.run(10)
+        self.assertIn('explore_map', self.path(rig))
+        self.assertNotIn('approach_exit', self.path(rig))
+        self.assertNotIn('go_to_exit', self.path(rig))
+        self.assertEqual(rig.kinds('goto_start'), [])
+
+    def test_cooldown_after_the_approach_lets_the_next_branch_run(self):
+        rig = self.make('Go to the exit', landmarks=True)       # 표지는 모르는 채로 단서만 계속 보인다
+        cue = self.install_cue(rig)
+        self.to_exit_phase(rig)
+        cue['on'] = True
+        self.run_until(rig, lambda: 'approach_cue' in self.path(rig), limit=20)
+        mark = len(rig.events)
+        rig.run(70)                                             # approach_cue의 ms(6초)가 차서 FAILURE, 그 뒤 3초는 쉰다
+        self.assertNotIn('approach_cue', self.path(rig))
+        self.assertIn('explore_map', self.entered(rig.events[mark:]))   # 쉬는 동안(FAILURE) 탐색으로 넘어갔다
+
+    def test_hold_e_read_while_exploring_activates(self):
+        rig = self.make('Find the terminal')
+        rig.run(10)
+        self.assertIn('w', rig.game.held())                     # 탐색으로 걷는 중이다
         rig.ocr.screen['prompt'] = 'Hold E'
         self.run_until(rig, lambda: 'e' in rig.game.held(), limit=10)
         rig.run(10)
         self.assertGreaterEqual(rig.e_held_ticks, 5)            # 단말기를 누르고 있다
-        self.assertEqual(rig.kinds('target_doubt'), [])
 
-    def test_exit_approach_is_doubted_once_per_approach(self):
-        rig = self.make('center', task='Go to the exit')
-        self.run_until(rig, lambda: rig.kinds('target_doubt'))
-        self.assertEqual(rig.kinds('target_doubt'), [{'objective': 'exit', 'fails': 1, 'block_ms': 5000}])
-        rig.run(40)
-        self.assertEqual(len(rig.kinds('target_doubt')), 1)     # 불신 중에는 접근하지 않는다
-        asked = len(self.slm.asks)
-        rig.game.x = 0.0
-        self.run_until(rig, lambda: len(self.slm.asks) > asked, limit=60)
-        self.run_until(rig, lambda: len(rig.kinds('target_doubt')) >= 2, limit=40)
-        rig.run(10)
-        self.assertEqual([d['fails'] for d in rig.kinds('target_doubt')], [1, 2])   # 접근 한 번에 한 번씩
-
-    def test_press_e_read_after_the_turn_is_tapped_without_doubt(self):
-        rig = self.make('left')                                 # 왼쪽이라는 답: 돌고 나서 걷는다
-        self.run_until(rig, lambda: [i for i in rig.game.intents if i.kind == 'move' and i.dx == -200])
-        rig.ocr.screen['prompt'] = 'Press E'                    # 돈 뒤에 읽히는 문 앞 안내
-        rig.run(3)
-        self.assertTrue(self.taps(rig))
-        self.assertEqual(rig.kinds('target_doubt'), [])
+    def test_press_e_comes_before_the_cue_approach(self):
+        rig = self.make('Go to the exit', landmarks=True)
+        cue = self.install_cue(rig)
+        self.to_exit_phase(rig)
+        cue['on'] = True
+        self.run_until(rig, lambda: 'approach_cue' in self.path(rig), limit=20)
+        rig.ocr.screen['prompt'] = 'Press E'                    # 접근하는 중에 문 앞 안내가 읽힌다
+        self.run_until(rig, lambda: self.taps(rig), limit=20)
+        self.assertNotIn('approach_cue', self.path(rig))        # E를 누른 틱에는 접근이 끊긴다
 
     def test_press_e_read_before_a_turn_is_not_tapped(self):
-        rig = self.make(None)                                   # SLM 답이 없다. 탐색만 한다
+        rig = self.make()
         self.run_until(rig, lambda: rig.kinds('objective_start'))
         rig.run(2)
         rig.agent.slow = None                                   # 글자를 읽은 프레임의 시각을 직접 정하려고 대본으로 쓴다

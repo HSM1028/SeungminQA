@@ -92,7 +92,8 @@ class Target:
     """here: 지금 노드 id. path: 최종 목표 노드 id."""
     why: str = 'unknown'
     """고른 까닭. 'door'(문이 보인 칸) | 'open'(멀리 트여 보이고 그쪽으로 안 가 본 칸) | 'unknown'(화면 정보 없는 칸)
-    | 'path' | 'revisit'(갈 곳이 다 떨어져 이미 가 본 열린 칸 가운데 가장 덜 가 본 쪽을 다시 간다)."""
+    | 'path' | 'revisit'(갈 곳이 다 떨어져 이미 가 본 열린 칸 가운데 가장 덜 가 본 쪽을 다시 간다)
+    | 'goal'(choose_toward가 목표 쪽으로 고른 칸. 문이 보인 칸이면 'door')."""
 
 
 class SpatialMap:
@@ -369,6 +370,36 @@ class SpatialMap:
         if k is not None:
             return Target('here', cur.id, k, self._heading(cur, k), cur.id, 'revisit')
         return None
+
+    def choose_toward(self, pose: Pose, goal_x: float, goal_z: float, now_ns: int,
+                      avoid: frozenset = frozenset()) -> Optional[Target]:
+        """지금 노드에서 (goal_x, goal_z) 쪽으로 가장 가까운, 갈 수 있는 칸을 'here' 목표로 돌려준다. 지도를 바꾸지 않는다. 없으면 None.
+
+        지도 그래프의 경로는 쓰지 않는다. 벽·문간·문은 이 목표를 받는 화면 탐색의 hop이 처리한다.
+        후보는 BLOCKED가 아니고 avoid((노드 id, 칸 번호))에 없는 칸 가운데 문이 보였거나, 걸어 봤거나(OPEN),
+        view가 open_min 이상인 칸이다(choose와 달리 가 본 칸도 후보). 순서는 칸의 방향(_heading)과 목표 방위의 각 차가
+        작은 칸, 같으면 pose.yaw에서 덜 도는 칸, 같으면 번호가 작은 칸이다.
+        why는 문이 보인 칸이면 'door'(벽 앞 멈춤 규칙이 문을 막지 않게), 아니면 'goal'이다.
+        """
+        cur = self._cur
+        if cur is None:
+            return None
+        want = bearing(pose.x, pose.z, goal_x, goal_z)
+        best, best_key = None, None
+        for k in range(SECTORS):
+            if cur.dirs[k] == BLOCKED or (cur.id, k) in avoid:
+                continue
+            if not (cur.door[k] or cur.dirs[k] == OPEN
+                    or (cur.view[k] is not None and cur.view[k] >= self._open_min)):
+                continue
+            heading = self._heading(cur, k, 'door' if cur.door[k] else 'goal')
+            key = (_turn(heading, want), _turn(pose.yaw, heading), k)
+            if best_key is None or key < best_key:
+                best, best_key = k, key
+        if best is None:
+            return None
+        why = 'door' if cur.door[best] else 'goal'
+        return Target('here', cur.id, best, self._heading(cur, best, why), cur.id, why)
 
     @staticmethod
     def _heading(node: Node, k: int, why: str = 'unknown') -> float:

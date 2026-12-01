@@ -164,7 +164,7 @@ class ExploreVisual:
             status = self._scan(ctx, smap, pose)
             if status is not None:
                 return status
-            target = smap.choose(pose, now)
+            target = self._choose(smap, pose, now)
             if target is None:
                 self._release(ctx)
                 return FAILURE
@@ -351,6 +351,10 @@ class ExploreVisual:
         return RUNNING
 
     # ------------------------------------------------------------ hop
+
+    def _choose(self, smap, pose, now_ns: int):
+        """다음 hop의 목표. 물려받는 잎이 고르는 방식을 바꾸는 자리다."""
+        return smap.choose(pose, now_ns)
 
     def _arrived(self, smap) -> bool:
         cur = smap.current

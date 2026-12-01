@@ -20,10 +20,13 @@ from agent.perception.ocr import OcrUnavailable, TesseractOcr
 from agent.perception.slow import SlowPerception
 from agent.runtime.leaves import register_runtime_leaves
 from agent.runtime.skills import register_skill_leaves
+from agent.runtime.landmark_leaves import register_landmark_leaves
 from agent.runtime.monitors import (
-    BumpMonitor, MapMonitor, ProgressMonitor, RecoveryMonitor, SlmBridge, StuckMonitor, TrackingActuator,
+    BumpMonitor, LandmarkMonitor, MapMonitor, ProgressMonitor, RecoveryMonitor, SlmBridge, StuckMonitor,
+    TrackingActuator,
 )
 from agent.world.model import BeliefUpdater, ExpectationTracker, WorldModel
+from agent.world.landmarks import LandmarkMemory
 from agent.world.loopclose import LoopCloser, LoopConfig
 from agent.world.odometry import Odometry
 from agent.world.spatial import SpatialMap
@@ -111,6 +114,7 @@ class Agent:
         registry = default_registry()
         register_runtime_leaves(registry)
         register_skill_leaves(registry)
+        register_landmark_leaves(registry)         # 표지를 쓰지 않는 구성에서는 조건이 거짓이라 그 가지가 돌지 않는다
         library = dict(trees.core_library(card))
         self.director = None
         probe_branch = None
@@ -161,6 +165,12 @@ class Agent:
                 closer = LoopCloser(LoopConfig(**{k: v for k, v in loop_cfg.items() if k in names}))
             self.mapper = MapMonitor(odometry, self.space, emit, closer=closer)
             self.actuator.on_intent = odometry.on_intent
+        # 표지 기억(M4): 카드에 색 단서(perception.landmarks)가 있고 지도가 켜졌을 때만 만든다. 틱 스레드만 만진다
+        self.landmarks = None
+        self.landmark_monitor = None
+        if world_model and card.map_config() is not None and card.landmarks():
+            self.landmarks = LandmarkMemory()
+            self.landmark_monitor = LandmarkMonitor(card, self.landmarks, emit)
         # 화면 탐색: 화면에서 벽·안내·문 신호를 더 읽고, 별도 스레드의 깊이 지각이 블랙보드 view를 채운다
         self.depth = None
         self._depth_started = False                  # run()이 깊이 지각의 스레드를 시작했다
@@ -198,7 +208,7 @@ class Agent:
         self.services = {
             'card': card, 'world': self.world, 'expect': self.expect, 'probe': self.director,
             'slm': self.slm, 'frame_source': source, 'subtrees': self.subtrees, 'seed': seed,
-            'map': self.space,
+            'map': self.space, 'landmarks': self.landmarks,
             # 깊이 지각이 올라오는 중이면 탐색이 첫 view를 기다린다. 없거나 쓸 수 없게 되면 기다리지 않는다
             'view_pending': lambda: (self._depth_started and self.depth is not None
                                      and bool(getattr(self.depth, 'available', False))),
@@ -242,7 +252,10 @@ class Agent:
             self.last_monitor_error = f'{type(exc).__name__}: {exc}'
         if self.mapper is not None:
             try:                                  # 지도가 틀려도 다른 감시자와 게임 진행은 이어 간다
-                self.bb.set('pose', self.mapper.update(snap, self.bb.get('blocked'), now))
+                pose = self.mapper.update(snap, self.bb.get('blocked'), now)
+                self.bb.set('pose', pose)
+                if self.landmark_monitor is not None and pose is not None:
+                    self.bb.set('cues', self.landmark_monitor.update(snap, pose, self.actuator.last_look_ns, now))
             except Exception as exc:              # noqa: BLE001
                 self.monitor_errors += 1
                 self.last_monitor_error = f'{type(exc).__name__}: {exc}'
@@ -334,6 +347,8 @@ class Agent:
             'world_model': self.world_model,
             'map': {**self.space.stats(), **self.mapper.stats(), 'hook_errors': self.actuator.hook_errors}
             if self.mapper is not None else None,
+            'landmarks': {**self.landmark_monitor.stats(), 'memory': self.landmarks.stats()}
+            if self.landmark_monitor is not None else None,
             'tree_errors': self.tree.error_count,
             'monitor_errors': self.monitor_errors,
             'last_monitor_error': self.last_monitor_error,

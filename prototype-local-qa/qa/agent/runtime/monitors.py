@@ -5,7 +5,8 @@ StuckMonitor      움직이려는데 화면이 안 변하면 bb.stuck을 세운�
 RecoveryMonitor   끼어드는 상태와 막힘의 시작·끝을 사건으로 남기고 예산 초과를 본다.
 ProgressMonitor   진행 사건을 낸다.
 MapMonitor        화면이 멈췄는지로 자세 추정을 굴리고, 지도를 갱신하고, 지도 사건을 낸다.
-SlmBridge        SLM 요청과 응답 적용. 응답은 검증을 통과해야 쓰인다(불변식 I5).
+LandmarkMonitor   화면의 색 단서를 표지 기억에 적고, 블랙보드 cues에 넣을 값을 돌려주고, 표지 사건을 낸다.
+SlmBridge       SLM 요청과 응답 적용. 응답은 검증을 통과해야 쓰인다(불변식 I5).
 """
 from __future__ import annotations
 
@@ -17,12 +18,15 @@ import numpy as np
 
 from agent.contracts import Actuator, Belief, Blackboard, Emit, Intent, Observation, Pose
 from agent.slm import requests as slm_requests
+from agent.world.landmarks import project_to_plane
 from agent.world.odometry import STILL_MOTION
 
 MOVE_CONTROLS = ('forward', 'back', 'left', 'right')
 
 _POSE_KEEP_NS = 3_000_000_000      # 돌아온 곳 확인용 자세 이력을 이만큼만 쥔다
 _LAG_KEEP = 200                    # 서술자 지연 표본은 최근 이만큼만 남긴다
+_DEFAULT_HEIGHT_M = {'exit': 0.0, 'terminal': 1.0}   # 카드에 height_m이 없을 때 시선이 만나는 수평면의 높이(eval.landmark_eval과 같다)
+_DEFAULT_UNITS_PER_DEGREE = 200 / 45                 # 카드에 look.units_per_degree가 없을 때(leaves.look_units의 기본값과 같다)
 
 
 def _wrap(deg: float) -> float:
@@ -457,6 +461,119 @@ class MapMonitor:
                     'lag_ms_p50': float(p50), 'lag_ms_p95': float(p95)}
         return {'frames': self._frames, 'still': self._still,
                 'pose_events': self._pose_events, 'node_events': self._node_events, 'loop': loop}
+
+
+class LandmarkMonitor:
+    """관측의 색 단서를 표지 기억에 적고 블랙보드 cues에 넣을 값을 돌려준다. 틱 스레드에서만 부른다. 예외를 삼키지 않는다.
+
+    eval.landmark_eval.run_memory와 같은 규칙으로 센다(그쪽이 녹화를 재생해 채점한 규칙이다).
+    - 마지막 시점 이동 뒤 settle_ms가 안 지난 프레임은 쓰지 않는다. 연속 횟수는 올리지도 지우지도 않는다.
+    - 쓰는 프레임에서 종류의 단서가 없으면 연속 횟수는 0, 있으면 +1이고 streak 이상이면 project_to_plane으로
+      표지 위치를 구해 memory.observe에 넣는다(못 구하면 건너뛰고 unprojectable로 센다).
+    자세는 부르는 쪽이 준 pose(보정된 자세)고, pitch는 블랙보드 pitch_units(마우스 단위)를 1도당 단위로 나눈 값이다.
+    cues는 종류마다 마지막으로 확정된 관측을 그대로 쥔다. 오래된 것도 지우지 않는다(읽는 쪽이 t_ns로 나이를 본다).
+
+    재생과 다른 점: 재생(eval.landmark_eval의 settled)은 프레임보다 나중에 나간 시점 이동을 보지 않지만, 감시자는
+    인자로 받은 last_look_ns(가장 최근 이동)로 판정하므로 캡처 뒤에 시점 이동이 있었던 프레임도 버린다
+    (그 프레임에 지금 자세의 yaw를 쓰면 틀리기 때문이다). 그래서 자주 도는 동안에는 실행의 관측이 재생보다 적다.
+    건너뛴 수는 stats()['unsettled']로 본다.
+
+    landmark_seen 사건: new는 늘 낸다. moved와 seen은 종류마다 emit_every_ms에 한 번까지만 낸다.
+    새 에피소드의 첫 관측(observe가 돌려준 Landmark.episodes가 지난번보다 늘었을 때)은 늘 낸다.
+    제한 창 안에서 moved가 한 번이라도 있었으면 다음에 내는 사건의 cause는 moved다(위치가 바뀐 사실이 seen에 묻히지 않게).
+    사건의 x·z는 내는 시점의 표지 위치다.
+    """
+
+    def __init__(self, card, memory, emit: Emit, settle_ms: float = 150.0, streak: int = 2,
+                 emit_every_ms: float = 1000.0) -> None:
+        self._memory = memory
+        self._emit = emit
+        self._settle_ns = int(settle_ms * 1e6)
+        self._streak_need = streak
+        self._every_ns = int(emit_every_ms * 1e6)
+        self._heights: dict[str, float] = {}
+        for kind, spec in card.landmarks().items():
+            h = (spec or {}).get('height_m')
+            ok = isinstance(h, (int, float)) and not isinstance(h, bool)
+            self._heights[kind] = float(h) if ok else _DEFAULT_HEIGHT_M.get(kind, 0.0)
+        self._camera = card.camera()
+        look = card.control('look') or {}
+        upd = look.get('units_per_degree')
+        ok = isinstance(upd, (int, float)) and not isinstance(upd, bool) and upd > 0
+        self._upd = float(upd) if ok else _DEFAULT_UNITS_PER_DEGREE
+        self._frame_id: Optional[int] = None      # 마지막으로 본 프레임
+        self._runs = {k: 0 for k in self._heights}
+        self._cues: dict[str, dict] = {}
+        self._last_emit_ns: dict[str, int] = {}
+        self._episodes: dict[str, int] = {}       # 마지막 관측 때의 Landmark.episodes
+        self._moved_held: dict[str, bool] = {}    # 마지막으로 낸 사건 뒤에 moved가 있었다
+        self._frames = 0
+        self._unsettled = 0
+        self._observed = {k: 0 for k in self._heights}
+        self._unprojectable = 0
+        self._events = 0
+
+    def _cues_copy(self) -> dict:
+        return {k: dict(v) for k, v in self._cues.items()}
+
+    def update(self, snap: Mapping[str, Any], pose: Pose, last_look_ns: int, now_ns: int) -> dict:
+        """블랙보드 cues에 넣을 {kind: {'t_ns','x','z','dist','heading','u','v','area'}}. 늘 새 dict다."""
+        if not self._heights:
+            return {}
+        obs: Optional[Observation] = snap.get('obs')
+        belief: Optional[Belief] = snap.get('belief')
+        if obs is None or obs.frame_id == self._frame_id:
+            return self._cues_copy()
+        self._frame_id = obs.frame_id
+        if belief is None or belief.state_class != 'gameplay':
+            self._runs = {k: 0 for k in self._heights}
+            return self._cues_copy()
+        if not obs.t_ns > last_look_ns + self._settle_ns:
+            self._unsettled += 1                  # 방금 시점을 돌렸다. 연속 횟수는 그대로 둔다
+            return self._cues_copy()
+        self._frames += 1
+        found = obs.signals.get('landmarks') or {}
+        pitch = (snap.get('pitch_units') or 0) / self._upd
+        cam = self._camera
+        for kind, height in self._heights.items():
+            blob = found.get(kind)
+            if blob is None:
+                self._runs[kind] = 0
+                continue
+            self._runs[kind] += 1
+            if self._runs[kind] < self._streak_need:
+                continue
+            u, v = blob['u'], blob['v']
+            got = project_to_plane(pose.x, pose.z, pose.yaw, u, v, pitch, cam['hfov_deg'], cam['vfov_deg'],
+                                   cam['eye_m'], height)
+            if got is None:
+                self._unprojectable += 1
+                continue
+            lx, lz, dist, heading = got
+            lm, cause = self._memory.observe(kind, obs.t_ns, lx, lz, dist)
+            self._observed[kind] += 1
+            self._cues[kind] = {'t_ns': obs.t_ns, 'x': lx, 'z': lz, 'dist': dist, 'heading': heading,
+                                'u': u, 'v': v, 'area': blob.get('area')}
+            new_episode = lm.episodes > self._episodes.get(kind, 0)
+            self._episodes[kind] = lm.episodes
+            if cause == 'moved':
+                self._moved_held[kind] = True
+            due = now_ns - self._last_emit_ns.get(kind, -10**18) >= self._every_ns
+            if cause == 'new' or new_episode or due:
+                if cause != 'new' and self._moved_held.get(kind):
+                    cause = 'moved'
+                self._moved_held[kind] = False
+                self._last_emit_ns[kind] = now_ns
+                self._events += 1
+                self._emit('world', 'landmark_seen', {
+                    'kind': kind, 'cause': cause, 'x': round(lm.x, 2), 'z': round(lm.z, 2),
+                    'dist': round(dist, 2), 'heading': round(heading, 1),
+                    'frames': lm.frames, 'episodes': lm.episodes, 'src': lm.src})
+        return self._cues_copy()
+
+    def stats(self) -> dict:
+        return {'frames': self._frames, 'unsettled': self._unsettled, 'observed': dict(self._observed),
+                'unprojectable': self._unprojectable, 'events': self._events}
 
 
 class SlmBridge:

@@ -2,12 +2,13 @@
   "notes": [
     "아레나 과제: 단말기를 찾아 켜고(E를 1초 누름) 출구(바닥의 초록 판)에 닿는다.",
     "화면에서 읽는 것: 왼쪽 위 과제 문구(Find the terminal / Go to the exit / Complete), 가운데 아래 상호작용 안내(Hold E / Press E / Terminal ON).",
-    "대상이 어느 쪽에 보이는지는 SLM에 묻는다(왼쪽·가운데·오른쪽·없음). SLM이 없으면 돌아다니다 안내 글자를 만나야 한다.",
+    "12-01(D38)부터 아레나 트리는 SLM에 묻지 않는다(locate와 그 답을 따르는 접근 가지를 뺐다). 11-28 측정에서 SLM의 '보인다'는 거의 맞지 않았다. 단말기는 안내 글자(Hold E)를 만날 때까지 지도 탐색으로 찾고, 출구는 화면의 색 단서와 기억해 둔 표지로 찾는다.",
+    "출구 쪽 가지의 순서(exit_reactions): 문 앞 E, 색 단서가 보이면 그쪽으로 접근(approach_exit, 3초마다, 한 번에 6초), 단서는 안 보여도 표지를 기억하면 그리로 감(go_to_exit, 최대 90초. 단서가 보이는 동안에는 돌지 않는다. 접근이 쉬는 3초 동안 go_to가 '보이니 도착'으로 틱마다 끝나는 것을 막는다), 둘 다 없으면 지도 탐색. Cooldown이 쉬는 동안은 FAILURE라 다음 가지로 넘어간다.",
     "과제 문구는 매 틱 확인한다(ReactiveFallback). 문구가 바뀌면 하던 탐색을 끊고 다음 목표로 넘어간다.",
-    "탐색은 Repeat로 되풀이한다. Retry와 달리 시도 사이에 Cooldown이 유지되어, 위치 질문은 2초마다, E는 1.5초마다만 나간다.",
+    "탐색은 Repeat로 되풀이한다. Retry와 달리 시도 사이에 Cooldown이 유지되어, 출구 접근은 3초마다, E는 1.5초마다만 나간다.",
     "복귀(막힘, 메뉴 등)가 과제를 끊으면 과제는 처음부터 다시 돈다. 그래서 각 단계는 과제 문구로 이미 지난 단계인지 먼저 본다.",
     "단말기는 높이 1.4 m라 눈높이(1.6 m)의 조준점이 그 위로 지나간다. 단말기를 찾는 동안은 시점을 25도 내려 둔다(set_pitch는 쌓이지 않는다).",
-    "답을 따라 접근했는데 기대한 결과(단말기는 안내 글자, 출구는 과제 문구 변경)가 안 나오면 doubt_target이 그 답을 5초부터 두 배씩 최대 60초 동안 믿지 않는다(같은 목표 안에서 연속 실패할수록 길어진다). 불신 중에는 locate도 SLM에 묻지 않고 지도 탐색으로 간다. 11-28 측정에서 '보인다' 277건 중 맞을 수 있는 것은 4건이었다.",
+    "doubt_target(SLM 답을 5초부터 두 배씩 최대 60초 동안 믿지 않는 잎)은 12-01(D38)부터 아레나 트리에서 쓰지 않는다. 믿을 SLM 답이 없기 때문이다. 11-28 측정에서 '보인다' 277건 중 맞을 수 있는 것은 4건이었다.",
     "문 앞의 E(open_what_is_in_front)는 prompt_now로 건다. 안내를 읽은 프레임이 마지막 시점 회전보다 뒤여야 누른다. 읽은 뒤에 돌아섰다면 그 안내는 지금 화면의 것이 아니다. 11-28 측정에서 안 열린 E 3건이 모두 돌아선 뒤에 나갔다."
   ],
   "default_goal": {"type": "arena_run"},
@@ -53,28 +54,15 @@
       }
     },
     "seek_terminal_once": {
-      "type": "ReactiveSequence", "name": "seek_terminal",
+      "type": "ReactiveFallback", "name": "terminal_reactions",
       "children": [
-        {"type": "Succeeder", "child": {"type": "Cooldown", "ms": 2000, "child":
-          {"type": "Action", "action": "locate", "args": {"target": "a dark computer terminal with a bright cyan screen"}}}},
-        {"type": "ReactiveFallback", "name": "terminal_reactions", "children": [
-          {"type": "Sequence", "name": "activate", "children": [
-            {"type": "Condition", "condition": "text_seen", "args": {"roi": "prompt", "pattern": "hold e"}},
-            {"type": "Timeout", "ms": 4000, "child":
-              {"type": "Action", "action": "hold_until_text", "args": {"control": "interact", "roi": "prompt", "pattern": "terminal on", "ms": 3000}}}
-          ]},
-          {"type": "Subtree", "ref": "open_what_is_in_front"},
-          {"type": "Sequence", "name": "approach_terminal", "children": [
-            {"type": "Condition", "condition": "target_seen", "args": {}},
-            {"type": "Action", "action": "turn_to_target", "args": {"units": 200}},
-            {"type": "Fallback", "name": "prompt_or_doubt", "children": [
-              {"type": "Timeout", "ms": 2500, "child":
-                {"type": "Action", "action": "walk_until_text", "args": {"roi": "prompt", "pattern": "hold e", "ms": 2000}}},
-              {"type": "Action", "action": "doubt_target", "args": {}}
-            ]}
-          ]},
-          {"type": "Subtree", "ref": "explore_map"}
-        ]}
+        {"type": "Sequence", "name": "activate", "children": [
+          {"type": "Condition", "condition": "text_seen", "args": {"roi": "prompt", "pattern": "hold e"}},
+          {"type": "Timeout", "ms": 4000, "child":
+            {"type": "Action", "action": "hold_until_text", "args": {"control": "interact", "roi": "prompt", "pattern": "terminal on", "ms": 3000}}}
+        ]},
+        {"type": "Subtree", "ref": "open_what_is_in_front"},
+        {"type": "Subtree", "ref": "explore_map"}
       ]
     },
     "open_what_is_in_front": {
@@ -100,20 +88,21 @@
       }
     },
     "seek_exit_once": {
-      "type": "ReactiveSequence", "name": "seek_exit",
+      "type": "ReactiveFallback", "name": "exit_reactions",
       "children": [
-        {"type": "Succeeder", "child": {"type": "Cooldown", "ms": 2000, "child":
-          {"type": "Action", "action": "locate", "args": {"target": "a bright green square pad on the floor"}}}},
-        {"type": "ReactiveFallback", "name": "exit_reactions", "children": [
-          {"type": "Subtree", "ref": "open_what_is_in_front"},
-          {"type": "Sequence", "name": "approach_exit", "children": [
-            {"type": "Condition", "condition": "target_seen", "args": {}},
-            {"type": "Action", "action": "turn_to_target", "args": {"units": 200}},
-            {"type": "Timeout", "ms": 2500, "child": {"type": "Action", "action": "hold_control", "args": {"name": "forward", "ms": 1500}}},
-            {"type": "Action", "action": "doubt_target", "args": {}}
-          ]},
-          {"type": "Subtree", "ref": "explore_map"}
-        ]}
+        {"type": "Subtree", "ref": "open_what_is_in_front"},
+        {"type": "Sequence", "name": "approach_exit", "children": [
+          {"type": "Condition", "condition": "cue_seen", "args": {"kind": "exit", "max_age_ms": 1000}},
+          {"type": "Cooldown", "ms": 3000, "child":
+            {"type": "Timeout", "ms": 8000, "child": {"type": "Action", "action": "approach_cue", "args": {"kind": "exit", "ms": 6000}}}}
+        ]},
+        {"type": "Sequence", "name": "go_to_exit", "children": [
+          {"type": "Condition", "condition": "landmark_known", "args": {"kind": "exit"}},
+          {"type": "Inverter", "child": {"type": "Condition", "condition": "cue_seen", "args": {"kind": "exit", "max_age_ms": 1000}}},
+          {"type": "Timeout", "ms": 95000, "child":
+            {"type": "Action", "action": "go_to_landmark", "args": {"kind": "exit", "ms": 90000}}}
+        ]},
+        {"type": "Subtree", "ref": "explore_map"}
       ]
     }
   }
