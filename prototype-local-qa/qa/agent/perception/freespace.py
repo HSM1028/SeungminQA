@@ -6,7 +6,8 @@
 - near_wall: 정면이 벽에 가까운 정도. 64x36 썸네일의 평균 기울기를 뒤집어 0..1로 만든다.
 - prompt_present: 안내 상자(어두운 반투명 바탕 위 밝은 글자)가 떠 있는가. 글자는 읽지 않는다.
 - door_blob: 카드의 색 범위에 드는, 세로로 길게 뻗은 가장 큰 덩어리의 방위와 폭.
-- make_signals: 게임 카드로 위 셋을 묶어 프레임 -> 신호 dict 함수를 만든다.
+- landmark_blobs: 카드의 색 범위로 표지(출구 바닥 판, 단말기 화면 등)를 찾아 방위·크기를 낸다.
+- make_signals: 게임 카드로 위 단서들을 묶어 프레임 -> 신호 dict 함수를 만든다.
 
 시험: python -m unittest agent.tests.test_freespace
 벤치: python -m agent.perception.freespace <프레임 폴더> [장수]
@@ -192,6 +193,47 @@ def door_blob(image: np.ndarray, hsv_lo: Sequence[float], hsv_hi: Sequence[float
     return True, float(bearing), float(stats[best, cv2.CC_STAT_WIDTH]) / w
 
 
+# --------------------------------------------------------------- 표지 덩어리
+
+LANDMARK_TARGET_W = 320
+"""표지를 찾을 때 줄이는 가로 폭. 문 단서의 160보다 크게 둔 까닭은 먼 바닥 판이 화면에서 몇 화소 높이라서다."""
+
+
+def landmark_blobs(image: np.ndarray, specs: dict, rois: Optional[Sequence[Roi]] = None) -> dict:
+    """종류마다 색 범위에 드는 가장 큰 덩어리를 찾아 {종류: {u, v, area, width}}로 돌려준다. 못 찾은 종류는 뺀다.
+
+    specs는 {종류: {'hsv_lo', 'hsv_hi', 'min_area'}}이고 색은 OpenCV 단위(H 0..179, S·V 0..255)다. 다른 키는 무시한다.
+    HSV 변환은 한 번만 한다. rois(글자 영역) 안의 화소는 세지 않는다(이어 붙이지 않고 비운다).
+    덩어리 넓이가 줄인 화면 넓이의 min_area배 이상이면 낸다. u, v는 무게 중심의 화면 좌표(-1..1, 오른쪽·아래가 +),
+    area는 넓이 / 화면 넓이, width는 경계 상자 가로 / 화면 가로다.
+    """
+    if not specs:
+        return {}
+    sub = _sub(image, LANDMARK_TARGET_W)
+    h, w = sub.shape[:2]
+    hsv = cv2.cvtColor(sub, cv2.COLOR_RGB2HSV)
+    out: dict = {}
+    for kind, spec in specs.items():
+        mask = cv2.inRange(hsv, np.asarray(spec['hsv_lo'], dtype=np.uint8), np.asarray(spec['hsv_hi'], dtype=np.uint8))
+        for r in rois or ():
+            x0, y0, x1, y1 = _cells(r, w, h)
+            mask[y0:y1, x0:x1] = 0
+        n, _, stats, cents = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        if n < 2:
+            continue
+        k = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        area = float(stats[k, cv2.CC_STAT_AREA]) / (w * h)
+        if area < float(spec.get('min_area', 0.0)):
+            continue
+        out[kind] = {
+            'u': 2.0 * (float(cents[k][0]) + 0.5) / w - 1.0,
+            'v': 2.0 * (float(cents[k][1]) + 0.5) / h - 1.0,
+            'area': area,
+            'width': float(stats[k, cv2.CC_STAT_WIDTH]) / w,
+        }
+    return out
+
+
 # --------------------------------------------------------------- 카드로 묶기
 
 DEFAULT_HFOV_DEG = 107.5
@@ -203,7 +245,9 @@ def make_signals(card_data: dict) -> Callable[[np.ndarray], dict]:
     쓰는 카드 키: screen.text_rois(글자 영역들. 모두 가린다. 'prompt'가 안내 상자 영역), map.camera.hfov_deg
     (없으면 107.5), perception.door(hsv_lo, hsv_hi, min_width, 선택 min_height). 'prompt'가 없으면 prompt_on은
     늘 거짓이고, perception.door가 없으면 door_seen·door_bearing·door_width는 (False, 0.0, 0.0)이다.
-    반환 키: near_wall(float), prompt_on(bool), door_seen(bool), door_bearing(float 도), door_width(float).
+    perception.landmarks({종류: {hsv_lo, hsv_hi, min_area}}, 비어 있지 않을 때)가 있으면 landmarks 키를 늘 넣는다.
+    반환 키: near_wall(float), prompt_on(bool), door_seen(bool), door_bearing(float 도), door_width(float),
+    (선택) landmarks(dict, landmark_blobs의 결과. 못 찾으면 빈 dict).
     """
     card = card_data or {}
     text_rois = ((card.get('screen') or {}).get('text_rois')) or {}
@@ -216,19 +260,23 @@ def make_signals(card_data: dict) -> Callable[[np.ndarray], dict]:
     if door and door.get('hsv_lo') is not None and door.get('hsv_hi') is not None:
         door_args = (list(door['hsv_lo']), list(door['hsv_hi']), float(door.get('min_width', 0.04)),
                      float(door.get('min_height', DOOR_MIN_HEIGHT)))
+    landmarks = (card.get('perception') or {}).get('landmarks') or None
 
     def signals(image: np.ndarray) -> dict:
         seen, bearing, width = False, 0.0, 0.0
         if door_args is not None:
             lo, hi, min_w, min_h = door_args
             seen, bearing, width = door_blob(image, lo, hi, min_w, rois, hfov, min_h)
-        return {
+        out = {
             'near_wall': near_wall(image, rois),
             'prompt_on': bool(prompt_present(image, prompt_roi)) if prompt_roi is not None else False,
             'door_seen': bool(seen),
             'door_bearing': float(bearing),
             'door_width': float(width),
         }
+        if landmarks:
+            out['landmarks'] = landmark_blobs(image, landmarks, rois)
+        return out
 
     return signals
 

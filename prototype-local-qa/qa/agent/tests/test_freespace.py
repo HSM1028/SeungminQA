@@ -263,5 +263,101 @@ class MakeSignalsTest(unittest.TestCase):
         self.assertEqual(set(out), self.KEYS)
 
 
+GREEN_RGB = (0, 200, 0)  # HSV (60, 255, 200)
+TEAL_RGB = (0, 200, 200)  # HSV (90, 255, 200)
+GRAY_RGB = (128, 128, 128)
+SPECS = {
+    'exit': {'hsv_lo': [50, 100, 100], 'hsv_hi': [70, 255, 255], 'min_area': 0.005, 'height_m': 0.1},
+    'terminal': {'hsv_lo': [80, 100, 100], 'hsv_hi': [100, 255, 255], 'min_area': 0.005},
+}
+
+
+def with_rect(bg, rgb, x0, x1, y0, y1):
+    img = bg.copy()
+    img[y0:y1, x0:x1] = rgb
+    return img
+
+
+class LandmarkBlobsTest(unittest.TestCase):
+    def test_single_rect_position_area_width(self):
+        img = with_rect(solid(GRAY_RGB), GREEN_RGB, 800, 960, 400, 520)  # 160x120, 중심 (880, 460)
+        out = fs.landmark_blobs(img, SPECS)
+        self.assertEqual(set(out), {'exit'})
+        b = out['exit']
+        self.assertAlmostEqual(b['u'], 880 / W * 2 - 1, delta=0.03)
+        self.assertAlmostEqual(b['v'], 460 / H * 2 - 1, delta=0.03)
+        self.assertAlmostEqual(b['area'], 160 * 120 / (W * H), delta=0.15 * 160 * 120 / (W * H))
+        self.assertAlmostEqual(b['width'], 160 / W, delta=0.01)
+        for key in ('u', 'v', 'area', 'width'):
+            self.assertIs(type(b[key]), float)
+
+    def test_sign_follows_position(self):
+        br = fs.landmark_blobs(with_rect(solid(GRAY_RGB), GREEN_RGB, 1000, 1200, 500, 680), SPECS)['exit']
+        self.assertGreater(br['u'], 0.0)
+        self.assertGreater(br['v'], 0.0)
+        tl = fs.landmark_blobs(with_rect(solid(GRAY_RGB), GREEN_RGB, 80, 280, 40, 220), SPECS)['exit']
+        self.assertLess(tl['u'], 0.0)
+        self.assertLess(tl['v'], 0.0)
+
+    def test_below_min_area_is_absent(self):
+        img = with_rect(solid(GRAY_RGB), GREEN_RGB, 800, 840, 400, 440)  # 넓이 비율 약 0.0017
+        self.assertEqual(fs.landmark_blobs(img, SPECS), {})
+
+    def test_larger_of_two_blobs_wins(self):
+        img = with_rect(solid(GRAY_RGB), GREEN_RGB, 800, 960, 400, 520)
+        img = with_rect(img, GREEN_RGB, 100, 180, 100, 160)
+        b = fs.landmark_blobs(img, SPECS)['exit']
+        self.assertAlmostEqual(b['u'], 880 / W * 2 - 1, delta=0.03)
+        self.assertAlmostEqual(b['v'], 460 / H * 2 - 1, delta=0.03)
+
+    def test_two_kinds_each_find_own_color(self):
+        img = with_rect(solid(GRAY_RGB), GREEN_RGB, 800, 960, 400, 520)
+        img = with_rect(img, TEAL_RGB, 200, 360, 200, 320)
+        out = fs.landmark_blobs(img, SPECS)
+        self.assertEqual(set(out), {'exit', 'terminal'})
+        self.assertGreater(out['exit']['u'], 0.0)
+        self.assertLess(out['terminal']['u'], 0.0)
+        self.assertAlmostEqual(out['terminal']['u'], 280 / W * 2 - 1, delta=0.03)
+        self.assertAlmostEqual(out['terminal']['v'], 260 / H * 2 - 1, delta=0.03)
+
+    def test_blob_inside_rois_is_absent(self):
+        img = with_rect(solid(GRAY_RGB), GREEN_RGB, 800, 960, 400, 520)
+        self.assertEqual(set(fs.landmark_blobs(img, SPECS)), {'exit'})
+        self.assertEqual(fs.landmark_blobs(img, SPECS, [[0.6, 0.5, 0.8, 0.75]]), {})
+
+    def test_empty_specs(self):
+        img = with_rect(solid(GRAY_RGB), GREEN_RGB, 800, 960, 400, 520)
+        self.assertEqual(fs.landmark_blobs(img, {}), {})
+
+    def test_does_not_modify_input(self):
+        img = with_rect(solid(GRAY_RGB), GREEN_RGB, 800, 960, 400, 520)
+        before = img.copy()
+        fs.landmark_blobs(img, SPECS, [TASK, PROMPT])
+        self.assertTrue(np.array_equal(img, before))
+
+
+class MakeSignalsLandmarksTest(unittest.TestCase):
+    KEYS = MakeSignalsTest.KEYS
+
+    def test_landmarks_key_always_present_with_card_entry(self):
+        c = card()
+        c['perception']['landmarks'] = SPECS
+        fn = fs.make_signals(c)
+        found = fn(with_rect(solid(GRAY_RGB), GREEN_RGB, 800, 960, 400, 520))
+        self.assertEqual(set(found), self.KEYS | {'landmarks'})
+        self.assertEqual(set(found['landmarks']), {'exit'})
+        json.dumps(found)
+        none = fn(solid(GRAY_RGB))
+        self.assertEqual(set(none), self.KEYS | {'landmarks'})
+        self.assertEqual(none['landmarks'], {})
+
+    def test_no_landmarks_in_card_keeps_keys(self):
+        img = with_rect(solid(GRAY_RGB), GREEN_RGB, 800, 960, 400, 520)
+        self.assertEqual(set(fs.make_signals(card())(img)), self.KEYS)
+        c = card()
+        c['perception']['landmarks'] = {}
+        self.assertEqual(set(fs.make_signals(c)(img)), self.KEYS)
+
+
 if __name__ == '__main__':
     unittest.main()

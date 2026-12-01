@@ -738,3 +738,81 @@ class VisualExplorationConfigTest(unittest.TestCase):
             with self.subTest(kind=kind):
                 self.assertIn(kind, EVENT_KINDS)
                 self.assertEqual([k.strip() for k in EVENT_DATA[kind].split(',')], keys)
+
+
+class LandmarksConfigTest(unittest.TestCase):
+    """표지 기억 설정: perception.landmarks. 선택 항목이다."""
+
+    GOOD = {
+        'exit': {'hsv_lo': [60, 80, 80], 'hsv_hi': [85, 255, 255], 'min_area': 0.002, 'height_m': 0.1},
+        'terminal': {'hsv_lo': [85, 80, 80], 'hsv_hi': [100, 255, 255], 'min_area': 0.01},
+    }
+
+    def card(self, landmarks):
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['perception'] = {'landmarks': copy.deepcopy(landmarks)}
+        return d
+
+    def assertProblem(self, data, text):
+        problems = validate_card(data)
+        self.assertTrue(any(text in p for p in problems), f'{text!r} not in {problems}')
+
+    def test_good_section_passes_and_is_returned(self):
+        d = self.card(self.GOOD)
+        self.assertEqual(validate_card(d), [])
+        self.assertEqual(GameCard.from_dict(d).landmarks(), self.GOOD)
+
+    def test_accessor_returns_a_deep_copy(self):
+        card = GameCard.from_dict(self.card(self.GOOD))
+        card.landmarks()['exit']['hsv_lo'][0] = 99
+        card.landmarks()['terminal'] = None
+        self.assertEqual(card.landmarks(), self.GOOD)
+
+    def test_absent_section_gives_empty_dict(self):
+        self.assertEqual(GameCard.from_dict(copy.deepcopy(VIRTUAL_CARD)).landmarks(), {})
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['perception'] = {'door': {'hsv_lo': [1, 2, 3], 'hsv_hi': [4, 5, 6]}}
+        self.assertEqual(GameCard.from_dict(d).landmarks(), {})
+
+    def test_height_m_is_optional(self):
+        d = self.card({'exit': {'hsv_lo': [1, 2, 3], 'hsv_hi': [4, 5, 6], 'min_area': 0}})
+        self.assertEqual(validate_card(d), [])
+
+    def test_bad_section_is_reported(self):
+        good = self.GOOD['exit']
+        cases = (
+            ('perception.landmarks: 객체가 아님', 'x'),
+            ('perception.landmarks: 객체가 아님', []),
+            ('perception.landmarks.exit: 객체가 아님', {'exit': 'x'}),
+            ('perception.landmarks: 종류 이름', {'': good}),
+            ('perception.landmarks.exit.hsv_lo', {'exit': dict(good, hsv_lo=[1, 2])}),
+            ('perception.landmarks.exit.hsv_hi', {'exit': dict(good, hsv_hi=[1, 2, 'x'])}),
+            ('perception.landmarks.exit.min_area', {'exit': dict(good, min_area=1.5)}),
+            ('perception.landmarks.exit.min_area', {'exit': dict(good, min_area=True)}),
+            ('perception.landmarks.exit.height_m', {'exit': dict(good, height_m=-0.1)}),
+        )
+        for text, landmarks in cases:
+            with self.subTest(text=text, landmarks=landmarks):
+                self.assertProblem(self.card(landmarks), text)
+
+    def test_garbage_does_not_raise(self):
+        for g in (None, 1, 'x', [], {}, [[]], {'a': []}, {'a': {'hsv_lo': None}}, {1: {}}):
+            validate_card(self.card(g))
+
+    def test_arena_card_still_passes(self):
+        games = Path(__file__).resolve().parents[2] / 'games'
+        data = json.loads((games / 'arena' / 'gamecard.json').read_text(encoding='utf-8'))
+        self.assertEqual(validate_card(data), [])
+
+    def test_event_kinds_and_data(self):
+        from agent.contracts import EVENT_DATA, EVENT_KINDS
+        want = {
+            'landmark_seen': ['kind', 'cause', 'x', 'z', 'dist', 'heading', 'frames', 'episodes', 'src'],
+            'landmark_refuted': ['kind', 'refutes', 'retry_ms'],
+            'goto_start': ['kind', 'x', 'z', 'dist', 'heading'],
+            'goto_end': ['kind', 'result', 'ms', 'dist'],
+        }
+        for kind, keys in want.items():
+            with self.subTest(kind=kind):
+                self.assertIn(kind, EVENT_KINDS)
+                self.assertEqual([k.strip() for k in EVENT_DATA[kind].split(',')], keys)

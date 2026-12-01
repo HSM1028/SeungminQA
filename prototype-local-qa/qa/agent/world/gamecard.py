@@ -252,7 +252,7 @@ def _check_perception(spec: Any, out: list[str]) -> None:
     if not isinstance(spec, dict):
         out.append('perception: 객체가 아님')
         return
-    for name in ('near_wall', 'depth', 'door'):
+    for name in ('near_wall', 'depth', 'door', 'landmarks'):
         if name in spec and not isinstance(spec[name], dict):
             out.append(f'perception.{name}: 객체가 아님')
     nw = spec.get('near_wall')
@@ -282,6 +282,22 @@ def _check_perception(spec: Any, out: list[str]) -> None:
         for k in ('min_width', 'min_height'):
             if k in door and (not _num(door[k]) or not 0 <= door[k] <= 1):
                 out.append(f'perception.door.{k}: 0..1이어야 함')
+    marks = spec.get('landmarks')
+    if isinstance(marks, dict):
+        for kind, m in marks.items():
+            if not _text(kind):
+                out.append('perception.landmarks: 종류 이름은 비어 있지 않은 문자열이어야 함')
+            if not isinstance(m, dict):
+                out.append(f'perception.landmarks.{kind}: 객체가 아님')
+                continue
+            for k in ('hsv_lo', 'hsv_hi'):
+                if (not isinstance(m.get(k), (list, tuple)) or len(m[k]) != 3
+                        or not all(_num(c) for c in m[k])):
+                    out.append(f'perception.landmarks.{kind}.{k}: 길이 3의 숫자 목록이어야 함')
+            if not _num(m.get('min_area')) or not 0 <= m['min_area'] <= 1:
+                out.append(f'perception.landmarks.{kind}.min_area: 0..1이어야 함')
+            if 'height_m' in m and (not _num(m['height_m']) or m['height_m'] < 0):
+                out.append(f'perception.landmarks.{kind}.height_m: 0 이상이어야 함')
 
 
 def _check_loop(loop: Any, out: list[str]) -> None:
@@ -461,6 +477,10 @@ class GameCard:
         """문 규칙. 카드의 perception.door 사본(hsv_lo, hsv_hi, min_width 중 적은 것). 없으면 None(문을 찾지 않는다)."""
         d = (self.data.get('perception') or {}).get('door')
         return copy.deepcopy(d) if d is not None else None
+
+    def landmarks(self) -> dict:
+        """표지 규칙 {종류: {hsv_lo, hsv_hi, min_area, height_m}}. 카드의 perception.landmarks 깊은 사본. 없으면 {}(표지를 찾지 않는다)."""
+        return copy.deepcopy((self.data.get('perception') or {}).get('landmarks') or {})
 
     def _perception(self, name: str, defaults: dict) -> dict:
         p = copy.deepcopy(defaults)

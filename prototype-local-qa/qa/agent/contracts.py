@@ -55,6 +55,8 @@ EVENT_KINDS = frozenset({
     'text_read',
     # 지도
     'pose_est', 'map_node', 'explore_target', 'loop_closed',
+    # 표지 기억
+    'landmark_seen', 'landmark_refuted', 'goto_start', 'goto_end',
     # 시각 탐색(깊이 지각, 둘러보기, 문)
     'view', 'scan', 'explore_stop', 'door_seen',
     # 타임라인 자체
@@ -113,6 +115,10 @@ EVENT_DATA = {
     'loop_closed': 'frame_ns, key_ns, keyframe, dist, dx, dz, radius_m',   # 돌아온 곳 확인이 위치를 고쳤다. 맞은 기억(keyframe, 그 시각 key_ns)과 서술자 거리(dist), 더한 보정량(dx, dz, m), 그때의 좁히기 반경(radius_m)
     'map_node': 'id, prev, x, z, visits, dirs, cause',  # cause: new|enter|dir. dirs는 8글자(? 모름, o 열림, x 막힘)
     'explore_target': 'mode, node, dir, goal',          # 탐색이 고른 다음 목표. mode: here|path
+    'landmark_seen': 'kind, cause, x, z, dist, heading, frames, episodes, src',   # cause: new|moved|seen(seen은 종류마다 1초에 한 번까지). x·z는 보정된 좌표의 표지 위치, dist·heading은 본 순간의 거리(m)와 방위(도), src는 출처(color)
+    'landmark_refuted': 'kind, refutes, retry_ms',     # 도착해 둘러봐도 단서가 없었다. retry_ms 동안 그 표지로 가지 않는다
+    'goto_start': 'kind, x, z, dist, heading',
+    'goto_end': 'kind, result, ms, dist',              # result: arrived|no_cue|timeout|failed|halted
     'view': 'frame_id, strips, ms',                    # 깊이 지각(B2)이 2 Hz로 줄여 낸다. strips는 왼쪽부터 띠별 먼 정도(0..1)
     'scan': 'node, step, steps, yaw',                  # 탐색(D1)이 제자리에서 둘러본다. step번째/steps, yaw는 도
     'explore_stop': 'node, reason',                    # 탐색(D1)이 걷기를 멈춘 까닭. reason: near_wall|blocked|prompt|door
@@ -228,6 +234,8 @@ class Observation:
                route_bearing(도, 왼쪽 음수), route_remaining(0..1), prompt(str),
                near_wall(0..1, 1이 바로 앞), prompt_on(bool, 안내 상자가 떠 있다),
                door_seen(bool), door_bearing(도, 정면 0·왼쪽 음수), door_width(0..1 화면 폭 비율).
+    landmarks  {kind: {'u','v','area','width'}}. 화면에서 찾은 색 단서. u는 오른쪽이 +, v는 아래가 +(-1..1),
+               area·width는 화면 대비 비율. 카드에 perception.landmarks가 있을 때만 있다.
     """
     t_ns: int
     frame_id: int
@@ -301,6 +309,8 @@ class Blackboard:
       view           dict | None   깊이 지각이 쓰는 최신 깊이 {'t_ns', 'frame_id', 'strips': [float × 16], 'hfov_deg'}.
                                    strips[k]는 왼쪽부터 k번째 세로 띠에서 가장 먼 곳의 점수(0..1, 클수록 멀다)
       place_vec      dict | None   장면 서술자 {'t_ns', 'frame_id', 'vec': float32 (D,)}. 지각 스레드가 쓰고 MapMonitor가 읽는다
+      cues           dict          {kind: {'t_ns','x','z','dist','heading','u','v','area'}} 마지막으로 확정된 표지 관측.
+                                   표지 감시자가 쓰고 접근 잎이 읽는다(읽는 쪽이 t_ns로 나이를 본다)
     """
 
     def __init__(self, initial: Optional[Mapping[str, Any]] = None) -> None:
