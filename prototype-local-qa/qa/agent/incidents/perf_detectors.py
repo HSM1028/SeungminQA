@@ -70,6 +70,9 @@ class FrameHitchDetector(Detector):
     ft_max >= s2_ms면 S2, 아니면 S3. 연속한 창에서 계속 걸리면 하나로 묶고, 안 걸린 창이 오면 다시 낼 수 있다.
     """
 
+    INPUT_KINDS: tuple[str, ...] = ('session_start', 'belief_change', 'perf_frame')
+    CANDIDATE_KINDS: tuple[str, ...] = ('frame_hitch',)
+
     def __init__(self, min_ms: float = 100, ratio: float = 4.0, s2_ms: float = 250,
                  warmup_ms: float = 5000) -> None:
         self._warmup = _Warmup(warmup_ms)
@@ -126,6 +129,9 @@ class StutterDetector(Detector):
     ft_max가 hitch_ms 이상인 창은 세지 않는다. 그것은 frame_hitch가 따로 내는 한 번의 긴 정지이고,
     드문 정지 몇 번을 끊김으로 또 내면 같은 일이 두 사건이 된다.
     """
+
+    INPUT_KINDS: tuple[str, ...] = ('session_start', 'belief_change', 'perf_frame')
+    CANDIDATE_KINDS: tuple[str, ...] = ('stutter',)
 
     def __init__(self, window_s: float = 30, ratio: float = 2.0, share: float = 0.02,
                  min_windows: int = 10, warmup_ms: float = 5000, hitch_ms: float = 100) -> None:
@@ -209,6 +215,9 @@ class MemoryGrowthDetector(Detector):
     (짧은 구간의 기울기는 로딩 같은 일시 상승에 속는다). 한 번 내고 기울기가 문턱 아래로 내려가면 다시 낼 수 있다.
     """
 
+    INPUT_KINDS: tuple[str, ...] = ('perf_sys',)
+    CANDIDATE_KINDS: tuple[str, ...] = ('memory_growth',)
+
     def __init__(self, window_s: float = 600, slope_mb_per_min: float = 10, min_samples: int = 120,
                  min_span_s: Optional[float] = None) -> None:
         self._window_ns = int(window_s * _NS)
@@ -250,6 +259,9 @@ class LongLoadingDetector(Detector):
 
     baseline_ms가 있으면 그 factor배, 없으면 budget_ms(없으면 60000)를 넘을 때 낸다.
     """
+
+    INPUT_KINDS: tuple[str, ...] = ('belief_change',)
+    CANDIDATE_KINDS: tuple[str, ...] = ('long_loading',)
 
     def __init__(self, budget_ms: Optional[float] = None, factor: float = 1.5,
                  baseline_ms: Optional[float] = None) -> None:

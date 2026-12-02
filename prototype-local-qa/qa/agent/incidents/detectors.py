@@ -10,7 +10,6 @@ from typing import Any, Optional
 
 Candidate = dict
 
-_NOT_COUNTED = ('loading', 'cutscene', 'menu')  # 화면이 멈춰 있어도 정상인 부류
 _MOTION_STILL = 0.001
 _DARK_LIMIT = 0.97
 
@@ -19,13 +18,24 @@ def _cand(kind: str, severity: str, t0_ns: int, t1_ns: int, **detail: Any) -> Ca
     return {'kind': kind, 'severity': severity, 't0_ns': t0_ns, 't1_ns': t1_ns, 'detail': detail}
 
 
+def _num(x: Any) -> float:
+    """숫자면 그 값, 아니면 0."""
+    return float(x) if isinstance(x, (int, float)) and not isinstance(x, bool) else 0.0
+
+
 class Detector:
+    INPUT_KINDS: tuple[str, ...] = ()
+    CANDIDATE_KINDS: tuple[str, ...] = ()
+
     def feed(self, event: dict) -> list[Candidate]:
         raise NotImplementedError
 
 
 class TerrainStuckDetector(Detector):
     """복귀 사다리를 다 쓰고도 못 빠져나온 막힘."""
+
+    INPUT_KINDS: tuple[str, ...] = ('recovery_start', 'recovery_end')
+    CANDIDATE_KINDS: tuple[str, ...] = ('terrain_stuck',)
 
     def __init__(self) -> None:
         self._start_ns: Optional[int] = None
@@ -49,6 +59,9 @@ class TerrainStuckDetector(Detector):
 
 class SoftlockDetector(Detector):
     """같은 (상태, 행동)의 기대 위반이 연속으로 이어지는 소프트락."""
+
+    INPUT_KINDS: tuple[str, ...] = ('transition', 'expectation_violation')
+    CANDIDATE_KINDS: tuple[str, ...] = ('softlock',)
 
     def __init__(self, threshold: int = 3) -> None:
         self._threshold = threshold
@@ -88,50 +101,133 @@ class _BeliefClass:
 
 
 class FreezeDetector(Detector):
-    """입력을 보냈는데도 화면이 멈춰 있는 상태가 seconds 넘게 이어지는 정지."""
+    """게임플레이 중 화면이 seconds 넘게 멈춰 있고, 그동안의 입력이 효과가 없었던 정지.
 
-    def __init__(self, seconds: float = 5.0) -> None:
+    움직임 값은 signals.self_motion이 있으면 그것, 없으면 signals.motion이다(HUD·NPC 움직임에 안 속는다).
+    믿음 부류가 gameplay일 때만 세고 그 밖(menu·dialog·dead·unknown·loading·cutscene·믿음 없음)은 초기화한다.
+    정지 구간의 입력 증거는 키 누름(정지 전에 눌러 둔 키 포함)과 마우스 이동(looks)이다.
+    프레임 상태는 구간 안의 perf_frame·perf_missing으로 stalled / normal / unknown이다.
+    낸다: 구간의 첫 시점 입력 뒤 look_settle_s 넘게 화면이 그대로면(look_no_effect, 돌린 직후는 화면이 반응할
+    시간이 없어 세지 않는다), 또는 keys > 0이면서 프레임이 stalled(frames_stalled)나
+    unknown(keys_no_effect, 성능 수집 없음). keys만 있고 프레임이 normal이면 벽·고정 시점이므로 내지 않고
+    정지가 이어지는 동안 계속 본다. 한 정지 구간에서 한 번만 낸다.
+    """
+
+    INPUT_KINDS: tuple[str, ...] = ('belief_change', 'input_sent', 'input_released', 'observation',
+                                    'perf_frame', 'perf_missing')
+    CANDIDATE_KINDS: tuple[str, ...] = ('freeze',)
+
+    def __init__(self, seconds: float = 5.0, stall_ms: float = 1000.0, look_settle_s: float = 1.0) -> None:
         self._limit_ns = int(seconds * 1e9)
+        self._look_settle_ns = int(look_settle_s * 1e9)
+        self._stall_ms = stall_ms
         self._belief = _BeliefClass()
+        self._held: set = set()   # 지금 눌려 있는 키. 물리 상태이므로 정지 구간 초기화와 상관없이 이어진다
         self._reset()
 
     def _reset(self) -> None:
         self._still_ns: Optional[int] = None
-        self._inputs = 0
+        self._keys = 0
+        self._looks = 0
+        self._first_look_ns: Optional[int] = None   # 구간의 첫 시점 입력 시각
+        self._windows = 0         # 구간 안에서 본 perf_frame 창 수
+        self._stalled = False     # 구간 안에서 프레임 멎음을 봤는가
         self._fired = False
+
+    def _frames(self) -> str:
+        if self._stalled:
+            return 'stalled'
+        return 'normal' if self._windows else 'unknown'
+
+    def _feed_input(self, event: dict, kind: str, data: dict) -> None:
+        if kind == 'input_released':
+            keys = data.get('keys') or ()
+            self._held.difference_update((keys,) if isinstance(keys, str) else keys)   # 문자열은 키 하나
+            return
+        key = data.get('key')
+        if key is None:
+            if self._still_ns is not None and abs(_num(data.get('dx'))) + abs(_num(data.get('dy'))) >= 1:
+                self._looks += 1
+                if self._first_look_ns is None:
+                    self._first_look_ns = event['t_ns']
+            return
+        down = data.get('down')
+        if down is True:
+            if key not in self._held:   # 이미 눌린 키의 반복 누름은 새 누름이 아니다
+                self._held.add(key)
+                if self._still_ns is not None:
+                    self._keys += 1
+        elif down is False:
+            self._held.discard(key)
+
+    def _feed_perf(self, event: dict, kind: str, data: dict) -> None:
+        if self._still_ns is None:
+            return
+        if kind == 'perf_missing':
+            if data.get('metric') in (None, 'frame_time') and event['t_ns'] >= self._still_ns:
+                self._stalled = True
+            return
+        t1 = data.get('t1_ns')
+        t1 = t1 if isinstance(t1, (int, float)) and not isinstance(t1, bool) else event['t_ns']
+        if t1 < self._still_ns:
+            return   # 정지 시작 전에 끝난 창(늦게 도착한 수집)
+        self._windows += 1
+        n, ft_max = data.get('n'), data.get('ft_max')
+        if n == 0 or (isinstance(ft_max, (int, float)) and ft_max >= self._stall_ms):
+            self._stalled = True
 
     def feed(self, event: dict) -> list[Candidate]:
         kind = event.get('kind')
         data = event.get('data') or {}
         if self._belief.update(event):
-            if self._belief.state_class in _NOT_COUNTED:
+            if self._belief.state_class != 'gameplay':
                 self._reset()
             return []
-        if kind == 'input_sent':
-            if self._still_ns is not None and data.get('down') is True:
-                self._inputs += 1
+        if kind in ('input_sent', 'input_released'):
+            self._feed_input(event, kind, data)
+            return []
+        if kind in ('perf_frame', 'perf_missing'):
+            self._feed_perf(event, kind, data)
             return []
         if kind != 'observation':
             return []
-        motion = (data.get('signals') or {}).get('motion')
+        signals = data.get('signals') or {}
+        # self_motion은 contracts.SELF_MOTION(L1 K0)의 이름이다. 없으면 motion을 쓴다.
+        signal = 'self_motion' if signals.get('self_motion') is not None else 'motion'
+        motion = signals.get(signal)
         if motion is None:
             return []
-        if motion >= _MOTION_STILL or self._belief.state_class in _NOT_COUNTED:
+        if motion >= _MOTION_STILL or self._belief.state_class != 'gameplay':
             self._reset()
             return []
         t = event['t_ns']
         if self._still_ns is None:
             self._still_ns = t
-        if self._fired or self._inputs == 0 or t - self._still_ns <= self._limit_ns:
+            self._keys = len(self._held)
+        if self._fired or t - self._still_ns <= self._limit_ns:
+            return []
+        frames = self._frames()
+        look_wait = None
+        if self._first_look_ns is not None and t - self._first_look_ns >= self._look_settle_ns:
+            evidence = 'look_no_effect'
+            look_wait = round((t - self._first_look_ns) / 1e9, 3)
+        elif self._keys > 0 and frames != 'normal':
+            evidence = 'frames_stalled' if frames == 'stalled' else 'keys_no_effect'
+        else:
             return []
         self._fired = True
-        return [_cand('freeze', 'S2', self._still_ns, t, motion=motion,
-                      still_s=round((t - self._still_ns) / 1e9, 3), inputs=self._inputs,
-                      state=data.get('state'))]
+        extra = {'look_wait_s': look_wait} if look_wait is not None else {}
+        return [_cand('freeze', 'S2', self._still_ns, t, motion=motion, signal=signal,
+                      still_s=round((t - self._still_ns) / 1e9, 3), inputs=self._keys + self._looks,
+                      keys=self._keys, looks=self._looks, frames=frames, evidence=evidence,
+                      state=data.get('state'), **extra)]
 
 
 class BlackScreenDetector(Detector):
     """게임플레이 중 화면이 seconds 넘게 검은 상태."""
+
+    INPUT_KINDS: tuple[str, ...] = ('belief_change', 'observation')
+    CANDIDATE_KINDS: tuple[str, ...] = ('black_screen',)
 
     def __init__(self, seconds: float = 3.0) -> None:
         self._limit_ns = int(seconds * 1e9)
@@ -165,6 +261,9 @@ class BlackScreenDetector(Detector):
 class CrashDetector(Detector):
     """세션이 크래시나 멈춤으로 끝났다."""
 
+    INPUT_KINDS: tuple[str, ...] = ('session_end',)
+    CANDIDATE_KINDS: tuple[str, ...] = ('crash',)
+
     def feed(self, event: dict) -> list[Candidate]:
         if event.get('kind') != 'session_end':
             return []
@@ -176,6 +275,9 @@ class CrashDetector(Detector):
 
 class ForbiddenDetector(Detector):
     """금지 상태에 들어갔다. 금지 상태에 머무는 동안은 다시 내지 않는다."""
+
+    INPUT_KINDS: tuple[str, ...] = ('belief_change',)
+    CANDIDATE_KINDS: tuple[str, ...] = ('forbidden_state',)
 
     def __init__(self) -> None:
         self._inside = False
@@ -196,6 +298,9 @@ class ForbiddenDetector(Detector):
 
 class ObjectiveBlockedDetector(Detector):
     """목표 진행 불가. 같은 목표는 다시 시작하기 전까지 한 번만 낸다."""
+
+    INPUT_KINDS: tuple[str, ...] = ('objective_start', 'objective_blocked')
+    CANDIDATE_KINDS: tuple[str, ...] = ('objective_blocked',)
 
     def __init__(self) -> None:
         self._blocked: set = set()
