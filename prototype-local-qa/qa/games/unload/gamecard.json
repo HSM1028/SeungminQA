@@ -1,0 +1,703 @@
+{
+  "game": "unload",
+  "title": "UNLOAD (언로드, 4인 협동 배송 게임) - 혼자 LAN 방 시작 뒤 베이스캠프 배회",
+  "verified": false,
+  "notes": [
+    "2026-12-03 초안(L3). 실측 전이다. '(추정)'이 붙은 값은 S0·프레임 수집 뒤 실측으로 바꾼다. 근거와 열린 질문은 qa/games/unload/NOTES.md에 있다.",
+    "범위: 메인 메뉴에서 혼자 LAN 방을 열어 로비의 시작 버튼으로 베이스캠프에 들어가고, 거기서 배회 탐색한다. 출발(트럭 콘솔)·화물·상점은 쓰지 않는다. 블랙박스다: 게임 소스·빌드·설정을 고치지 않고 화면과 OS 입력(SendInput)만 쓴다. 가상 입력(qa 인자)은 이 게임에 없다.",
+    "detect에는 지금 RuleClassifier가 아는 키(dark_gt, letterbox, default 등)만 쓴다. 모르는 키를 넣으면 런타임 분류기가 예외를 던진다. 템플릿·HSV·OCR 단서는 detect_plan에 적어 두고 K1에서 detect로 옮긴다. detect_plan은 검증기와 런타임이 읽지 않는다.",
+    "지금 규칙만으로는 메인 메뉴·연결 방식 창·닉네임 창·로비·ESC 메뉴를 가리지 못한다(전부 gameplay로 본다). 그래서 메뉴 진입 매크로를 입력으로 실행하는 것은 K1이 카드에 반영된 뒤다. 그 전에는 --dry-input 기록과 S0 확인만 하고, 사람이 베이스캠프까지 들어가 둔다.",
+    "화면 언어가 저장돼 있다(레지스트리 ckg.language, 이 PC에서는 en으로 읽혔다). 글자 단서는 한국어와 영어를 둘 다 적는다. 버튼 좌표는 1280x720 창 기준 비율이고 메인 메뉴 목록·팝업 위치는 씬 파일에서 계산한 값이라 전부 추정이다.",
+    "메인 메뉴의 '게임 종료'(왼쪽 목록 맨 아래, y 약 0.93)는 확인 창 없이 곧바로 종료한다. 어떤 매크로도 그 근처를 누르지 않는다. 연결 방식 창의 STEAM 버튼, 게임 찾기, 로비의 친구 초대·코드로 초대·로비 나가기도 누르지 않는다.",
+    "Enter는 어떤 조작·매크로에도 쓰지 않는다. 플레이 입력 맵에서 Enter는 공격(Attack)이고, 닉네임 입력칸에서는 제출이다. 되돌리기는 Esc만 쓴다. 닉네임 확인은 '입장' 버튼 클릭으로 한다.",
+    "ESC 메뉴(계속하기 / 설정 / 타이틀 화면으로 / 게임 종료 / 버그 리포트)는 Esc로만 닫는다. 타이틀 화면으로·게임 종료는 확인 창이 뜨고 호스트면 방이 닫힌다. 버그 리포트는 개발자 서버로 보내는 화면이다. 이 셋은 금지 상태로 둔다.",
+    "창 포커스가 없으면 게임이 입력을 무시한다(소스: PlayerInteractionInputKeys.IsGameplayInputFocused). 입력 전에 UNLOAD 창이 앞에 있어야 한다.",
+    "CKGameLauncher.exe는 UNLOAD.exe를 대신 띄우고 종료를 지켜보다가 비정상 종료면 CKCrashReporter 창을 띄우는 감시 런처다. QA 실행은 UNLOAD.exe를 직접 띄운다(launch는 아직 null, 실행 방법은 NOTES.md의 질문 3).",
+    "금지 상태(quit_confirm, leave_confirm, bug_report 등)에서 나가는 전이는 두지 않는다. 금지 상태에 들어가면 세션이 멈춘다(runtime/session.py watch의 forbidden). 사람이 Esc로 닫고 다시 시작한다."
+  ],
+  "build": {
+    "executable": "C:/Users/hasun/OneDrive/바탕 화면/UnloadFinal4V/UnloadFinal4V/UNLOAD.exe",
+    "process": "UNLOAD.exe",
+    "window_title": "My project",
+    "window_title_match": "prefix",
+    "launch": null,
+    "launcher": "직접 실행(UNLOAD.exe). 같은 폴더의 CKGameLauncher.exe는 비정상 종료 때 신고 창을 띄우는 런처라 쓰지 않는다(추정: Steam 시작 대상용). Steam 클라이언트는 필수가 아니다(Steam 초기화 실패는 예외로 기록만 하고 LAN으로 진행된다)",
+    "build_id": "UnloadFinal4V, Unity 6000.3.9f1 IL2CPP, 빌드 2026-11-27 01:00(KST) UNLOAD.exe, 소스 HEAD 5c71aa3b9(2026-11-27 00:45)와 같은 것으로 추정(빌드 뒤 작업 트리 변경 여부는 모름)",
+    "note": "창 제목은 Unity 기본값인 제품 이름 'My project'다(ProjectSettings productName, 회사 DefaultCompany). 앞부분 일치로 찾는다. 시작 인자는 Unity 기본(-screen-fullscreen, -screen-width, -screen-height)뿐이고 -qa-* 인자는 출시 빌드에 없다(CKG_QA_BOT 정의가 없다). 그래픽 설정이 시작 때 저장된 창 모드·해상도를 다시 적용하므로 인자만으로 창 모드가 고정되는지는 확인하지 못했다"
+  },
+  "capabilities": {
+    "pausable": false,
+    "jump": true,
+    "auto_respawn": false
+  },
+  "input": {
+    "modes": [
+      "os"
+    ],
+    "default": "os"
+  },
+  "controls": {
+    "forward": {
+      "key": "w"
+    },
+    "back": {
+      "key": "s"
+    },
+    "left": {
+      "key": "a"
+    },
+    "right": {
+      "key": "d"
+    },
+    "jump": {
+      "key": "space"
+    },
+    "sprint": {
+      "key": "shift",
+      "note": "누르고 있으면 달린다(소스: Player/Sprint = 왼쪽 Shift)"
+    },
+    "crouch": {
+      "key": "c",
+      "note": "소스: Player/Crouch = C. 기본 행동에서는 쓰지 않는다"
+    },
+    "look": {
+      "units_per_degree": null,
+      "note": "마우스 시점(Player/Look = 포인터 delta). 게임 안에서 커서가 잠긴다. 마우스 감도 설정이 있다(11-26 추가). 보정값은 S0 뒤에 잰다. 그 전에는 코어 기본값"
+    },
+    "menu_back": {
+      "key": "escape",
+      "note": "ESC 메뉴와 하위 창을 닫는다. 게임플레이에서 누르면 ESC 메뉴가 열린다. 메인 메뉴에서는 설정 창을 닫을 때만 반응한다"
+    },
+    "pause": {
+      "key": "escape",
+      "note": "ESC 메뉴는 게임을 멈추지 않는다(추정: 네트워크 게임이라 시간이 흐른다). 소스에서 Time.timeScale 사용 여부는 보지 않았다"
+    },
+    "interact": {
+      "key": "e",
+      "note": "상호작용·줍기(소스: PlayerInteractionInputKeys.InteractKey = E). 기본 배회에서는 쓰지 않는다"
+    },
+    "inventory": {
+      "key": "tab",
+      "note": "가방 열기(튜토리얼 문구 'TAB → 우클릭'). 기본 행동에서는 쓰지 않는다"
+    },
+    "skip": null,
+    "advance": null
+  },
+  "controls_note": "interact·inventory는 배회 범위 밖이라 기본 행동 트리가 부르지 않는다. 마우스 왼쪽은 장착 아이템 사용과 끌기, 오른쪽은 밀기·차기·가방에서 장비 입기다(소스: Presenters/CargoDragHudPresenter, PlayerNetworkController.Kick). 메뉴 매크로 안에서만 mouse_left를 쓰고 게임플레이에는 묶지 않는다. 숫자 1·2는 퀵슬롯 이전·다음, 마우스 휠 버튼 유지는 춤 선택 휠이다. skip·advance는 이 게임에 같은 개념이 없어 비운다. 2026-10-27 CGW 프로파일의 F(손전등)는 이 소스의 입력 맵에서 확인하지 못했다",
+  "screen": {
+    "hud_rois": {
+      "objective_text": [
+        0.01,
+        0.02,
+        0.32,
+        0.1
+      ],
+      "status_bars": [
+        0.01,
+        0.86,
+        0.3,
+        0.99
+      ],
+      "item_bar": [
+        0.3,
+        0.9,
+        0.7,
+        0.99
+      ],
+      "crosshair": [
+        0.47,
+        0.46,
+        0.53,
+        0.54
+      ],
+      "main_menu_list": [
+        0.04,
+        0.6,
+        0.27,
+        0.97
+      ],
+      "main_menu_logo": [
+        0.03,
+        0.01,
+        0.39,
+        0.24
+      ]
+    },
+    "note": "1280x720 창 기준, 전부 추정이다. 2026-10-27 CGW 설명(HP·STM 막대와 ITEM/BAG 줄이 아래, '1주차 1일차 배송'이 왼쪽 위)과 MainScene 씬 파일의 메뉴 배치(왼쪽 목록 x 약 0.153, 로고 왼쪽 위)에서 옮겼다. K0의 키 이름이 오면 perception.motion_roi로 옮긴다. ocr_lang은 이 PC 레지스트리의 게임 언어(en)를 따랐다. 사용자가 한국어로 바꾸면 'kor+eng'",
+    "ocr_lang": "eng"
+  },
+  "perception": {
+    "motion_roi": {
+      "exclude": [
+        [
+          0.01,
+          0.02,
+          0.32,
+          0.1
+        ],
+        [
+          0.01,
+          0.86,
+          0.3,
+          0.99
+        ],
+        [
+          0.3,
+          0.9,
+          0.7,
+          0.99
+        ]
+      ],
+      "stat": "median"
+    },
+    "note": "K0 키(12-03). 과제 문구·체력·아이템 줄을 뺀 화면의 움직임(self_motion). 영역은 추정이라 프레임 수집 뒤 고친다. perception.knn은 라벨 폴더가 생긴 뒤 넣는다"
+  },
+  "states": {
+    "gameplay": {
+      "class": "gameplay",
+      "detect": [
+        {
+          "default": true
+        }
+      ],
+      "detect_plan": [
+        {
+          "kind": "template",
+          "roi": "status_bars",
+          "note": "베이스캠프·튜토리얼 1인칭 화면. 아래쪽 HP·STM 막대와 ITEM/BAG 줄, 왼쪽 위 '1주차 1일차 배송'(영어면 Week/Day 문구, 추정)이 있고 커서가 안 보인다"
+        }
+      ]
+    },
+    "main_menu": {
+      "class": "menu",
+      "detect": [],
+      "detect_plan": [
+        {
+          "kind": "template",
+          "roi": "main_menu_logo",
+          "note": "왼쪽 위 큰 흰 'UNLOAD' 로고"
+        },
+        {
+          "kind": "text",
+          "roi": "main_menu_list",
+          "pattern": "게임 시작|Start Game|게임 찾기|Find Match|헬멧 보관함|Helmet Locker|게임 종료|Quit Game",
+          "note": "왼쪽 아래 세로 목록. 위에서부터 게임 시작, 게임 찾기, 헬멧 보관함, 설정, 게임 종료(씬 파일 y 순서). 저장된 언어에 따라 한국어 또는 영어"
+        }
+      ]
+    },
+    "host_popup": {
+      "class": "menu",
+      "detect": [],
+      "detect_plan": [
+        {
+          "kind": "text",
+          "roi": [
+            0.3,
+            0.4,
+            0.7,
+            0.66
+          ],
+          "pattern": "STEAM|LAN|TUTORIAL|연결 방식을 선택하세요|Select a connection method",
+          "note": "가운데 검은 창. 한 줄에 LAN과 STEAM 버튼, 그 아래 TUTORIAL 버튼, 상태 줄 '[ system ]  연결 방식을 선택하세요.' Steam이 꺼져 있으면 '[ system ]  Steam 연결 안됨 · LAN을 선택하세요.'와 함께 STEAM이 회색"
+        }
+      ]
+    },
+    "nickname_prompt": {
+      "class": "menu",
+      "detect": [],
+      "detect_plan": [
+        {
+          "kind": "text",
+          "roi": [
+            0.35,
+            0.38,
+            0.65,
+            0.62
+          ],
+          "pattern": "NICKNAME|닉네임",
+          "note": "'[ NICKNAME ] 닉네임을 입력하시오' 제목, 입력칸, 입장/취소 버튼. LAN 방을 열 때마다 빈 칸으로 묻는다(최대 8자)"
+        }
+      ]
+    },
+    "lobby": {
+      "class": "menu",
+      "detect": [],
+      "detect_plan": [
+        {
+          "kind": "text",
+          "roi": [
+            0.0,
+            0.0,
+            0.5,
+            0.2
+          ],
+          "pattern": "LOBBY|CAM-01",
+          "note": "위에서 내려다보는 보안 카메라 화면 'CAM-01 LOBBY', 왼쪽 위 큰 로비 제목"
+        },
+        {
+          "kind": "text",
+          "roi": [
+            0.8,
+            0.7,
+            0.99,
+            0.87
+          ],
+          "pattern": "근무 시작|Start Shift|로비 나가기|Leave Lobby",
+          "note": "오른쪽 아래 세션 패널의 버튼 줄(근무 시작, 친구 초대, 코드로 초대, 로비 나가기). 튜토리얼 경로면 '훈련 시작'"
+        }
+      ]
+    },
+    "loading": {
+      "class": "loading",
+      "detect": [
+        {
+          "dark_gt": 0.96
+        }
+      ],
+      "detect_plan": [
+        {
+          "kind": "text",
+          "roi": [
+            0.0,
+            0.8,
+            1.0,
+            1.0
+          ],
+          "pattern": "입장 준비 중|Preparing entry|로비 동기화 중|Synchronizing lobby|서버 연결 중|Connecting to server",
+          "note": "로비 입장·씬 전환 진행 문구와 진행 막대. 암전 화면이 낀다"
+        }
+      ]
+    },
+    "cutscene": {
+      "class": "cutscene",
+      "detect": [
+        {
+          "letterbox": true
+        }
+      ],
+      "detect_plan": [
+        {
+          "kind": "note",
+          "note": "위아래 검은 띠(추정). 출발 연출·복귀 보고 연출에서 나올 수 있다. skip을 비웠으므로 예산 동안 기다린다"
+        }
+      ]
+    },
+    "pause_menu": {
+      "class": "menu",
+      "detect": [],
+      "detect_plan": [
+        {
+          "kind": "text",
+          "roi": [
+            0.25,
+            0.2,
+            0.75,
+            0.85
+          ],
+          "pattern": "계속하기|Resume|타이틀 화면으로|Return to Title|버그 리포트|Report a Bug",
+          "note": "ESC 메뉴. 커서가 나타난다. 버튼은 계속하기, 설정, 타이틀 화면으로(튜토리얼이면 훈련 종료), 게임 종료, 버그 리포트"
+        }
+      ]
+    },
+    "settings": {
+      "class": "menu",
+      "detect": [],
+      "detect_plan": [
+        {
+          "kind": "text",
+          "roi": [
+            0.0,
+            0.0,
+            1.0,
+            0.2
+          ],
+          "pattern": "GRAPHICS|AUDIO|그래픽|오디오",
+          "note": "설정 창(그래픽·오디오 탭). 화면 모드를 바꾸면 '이 화면 설정을 유지할까요? N초 후 복원됩니다' 확인이 뜬다. 열리면 Esc로만 닫는다"
+        }
+      ]
+    },
+    "spectate": {
+      "class": "dead",
+      "detect": [],
+      "detect_plan": [
+        {
+          "kind": "text",
+          "roi": [
+            0.0,
+            0.0,
+            1.0,
+            0.2
+          ],
+          "pattern": "관전 중|Spectating|유령 전환 중|Entering Spectator Mode",
+          "note": "죽으면 유령(관전) 상태로 돌아다닌다(소스: PlayerGhostLifecyclePolicy, ui.hud.ghost_mode). 혼자 플레이에서는 곧 실패 화면으로 이어질 것으로 추정"
+        }
+      ]
+    },
+    "settlement_report": {
+      "class": "cutscene",
+      "detect": [],
+      "detect_plan": [
+        {
+          "kind": "text",
+          "roi": [
+            0.1,
+            0.05,
+            0.9,
+            0.95
+          ],
+          "pattern": "정산|결과|Appraisal|Results|계약 실패|Contract Failed",
+          "note": "복귀 뒤 정산·사내평가 결과 화면(ExpeditionReturnReportUI, 주간 결산). 배회 범위에서는 나오지 않을 것으로 추정"
+        }
+      ]
+    },
+    "game_over": {
+      "class": "dead",
+      "detect": [],
+      "detect_plan": [
+        {
+          "kind": "text",
+          "roi": [
+            0.1,
+            0.1,
+            0.9,
+            0.9
+          ],
+          "pattern": "해고 통보|YOU'RE FIRED|계약 종료|contract termination",
+          "note": "'해고 통보.' 화면과 'N초 후 로비로 돌아갑니다…' 카운트다운. 자동으로 로비로 돌아간다"
+        }
+      ]
+    },
+    "quit_confirm": {
+      "class": "forbidden",
+      "detect": [],
+      "detect_plan": [
+        {
+          "kind": "text",
+          "roi": [
+            0.25,
+            0.3,
+            0.75,
+            0.7
+          ],
+          "pattern": "게임을 종료할까요|Quit the game",
+          "note": "ESC 메뉴의 게임 종료 확인 창. 취소 버튼에 선택이 가 있다. Esc로 취소"
+        }
+      ]
+    },
+    "leave_confirm": {
+      "class": "forbidden",
+      "detect": [],
+      "detect_plan": [
+        {
+          "kind": "text",
+          "roi": [
+            0.25,
+            0.3,
+            0.75,
+            0.7
+          ],
+          "pattern": "현재 세션에서 나가|Leave the current session|호스트인 경우 방이 종료",
+          "note": "타이틀 화면으로/훈련 종료 확인 창. 호스트면 방이 닫힌다. Esc로 취소"
+        }
+      ]
+    },
+    "bug_report": {
+      "class": "forbidden",
+      "detect": [],
+      "detect_plan": [
+        {
+          "kind": "text",
+          "roi": [
+            0.2,
+            0.1,
+            0.8,
+            0.9
+          ],
+          "pattern": "버그 리포트|Report a Bug",
+          "note": "버그 리포트 창. 개발자 서버로 보낸다. Esc로 닫는다"
+        }
+      ]
+    },
+    "join_flow": {
+      "class": "forbidden",
+      "detect": [],
+      "detect_plan": [
+        {
+          "kind": "text",
+          "roi": [
+            0.0,
+            0.0,
+            1.0,
+            1.0
+          ],
+          "pattern": "JOIN|참여 방식|세션 찾기|코드로 참여|주소로 참여|Join by Code|Join by Address",
+          "note": "게임 찾기·참여 코드·주소 입력 화면. 다른 사람 방에 들어가는 흐름이라 금지"
+        }
+      ]
+    },
+    "steam_invite": {
+      "class": "forbidden",
+      "detect": [],
+      "detect_plan": [
+        {
+          "kind": "template",
+          "roi": [
+            0.0,
+            0.0,
+            1.0,
+            1.0
+          ],
+          "note": "Steam 오버레이 친구 초대 창(Steam이 켜져 있을 때 친구 초대 버튼, 또는 STEAM 방 열기 뒤). 금지"
+        }
+      ]
+    }
+  },
+  "transitions": [
+    {
+      "from": "main_menu",
+      "to": "host_popup",
+      "action": "open_host_popup",
+      "macro": [
+        {
+          "point": [
+            0.12,
+            0.633
+          ]
+        },
+        {
+          "wait": 300
+        },
+        {
+          "tap": "mouse_left",
+          "ms": 80
+        }
+      ],
+      "expect_ms": 4000,
+      "note": "'게임 시작'(왼쪽 목록 맨 위) 좌표 (추정). 2026-10-27 빌드 실측 좌표는 (0.1016, 0.6319)였고 씬 파일 계산은 y 0.633이다. 아래 항목 '게임 찾기' y 0.707과 겹치지 않는다"
+    },
+    {
+      "from": "host_popup",
+      "to": "nickname_prompt",
+      "action": "choose_lan",
+      "macro": [
+        {
+          "point": [
+            0.443,
+            0.531
+          ]
+        },
+        {
+          "wait": 300
+        },
+        {
+          "tap": "mouse_left",
+          "ms": 80
+        }
+      ],
+      "expect_ms": 4000,
+      "note": "LAN 버튼 좌표 (추정). 씬 파일에서 LAN이 왼쪽, STEAM이 오른쪽(x 약 0.557)이다. 2026-10-27 빌드에서는 LAN이 오른쪽(0.5641, 0.4792)이었으므로 위치가 바뀌었다. STEAM을 누르면 Steam 방이 열리니 첫 실행은 눈으로 확인한다"
+    },
+    {
+      "from": "host_popup",
+      "to": "main_menu",
+      "action": "close_popup",
+      "macro": [
+        {
+          "point": [
+            0.667,
+            0.421
+          ]
+        },
+        {
+          "wait": 300
+        },
+        {
+          "tap": "mouse_left",
+          "ms": 80
+        }
+      ],
+      "expect_ms": 3000,
+      "note": "창 오른쪽 위 닫기(X) 좌표 (추정). 소스에서 이 창이 Esc로 닫히는지는 확인하지 못했다"
+    },
+    {
+      "from": "nickname_prompt",
+      "to": "lobby",
+      "action": "enter_nickname",
+      "macro": [
+        {
+          "tap": "q",
+          "ms": 60
+        },
+        {
+          "tap": "a",
+          "ms": 60
+        },
+        {
+          "wait": 300
+        },
+        {
+          "point": [
+            0.448,
+            0.572
+          ]
+        },
+        {
+          "wait": 300
+        },
+        {
+          "tap": "mouse_left",
+          "ms": 80
+        }
+      ],
+      "expect_ms": 15000,
+      "note": "입력칸은 창이 열릴 때 자동으로 활성화된다(소스: LanNicknamePromptView.Request). 닉네임 'qa'를 치고 '입장'(창 가운데 왼쪽 아래, 좌표 추정)을 누른다. 한글 입력기가 켜져 있어도 비어 있지 않으면 통과한다. Enter는 쓰지 않는다. 입장 뒤 로비 씬을 불러오는 시간이 걸린다"
+    },
+    {
+      "from": "nickname_prompt",
+      "to": "main_menu",
+      "action": "cancel_nickname",
+      "macro": [
+        {
+          "point": [
+            0.552,
+            0.572
+          ]
+        },
+        {
+          "wait": 300
+        },
+        {
+          "tap": "mouse_left",
+          "ms": 80
+        }
+      ],
+      "expect_ms": 3000,
+      "note": "'취소' 좌표 (추정). 취소하면 연결 방식 창은 이미 닫혀 있어 메인 메뉴로 돌아간다(소스: OnClickLan이 Close()한 뒤 닉네임 창을 연다)"
+    },
+    {
+      "from": "lobby",
+      "to": "loading",
+      "action": "start_shift",
+      "macro": [
+        {
+          "point": [
+            0.906,
+            0.731
+          ]
+        },
+        {
+          "wait": 300
+        },
+        {
+          "tap": "mouse_left",
+          "ms": 80
+        }
+      ],
+      "expect_ms": 8000,
+      "note": "'근무 시작'(Start Shift) 좌표 (추정, 씬 파일 계산). 아래 '친구 초대'(y 0.769)·'코드로 초대'(0.806)·'로비 나가기'(0.843)와 가깝다. 2026-10-27 빌드의 '게임 시작' 좌표는 (0.8641, 0.7569)였다. 호스트는 준비를 안 한 사람이 없을 때만 시작된다(소스: LobbyUIController.OnClickStartGame)"
+    },
+    {
+      "from": "loading",
+      "to": "gameplay",
+      "action": "wait_scene_load",
+      "macro": [],
+      "expect_ms": 180000,
+      "note": "로비 → 베이스캠프(첫 입장은 2026-10-27 기준 최대 180초 대기로 기록)"
+    },
+    {
+      "from": "gameplay",
+      "to": "pause_menu",
+      "action": "pause",
+      "macro": [
+        {
+          "tap": "escape",
+          "ms": 80
+        }
+      ],
+      "expect_ms": 2500
+    },
+    {
+      "from": "pause_menu",
+      "to": "gameplay",
+      "action": "resume",
+      "macro": [
+        {
+          "tap": "escape",
+          "ms": 80
+        }
+      ],
+      "expect_ms": 3000,
+      "note": "하위 창(설정) 안이면 Esc 한 번으로 그 창만 닫힌다(소스: EscapeMenuView.ConsumeEscape). 그러면 다음 전이를 다시 잡는다. 한 매크로에 Esc를 두 번 넣지 않는다"
+    },
+    {
+      "from": "settings",
+      "to": "pause_menu",
+      "action": "close_settings",
+      "macro": [
+        {
+          "tap": "escape",
+          "ms": 80
+        }
+      ],
+      "expect_ms": 3000
+    },
+    {
+      "from": "game_over",
+      "to": "lobby",
+      "action": "wait_return_lobby",
+      "macro": [],
+      "expect_ms": 120000,
+      "note": "자동으로 로비로 돌아간다. 입력 없이 기다린다"
+    },
+    {
+      "from": "settlement_report",
+      "to": "gameplay",
+      "action": "wait_report_end",
+      "macro": [],
+      "expect_ms": 90000,
+      "note": "정산 화면이 스스로 끝나는지, 클릭이 필요한지는 모른다(추정: 기다린다)"
+    }
+  ],
+  "objective_types": {},
+  "default_actions": {
+    "gameplay": "explore_roam",
+    "menu": "recover_menu",
+    "dead": "recover_dead",
+    "loading": "recover_loading",
+    "cutscene": "recover_cutscene",
+    "forbidden": "recover_forbidden",
+    "unknown": "recover_unknown"
+  },
+  "rules": {
+    "budgets_ms": {
+      "loading": 180000,
+      "cutscene": 90000,
+      "menu": 10000,
+      "dialog": 30000,
+      "dead": 120000,
+      "stuck": 60000,
+      "unknown": 30000
+    },
+    "forbidden_states": [
+      "quit_confirm",
+      "leave_confirm",
+      "bug_report",
+      "join_flow",
+      "steam_invite"
+    ],
+    "not_bugs": [
+      "사망과 유령(관전) 상태: 게임 규칙이다. 버그가 아니다",
+      "게임 오버('해고 통보.')와 자동 로비 복귀 카운트다운: 게임 규칙이다",
+      "크리처에게 쫓기거나 맞는 것, 어두운 구역과 노이즈·화면 글리치 연출: 게임 분위기다",
+      "Steam이 꺼져 있을 때의 '[STEAM 연결 안됨]' 배지와 'LAN을 선택하세요' 안내, STEAM 버튼의 회색 처리: 의도된 표시다",
+      "LAN 방을 열 때마다 닉네임을 빈 칸으로 묻는 것: 의도된 동작이다(시연용, 소스 주석)",
+      "로비·베이스캠프 입장 때의 암전과 진행 막대: 씬 전환 연출이다"
+    ],
+    "probe": {
+      "allowed": [],
+      "session_ratio": 0.0,
+      "max_ms": 20000,
+      "cooldown_ms": 120000
+    }
+  }
+}
