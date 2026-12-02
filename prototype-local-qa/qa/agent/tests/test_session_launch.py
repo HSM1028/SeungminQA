@@ -294,6 +294,17 @@ class DetectorsSeeSessionStartTest(unittest.TestCase):
         self.assertEqual(rec.kinds[:2], ['session_start', 'clock_pair'])
         self.assertIn('session_end', rec.kinds)
 
+    def test_summary_has_incident_stats(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sess, '_launch', side_effect=AssertionError('띄우면 안 된다')), \
+                mock.patch.dict(sys.modules, {'agent.report': None}):
+            summary = run_session(SessionOptions(game='arena', out=tmp, slm=False, perf=False, launch=True))
+            on_disk = json.loads((Path(tmp) / 'summary.json').read_text(encoding='utf-8'))
+        stats = on_disk['incident_stats']
+        self.assertEqual(set(stats), {'events', 'candidates', 'suppressed', 'errors', 'repeats'})
+        self.assertGreaterEqual(stats['events'], 3)            # session_start, clock_pair, session_end
+        self.assertEqual(summary['incident_stats'], stats)
+
 
 class CliLaunchTest(unittest.TestCase):
     def test_launch_flag_reaches_the_options(self):

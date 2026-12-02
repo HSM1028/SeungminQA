@@ -712,6 +712,7 @@ def run_session(opt: SessionOptions) -> dict:
         'metrics': continuity.summarize(events),
         'perf': perf_report(events),
         'prior': _prior_summary(opt, agent, saved),
+        'incident_stats': pipeline.stats(),           # R0의 탐지기 가동 표가 읽는다(받은 사건 수, 후보, 억제, 오류)
     }
     _write_summary(out, summary)
     # R0는 summary.json을 읽어 보고서를 만든다. 그 뒤 결과(또는 실패 까닭)를 더해 summary를 다시 쓴다.
