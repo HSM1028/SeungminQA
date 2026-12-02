@@ -1,0 +1,119 @@
+"""세 게임(GTA V, 사이버펑크 2077, 언로드) 카드 시험(L3).
+
+카드 검증기 통과에 더해, 지금 런타임이 그 카드로 실제로 만들 수 있는지(규칙 분류기, 기본 행동 서브트리, 루트 트리)와
+L3 약속(지도 없음, 탐침 끔, OS 입력만, Enter·예약 키를 쓰지 않음, 금지 상태가 있으면 forbidden 처리)을 본다.
+카드가 아직 없는 게임은 건너뛴다.
+"""
+import json
+import unittest
+from pathlib import Path
+
+from agent.harness import keys
+from agent.perception.classifier import RuleClassifier
+from agent.runtime import trees
+from agent.world.gamecard import GameCard, validate_card
+
+GAMES_DIR = Path(__file__).resolve().parents[2] / 'games'
+L3_GAMES = ('gta5', 'cyberpunk2077', 'unload')
+
+
+def _load(game):
+    path = GAMES_DIR / game / 'gamecard.json'
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding='utf-8'))
+
+
+def _keys_used(data):
+    used = []
+    for c in data['controls'].values():
+        if isinstance(c, dict) and 'key' in c:
+            used.append(c['key'])
+    for t in data['transitions']:
+        for step in t.get('macro', []):
+            for kind in ('tap', 'hold'):
+                if kind in step:
+                    used.append(step[kind])
+    return used
+
+
+class L3CardTest(unittest.TestCase):
+    def cards(self):
+        found = [(g, d) for g in L3_GAMES if (d := _load(g)) is not None]
+        if not found:
+            self.skipTest('L3 카드가 아직 없다')
+        return found
+
+    def test_validator_passes(self):
+        for game, data in self.cards():
+            with self.subTest(game=game):
+                self.assertEqual(validate_card(data), [])
+                self.assertEqual(data['game'], game)
+
+    def test_runtime_can_build_classifier_and_trees(self):
+        for game, data in self.cards():
+            with self.subTest(game=game):
+                card = GameCard.from_dict(data)
+                RuleClassifier(data['states'])            # 모르는 detect 키가 있으면 여기서 예외
+                library = trees.core_library(card)
+                self.assertEqual(trees.missing_defaults(card, library), [])
+                root = trees.build_root(card, library)
+                self.assertEqual(root['type'], 'ReactiveFallback')
+
+    def test_scope_promises(self):
+        for game, data in self.cards():
+            with self.subTest(game=game):
+                self.assertNotIn('map', data, '지도·표지는 쓰지 않는다(92 §1)')
+                self.assertEqual(data['rules']['probe']['allowed'], [], '판정 실행에서 탐침을 끈다(92 §2)')
+                self.assertEqual(data.get('input', {}).get('modes', ['os']), ['os'], '세 게임 모두 OS 입력만')
+
+    def test_keys_are_known_and_safe(self):
+        for game, data in self.cards():
+            with self.subTest(game=game):
+                for key in _keys_used(data):
+                    self.assertTrue(keys.is_known(key), f'모르는 키 {key}')
+                    self.assertNotIn(key, keys.RESERVED, f'예약 키 {key}')
+
+    def test_motion_roi_rects_are_valid(self):
+        for game, data in self.cards():
+            roi = (data.get('perception') or {}).get('motion_roi')
+            if roi is None:
+                continue
+            with self.subTest(game=game):
+                for r in roi.get('exclude', []):
+                    self.assertEqual(len(r), 4)
+                    self.assertTrue(all(0 <= c <= 1 for c in r) and r[0] < r[2] and r[1] < r[3], r)
+                self.assertIn(roi.get('stat', 'mean'), ('mean', 'median'))
+
+    def test_forbidden_states_are_forbidden_class(self):
+        for game, data in self.cards():
+            card = GameCard.from_dict(data)
+            for name in data['rules'].get('forbidden_states', []):
+                self.assertTrue(card.is_forbidden(name))
+            for name, st in data['states'].items():
+                if st['class'] == 'forbidden':
+                    self.assertFalse(any(t['from'] == name for t in data['transitions']),
+                                     f'금지 상태 {name}에서 나가는 전이를 두지 않는다(세션을 멈춘다)')
+
+    def test_gta_specifics(self):
+        data = _load('gta5')
+        if data is None:
+            self.skipTest('gta5 카드 없음')
+        self.assertEqual(data['build']['process'], 'GTA5_Enhanced.exe')
+        self.assertIn('GTA5_Enhanced_BE.exe', data['build']['anticheat_processes'], 'BattlEye 켠 실행이면 S0가 입력을 막는다')
+        self.assertNotIn('enter', _keys_used(data), 'GTA 확인 대화상자의 Enter는 Online 진입·종료로 이어질 수 있다')
+        classes = {st['class'] for st in data['states'].values()}
+        self.assertTrue({'gameplay', 'menu', 'dead', 'loading', 'forbidden'} <= classes)
+        self.assertTrue(data['rules']['forbidden_states'])
+        respawn = [t for t in data['transitions'] if t['action'] == 'wait_respawn']
+        self.assertTrue(respawn and all(t['macro'] == [] for t in respawn), '사망은 입력 없이 자동 부활을 기다린다')
+
+
+class CardKeysTest(unittest.TestCase):
+    def test_reserved_contains_alt(self):
+        # GTA 캐릭터 전환 휠(Online 칸)은 Alt다. 입력 프로세스가 막는다는 카드 노트의 전제
+        self.assertIn('alt', keys.RESERVED)
+
+
+if __name__ == '__main__':
+    unittest.main()
