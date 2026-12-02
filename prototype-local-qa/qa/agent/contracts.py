@@ -240,7 +240,10 @@ CARD_KEYS = {
         '채널마다 lo <= hi이고 색상은 돌아 넘지 않는다(빨강은 규칙 둘로)',
     'perception.motion_roi':
         '{"exclude": [사각형, ...] 미니맵·HUD처럼 움직임에서 뺄 영역, "include"?: 사각형(기본 화면 전체), '
-        '"stat"?: "mean" | "median"(남은 칸별 변화의 평균 또는 중앙값, 기본 mean)} → 신호 self_motion (motion_roi()). '
+        '"stat"?: "mean" | "median"(남은 칸별 변화의 평균 또는 중앙값, 기본 mean), '
+        '"low"?: 0..1(기본 0.01), "ok"?: 0..1(기본 0.03, low <= ok)} → 신호 self_motion (motion_roi()). '
+        'low·ok는 막힘·부딪힘·진행 판정이 self_motion을 쓸 때의 문턱이다(low 미만이면 안 움직임, ok 초과면 움직임). '
+        'motion을 쓸 때는 지금 값 그대로. 값은 spikes/motion_dist.py로 기록에서 고른다. '
         '칸은 64x36 회색조 썸네일의 칸이고(1280x720에서 20px), include·exclude 모두 사각형과 조금이라도 겹치는 칸을 '
         '포함·제외한다. 앞 프레임이 없으면 0(motion과 같다), 남는 칸이 없으면 self_motion을 내지 않는다',
     'perception.knn':
