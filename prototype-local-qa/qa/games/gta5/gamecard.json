@@ -1,0 +1,476 @@
+{
+  "game": "gta5",
+  "title": "Grand Theft Auto V Enhanced (Story Mode)",
+  "verified": false,
+  "notes": [
+    "2026-12-03 초안(L3). 실측 전이다. '(추정)'이 붙은 값은 S0(qa/games/gta5/S0_RUNBOOK.md)와 프레임 수집 뒤 실측으로 바꾼다.",
+    "범위: 스토리 모드 자유 이동의 배회 탐색만. 미션 목표, 지도·표지(map 섹션), 운전은 쓰지 않는다. 사람이 자유 이동 상태까지 준비한다.",
+    "입력은 OS 입력(SendInput)만. 메모리 읽기·주입·모드·게임 파일 수정 금지. BattlEye를 끈 실행(프로세스 GTA5_Enhanced.exe)에서만 입력을 보낸다. GTA5_Enhanced_BE.exe 창이면 BattlEye가 켜진 것이므로 입력을 보내지 않는다.",
+    "detect에는 지금 RuleClassifier가 아는 키(dark_gt, letterbox, default 등)만 쓴다. K0 키 이름(template, hsv_frac, perception.knn, motion_roi)은 12-03에 정해졌지만 K1이 main에 병합되기 전에는 지금 분류기가 template·hsv_frac을 거부해 런타임이 멈춘다. 그래서 단서는 detect_plan에 적어 두고 K1 병합 뒤 템플릿 이미지와 함께 detect로 옮긴다. detect_plan은 검증기와 런타임이 읽지 않는다.",
+    "지금 규칙만으로는 일시정지 메뉴·지도·휴대폰·WASTED를 가리지 못한다(전부 gameplay로 본다). 입력 실행은 K1(템플릿·HSV·kNN)이 카드에 반영된 뒤에 한다. 그 전에는 --dry-input 기록과 S0 확인만 한다.",
+    "Enter는 어떤 조작·매크로에도 쓰지 않는다. 확인 대화상자(alert)에서 Enter는 '예'라서 GTA Online 진입이나 게임 종료로 이어질 수 있다. 되돌리기는 Esc·Backspace만 쓴다.",
+    "Alt(캐릭터 전환 휠, Online 칸이 있다)는 입력 프로세스가 예약 키로 막는다(harness/keys.py RESERVED)."
+  ],
+  "build": {
+    "executable": "C:/Program Files/Rockstar Games/Grand Theft Auto V Enhanced/GTA5_Enhanced.exe",
+    "process": "GTA5_Enhanced.exe",
+    "window_title": "Grand Theft Auto V",
+    "window_title_match": "prefix",
+    "launch": null,
+    "launcher": "Rockstar Games Launcher (PlayGTAV.exe가 런처를 거쳐 게임을 띄운다). 사람이 런처로 실행하고 자유 이동까지 준비한다",
+    "build_id": "GTA5_Enhanced.exe 1.0.1158.16 (versioninfo.txt, 2026-12-03)",
+    "note": "창 제목은 추정이라 앞부분 일치로 찾는다. S0의 window 항목이 실제 제목·프로세스를 기록한다. BattlEye가 켜지면 프로세스가 GTA5_Enhanced_BE.exe다(추정, versioninfo.txt에 두 실행 파일이 있다)",
+    "anticheat_processes": [
+      "GTA5_Enhanced_BE.exe",
+      "BEService.exe",
+      "BEService_x64.exe"
+    ],
+    "anticheat_note": "s0_check가 이 중 하나라도 떠 있으면 입력을 보내지 않는다. BattlEye를 끈 실행에서 BEService가 뜨지 않는지는 S0에서 확인한다(추정)"
+  },
+  "capabilities": {
+    "pausable": true,
+    "jump": true,
+    "auto_respawn": true
+  },
+  "input": {
+    "modes": [
+      "os"
+    ],
+    "default": "os"
+  },
+  "controls": {
+    "forward": {
+      "key": "w"
+    },
+    "back": {
+      "key": "s"
+    },
+    "left": {
+      "key": "a"
+    },
+    "right": {
+      "key": "d"
+    },
+    "jump": {
+      "key": "space"
+    },
+    "sprint": {
+      "key": "shift",
+      "note": "누르고 있으면 달린다(추정: 연타하면 더 빠르다)"
+    },
+    "look": {
+      "units_per_degree": null,
+      "note": "마우스 시점. 보정값은 S0 뒤에 잰다. 그 전에는 코어 기본값"
+    },
+    "menu_back": {
+      "key": "escape",
+      "note": "일시정지 메뉴·지도를 닫는다. 게임플레이 중에 누르면 일시정지 메뉴(지도 탭)가 열린다"
+    },
+    "phone_back": {
+      "key": "backspace",
+      "note": "휴대폰을 닫는다(추정: 오른쪽 클릭도 된다)"
+    },
+    "pause": {
+      "key": "escape"
+    },
+    "interact": null,
+    "skip": null,
+    "advance": null,
+    "enter_vehicle": null
+  },
+  "controls_note": "interact를 비운 까닭: F는 차에 타기·차 뺏기라 수배가 붙고 운전 상태로 바뀐다(범위 밖). E는 경적·상황 행동(추정). 컷신 건너뛰기(skip)와 대화 넘기기(advance)는 자유 이동에서 쓸 일이 없어 비운다",
+  "screen": {
+    "hud_rois": {
+      "minimap": [
+        0.012,
+        0.745,
+        0.175,
+        0.975
+      ],
+      "help_text": [
+        0.008,
+        0.012,
+        0.32,
+        0.16
+      ],
+      "wanted_stars": [
+        0.78,
+        0.02,
+        0.99,
+        0.085
+      ],
+      "subtitles": [
+        0.2,
+        0.86,
+        0.8,
+        0.95
+      ],
+      "phone": [
+        0.72,
+        0.42,
+        0.93,
+        0.98
+      ]
+    },
+    "note": "1280x720 창 기준, 전부 추정. ocr_lang은 게임 언어를 사용자에게 확인한 뒤 고친다(한국어면 'kor+eng')",
+    "ocr_lang": "eng"
+  },
+  "perception": {
+    "motion_roi": {
+      "exclude": [
+        [
+          0.012,
+          0.745,
+          0.175,
+          0.975
+        ],
+        [
+          0.008,
+          0.012,
+          0.32,
+          0.16
+        ],
+        [
+          0.78,
+          0.02,
+          0.99,
+          0.085
+        ],
+        [
+          0.2,
+          0.86,
+          0.8,
+          0.95
+        ]
+      ],
+      "stat": "median"
+    },
+    "note": "K0 키(12-03). motion_roi는 미니맵·도움말·수배 별·자막을 뺀 화면의 움직임(self_motion)이다. 도심의 차량·NPC가 판정을 흔들지 않게 칸별 차이의 중앙값(median)을 쓴다. 영역은 추정이라 프레임 수집 뒤 고친다. perception.knn은 라벨 폴더가 생긴 뒤 넣는다(경로가 없으면 K1 런타임이 읽지 못한다)"
+  },
+  "states": {
+    "gameplay": {
+      "class": "gameplay",
+      "detect": [
+        {
+          "default": true
+        }
+      ],
+      "detect_plan": [
+        {
+          "kind": "template",
+          "roi": "minimap",
+          "note": "왼쪽 아래 원형·사각 미니맵 테두리와 체력·방어 막대가 있으면 게임플레이"
+        }
+      ]
+    },
+    "pause_map": {
+      "class": "menu",
+      "detect": [],
+      "detect_plan": [
+        {
+          "kind": "template",
+          "roi": [
+            0.0,
+            0.0,
+            1.0,
+            0.16
+          ],
+          "note": "위쪽 탭 줄(MAP, BRIEF, STATS, SETTINGS, GAME, ONLINE...)과 캐릭터 이름. 지도 탭이 선택되고 화면 대부분이 지도"
+        },
+        {
+          "kind": "knn",
+          "note": "Esc 직후 화면. 수집 프레임으로 라벨"
+        }
+      ]
+    },
+    "pause_menu": {
+      "class": "menu",
+      "detect": [],
+      "detect_plan": [
+        {
+          "kind": "template",
+          "roi": [
+            0.0,
+            0.0,
+            1.0,
+            0.16
+          ],
+          "note": "위쪽 탭 줄은 같고 지도가 아닌 탭(BRIEF/STATS/SETTINGS/GAME 등)이 선택됨. 배경이 어둡게 흐림"
+        }
+      ]
+    },
+    "phone": {
+      "class": "menu",
+      "detect": [],
+      "detect_plan": [
+        {
+          "kind": "template",
+          "roi": "phone",
+          "note": "오른쪽 아래 세로 휴대폰 화면(앱 격자). 위 화살표로 열린다. 게임은 계속 돈다"
+        }
+      ]
+    },
+    "wasted": {
+      "class": "dead",
+      "detect": [],
+      "detect_plan": [
+        {
+          "kind": "hsv_frac",
+          "roi": [
+            0.0,
+            0.0,
+            1.0,
+            1.0
+          ],
+          "note": "화면 전체가 흑백으로 바래고 가운데에 붉은 'WASTED' 글자"
+        },
+        {
+          "kind": "text",
+          "roi": [
+            0.3,
+            0.4,
+            0.7,
+            0.6
+          ],
+          "pattern": "WASTED",
+          "note": "언어 설정에 따라 다를 수 있다(추정)"
+        }
+      ]
+    },
+    "busted": {
+      "class": "dead",
+      "detect": [],
+      "detect_plan": [
+        {
+          "kind": "text",
+          "roi": [
+            0.3,
+            0.4,
+            0.7,
+            0.6
+          ],
+          "pattern": "BUSTED",
+          "note": "체포. WASTED와 같은 흑백 화면에 다른 글자(추정)"
+        }
+      ]
+    },
+    "loading": {
+      "class": "loading",
+      "detect": [
+        {
+          "dark_gt": 0.96
+        }
+      ],
+      "detect_plan": [
+        {
+          "kind": "template",
+          "roi": [
+            0.85,
+            0.88,
+            1.0,
+            1.0
+          ],
+          "note": "오른쪽 아래 도는 로딩 표시. 부활·저장·빠른 이동 때 검은 화면"
+        }
+      ]
+    },
+    "cutscene": {
+      "class": "cutscene",
+      "detect": [
+        {
+          "letterbox": true
+        }
+      ],
+      "detect_plan": [
+        {
+          "kind": "note",
+          "note": "위아래 검은 띠. 자유 이동에서는 드물다(무작위 이벤트, 안전가옥 진입). 건너뛰기 키를 비웠으므로 예산 동안 기다린다"
+        }
+      ]
+    },
+    "alert": {
+      "class": "menu",
+      "detect": [],
+      "detect_plan": [
+        {
+          "kind": "template",
+          "roi": [
+            0.2,
+            0.3,
+            0.8,
+            0.7
+          ],
+          "note": "검은 배경 가운데 'Alert'/'경고' 제목과 확인·취소 안내. Enter 금지, Esc로 취소"
+        }
+      ]
+    },
+    "launcher_landing": {
+      "class": "forbidden",
+      "detect": [],
+      "detect_plan": [
+        {
+          "kind": "template",
+          "roi": [
+            0.0,
+            0.0,
+            1.0,
+            1.0
+          ],
+          "note": "시작 화면(스토리 모드 / GTA Online 선택, 추정). 자유 이동 중에 나타나면 게임이 처음 화면으로 돌아간 것이다. GTA Online으로 가는 화면이라 금지로 둔다"
+        }
+      ]
+    },
+    "online_tab": {
+      "class": "forbidden",
+      "detect": [],
+      "detect_plan": [
+        {
+          "kind": "template",
+          "roi": [
+            0.0,
+            0.0,
+            1.0,
+            0.16
+          ],
+          "note": "일시정지 메뉴에서 ONLINE 탭이 선택된 화면"
+        }
+      ]
+    },
+    "online_loading": {
+      "class": "forbidden",
+      "detect": [],
+      "detect_plan": [
+        {
+          "kind": "text",
+          "roi": [
+            0.0,
+            0.8,
+            1.0,
+            1.0
+          ],
+          "pattern": "GTA Online",
+          "note": "GTA Online 로딩·접속 화면(추정). BattlEye를 끄면 들어가지 못하지만 화면은 금지로 둔다"
+        }
+      ]
+    }
+  },
+  "transitions": [
+    {
+      "from": "gameplay",
+      "to": "pause_map",
+      "action": "pause",
+      "macro": [
+        {
+          "tap": "escape",
+          "ms": 80
+        }
+      ],
+      "expect_ms": 2500
+    },
+    {
+      "from": "pause_map",
+      "to": "gameplay",
+      "action": "resume",
+      "macro": [
+        {
+          "tap": "escape",
+          "ms": 80
+        }
+      ],
+      "expect_ms": 3000
+    },
+    {
+      "from": "pause_menu",
+      "to": "gameplay",
+      "action": "resume",
+      "macro": [
+        {
+          "tap": "escape",
+          "ms": 80
+        }
+      ],
+      "expect_ms": 3000,
+      "note": "하위 메뉴 안이면 Esc 한 번으로 탭 줄로만 나온다(추정). 그러면 다음 전이를 다시 잡는다. Esc를 매크로에 두 번 넣지 않는다: 첫 번째로 닫히면 두 번째가 다시 연다"
+    },
+    {
+      "from": "phone",
+      "to": "gameplay",
+      "action": "close_phone",
+      "macro": [
+        {
+          "tap": "backspace",
+          "ms": 80
+        }
+      ],
+      "expect_ms": 2000
+    },
+    {
+      "from": "alert",
+      "to": "gameplay",
+      "action": "cancel_alert",
+      "macro": [
+        {
+          "tap": "escape",
+          "ms": 80
+        }
+      ],
+      "expect_ms": 3000,
+      "note": "취소 뒤 일시정지 메뉴로 갈 수도 있다(추정). 그러면 pause_menu → gameplay를 잇는다"
+    },
+    {
+      "from": "wasted",
+      "to": "gameplay",
+      "action": "wait_respawn",
+      "macro": [],
+      "expect_ms": 30000,
+      "note": "자동 부활(병원 앞). 입력 없이 기다린다"
+    },
+    {
+      "from": "busted",
+      "to": "gameplay",
+      "action": "wait_respawn",
+      "macro": [],
+      "expect_ms": 30000,
+      "note": "자동 석방(경찰서 앞). 입력 없이 기다린다"
+    }
+  ],
+  "objective_types": {},
+  "default_actions": {
+    "gameplay": "explore_roam",
+    "menu": "recover_menu",
+    "dead": "recover_dead",
+    "loading": "recover_loading",
+    "cutscene": "recover_cutscene",
+    "forbidden": "recover_forbidden",
+    "unknown": "recover_unknown"
+  },
+  "rules": {
+    "budgets_ms": {
+      "loading": 120000,
+      "cutscene": 90000,
+      "menu": 10000,
+      "dialog": 30000,
+      "dead": 45000,
+      "stuck": 60000,
+      "unknown": 30000
+    },
+    "forbidden_states": [
+      "launcher_landing",
+      "online_tab",
+      "online_loading"
+    ],
+    "not_bugs": [
+      "사망(WASTED)과 체포(BUSTED): 자동 부활·석방이라 기다린다. 버그가 아니다",
+      "수배(별): 게임 규칙이다. 버그가 아니다",
+      "NPC·차량이 부딪히거나 넘어뜨리는 것: 게임 물리다",
+      "휴대폰 전화·문자 알림, 왼쪽 위 도움말: 자유 이동 중 자연히 뜬다",
+      "밤·비·안개로 어두운 화면: 게임 시간과 날씨다"
+    ],
+    "probe": {
+      "allowed": [],
+      "session_ratio": 0.0,
+      "max_ms": 20000,
+      "cooldown_ms": 120000
+    }
+  }
+}
