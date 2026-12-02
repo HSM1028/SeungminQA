@@ -276,32 +276,50 @@ class GameProcess:
     def __init__(self, pid: int, api: Any = None) -> None:
         self.pid = pid
         self._api = api if api is not None else _Kernel32Process()
+        self._lock = threading.Lock()             # 감시 스레드가 기다리는 중에 핸들을 닫지 않는다
         self._handle = self._api.open(pid)
         self.opened = self._handle is not None
 
     def exit_code(self, wait_s: float = 0.0) -> Optional[int]:
         """종료 코드. wait_s까지 끝나기를 기다린다. 아직 살아 있으면 STILL_ACTIVE, 핸들이 없거나 못 읽으면 None."""
-        if self._handle is None:
-            return None
-        if wait_s > 0:
-            self._api.wait(self._handle, int(wait_s * 1000))
-        return self._api.exit_code(self._handle)
+        with self._lock:
+            handle = self._handle
+            if handle is None:
+                return None
+            if wait_s > 0:
+                self._api.wait(handle, int(wait_s * 1000))
+            return self._api.exit_code(handle)
 
     def close(self) -> None:
-        if self._handle is not None:
-            self._api.close(self._handle)
-            self._handle = None
+        with self._lock:
+            if self._handle is not None:
+                self._api.close(self._handle)
+                self._handle = None
+
+
+def gone_verdict(game_proc: Optional[GameProcess], process: Any,
+                 wait_s: float = EXIT_WAIT_S) -> tuple[Optional[int], str, Optional[str]]:
+    """게임 창이 사라졌을 때 (종료 코드, 종료 사유, 남길 메모 또는 None).
+
+    창 주인 프로세스의 핸들이 있으면 그 종료 코드를, 없으면 우리가 띄운 프로세스(--exe)의 poll()을 본다.
+    """
+    code = game_proc.exit_code(wait_s) if game_proc is not None else None
+    if code is None and process is not None:
+        code = process.poll()
+    note = (f'게임 창이 사라졌지만 프로세스가 {wait_s:g}초 뒤에도 살아 있습니다'
+            if code == STILL_ACTIVE else None)
+    return code, end_reason_for_exit(code), note
 
 
 def _open_game_process(hwnd: int, notes: list) -> Optional[GameProcess]:
     """창 주인 프로세스의 핸들. 못 열면 까닭을 notes에 적고 None(종료 사유는 예전처럼 판정한다)."""
     try:
-        from agent.harness.winapi import RealWinBackend
-        ident = RealWinBackend().identity(hwnd)
-        if not ident:
+        from agent.harness.winapi import Win32
+        pid = Win32().window_pid(hwnd)            # 관리자 권한 게임도 pid는 읽힌다(identity는 exe 경로까지 읽어야 한다)
+        if not pid:
             notes.append('game_process: 창의 프로세스를 알지 못해 종료 코드를 볼 수 없습니다')
             return None
-        proc = GameProcess(ident[0])
+        proc = GameProcess(pid)
     except Exception as exc:                      # noqa: BLE001
         notes.append(f'game_process: {type(exc).__name__}: {exc}')
         return None
@@ -326,12 +344,14 @@ def _render_r0(out: Path, notes: list) -> Optional[dict]:
         return None
     try:
         result = render_session(out)
+        errors = result.get('errors') if isinstance(result, dict) else None
+        if errors:
+            errors = list(errors)
+            notes.append(f'r0: 보고서 오류 {len(errors)}건: {errors[0]}')
+        json.dumps(result, default=str)           # summary에 넣을 수 있는지(키가 문자열이 아니면 여기서 실패)
     except Exception as exc:                      # noqa: BLE001
         notes.append(f'r0: 보고서를 만들지 못했습니다: {type(exc).__name__}: {exc}')
         return None
-    errors = result.get('errors') if isinstance(result, dict) else None
-    if errors:
-        notes.append(f'r0: 보고서 오류 {len(errors)}건: {errors[0]}')
     return result
 
 
@@ -437,6 +457,17 @@ def run_session(opt: SessionOptions) -> dict:
     writer = JsonlWriter(str(out / 'timeline.jsonl'), bus.subscribe('writer', maxsize=200_000))
     writer.start()
     emit = bus.emit
+    # 실시간 탐지기는 첫 사건(session_start)부터 받아야 한다. 기록 재생(incidents/replay.py)은 타임라인 전체를 읽으므로,
+    # 늦게 구독하면 실행 중의 후보와 재생의 후보가 어긋난다
+    from agent.incidents.detectors import default_detectors
+    from agent.incidents.perf_detectors import default_perf_detectors
+    detectors = default_detectors() + (default_perf_detectors() if opt.perf else [])
+    pipeline = IncidentPipeline(emit, detectors=detectors)
+    incident_sub = bus.subscribe('incidents', maxsize=200_000)
+    incidents_stop = threading.Event()
+    incident_thread = threading.Thread(target=pipeline.run, args=(incident_sub, incidents_stop),
+                                       name='incidents', daemon=True)
+    incident_thread.start()
     input_mode = None
     try:
         input_mode = card.resolve_input(opt.input)
@@ -449,9 +480,9 @@ def run_session(opt: SessionOptions) -> dict:
     process = None
     game_proc: Optional[GameProcess] = None
     exit_code: Optional[int] = None
+    watcher: Optional[threading.Thread] = None
     backend = capture = recorder = advisor = actuator = None
     perf_sources: list = []
-    incidents_stop = threading.Event()
     stop = threading.Event()
     reason = 'done'
     agent = None
@@ -538,15 +569,6 @@ def run_session(opt: SessionOptions) -> dict:
             from agent.slm.client import LmStudioClient
             advisor = Advisor(LmStudioClient(model=opt.model), clock=clock, emit=emit)
 
-        from agent.incidents.detectors import default_detectors
-        from agent.incidents.perf_detectors import default_perf_detectors
-        detectors = default_detectors() + (default_perf_detectors() if opt.perf else [])
-        pipeline = IncidentPipeline(emit, detectors=detectors)
-        incident_sub = bus.subscribe('incidents', maxsize=200_000)
-        incident_thread = threading.Thread(target=pipeline.run, args=(incident_sub, incidents_stop),
-                                           name='incidents', daemon=True)
-        incident_thread.start()
-
         if opt.driver == 'slm_only':
             from agent.runtime.slm_only import SlmOnlyAgent
             agent = SlmOnlyAgent(card, capture, actuator, clock=clock, emit=emit,
@@ -580,13 +602,9 @@ def run_session(opt: SessionOptions) -> dict:
                     state = _window_state(hwnd)
                     if state == 'gone':
                         # 런처는 게임을 띄우고 0으로 끝난다. 그래서 창을 보고, 종료 코드는 창 주인 프로세스의 핸들에서 읽는다
-                        if game_proc is not None:
-                            exit_code = game_proc.exit_code(EXIT_WAIT_S)
-                        if exit_code is None and process is not None:
-                            exit_code = process.poll()
-                        if exit_code == STILL_ACTIVE:
-                            notes.append(f'게임 창이 사라졌지만 프로세스가 {EXIT_WAIT_S:g}초 뒤에도 살아 있습니다')
-                        reason = end_reason_for_exit(exit_code)
+                        exit_code, reason, note = gone_verdict(game_proc, process)
+                        if note:
+                            notes.append(note)
                         stop.set()
                     elif state == 'minimized':
                         # 실측: 창이 최소화되자 캡처가 마지막 화면만 되풀이해 줬고, 에이전트는 눈먼 줄 모른 채
@@ -611,7 +629,8 @@ def run_session(opt: SessionOptions) -> dict:
                                      '(창이 응답 없음 대체 창으로 바뀌었거나, 다른 가상 데스크톱에 있거나, '
                                      '전체 화면 앱이 앞에 있을 때 생깁니다)')
 
-        threading.Thread(target=watch, name='session-watch', daemon=True).start()
+        watcher = threading.Thread(target=watch, name='session-watch', daemon=True)
+        watcher.start()
         try:
             agent.run(stop, opt.seconds)
         except KeyboardInterrupt:
@@ -620,6 +639,10 @@ def run_session(opt: SessionOptions) -> dict:
         reason = f'error: {type(exc).__name__}: {exc}'
     finally:
         stop.set()
+        # 감시 스레드가 창이 사라진 뒤 종료 코드를 기다리는 중일 수 있다. 끝날 때까지 기다려야 종료 사유가
+        # session_end보다 늦게 바뀌지 않고, 쓰고 있는 프로세스 핸들을 닫지 않는다
+        if watcher is not None:
+            watcher.join(EXIT_WAIT_S + 1.0)
         for closer in (
             lambda: actuator.close() if hasattr(actuator, 'close') else None,
             *[src.stop for src in perf_sources],

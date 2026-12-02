@@ -12,7 +12,7 @@ from unittest import mock
 from agent.__main__ import main
 from agent.runtime import session as sess
 from agent.runtime.session import (STILL_ACTIVE, GameProcess, SessionOptions, _render_r0, end_reason_for_exit,
-                                   run_session)
+                                   gone_verdict, run_session)
 
 
 class FakeProcApi:
@@ -82,6 +82,80 @@ class GameProcessTest(unittest.TestCase):
         self.assertIsNone(proc.exit_code())
 
 
+class FakePopen:
+    def __init__(self, code):
+        self.code = code
+
+    def poll(self):
+        return self.code
+
+
+class GoneVerdictTest(unittest.TestCase):
+    """게임 창이 사라졌을 때의 판정. 런처로 띄웠거나 붙은 게임은 핸들로, --exe는 poll()로 본다."""
+
+    def test_handle_crash_code_is_crash(self):
+        proc = GameProcess(1, FakeProcApi(code=0xC0000005))
+        self.assertEqual(gone_verdict(proc, None), (0xC0000005, 'crash', None))
+
+    def test_handle_zero_is_game_exit(self):
+        self.assertEqual(gone_verdict(GameProcess(1, FakeProcApi(code=0)), None), (0, 'game_exit', None))
+
+    def test_still_alive_is_game_exit_with_a_note(self):
+        code, reason, note = gone_verdict(GameProcess(1, FakeProcApi(code=STILL_ACTIVE)), None, wait_s=0.0)
+        self.assertEqual((code, reason), (STILL_ACTIVE, 'game_exit'))
+        self.assertIn('살아 있습니다', note)
+
+    def test_waits_for_the_process_to_end(self):
+        api = FakeProcApi(code=STILL_ACTIVE, after_wait=3)
+        self.assertEqual(gone_verdict(GameProcess(1, api), None, wait_s=5.0)[:2], (3, 'crash'))
+
+    def test_without_handle_falls_back_to_our_child_like_before(self):
+        self.assertEqual(gone_verdict(None, FakePopen(1))[:2], (1, 'crash'))
+        self.assertEqual(gone_verdict(None, FakePopen(0))[:2], (0, 'game_exit'))
+        self.assertEqual(gone_verdict(None, FakePopen(None))[:2], (None, 'game_exit'))
+        self.assertEqual(gone_verdict(None, None)[:2], (None, 'game_exit'))
+        unopened = GameProcess(1, FakeProcApi(handle=None))
+        self.assertEqual(gone_verdict(unopened, FakePopen(2))[:2], (2, 'crash'))
+
+
+class OpenGameProcessTest(unittest.TestCase):
+    def patched(self, pid=None, error=None, handle=7):
+        win = mock.Mock()
+        if error is not None:
+            win.return_value.window_pid.side_effect = error
+        else:
+            win.return_value.window_pid.return_value = pid
+        return (mock.patch('agent.harness.winapi.Win32', win),
+                mock.patch.object(sess, '_Kernel32Process', lambda: FakeProcApi(handle=handle)))
+
+    def run_open(self, **kw):
+        notes = []
+        a, b = self.patched(**kw)
+        with a, b:
+            proc = sess._open_game_process(123, notes)
+        return proc, notes
+
+    def test_opens_the_window_owner(self):
+        proc, notes = self.run_open(pid=4321)
+        self.assertEqual(proc.pid, 4321)
+        self.assertEqual(notes, [])
+
+    def test_unknown_pid_is_a_note(self):
+        proc, notes = self.run_open(pid=0)
+        self.assertIsNone(proc)
+        self.assertIn('game_process', notes[0])
+
+    def test_open_failure_is_a_note(self):
+        proc, notes = self.run_open(pid=4321, handle=None)
+        self.assertIsNone(proc)
+        self.assertIn('4321', notes[0])
+
+    def test_exception_is_a_note(self):
+        proc, notes = self.run_open(error=OSError('boom'))
+        self.assertIsNone(proc)
+        self.assertIn('OSError: boom', notes[0])
+
+
 class RenderR0Test(unittest.TestCase):
     def fake_report(self, fn):
         module = types.ModuleType('agent.report')
@@ -116,6 +190,13 @@ class RenderR0Test(unittest.TestCase):
         self.assertEqual(result['session'], ['a.md', 'a.html'])
         self.assertEqual(notes, ['r0: 보고서 오류 1건: perf: 판정 불가'])
 
+    def test_odd_results_are_notes_not_crashes(self):
+        for result in ({'errors': 3}, {Path('a'): 'x'}):
+            notes = []
+            with self.subTest(result=result), self.fake_report(lambda out, r=result: r):
+                self.assertIsNone(_render_r0(Path('x'), notes))
+                self.assertTrue(notes[0].startswith('r0: 보고서를 만들지 못했습니다'))
+
     def test_clean_success_leaves_no_note(self):
         notes = []
         with self.fake_report(lambda out: {'errors': []}):
@@ -149,11 +230,48 @@ class RunSessionLaunchTest(unittest.TestCase):
         self.assertIn('--exe와 --launch', summary['end_reason'])
         launch.assert_not_called()
 
+    def test_launch_uses_the_card_value_then_waits_for_the_window(self):
+        waited = []
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sess, '_launch') as launch, \
+                mock.patch.object(sess, '_wait_window', side_effect=lambda t, s, m: waited.append((t, s, m)) or 0), \
+                mock.patch.dict(sys.modules, {'agent.report': None}):
+            summary = run_session(SessionOptions(game='stardew', out=tmp, slm=False, perf=False, launch=True))
+        launch.assert_called_once_with('steam://rungameid/413150')
+        self.assertEqual(waited, [('Stardew Valley', 60.0, 'prefix')])     # 우리가 띄웠으니 카드의 대기 시간
+        self.assertIn('게임 창을 찾지 못했습니다', summary['end_reason'])
+        self.assertIn('launch: steam://rungameid/413150', summary['notes'])
+
     def test_r0_failure_keeps_reason_and_is_only_a_note(self):
         summary, on_disk, _ = self.run_quick(launch=True)
         self.assertIsNone(on_disk['r0'])
         self.assertTrue(any(n.startswith('r0: ') for n in on_disk['notes']))
         self.assertTrue(on_disk['end_reason'].startswith('error:'))
+
+
+class Recorder:
+    """탐지기 자리에 넣어 받은 사건 종류를 남긴다."""
+
+    def __init__(self):
+        self.kinds = []
+
+    def feed(self, event):
+        self.kinds.append(event.get('kind'))
+        return []
+
+
+class DetectorsSeeSessionStartTest(unittest.TestCase):
+    """실시간 탐지기는 첫 사건부터 받는다. 기록 재생과 같은 사건을 보아야 후보가 어긋나지 않는다."""
+
+    def test_detectors_receive_session_start_and_clock_pair(self):
+        rec = Recorder()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch('agent.incidents.detectors.default_detectors', return_value=[rec]), \
+                mock.patch.object(sess, '_launch', side_effect=AssertionError('띄우면 안 된다')), \
+                mock.patch.dict(sys.modules, {'agent.report': None}):
+            run_session(SessionOptions(game='arena', out=tmp, slm=False, perf=False, launch=True))
+        self.assertEqual(rec.kinds[:2], ['session_start', 'clock_pair'])
+        self.assertIn('session_end', rec.kinds)
 
 
 class CliLaunchTest(unittest.TestCase):
