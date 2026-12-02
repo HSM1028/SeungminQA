@@ -74,9 +74,10 @@ class ApproachCue:
     """화면에 보이는 단서 쪽으로 돌아서 걸어간다.
 
     신선한 단서(fresh_ms 안)가 있으면 그 방위(heading)로 tol_deg 안까지 돌고 전진한다. 마지막으로 본 거리와 방위를 기억한다.
-    단서를 잃으면(판이 발밑으로 들어가 화면에서 사라졌을 수 있다) 마지막으로 본 프레임부터
+    단서를 잃으면(출구는 판이 발밑으로 들어가 화면에서 사라졌을 수 있다) 마지막으로 본 프레임부터
     (마지막 거리 + extra_m) / map.walk_mps 가 될 때까지 마지막 방위로 계속 걷고, 그 뒤에는 키를 떼고 FAILURE다.
-    닿았다면 과제 문구가 바뀌어 위쪽 트리가 이 잎을 끊는다. 신선한 단서를 본 적이 없으면 바로 FAILURE.
+    출구는 닿았다면 과제 문구가 바뀌어 위쪽 트리가 이 잎을 끊는다. 단말기(kind "terminal")는 닿아도 과제 문구가
+    바뀌지 않고, 안내("Hold E")가 읽히면 트리의 켜기 가지가 이 잎을 끊는다. 신선한 단서를 본 적이 없으면 바로 FAILURE.
     막힘이 새로 서거나 ms가 지나거나 입력이 거부돼도 키를 떼고 FAILURE. 사건은 내지 않는다.
     fresh_ms는 트리의 cue_seen 기준(max_age_ms)과 같아야 한다. 작으면 트리가 접근 가지에 들어온 틱에
     이 잎이 '신선한 단서를 본 적 없음'으로 바로 FAILURE를 내고 쿨다운만 날린다.
@@ -155,18 +156,29 @@ class ApproachCue:
 class GoToLandmark(ExploreVisual):
     """기억해 둔 표지 쪽으로 화면 탐색(ExploreVisual)의 hop으로 간다. 지도 그래프의 경로는 쓰지 않는다.
 
-    칸은 SpatialMap.choose_toward가 고른다. avoid에는 이번 시도에서 이미 고른 (노드, 칸)과, 방금 온 쪽으로
-    바로 되돌아가는 칸을 넣는다. 갈 칸이 없으면 avoid를 비워 한 번 더 묻고, 그래도 없으면 ExploreVisual의 평소 고르기로 내려간다.
+    칸은 SpatialMap.choose_toward가 고른다. 순서는 다음과 같다.
+    1. avoid에 이번 시도에서 이미 고른 (노드, 칸)과, 방금 온 쪽으로 바로 되돌아가는 칸을 넣어 표지 쪽 칸을 고른다.
+    2. 없으면 되돌아가는 칸만 풀고(이번 시도에서 고른 칸은 계속 피한다) 다시 고른다. 막다른 노드(도착한 칸만 OPEN이고
+       나머지는 BLOCKED)에서 걸어 나올 길이다. 되돌아가는 칸이 따로 없었으면(avoid가 고른 칸뿐이면) 다시 묻지 않는다.
+    3. 그래도 없으면 ExploreVisual의 평소 고르기(SpatialMap.choose)로 내려간다.
+    4. 그것도 없으면 ExploreVisual.tick이 FAILURE를 내고 failed로 끝난다(아래).
+    avoid를 통째로 비워 다시 묻지 않는다: 걸어 본 칸(OPEN)은 벽 앞에서 멈춰도 막힘으로 적히지 않아(SpatialMap.set_dir은
+    모르는 칸만 바꾼다) 비우면 같은 칸이 되풀이해 골라진다. 12-02 확인 실행에서 표지 쪽이 벽인 방을 90초 맴돌았다.
+    그래서 한 시도(start부터 끝까지) 안에서 표지 쪽 고르기로는 같은 (노드, 칸)이 두 번 나오지 않는다(_picked는 start에서만 빈다).
     표지는 틱마다 services['landmarks'].best로 다시 읽는다. 끝나는 방식(goto_end의 result):
     arrived  단서(cues[kind])가 1초 안으로 보인다(가는 중이든 도착해 둘러보는 중이든). SUCCESS.
     no_cue   표지에서 arrive_m 안에 들어와 제자리에서 90도씩 돌며 네 방향을 보았는데 단서가 없었다. refute를 부르고
              landmark_refuted를 낸다. FAILURE.
     timeout  ms가 지났다. ExploreVisual.tick이 SUCCESS를 돌려주는 경우(자기 ms가 찼을 때)도 같다. refute를 부르고
              landmark_refuted를 낸다(다다를 수 없는 표지에 갇혀 탐색이 멈추지 않게 쉬게 한다). FAILURE.
-    failed   hop이 연속 실패했거나(ExploreVisual.tick의 FAILURE) 표지가 없어졌거나 쉬는 시간에 들어갔거나 자세가 없거나
-             입력이 거부됐다. FAILURE. 이 가운데 hop 연속 실패만 refute를 부르고 landmark_refuted를 낸다(timeout과 같은 까닭).
+    failed   ExploreVisual.tick이 FAILURE를 낸 모든 경우: hop이 연속 실패했거나(MAX_FAILS), 고를 칸이 없거나(평소 고르기도
+             None), 걷기·돌기 입력이 거부됐거나, 지도나 전진 키가 없다. 이 경우는 refute를 부르고 landmark_refuted를 낸다
+             (timeout과 같은 까닭: 갈 곳이 없는 표지를 쉬게 하고 트리의 다른 가지에 넘긴다). FAILURE.
+             표지가 없어졌거나 쉬는 시간에 들어갔거나, 자세가 없거나, 둘러보는 중 입력이 거부된 경우도 failed지만
+             refute를 부르지 않는다. FAILURE.
     halted   halt됐다(시작했고 아직 끝나지 않았을 때 한 번).
-    refute를 부르는 끝은 landmark_refuted를 goto_end 앞에 낸다. arrived, halted와 나머지 failed는 refute를 부르지 않는다.
+    refute를 부르는 끝은 landmark_refuted를 goto_end 앞에 낸다. arrived, halted와, ExploreVisual.tick 밖에서 난 failed는
+    refute를 부르지 않는다.
     보정으로 지금 노드가 바뀌면 hop을 버리는 기존 동작(pose.fix_ns)은 ExploreVisual의 것이다.
 
     둘러보기는 ExploreVisual의 scan(지도의 안 본 칸을 view로 훑는다)을 쓰지 않는다. scan은 깊이 view가 살아 있어야 하고,
@@ -253,8 +265,8 @@ class GoToLandmark(ExploreVisual):
             back = (sector_of(bearing(prev.x, prev.z, cur.x, cur.z)) + SECTORS // 2) % SECTORS
             avoid.add((cur.id, back))
         target = smap.choose_toward(pose, lm.x, lm.z, now_ns, avoid=frozenset(avoid))
-        if target is None and avoid:
-            target = smap.choose_toward(pose, lm.x, lm.z, now_ns, avoid=frozenset())
+        if target is None and avoid != self._picked:  # 되돌아가는 칸만 풀어 준다(막다른 노드에서 걸어 나올 길)
+            target = smap.choose_toward(pose, lm.x, lm.z, now_ns, avoid=frozenset(self._picked))
         if target is None:
             target = super()._choose(smap, pose, now_ns)
         if target is not None:

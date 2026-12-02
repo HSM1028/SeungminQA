@@ -1033,30 +1033,30 @@ def _landmark_stats(seen, t_on, t0) -> dict:
     return out
 
 
-def _false_landmarks(seen, header, track, truth, pt, cam, geo, t0) -> dict:
-    """landmark_seen(exit) 사건 가운데 cause가 new·moved인 것(표지 위치를 새로 정한 관측)을 정답 시야로 가른다.
+def _false_landmarks(seen, header, track, truth, pt, cam, geo, t0, kind='exit') -> dict:
+    """landmark_seen(kind) 사건 가운데 cause가 new·moved인 것(표지 위치를 새로 정한 관측)을 정답 시야로 가른다. kind는 기본 'exit'.
 
-    사건마다 그 시각의 정답 자세(와 pitch_track의 pitch)로 target_truth를 내어 _frame_state(보임 판정은 성긴 격자 3점 이상,
-    거리 제한 없음)로 나눈다. false_set: 확실히 안 보이는 시각에 정해진 위치(오탐에서 생긴 표지).
+    사건마다 그 시각의 정답 자세(와 pitch_track의 pitch)로 target_truth를 내어 _frame_state(보임 판정은 성긴 격자
+    _need(kind, 3)점 이상. 출구 3, 단말기 2. 거리 제한 없음)로 나눈다. false_set: 확실히 안 보이는 시각에 정해진 위치(오탐에서 생긴 표지).
     visible: 보이는 시각. ambiguous: 애매한 시각. turning_excluded: 정답상 회전 중(match_poses의 turning)이라 정답 자세를
     믿을 수 없는 시각. out_of_track: 정답 로그가 앞뒤 150 ms를 덮지 못하는 시각. 이 넷과 아래 window_visible은 서로 겹치지 않는다.
     한계: 사건의 시각은 사건이 난 시각(t_ns)이지 표지를 정한 프레임의 시각이 아니다. 프레임은 사건보다 100 ms쯤 앞서
     찍혔을 수 있고(캡처, 지각, 판단 지연) 정답 자세와도 어긋난다. 그래서 사건 시각이 "확실히 안 보임"이어도 앞뒤 150 ms
     (50 ms 간격)의 정답 자세 가운데 하나라도 보임이나 애매함이면 오탐으로 세지 않고 window_visible로 센다.
     이 방법은 오탐을 적게 세는 쪽으로 기운다(실제 오탐이 보이는 자세 옆에서 났으면 놓친다).
-    header에 출구 위치가 없으면 모두 0이다."""
+    header에 그 종류의 위치(header[kind]['pos'])가 없으면 모두 0이다."""
     out = {'events': 0, 'false_set': 0, 'visible': 0, 'ambiguous': 0, 'turning_excluded': 0, 'window_visible': 0,
            'out_of_track': 0, 'false_set_s': []}
-    if not (header.get('exit') or {}).get('pos'):
+    if not (header.get(kind) or {}).get('pos'):
         return out
-    need = _need('exit', 3)
+    need = _need(kind, 3)
 
     def state(ns):
         x, z, yaw = truth.at(ns)
-        return _frame_state(target_truth(geo, header, 'exit', x, z, yaw, pitch_at(pt, ns), ns, cam), need, math.inf)
+        return _frame_state(target_truth(geo, header, kind, x, z, yaw, pitch_at(pt, ns), ns, cam), need, math.inf)
 
     for t, d in seen:
-        if d.get('kind') != 'exit' or d.get('cause') not in ('new', 'moved'):
+        if d.get('kind') != kind or d.get('cause') not in ('new', 'moved'):
             continue
         out['events'] += 1
         fp = match_poses([(None, t)], track, 0)
@@ -1127,8 +1127,8 @@ def _reached_exit_side(truth, graph, exit_room, t_on):
 def score_live(session_dir, truth_path, card, limit_s=600.0) -> dict:
     """실행이 끝난 세션 폴더 하나를 M4 판정 지표로 채점한다.
 
-    {'name', 'valid', 'reasons', 'meta', 'task', 'exit_room', 'landmarks', 'landmark_err_m', 'false_landmarks', 'goto',
-    'reached_exit_side_s'}. 시각(_s)은 모두 세션의 첫 정답 pose 기준 초다.
+    {'name', 'valid', 'reasons', 'meta', 'task', 'exit_room', 'landmarks', 'landmark_err_m', 'false_landmarks',
+    'false_landmarks_terminal', 'goto', 'reached_exit_side_s'}. 시각(_s)은 모두 세션의 첫 정답 pose 기준 초다.
     valid: summary.json이 있고 capture_fresh(새 프레임 비율)가 0.9 이상일 때만 참이다(map_eval.capture_fresh). 돌아온 곳 확인
     관련 값(agent.map.loop.observed 등)은 유효 판정에 쓰지 않고 meta에 남긴다.
     task: terminal_on_s, complete_s(정답 사건 terminal_on, task_complete. 없으면 None), completed(complete_s가 있고 limit_s 이하).
@@ -1137,7 +1137,8 @@ def score_live(session_dir, truth_path, card, limit_s=600.0) -> dict:
     landmark_err_m: 단말기를 켠 시각 직전의 landmark_seen(exit) 위치 오차(replay의 landmark_err_m과 같은 정의, _landmark_err).
     abs_m은 _align_point로 정답 좌표계에 옮긴 표지와 정답 출구의 거리, rel_m은 추정 자세에서 표지까지의 벡터와 정답
     자세에서 정답 출구까지의 벡터의 차다. 그런 사건이 없거나 정렬 기준(pose_est 범위의 첫 프레임)이 없으면 None.
-    false_landmarks: 오탐에서 생긴 표지(_false_landmarks). goto: 돌아가기 시도(_goto_attempts).
+    false_landmarks: 출구의 오탐에서 생긴 표지(_false_landmarks). false_landmarks_terminal: 같은 집계의 단말기 쪽(카드에
+    terminal 규칙이 없거나 header에 단말기 위치가 없으면 모두 0). goto: 돌아가기 시도(_goto_attempts).
     reached_exit_side_s: 단말기를 켤 때 출구 표지를 알던 실행만, 켠 뒤 출구 방 쪽에 닿기까지 걸린 초(없으면 None).
     timeline.jsonl이 없거나 정답 로그에 pose가 없으면 ValueError."""
     from agent.eval import loop_eval
@@ -1189,7 +1190,11 @@ def score_live(session_dir, truth_path, card, limit_s=600.0) -> dict:
         landmark_err = {**got, 'seen_s': _sec(t_lm, t0)}
 
     geo = ArenaGeometry(header, door_open_times(header, events))
-    false_lm = _false_landmarks(seen, header, track, truth, pitch_track(tevents, look_upd(card)), cam, geo, t0)
+    pt = pitch_track(tevents, look_upd(card))
+    false_lm = _false_landmarks(seen, header, track, truth, pt, cam, geo, t0)
+    # 카드에 단말기 표지 규칙이 없으면 단말기 사건은 세지 않는다(header를 비워 모두 0으로 낸다)
+    false_lm_terminal = _false_landmarks(seen, header if 'terminal' in card.landmarks() else {}, track, truth, pt, cam,
+                                         geo, t0, 'terminal')
 
     reached = None
     if t_on is not None and exit_room is not None and lms['exit']['known_at_terminal_on']:
@@ -1208,6 +1213,7 @@ def score_live(session_dir, truth_path, card, limit_s=600.0) -> dict:
             'exit_room': {'entries': entries, 'exit_room_entries': len(entries),
                           'completed_within_15s': sum(1 for e in entries if e['completed_within_15s'])},
             'landmarks': lms, 'landmark_err_m': landmark_err, 'false_landmarks': false_lm,
+            'false_landmarks_terminal': false_lm_terminal,
             'goto': _goto_attempts(tevents, t0), 'reached_exit_side_s': reached}
 
 
@@ -1217,7 +1223,8 @@ def evaluate_live(pairs, card, limit_s=600.0) -> dict:
     {'limit_s', 'runs'(전체 수), 'valid_runs', 'completed'(완주 수), 'completed_wilson'([하한, 상한] 95 %),
     'gate_pass'(유효 5회 이상이고 완주 3회 이상), 'terminal_on'({'runs', 'median_s'}), 'complete_s'(완주 시각 목록, 오름차순),
     'known_at_terminal_on'({종류: 수}), 'exit_room_entries'({'entries', 'completed_within_15s', 'ratio'}),
-    'goto'({결과: 수}), 'false_landmarks'(오탐 표지 집계의 합), 'reached_exit_side'({'known_runs', 'within_120s'}),
+    'goto'({결과: 수}), 'false_landmarks'(출구 오탐 표지 집계의 합), 'false_landmarks_terminal'(단말기 쪽 합. 게이트 판정에는
+    넣지 않는다), 'reached_exit_side'({'known_runs', 'within_120s'}),
     'invalid'([{'name', 'reasons'}]), 'results'(실행별 score_live 결과)}.
     score_live가 ValueError를 내는 세션(timeline 없음 등)은 무효로 치고 이유만 남긴 항목이 results에 들어간다."""
     results = []
@@ -1237,9 +1244,9 @@ def evaluate_live(pairs, card, limit_s=600.0) -> dict:
     for r in ok:
         for k, n in r['goto']['counts'].items():
             goto[k] = goto.get(k, 0) + n
-    false_lm = {k: sum(r['false_landmarks'][k] for r in ok)
-                for k in ('events', 'false_set', 'visible', 'ambiguous', 'turning_excluded', 'window_visible',
-                          'out_of_track')}
+    counted = ('events', 'false_set', 'visible', 'ambiguous', 'turning_excluded', 'window_visible', 'out_of_track')
+    false_lm = {k: sum(r['false_landmarks'][k] for r in ok) for k in counted}
+    false_lm_terminal = {k: sum(r['false_landmarks_terminal'][k] for r in ok) for k in counted}
     known_exit = [r for r in ok if r['landmarks']['exit']['known_at_terminal_on']]
     return {'limit_s': limit_s, 'runs': len(results), 'valid_runs': len(ok), 'completed': len(done),
             'completed_wilson': list(map_eval.wilson(len(done), len(ok))),
@@ -1248,7 +1255,7 @@ def evaluate_live(pairs, card, limit_s=600.0) -> dict:
             'known_at_terminal_on': {k: sum(1 for r in ok if r['landmarks'][k]['known_at_terminal_on']) for k in kinds},
             'exit_room_entries': {'entries': entries, 'completed_within_15s': quick,
                                   'ratio': quick / entries if entries else None},
-            'goto': goto, 'false_landmarks': false_lm,
+            'goto': goto, 'false_landmarks': false_lm, 'false_landmarks_terminal': false_lm_terminal,
             'reached_exit_side': {'known_runs': len(known_exit), 'within_120s': sum(
                 1 for r in known_exit if r['reached_exit_side_s'] is not None
                 and r['reached_exit_side_s'] <= EXIT_SIDE_WITHIN_S)},
@@ -1380,7 +1387,9 @@ def _replay_cmd(args):
 
 def _live_line(res):
     return (f"유효 {res['valid_runs']}/{res['runs']}회, 완주 {res['completed']}회, "
-            f"게이트 {'통과' if res['gate_pass'] else '미달'}")
+            f"게이트 {'통과' if res['gate_pass'] else '미달'}, "
+            f"출구 오탐 표지 {res['false_landmarks']['false_set']}건, "
+            f"단말기 오탐 표지 {res['false_landmarks_terminal']['false_set']}건")
 
 
 def _live_cmd(args):

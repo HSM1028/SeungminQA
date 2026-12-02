@@ -986,6 +986,76 @@ class ScoreLiveFalseLandmarkTest(LiveTestCase):
         self.assertEqual((fl['false_set'], fl['out_of_track']), (0, 1))
 
 
+class ScoreLiveFalseTerminalTest(LiveTestCase):
+    """단말기 landmark_seen도 정답 시야로 가른다. OPEN 헤더의 단말기 화면은 (12, -5.09)에서 +z를 본다(TargetTruthTest 참고)."""
+    TERM_NONE_POSE = (12.0, 3.0, 0.0, 1)       # 방 1에서 +z를 본다: 단말기 화면이 등 뒤라 촘촘한 격자로도 안 보인다
+    TERM_SEEN_POSE = (12.0, 0.0, 180.0, 1)     # 방 1 중심에서 -z를 본다: 화면 표본점 15개가 모두 보인다
+
+    def setUp(self):
+        super().setUp()
+        from agent.world.gamecard import GameCard
+        d = json.loads(json.dumps(self.card_dict))
+        d['perception']['landmarks']['terminal'] = {'hsv_lo': [85, 150, 80], 'hsv_hi': [100, 255, 255],
+                                                    'min_area': 0.0003, 'height_m': 1.0}
+        self.term_card = GameCard.from_dict(d)
+
+    def score_term(self, name='a', card=None, **kw):
+        sess, truth = self.live(name, **kw)
+        return landmark_eval.score_live(sess, truth, card or self.term_card)
+
+    def test_단말기가_안_보이는_시각에_정해진_위치는_단말기_쪽_오탐이고_출구_쪽에는_안_들어간다(self):
+        r = self.score_term(truth_fn=lambda ms: self.TERM_NONE_POSE,
+                            events=[seen_ev(1000, 'terminal', cause='new'), seen_ev(1200, 'terminal', cause='moved'),
+                                    seen_ev(1400, 'terminal', cause='seen')])
+        ft = r['false_landmarks_terminal']
+        self.assertEqual((ft['events'], ft['false_set'], ft['visible']), (2, 2, 0))
+        self.assertEqual(len(ft['false_set_s']), 2)
+        self.assertAlmostEqual(ft['false_set_s'][0], S(1000))
+        self.assertEqual(r['false_landmarks']['events'], 0)
+        self.assertEqual(r['false_landmarks']['false_set'], 0)
+
+    def test_단말기가_보이는_시각의_표지는_visible로_센다(self):
+        ft = self.score_term(truth_fn=lambda ms: self.TERM_SEEN_POSE,
+                             events=[seen_ev(1000, 'terminal', cause='new')])['false_landmarks_terminal']
+        self.assertEqual((ft['events'], ft['false_set'], ft['visible']), (1, 0, 1))
+
+    def test_단말기_사건이_있어도_출구_쪽_값은_그대로다(self):
+        exit_events = [seen_ev(1000, cause='new'), seen_ev(1200, cause='moved')]
+        term_events = [seen_ev(1100, 'terminal', cause='new'), seen_ev(1300, 'terminal', cause='moved')]
+        plain = self.score_term(name='a', truth_fn=lambda ms: self.TERM_NONE_POSE, events=exit_events)
+        mixed = self.score_term(name='b', truth_fn=lambda ms: self.TERM_NONE_POSE, events=exit_events + term_events)
+        self.assertEqual(mixed['false_landmarks'], plain['false_landmarks'])
+        self.assertEqual(mixed['false_landmarks_terminal']['false_set'], 2)
+
+    def test_evaluate_live는_단말기_오탐을_따로_더하고_게이트에는_넣지_않는다(self):
+        done = {'t_on_ms': 1000, 't_done_ms': 2500}
+        miss = {'t_on_ms': 1000}
+        events = [seen_ev(1000, 'terminal', cause='new')]
+        specs = [{**s, 'truth_fn': lambda ms: self.TERM_NONE_POSE, 'events': events} for s in [done] * 2 + [miss] * 3]
+        pairs = [self.live(f'r{i}', **spec) for i, spec in enumerate(specs)]
+        r = landmark_eval.evaluate_live(pairs, self.term_card)
+        self.assertEqual((r['false_landmarks_terminal']['events'], r['false_landmarks_terminal']['false_set']), (5, 5))
+        self.assertEqual((r['false_landmarks']['events'], r['false_landmarks']['false_set']), (0, 0))
+        self.assertEqual((r['valid_runs'], r['completed']), (5, 2))
+        self.assertFalse(r['gate_pass'])                    # 완주 2회라 미달 그대로(오탐 집계는 판정에 쓰지 않는다)
+
+    def test_단말기_사건이_없거나_카드에_단말기_규칙이_없으면_0이다(self):
+        ft = self.score_term(name='a', truth_fn=lambda ms: self.TERM_NONE_POSE,
+                             events=[seen_ev(1000, cause='new')])['false_landmarks_terminal']
+        self.assertEqual({k: v for k, v in ft.items() if k != 'false_set_s'}, {k: 0 for k in ft if k != 'false_set_s'})
+        self.assertEqual(ft['false_set_s'], [])
+        ft = self.score_term(name='b', card=self.card, truth_fn=lambda ms: self.TERM_NONE_POSE,
+                             events=[seen_ev(1000, 'terminal', cause='new')])['false_landmarks_terminal']
+        self.assertEqual((ft['events'], ft['false_set']), (0, 0))
+
+    def test_live_요약_줄에_출구와_단말기_오탐_수가_붙는다(self):
+        res = {'valid_runs': 5, 'runs': 5, 'completed': 3, 'gate_pass': True,
+               'false_landmarks': {'false_set': 4}, 'false_landmarks_terminal': {'false_set': 2}}
+        line = landmark_eval._live_line(res)
+        self.assertTrue(line.startswith('유효 5/5회, 완주 3회, 게이트 통과'))
+        self.assertTrue(line.endswith('출구 오탐 표지 4건, 단말기 오탐 표지 2건'))
+
+
 class ScoreLiveGotoTest(LiveTestCase):
     def test_goto_시작과_끝을_짝지어_결과별로_센다(self):
         events = [ev(1000, 'goto_start', kind='exit', x=1.0, z=2.0, dist=12.0, heading=10.0),

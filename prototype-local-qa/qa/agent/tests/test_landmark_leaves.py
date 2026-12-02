@@ -17,7 +17,7 @@ from agent.tests.simgame import sim_card
 from agent.tests.test_explore_visual import MS, UNITS, Rig, with_fix
 from agent.world.gamecard import GameCard
 from agent.world.landmarks import LandmarkConfig, LandmarkMemory
-from agent.world.spatial import OPEN
+from agent.world.spatial import BLOCKED, OPEN
 
 S, F, R = Status.SUCCESS, Status.FAILURE, Status.RUNNING
 KIND = 'exit'
@@ -285,6 +285,25 @@ def spy_choose_toward(rig, answer=None):
     return calls
 
 
+def spy_choose(rig):
+    """평소 고르기(SpatialMap.choose)가 돌려준 목표를 적는다."""
+    got = []
+    orig = rig.map.choose
+
+    def wrapped(*args, **kw):
+        t = orig(*args, **kw)
+        got.append(t)
+        return t
+
+    rig.map.choose = wrapped
+    return got
+
+
+def target_event(t) -> dict:
+    """목표 t가 explore_target 사건으로 나올 때의 데이터."""
+    return {'mode': t.mode, 'node': t.node, 'dir': t.dir, 'goal': t.goal}
+
+
 class GoToStartTest(unittest.TestCase):
     def test_without_a_landmark_it_fails_and_emits_nothing(self):
         rig = GRig(lm=None)
@@ -343,27 +362,119 @@ class GoToChooseTest(unittest.TestCase):
         self.assertIn((first['node'], first['dir']), calls[1])
         self.assertNotEqual((second['node'], second['dir']), (first['node'], first['dir']))
 
-    def test_the_cell_straight_back_is_avoided_at_the_arrival_node(self):
+    def test_the_cell_straight_back_is_avoided_first_and_freed_only_for_the_second_query(self):
         rig = GRig()
         calls = spy_choose_toward(rig)
+        usual = spy_choose(rig)
         rig.step(0)                                                              # 노드 0에서 hop
+        first = rig.of('explore_target')[0]
         with_fix(rig, 0, x=3.0, z=0.0)
         rig.map.update(rig.snap['pose'], False, 400 * MS)                        # 오른쪽(90도)으로 걸어 새 노드 1
         self.assertEqual(rig.node.id, 1)
         rig.step(400)
-        self.assertTrue(any((1, 6) in c for c in calls))                         # 90도로 왔으니 되돌아가는 칸은 270도(6번).
-        self.assertEqual(calls[-1], frozenset())                                 # 새 노드에 갈 칸이 없어 avoid를 비우고 한 번 더 물었다
+        self.assertEqual(len(calls), 3)                                          # 노드 0에서 한 번, 도착 노드에서 두 번
+        self.assertIn((1, 6), calls[1])                                          # 90도로 왔으니 되돌아가는 칸은 270도(6번).
+        self.assertEqual(calls[2], frozenset({(first['node'], first['dir'])}))   # 두 번째는 되돌아가는 칸만 빠진 그때의 _picked다
+        self.assertNotIn(frozenset(), calls[1:])                                 # avoid를 통째로 비워 다시 묻지 않는다
+        self.assertEqual(len(usual), 1)                                          # 평소 고르기는 노드 0에서만 불렸다
+        self.assertEqual(rig.of('explore_target')[-1], {'mode': 'here', 'node': 1, 'dir': 6, 'goal': 1})   # 풀어 준 칸을 고른다
 
-    def test_it_asks_again_without_avoid_when_nothing_is_left(self):
+    def test_it_falls_to_the_usual_choice_instead_of_asking_again_without_avoid(self):
         rig = GRig()
+        open_cells(rig, 0, 2)
         calls = spy_choose_toward(rig, answer=lambda avoid, got: None if avoid else got)
+        usual = spy_choose(rig)
         rig.step(0)
         first = rig.of('explore_target')[0]
         with_fix(rig, 1)
         rig.step(100)
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn(frozenset(), calls[1:])                                 # 처음 호출만 아직 고른 칸이 없어 빈 avoid다
+        self.assertIn((first['node'], first['dir']), calls[1])
+        second = rig.of('explore_target')[1]
+        self.assertEqual(second, target_event(usual[-1]))                        # 평소 고르기가 준 목표다
+        self.assertNotEqual((second['node'], second['dir']), (first['node'], first['dir']))
+
+    def test_the_same_cell_is_not_chosen_toward_the_landmark_twice_in_one_try(self):
+        rig = GRig()
+        open_cells(rig, 0)                                                       # 표지(0, 30) 쪽 후보는 걸어 본 0번 칸 하나뿐
+        toward, usual = [], spy_choose(rig)
+        orig = rig.map.choose_toward
+
+        def wrapped(*args, **kw):
+            got = orig(*args, **kw)
+            if got is not None:
+                toward.append((got.node, got.dir))
+            return got
+
+        rig.map.choose_toward = wrapped
+        for i in range(5):                                                       # hop을 내고 버리고(보정) 같은 노드에서 다시 고른다
+            rig.step(i * 100)
+            with_fix(rig, i + 1)
+        # 고치기 전에는 0번 칸을 avoid로 거른 choose_toward가 None이면 avoid를 비워 다시 물어 0번 칸이 또 나왔다.
+        self.assertEqual(toward, [(0, 0)])
+        targets = rig.of('explore_target')
+        self.assertEqual(len(targets), 5)
+        self.assertEqual(targets[0], {'mode': 'here', 'node': 0, 'dir': 0, 'goal': 0})
+        self.assertEqual(targets[1:], [target_event(t) for t in usual])          # 나머지는 모두 평소 고르기의 목표다
+        self.assertNotIn(0, [t['dir'] for t in targets[1:]])
+
+    def test_it_walks_out_of_a_dead_end_through_the_cell_straight_back(self):
+        rig = GRig()
+        open_cells(rig, 0)
+        for k in range(1, 8):
+            rig.map.set_dir(0, k, BLOCKED)                                       # 노드 0에서 갈 곳은 표지 쪽 0번 칸 하나
+        calls = spy_choose_toward(rig)
+        usual = spy_choose(rig)
+        rig.step(0)                                                              # 0번 칸으로 hop
+        with_fix(rig, 0, x=0.0, z=3.0)
+        rig.map.update(rig.snap['pose'], False, 400 * MS)                        # +z로 걸어 새 노드 1(도착한 칸은 4번, OPEN)
+        self.assertEqual(rig.node.id, 1)
+        for k in range(8):
+            if rig.node.dirs[k] != OPEN:
+                rig.map.set_dir(1, k, BLOCKED)                                   # 막다른 곳: 나머지는 모두 벽
+        self.assertEqual(rig.node.dirs_text(), 'xxxxoxxx')
+        status, _ = rig.step(400)
+        self.assertEqual(status, R)
         self.assertEqual(len(calls), 3)
-        self.assertEqual(calls[2], frozenset())
-        self.assertEqual(rig.of('explore_target')[1], first)                     # 비운 뒤에는 처음과 같은 칸이 나온다
+        self.assertEqual(calls[0], frozenset())
+        self.assertIn((1, 4), calls[1])                                          # 되돌아가는 칸을 피하면 갈 칸이 없다
+        self.assertEqual(calls[2], frozenset({(0, 0)}))                          # 되돌아가는 칸만 풀어 다시 묻는다
+        self.assertEqual(usual, [])                                              # 평소 고르기까지 내려가지 않는다
+        self.assertEqual(rig.of('explore_target')[-1], {'mode': 'here', 'node': 1, 'dir': 4, 'goal': 1})
+        self.assertEqual(rig.of('goto_end'), [])
+        self.assertEqual(rig.of('landmark_refuted'), [])
+
+    def test_an_open_cell_that_ended_at_a_wall_stop_is_not_chosen_toward_the_landmark_again(self):
+        rig = GRig()
+        open_cells(rig, 0)                                                       # 표지 쪽 후보는 걸어 본 0번 칸 하나뿐
+        toward, usual = [], spy_choose(rig)
+        orig = rig.map.choose_toward
+
+        def wrapped(*args, **kw):
+            got = orig(*args, **kw)
+            if got is not None:
+                toward.append((got.node, got.dir))
+            return got
+
+        rig.map.choose_toward = wrapped
+        self.assertEqual(rig.step(0), (R, [('hold', 'w')]))                      # 0번 칸으로 걷는다
+        rig.obs(100, near_wall=0.8)
+        rig.step(110)
+        rig.obs(200, near_wall=0.8)                                              # view가 없어 값싼 near_wall이 2번 이어지면 멈춘다
+        self.assertEqual(rig.step(210), (R, [('release', 'w')]))
+        self.assertEqual(rig.of('explore_stop'), [{'node': 0, 'reason': 'near_wall'}])
+        self.assertEqual(rig.map.node(0).dirs[0], OPEN)                          # set_dir은 모르는 칸만 바꾼다: 막힘으로 적히지 않는다
+        rig.step(220)                                                            # 멈춘 칸을 또 고르던 곳(실행에서 0.1초마다 되풀이)
+        for i in range(1, 5):
+            with_fix(rig, i)                                                     # 이어서 hop을 버리고 다시 고른다
+            rig.step(220 + i * 100)
+        self.assertEqual(toward, [(0, 0)])                                       # 표지 쪽 고르기로는 그 칸이 한 번뿐이다
+        targets = rig.of('explore_target')
+        self.assertEqual(len(targets), 6)
+        self.assertEqual(targets[0], {'mode': 'here', 'node': 0, 'dir': 0, 'goal': 0})
+        self.assertEqual(targets[1:], [target_event(t) for t in usual])          # 멈춘 뒤는 모두 평소 고르기의 목표다
+        self.assertNotIn(0, [t['dir'] for t in targets[1:]])
 
     def test_it_falls_back_to_the_usual_choice_when_choose_toward_has_nothing(self):
         rig = GRig()
@@ -537,6 +648,20 @@ class GoToEndTest(unittest.TestCase):
                 break
         self.assertEqual(status, F)
         self.assert_refuted_before_end(rig, 'failed', i * 100)
+
+    def test_nothing_left_to_choose_even_by_the_usual_choice_ends_with_failed_and_refutes(self):
+        rig = GRig()
+        open_cells(rig, 0)
+        for k in range(1, 8):
+            rig.map.set_dir(0, k, BLOCKED)                                       # 갈 칸은 0번 하나
+        usual = spy_choose(rig)
+        rig.step(0)                                                              # 0번 칸으로 hop
+        with_fix(rig, 1)                                                         # 보정: hop을 버리고 다시 고른다
+        status, _ = rig.step(100)                                                # 0번은 이미 골랐고 평소 고르기도 고를 칸이 없다
+        self.assertEqual(status, F)
+        self.assertEqual(usual, [None])
+        self.assertEqual(len(rig.of('explore_target')), 1)
+        self.assert_refuted_before_end(rig, 'failed', 100)                       # 갈 곳이 없으면 표지를 쉬게 하고 다른 가지에 넘긴다
 
     def test_a_landmark_that_goes_away_ends_with_failed(self):
         rig = GRig()

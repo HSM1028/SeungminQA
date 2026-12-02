@@ -192,11 +192,13 @@ class CountingSlm:
 
 
 def landmark_task_card() -> dict:
-    """task_card에 지도와 출구 색 단서를 더한 카드. 단서 접근과 표지 가기는 자세를 읽으므로 지도가 있어야 한다."""
+    """task_card에 지도와 출구·단말기 색 단서를 더한 카드. 단서 접근과 표지 가기는 자세를 읽으므로 지도가 있어야 한다."""
     card = task_card()
     card['map'] = {'pose_source': 'odometry', 'walk_mps': 10.0}       # 가상 게임은 초당 10칸을 걷는다
     card['perception'] = {'landmarks': {'exit': {'hsv_lo': [50, 120, 60], 'hsv_hi': [80, 255, 255],
-                                                 'min_area': 0.0003, 'height_m': 0.0}}}
+                                                 'min_area': 0.0003, 'height_m': 0.0},
+                                        'terminal': {'hsv_lo': [85, 150, 80], 'hsv_hi': [100, 255, 255],
+                                                     'min_area': 0.0003, 'height_m': 1.0}}}
     return card
 
 
@@ -234,16 +236,20 @@ class ArenaTreeReactionsTest(unittest.TestCase):
         self.run_until(rig, lambda: [d for d in rig.kinds('objective_start') if d['id'] == 'exit'])
         rig.run(5)                                              # 자세가 잡히게 한다
 
+    def to_terminal_phase(self, rig) -> None:
+        self.run_until(rig, lambda: [d for d in rig.kinds('objective_start') if d['id'] == 'terminal'])
+        rig.run(5)                                              # 자세가 잡히게 한다
+
     @staticmethod
-    def install_cue(rig) -> dict:
-        """표지 감시자가 블랙보드 cues에 넣을 값을 시험이 정한다. on이 참이면 지금 막 본(진행 방향 그대로의) 출구 단서를 낸다."""
+    def install_cue(rig, kind='exit') -> dict:
+        """표지 감시자가 블랙보드 cues에 넣을 값을 시험이 정한다. on이 참이면 지금 막 본(진행 방향 그대로의) kind 단서를 낸다."""
         state = {'on': False}
 
         def update(snap, pose, last_look_ns, now_ns):
             if not state['on']:
                 return {}
-            return {'exit': {'t_ns': now_ns, 'x': 0.0, 'z': 20.0, 'dist': 5.0, 'heading': pose.yaw,
-                             'u': 0.0, 'v': 0.0, 'area': 0.01}}
+            return {kind: {'t_ns': now_ns, 'x': 0.0, 'z': 20.0, 'dist': 5.0, 'heading': pose.yaw,
+                           'u': 0.0, 'v': 0.0, 'area': 0.01}}
         rig.agent.landmark_monitor.update = update
         return state
 
@@ -331,6 +337,102 @@ class ArenaTreeReactionsTest(unittest.TestCase):
         rig.ocr.screen['prompt'] = 'Press E'                    # 접근하는 중에 문 앞 안내가 읽힌다
         self.run_until(rig, lambda: self.taps(rig), limit=20)
         self.assertNotIn('approach_cue', self.path(rig))        # E를 누른 틱에는 접근이 끊긴다
+
+    def test_visible_terminal_cue_runs_the_approach_leaf(self):
+        rig = self.make('Find the terminal', landmarks=True)
+        cue = self.install_cue(rig, 'terminal')
+        self.to_terminal_phase(rig)
+        self.assertNotIn('approach_cue', self.path(rig))        # 단서가 없으면 접근하지 않는다
+        cue['on'] = True
+        self.run_until(rig, lambda: 'approach_cue' in self.path(rig), limit=20)
+        self.assertIn('approach_terminal', self.path(rig))
+        rig.run(5)
+        self.assertIn('w', rig.game.held())                     # 단서 쪽으로 걷는다
+        self.assertEqual(rig.agent.report()['tree_errors'], 0)
+
+    def test_terminal_without_a_cue_explores_the_map(self):
+        rig = self.make('Find the terminal', landmarks=True)
+        self.install_cue(rig, 'terminal')
+        self.to_terminal_phase(rig)
+        rig.run(10)
+        self.assertIn('explore_map', self.path(rig))
+        self.assertNotIn('approach_terminal', self.path(rig))
+
+    def test_hold_e_read_while_approaching_the_terminal_cuts_the_approach(self):
+        rig = self.make('Find the terminal', landmarks=True)
+        cue = self.install_cue(rig, 'terminal')
+        self.to_terminal_phase(rig)
+        cue['on'] = True
+        self.run_until(rig, lambda: 'approach_cue' in self.path(rig), limit=20)
+        rig.ocr.screen['prompt'] = 'Hold E'                     # 접근하는 중에 단말기 안내가 읽힌다
+        self.run_until(rig, lambda: 'e' in rig.game.held(), limit=10)
+        self.assertNotIn('approach_cue', self.path(rig))        # 맨 앞의 켜기 가지가 접근을 끊었다
+        self.assertIn('activate', self.path(rig))
+        # 접근 잎의 halt가 같은 틱에 전진 키 떼기('release')를 보내고 SimGame.held()는 그것을 바로 반영한다(틱이 끝난 뒤에 읽는다)
+        self.assertNotIn('w', rig.game.held())
+        rig.run(10)
+        self.assertGreaterEqual(rig.e_held_ticks, 5)            # 단말기를 누르고 있다
+
+    def test_press_e_comes_before_the_terminal_cue_approach(self):
+        rig = self.make('Find the terminal', landmarks=True)
+        cue = self.install_cue(rig, 'terminal')
+        self.to_terminal_phase(rig)
+        cue['on'] = True
+        self.run_until(rig, lambda: 'approach_cue' in self.path(rig), limit=20)
+        rig.ocr.screen['prompt'] = 'Press E'                    # 단말기를 향해 걷는 중에 문 앞 안내가 읽힌다
+        self.run_until(rig, lambda: self.taps(rig), limit=20)
+        self.assertNotIn('approach_cue', self.path(rig))        # E를 누른 틱에는 접근이 끊긴다
+
+    def test_cooldown_after_the_terminal_approach_lets_exploring_run(self):
+        rig = self.make('Find the terminal', landmarks=True)    # 단서는 계속 보이지만 안내는 끝내 뜨지 않는다
+        cue = self.install_cue(rig, 'terminal')
+        self.to_terminal_phase(rig)
+        cue['on'] = True
+        self.run_until(rig, lambda: 'approach_cue' in self.path(rig), limit=20)
+        mark = len(rig.events)
+        rig.run(70)                                             # approach_cue의 ms(6초)가 차서 FAILURE, 그 뒤 3초는 쉰다
+        self.assertNotIn('approach_cue', self.path(rig))
+        self.assertIn('explore_map', self.entered(rig.events[mark:]))   # 쉬는 동안(FAILURE) 탐색으로 넘어갔다
+
+    def test_terminal_approach_restarts_after_the_cooldown_while_the_cue_stays(self):
+        rig = self.make('Find the terminal', landmarks=True)    # 단서는 계속 보이지만 안내는 끝내 뜨지 않는다
+        cue = self.install_cue(rig, 'terminal')
+        self.to_terminal_phase(rig)
+        cue['on'] = True
+        self.run_until(rig, lambda: 'approach_cue' in self.path(rig), limit=20)
+        rig.run(70)                                             # 60틱(ms 6초)째에 FAILURE, 쉬는 3초(30틱)는 90틱째까지
+        self.assertNotIn('approach_cue', self.path(rig))
+        self.run_until(rig, lambda: 'approach_cue' in self.path(rig), limit=30)   # 90틱째(여유 포함 100틱까지)에 다시 시작한다
+        self.assertIn('approach_terminal', self.path(rig))
+        self.assertEqual(rig.agent.report()['tree_errors'], 0)
+
+    def test_cue_kinds_do_not_mix(self):
+        for task, seen in (('Find the terminal', 'exit'), ('Go to the exit', 'terminal')):
+            with self.subTest(task=task, seen=seen):
+                rig = self.make(task, landmarks=True)
+                cue = self.install_cue(rig, seen)
+                if task == 'Go to the exit':
+                    self.to_exit_phase(rig)
+                else:
+                    self.to_terminal_phase(rig)
+                cue['on'] = True
+                for _ in range(30):                             # 다른 종류의 단서만 보이면 한 틱도 접근하지 않는다
+                    rig.run(1)
+                    self.assertNotIn('approach_cue', self.path(rig))
+
+    def test_arena_terminal_branch_order_and_the_card_cue(self):
+        trees = json.loads((QA_DIR / 'games' / 'arena' / 'trees.json').read_text(encoding='utf-8'))
+        children = trees['library']['seek_terminal_once']['children']
+        self.assertEqual([c.get('name') or c.get('ref') for c in children],
+                         ['activate', 'open_what_is_in_front', 'approach_terminal', 'explore_map'])
+        cue, cooldown = children[2]['children']
+        self.assertEqual(cue['args'], {'kind': 'terminal', 'max_age_ms': 1000})
+        self.assertEqual(cooldown['ms'], 3000)
+        self.assertEqual(cooldown['child']['ms'], 8000)
+        self.assertEqual(cooldown['child']['child']['args'], {'kind': 'terminal', 'ms': 6000})
+        card = json.loads((QA_DIR / 'games' / 'arena' / 'gamecard.json').read_text(encoding='utf-8'))
+        self.assertEqual(card['perception']['landmarks']['terminal'],
+                         {'hsv_lo': [85, 150, 80], 'hsv_hi': [100, 255, 255], 'min_area': 0.0003, 'height_m': 1.0})
 
     def test_press_e_read_before_a_turn_is_not_tapped(self):
         rig = self.make()

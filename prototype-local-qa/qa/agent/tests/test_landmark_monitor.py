@@ -4,6 +4,7 @@ import ast
 import copy
 import inspect
 import json
+import math
 import unittest
 from pathlib import Path
 
@@ -19,6 +20,7 @@ T0 = 5_000_000_000
 NO_LOOK = -10**18
 CARD_PATH = Path(__file__).resolve().parents[2] / 'games' / 'arena' / 'gamecard.json'
 EXIT_SPEC = {'hsv_lo': [40, 100, 100], 'hsv_hi': [80, 255, 255], 'min_area': 0.005, 'height_m': 0.1}
+TERMINAL_SPEC = {'hsv_lo': [85, 150, 80], 'hsv_hi': [100, 255, 255], 'min_area': 0.0003, 'height_m': 1.0}
 CUE = {'u': 0.0, 'v': 0.25, 'area': 0.1, 'width': 0.1}
 POSE = Pose(T0, 1.5, -2.0, 40.0)
 
@@ -33,6 +35,12 @@ def card_data(landmarks=True):
 
 def make_card(landmarks=True):
     return GameCard.from_dict(card_data(landmarks))
+
+
+def make_two_kind_card():
+    d = card_data()
+    d['perception']['landmarks']['terminal'] = copy.deepcopy(TERMINAL_SPEC)
+    return GameCard.from_dict(d)
 
 
 def make_obs(i, blob=CUE, t_ns=None):
@@ -187,6 +195,57 @@ class PositionTest(unittest.TestCase):
         self.assertEqual(r.mon.stats()['observed'], {'exit': 0})
         self.assertEqual(r.events, [])
         self.assertEqual(r.step(3, up), {})
+
+
+class TerminalPositionTest(unittest.TestCase):
+    def test_terminal_at_the_screen_center_with_the_view_tilted_25_degrees(self):
+        card = make_two_kind_card()
+        upd = card.control('look')['units_per_degree']
+        eye = card.camera()['eye_m']
+        r = Rig(card=card)
+        blob = {'u': 0.0, 'v': 0.0, 'area': 0.05, 'width': 0.1}
+
+        def frame(i):
+            obs = Observation(T0 + i * 100 * MS, i, 'gameplay', 1.0, {'landmarks': {'terminal': blob}})
+            return r.mon.update(make_snap(obs, pitch_units=25 * upd), POSE, NO_LOOK, obs.t_ns)
+        frame(0)
+        cue = frame(1)['terminal']
+        # 화면 가운데 시선은 pitch 25도 아래로 향해 눈높이 eye에서 단말기 높이 1.0 m의 면을 수평 (eye - 1.0) / tan(25도)에서 만난다
+        want = (eye - TERMINAL_SPEC['height_m']) / math.tan(math.radians(25.0))
+        self.assertAlmostEqual(want, 1.287, places=3)
+        self.assertAlmostEqual(cue['dist'], want, places=9)
+        self.assertAlmostEqual(cue['heading'], POSE.yaw, places=9)        # u가 0이면 방위는 자세의 yaw다
+        lm = r.memory.get('terminal')
+        self.assertAlmostEqual(lm.dist, want, places=9)
+        self.assertAlmostEqual(lm.x, POSE.x + want * math.sin(math.radians(POSE.yaw)), places=9)
+        self.assertAlmostEqual(lm.z, POSE.z + want * math.cos(math.radians(POSE.yaw)), places=9)
+
+
+class MultiKindRunTest(unittest.TestCase):
+    """연속 횟수는 종류마다 따로 센다(exit와 terminal이 카드에 함께 있을 때)."""
+
+    def setUp(self):
+        self.r = Rig(card=make_two_kind_card())
+        self.found = lambda *kinds: {k: dict(CUE) for k in kinds}
+        self.i = 0
+
+    def step(self, *kinds):
+        obs = Observation(T0 + self.i * 100 * MS, self.i, 'gameplay', 1.0, {'landmarks': self.found(*kinds)})
+        self.i += 1
+        return self.r.mon.update(make_snap(obs), POSE, NO_LOOK, obs.t_ns)
+
+    def test_only_the_kind_seen_twice_in_a_row_stands_in_the_cues(self):
+        self.assertEqual(self.step('exit', 'terminal'), {})
+        self.assertEqual(set(self.step('exit')), {'exit'})                # exit만 2장째, terminal은 연속이 끊겼다
+        self.assertIsNone(self.r.memory.get('terminal'))
+        self.assertEqual(set(self.step('terminal')), {'exit'})            # terminal은 1장째, exit은 끊겼다
+        self.assertEqual(set(self.step('terminal')), {'exit', 'terminal'})   # terminal이 2장째
+        self.assertIsNotNone(self.r.memory.get('terminal'))
+
+    def test_different_kinds_on_alternate_frames_never_make_a_run(self):
+        for k in ('exit', 'terminal', 'exit', 'terminal', 'exit'):
+            self.assertEqual(self.step(k), {})
+        self.assertEqual(self.r.mon.stats()['observed'], {'exit': 0, 'terminal': 0})
 
 
 class EventTest(unittest.TestCase):
