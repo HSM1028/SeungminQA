@@ -86,6 +86,9 @@ class ThreeGameKeysTest(unittest.TestCase):
             ('perception.motion_roi.exclude', {'exclude': [[0.5, 0, 0.4, 1]]}),
             ('perception.motion_roi.include', {'include': [0, 0, 1]}),
             ('perception.motion_roi.stat', {'stat': 'max'}),
+            ('perception.motion_roi.exclude: include 영역을 통째로',
+             {'include': [0.4, 0.4, 0.6, 0.6], 'exclude': [[0, 0, 1, 1]]}),
+            ('perception.motion_roi.exclude: include 영역을 통째로', {'exclude': [[0, 0, 1, 1]]}),
         )
         for text, spec in cases:
             with self.subTest(text=text, spec=spec):
@@ -144,6 +147,12 @@ class ThreeGameKeysTest(unittest.TestCase):
             (f'{w}.hsv_frac: gt나 lt', {'hsv_frac': {'hsv_lo': [0, 0, 0], 'hsv_hi': [1, 1, 1]}}),
             (f'{w}.hsv_frac.lt', {'hsv_frac': dict(hsv, lt=-0.1)}),
             (f'{w}.hsv_frac.rect', {'hsv_frac': dict(hsv, rect=[0.5, 0.5, 0.5, 0.6])}),
+            (f'{w}.hsv_frac.hsv_lo', {'hsv_frac': dict(hsv, hsv_lo=[180, 0, 0])}),
+            (f'{w}.hsv_frac.hsv_hi', {'hsv_frac': dict(hsv, hsv_hi=[10, 300, 255])}),
+            (f'{w}.hsv_frac.hsv_lo', {'hsv_frac': dict(hsv, hsv_lo=[0, -5, 0])}),
+            (f'{w}.hsv_frac: hsv_lo가 hsv_hi보다', {'hsv_frac': dict(hsv, hsv_lo=[170, 50, 50], hsv_hi=[10, 255, 255])}),
+            (f'{w}.hsv_frac: gt가 lt보다', {'hsv_frac': dict(hsv, gt=0.6, lt=0.4)}),
+            (f'{w}.hsv_frac: gt가 lt보다', {'hsv_frac': dict(hsv, gt=0.5, lt=0.5)}),
         )
         for text, rule in cases:
             with self.subTest(text=text, rule=rule):
@@ -176,6 +185,21 @@ class ThreeGameKeysTest(unittest.TestCase):
             with self.subTest(lang=lang):
                 self.assertProblem(card_with(screen={'ocr_lang': lang}), 'screen.ocr_lang')
         self.assertProblem(card_with(screen=[]), 'screen: 객체가 아님')
+
+    def test_null_means_absent(self):
+        card = GameCard.from_dict(self.with_perception(motion_roi=None, knn=None))
+        self.assertIsNone(card.motion_roi())
+        self.assertIsNone(card.knn())
+        self.assertEqual(validate_card(card_with(screen=None)), [])
+        self.assertEqual(GameCard.from_dict(card_with(screen=None)).ocr_lang(), 'eng')
+
+    def test_rebuilt_card_can_keep_base_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'gamecard.json'
+            path.write_text(json.dumps(VIRTUAL_CARD), encoding='utf-8')
+            card = GameCard.load(path)
+            self.assertIsNone(GameCard.from_dict(card.data).base_dir)
+            self.assertEqual(GameCard.from_dict(card.data, card.base_dir).base_dir, card.base_dir)
 
     def test_garbage_does_not_raise(self):
         for g in (None, 1, 'x', [], {}, {'path': None}, {'exclude': None}, {'exclude': [[None] * 4]}):

@@ -230,14 +230,17 @@ CARD_KEYS = {
     # HSV는 OpenCV 단위(H 0..179, S·V 0..255). 상대 경로는 카드 파일이 있는 폴더 기준이다.
     # 조회는 world/gamecard.py의 GameCard 메서드(괄호 안)가 한다. 검증기는 아래 키의 형식만 보고 모르는 키는 무시한다.
     'states.<s>.detect[].template':
-        '{"path": 템플릿 그림, "rect"?: 찾을 영역(기본 화면 전체), "gt"?: 정규화 상관 문턱 0..1(기본 0.8), '
-        '"ref_width"?: 템플릿을 자른 프레임의 너비(px). 주면 지금 프레임 너비에 맞춰 템플릿 크기를 바꾼다. 없으면 그대로}',
+        '{"path": 템플릿 그림, "rect"?: 찾을 영역(기본 화면 전체), "gt"?: 문턱 0..1(기본 0.8), '
+        '"ref_width"?: 템플릿을 자른 프레임 전체의 너비(px). 주면 지금 프레임 너비에 맞춰 템플릿 크기를 바꾼다. 없으면 그대로} '
+        '회색조로 바꿔 cv2.TM_CCOEFF_NORMED로 찾고, 영역 안 최댓값이 gt보다 크면 참. 템플릿이 영역보다 크면 거짓',
     'states.<s>.detect[].hsv_frac':
         '{"rect"?: 영역(기본 화면 전체), "hsv_lo": [h, s, v], "hsv_hi": [h, s, v], "gt"?: 0..1, "lt"?: 0..1} '
-        '영역에서 색 범위 안에 드는 픽셀 비율이 gt보다 크고 lt보다 작다. gt·lt 중 하나 이상',
+        '영역에서 색 범위 안(양 끝 포함)에 드는 픽셀 비율이 gt보다 크고 lt보다 작다. gt·lt 중 하나 이상, 둘 다면 gt < lt. '
+        '채널마다 lo <= hi이고 색상은 돌아 넘지 않는다(빨강은 규칙 둘로)',
     'perception.motion_roi':
         '{"exclude": [사각형, ...] 미니맵·HUD처럼 움직임에서 뺄 영역, "include"?: 사각형(기본 화면 전체), '
-        '"stat"?: "mean" | "median"(칸별 변화의 평균 또는 중앙값, 기본 mean)} → 신호 self_motion (motion_roi())',
+        '"stat"?: "mean" | "median"(남은 칸별 변화의 평균 또는 중앙값, 기본 mean)} → 신호 self_motion (motion_roi()). '
+        '칸은 축소 회색조 영상의 칸이다. 앞 프레임이 없으면 0(motion과 같다), 남는 칸이 없으면 self_motion을 내지 않는다',
     'perception.knn':
         '{"path": 라벨 프레임 폴더(<path>/<상태 이름>/*.png|jpg) 또는 ThumbnailKnn.save가 쓴 .npz, '
         '"k"?: 이웃 수(기본 3), "min_confidence"?: 체인에서 규칙 답을 그대로 쓸 문턱(기본 0.6)} '

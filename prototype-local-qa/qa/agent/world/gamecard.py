@@ -302,9 +302,9 @@ def _check_perception(spec: Any, out: list[str]) -> None:
                 out.append(f'perception.landmarks.{kind}.min_area: 0..1이어야 함')
             if 'height_m' in m and (not _num(m['height_m']) or m['height_m'] < 0):
                 out.append(f'perception.landmarks.{kind}.height_m: 0 이상이어야 함')
-    if 'motion_roi' in spec:
+    if spec.get('motion_roi') is not None:        # null은 없는 것과 같다
         _check_motion_roi(spec['motion_roi'], out)
-    if 'knn' in spec:
+    if spec.get('knn') is not None:
         _check_knn(spec['knn'], out)
 
 
@@ -331,8 +331,13 @@ def _rect(v: Any) -> bool:
             and v[0] < v[2] and v[1] < v[3])
 
 
+_HSV_MAX = (179, 255, 255)
+
+
 def _hsv(v: Any) -> bool:
-    return isinstance(v, (list, tuple)) and len(v) == 3 and all(_num(c) for c in v)
+    """OpenCV 단위의 HSV [h, s, v]: H 0..179, S·V 0..255."""
+    return (isinstance(v, (list, tuple)) and len(v) == 3
+            and all(_num(c) and 0 <= c <= m for c, m in zip(v, _HSV_MAX)))
 
 
 def _check_motion_roi(spec: Any, out: list[str]) -> None:
@@ -345,6 +350,10 @@ def _check_motion_roi(spec: Any, out: list[str]) -> None:
         out.append(f'{w}.exclude: 비율 사각형 [x0, y0, x1, y1]의 목록이어야 함')
     if 'include' in spec and not _rect(spec['include']):
         out.append(f'{w}.include: 비율 사각형 [x0, y0, x1, y1]이어야 함')
+    inc = spec.get('include', [0, 0, 1, 1])
+    if _rect(inc) and isinstance(exclude, list) and any(
+            _rect(r) and r[0] <= inc[0] and r[1] <= inc[1] and r[2] >= inc[2] and r[3] >= inc[3] for r in exclude):
+        out.append(f'{w}.exclude: include 영역을 통째로 덮는 사각형이 있음(잴 곳이 남지 않는다)')
     if 'stat' in spec and spec['stat'] not in MOTION_STATS:
         out.append(f'{w}.stat: {list(MOTION_STATS)} 중 하나여야 함')
 
@@ -388,14 +397,22 @@ def _check_detect_rule(where: str, rule: Any, out: list[str]) -> None:
         else:
             if 'rect' in h and not _rect(h['rect']):
                 out.append(f'{w}.rect: 비율 사각형 [x0, y0, x1, y1]이어야 함')
+            ok = True
             for k in ('hsv_lo', 'hsv_hi'):
                 if not _hsv(h.get(k)):
-                    out.append(f'{w}.{k}: 길이 3의 숫자 목록이어야 함')
+                    ok = False
+                    out.append(f'{w}.{k}: [H 0..179, S 0..255, V 0..255] 숫자 세 개여야 함')
+            if ok and any(lo > hi for lo, hi in zip(h['hsv_lo'], h['hsv_hi'])):
+                out.append(f'{w}: hsv_lo가 hsv_hi보다 큰 채널이 있음(색상은 돌아 넘지 않는다. 빨강은 규칙 둘로)')
             if 'gt' not in h and 'lt' not in h:
                 out.append(f'{w}: gt나 lt 중 하나는 있어야 함')
+            bounds_ok = True
             for k in ('gt', 'lt'):
                 if k in h and (not _num(h[k]) or not 0 <= h[k] <= 1):
+                    bounds_ok = False
                     out.append(f'{w}.{k}: 0..1이어야 함')
+            if bounds_ok and 'gt' in h and 'lt' in h and h['gt'] >= h['lt']:
+                out.append(f'{w}: gt가 lt보다 작아야 함(아니면 늘 거짓)')
 
 
 def _check_screen(spec: Any, out: list[str]) -> None:
@@ -475,7 +492,7 @@ def validate_card(data: Any) -> list[str]:
                 out.append('build.launch: null 또는 비어 있지 않은 문자열이어야 함')
             if 'window_wait_s' in b and (not _num(b['window_wait_s']) or b['window_wait_s'] <= 0):
                 out.append('build.window_wait_s: 양수여야 함')
-    if 'screen' in data:
+    if data.get('screen') is not None:           # 쓰는 쪽이 null을 없는 것으로 읽는다(freespace.py)
         _check_screen(data['screen'], out)
     for f in ('capabilities', 'objective_types'):
         if f in data and not isinstance(data[f], dict):
@@ -526,6 +543,7 @@ class GameCard:
 
     @classmethod
     def from_dict(cls, d: Any, base_dir: Any = None) -> 'GameCard':
+        """dict로 카드를 만든다. 다른 카드를 고쳐 다시 만들 때는 상대 경로가 풀리도록 base_dir=card.base_dir를 넘긴다."""
         problems = validate_card(d)
         if problems:
             raise CardError(problems)

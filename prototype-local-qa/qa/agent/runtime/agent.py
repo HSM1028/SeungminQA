@@ -107,7 +107,7 @@ class Agent:
             # 비교군(월드모델 끔): 전이 그래프가 없고 기대를 세우지 않는다. 믿음은 그때그때의 관측 그대로다
             bare = dict(card.data)
             bare['transitions'] = []
-            self.world = WorldModel(type(card).from_dict(bare), emit)
+            self.world = WorldModel(type(card).from_dict(bare, getattr(card, 'base_dir', None)), emit)
             confirm = 1
         # 규칙 분류기는 "다른 규칙이 다 틀렸을 때의 기본 상태"를 신뢰도 0.5로 준다. 그것도 믿어야 한다.
         self.beliefs = BeliefUpdater(card, clock, emit, confirm_frames=confirm, min_confidence=0.5)
