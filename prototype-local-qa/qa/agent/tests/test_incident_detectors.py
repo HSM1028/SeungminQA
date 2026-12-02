@@ -14,10 +14,12 @@ def belief(t, state_class, to='x'):
     return E(t, 'belief_change', {'from': 'y', 'to': to, 'state_class': state_class})
 
 
-def obs(t, motion=None, dark=None):
+def obs(t, motion=None, dark=None, self_motion=None):
     sig = {}
     if motion is not None:
         sig['motion'] = motion
+    if self_motion is not None:
+        sig['self_motion'] = self_motion
     if dark is not None:
         sig['dark'] = dark
     return E(t, 'observation', {'frame_id': 1, 'state': 's', 'confidence': 1.0, 'signals': sig})
@@ -25,6 +27,27 @@ def obs(t, motion=None, dark=None):
 
 def key_down(t, key='w'):
     return E(t, 'input_sent', {'key': key, 'down': True, 'dx': 0, 'dy': 0, 'tag': ''})
+
+
+def key_up(t, key='w'):
+    return E(t, 'input_sent', {'key': key, 'down': False, 'dx': 0, 'dy': 0, 'tag': ''})
+
+
+def look(t, dx=5, dy=0):
+    return E(t, 'input_sent', {'key': None, 'down': None, 'dx': dx, 'dy': dy, 'tag': ''})
+
+
+def released(t, keys=('w',)):
+    return E(t, 'input_released', {'keys': keys if isinstance(keys, str) else list(keys), 'reason': 'release'})
+
+
+def pframe(t, n=60, ft_max=20.0, window_s=1.0):
+    """t초에 끝나는 perf_frame 창. t0_ns·t1_ns는 프레임 시계(여기서는 사건 시각과 같게 둔다)."""
+    return E(t, 'perf_frame', {'n': n, 'ft_max': ft_max, 't0_ns': round((t - window_s) * NS), 't1_ns': round(t * NS)})
+
+
+def pmissing(t, metric='frame_time'):
+    return E(t, 'perf_missing', {'metric': metric, 'reason': 'no frames for 5016 ms'})
 
 
 def violation(t, state='s', action='a'):
@@ -108,14 +131,26 @@ class SoftlockTest(unittest.TestCase):
 
 
 class FreezeTest(unittest.TestCase):
+    """R3 규칙: gameplay일 때만, 입력 효과 없음(시점 입력 / 프레임 멎음 / 성능 수집 없음)이 확인될 때만 낸다."""
+
     def still_with_input(self, det, start=0.0, end=6.0):
-        out = det.feed(obs(start, motion=0.0))
+        # 게임플레이 믿음을 먼저 준다(이전 규칙은 믿음이 없어도 셌지만 지금은 gameplay만 센다)
+        out = det.feed(belief(start - 0.1, 'gameplay'))
+        out += det.feed(obs(start, motion=0.0))
         out += det.feed(key_down(start + 0.5))
         t = start + 1
         while t <= end:
             out += det.feed(obs(t, motion=0.0))
             t += 1
         return out
+
+    def wall_run(self, det, extra=(), end=8):
+        """벽 앞: gameplay, 화면 정지, 키만 누르고 프레임은 정상."""
+        evs = [belief(0, 'gameplay'), obs(0, motion=0.0), key_down(0.5)]
+        evs += list(extra)
+        for t in range(1, end + 1):
+            evs += [pframe(t), obs(t, motion=0.0)]
+        return feed_all(det, evs)
 
     def test_still_with_input_is_freeze(self):
         det = d.FreezeDetector()
@@ -125,33 +160,80 @@ class FreezeTest(unittest.TestCase):
         self.assertEqual(out[0]['t0_ns'], 0)
         self.assertEqual(out[0]['t1_ns'], 6 * NS)
 
+    def test_detail_keys(self):
+        out = self.still_with_input(d.FreezeDetector())
+        self.assertEqual(out[0]['detail'], {
+            'motion': 0.0, 'signal': 'motion', 'still_s': 6.0, 'inputs': 1, 'keys': 1, 'looks': 0,
+            'frames': 'unknown', 'evidence': 'keys_no_effect', 'state': 's'})
+
     def test_exactly_threshold_is_not_yet(self):
         self.assertEqual(self.still_with_input(d.FreezeDetector(), end=5.0), [])
 
     def test_still_without_input_is_not_freeze(self):
         det = d.FreezeDetector()
-        out = feed_all(det, [obs(t, motion=0.0) for t in range(0, 20)])
+        out = feed_all(det, [belief(0, 'gameplay')] + [obs(t, motion=0.0) for t in range(0, 20)])
         self.assertEqual(out, [])
 
-    def test_key_up_and_mouse_move_are_not_input(self):
+    def test_key_up_alone_is_not_input(self):
         det = d.FreezeDetector()
-        out = feed_all(det, [obs(0, motion=0.0),
-                             E(1, 'input_sent', {'key': 'w', 'down': False, 'dx': 0, 'dy': 0, 'tag': ''}),
-                             E(2, 'input_sent', {'key': None, 'down': None, 'dx': 5, 'dy': 0, 'tag': ''})]
+        out = feed_all(det, [belief(0, 'gameplay'), obs(0, motion=0.0), key_up(1)]
                        + [obs(t, motion=0.0) for t in range(3, 12)])
         self.assertEqual(out, [])
 
-    def test_loading_still_screen_is_not_freeze(self):
+    # 이전 규칙은 마우스 이동을 입력으로 세지 않았다. 지금은 시점 입력이 화면에 효과가 없으면 freeze의 근거다.
+    def test_mouse_move_is_look_evidence(self):
         det = d.FreezeDetector()
-        det.feed(belief(0, 'loading'))
-        out = feed_all(det, [obs(0.5, motion=0.0), key_down(1)] + [obs(t, motion=0.0) for t in range(2, 20)])
+        out = feed_all(det, [belief(0, 'gameplay'), obs(0, motion=0.0), look(2)]
+                       + [obs(t, motion=0.0) for t in range(3, 12)])
+        self.assertEqual(len(out), 1)
+        self.assertEqual((out[0]['detail']['evidence'], out[0]['detail']['looks'], out[0]['detail']['keys']),
+                         ('look_no_effect', 1, 0))
+
+    # 시점을 돌린 직후는 화면이 반응할 시간이 없다(exp009/s0의 오탐). 첫 시점 입력 뒤 look_settle_s가 지나야 센다.
+    def test_look_is_not_counted_before_settle_time(self):
+        det = d.FreezeDetector()
+        out = feed_all(det, [belief(0, 'gameplay'), obs(0, motion=0.0)] + [obs(t, motion=0.0) for t in range(1, 17)]
+                       + [look(16.5), look(16.7), obs(16.9, motion=0.0), obs(17.4, motion=0.5)])
         self.assertEqual(out, [])
 
-    def test_cutscene_and_menu_not_counted(self):
-        for cls in ('cutscene', 'menu'):
+    def test_look_counts_once_settle_time_has_passed(self):
+        det = d.FreezeDetector()
+        out = feed_all(det, [belief(0, 'gameplay'), obs(0, motion=0.0)] + [obs(t, motion=0.0) for t in range(1, 17)]
+                       + [look(16.5), look(16.7), obs(16.9, motion=0.0)])
+        self.assertEqual(out, [])
+        out = det.feed(obs(17.5, motion=0.0))
+        self.assertEqual(len(out), 1)
+        self.assertEqual((out[0]['detail']['evidence'], out[0]['detail']['look_wait_s'], out[0]['detail']['looks']),
+                         ('look_no_effect', 1.0, 2))
+
+    def test_look_settle_is_measured_from_the_first_look_of_the_period(self):
+        det = d.FreezeDetector(look_settle_s=2.0)
+        evs = [belief(0, 'gameplay'), obs(0, motion=0.0)] + [obs(t, motion=0.0) for t in range(1, 9)]
+        self.assertEqual(feed_all(det, evs + [look(8.5), obs(9, motion=0.0), look(10), obs(10.4, motion=0.0)]), [])
+        out = det.feed(obs(10.5, motion=0.0))   # 첫 시점 입력(8.5)에서 2초
+        self.assertEqual((len(out), out[0]['detail']['look_wait_s']), (1, 2.0))
+
+    def test_look_before_settle_still_uses_key_rules(self):
+        det = d.FreezeDetector()
+        out = feed_all(det, [belief(0, 'gameplay'), obs(0, motion=0.0), key_down(0.5)]
+                       + [obs(t, motion=0.0) for t in range(1, 6)] + [look(5.8), obs(6, motion=0.0)])
+        self.assertEqual(len(out), 1)
+        self.assertEqual((out[0]['detail']['evidence'], 'look_wait_s' in out[0]['detail']), ('keys_no_effect', False))
+
+    def test_zero_mouse_move_is_not_a_look(self):
+        det = d.FreezeDetector()
+        out = feed_all(det, [belief(0, 'gameplay'), obs(0, motion=0.0), look(2, dx=0, dy=0)]
+                       + [obs(t, motion=0.0) for t in range(3, 12)])
+        self.assertEqual(out, [])
+
+    # 이전 규칙은 loading·cutscene·menu만 뺐다. 지금은 gameplay가 아닌 모든 부류(와 믿음 없음)를 세지 않는다.
+    def test_non_gameplay_classes_are_not_counted(self):
+        for cls in ('loading', 'cutscene', 'menu', 'dialog', 'dead', 'unknown', 'forbidden', None):
             det = d.FreezeDetector()
-            det.feed(belief(0, cls))
-            out = feed_all(det, [obs(0.5, motion=0.0), key_down(1)] + [obs(t, motion=0.0) for t in range(2, 20)])
+            if cls:
+                det.feed(belief(0, cls))
+            out = feed_all(det, [obs(0.5, motion=0.0), key_down(1), look(1.5)]
+                           + [obs(t, motion=0.0) for t in range(2, 20)])
             self.assertEqual(out, [], cls)
 
     def test_loading_in_the_middle_resets_the_run(self):
@@ -163,6 +245,13 @@ class FreezeTest(unittest.TestCase):
         out = feed_all(det, [obs(8.5, motion=0.0), key_down(9), obs(12, motion=0.0)])
         self.assertEqual(out, [])  # 새로 센 구간은 3.5초
 
+    def test_pause_menu_in_the_middle_resets_the_run(self):
+        det = d.FreezeDetector()
+        feed_all(det, [belief(0, 'gameplay'), obs(0, motion=0.0), key_down(1), obs(4, motion=0.0),
+                       belief(4.5, 'menu'), belief(8, 'gameplay')])
+        out = feed_all(det, [obs(8.5, motion=0.0), key_down(9), obs(12, motion=0.0)])
+        self.assertEqual(out, [])
+
     def test_once_then_again_after_motion_returns(self):
         det = d.FreezeDetector()
         self.assertEqual(len(self.still_with_input(det, 0, 8)), 1)
@@ -173,13 +262,160 @@ class FreezeTest(unittest.TestCase):
 
     def test_motion_threshold_boundary(self):
         det = d.FreezeDetector()
-        out = feed_all(det, [obs(0, motion=0.001), key_down(0.5)] + [obs(t, motion=0.001) for t in range(1, 10)])
+        out = feed_all(det, [belief(0, 'gameplay'), obs(0, motion=0.001), key_down(0.5)]
+                       + [obs(t, motion=0.001) for t in range(1, 10)])
         self.assertEqual(out, [])
 
     def test_observation_without_motion_is_ignored(self):
         det = d.FreezeDetector()
-        out = feed_all(det, [obs(0, motion=0.0), key_down(0.5), obs(3), obs(7, motion=0.0)])
+        out = feed_all(det, [belief(0, 'gameplay'), obs(0, motion=0.0), key_down(0.5), obs(3), obs(7, motion=0.0)])
         self.assertEqual(len(out), 1)
+
+    # ---- 벽 앞(R3의 핵심): 프레임이 정상이면 키만으로는 freeze가 아니다
+    def test_wall_with_keys_and_normal_frames_is_not_freeze(self):
+        self.assertEqual(self.wall_run(d.FreezeDetector()), [])
+
+    def test_wall_then_look_without_effect_is_freeze(self):
+        det = d.FreezeDetector()
+        out = self.wall_run(det, extra=[look(2)])
+        self.assertEqual(len(out), 1)
+        c = out[0]
+        self.assertEqual(c['detail']['evidence'], 'look_no_effect')
+        self.assertEqual(c['detail']['frames'], 'normal')
+        self.assertEqual(c['t0_ns'], 0)
+
+    def test_wall_keeps_watching_and_fires_on_later_look(self):
+        det = d.FreezeDetector()
+        self.assertEqual(self.wall_run(det, end=8), [])
+        out = feed_all(det, [look(8.5), pframe(9.5), obs(9.5, motion=0.0)])   # 시점 입력 1초 뒤
+        self.assertEqual(len(out), 1)
+        self.assertEqual((out[0]['t0_ns'], out[0]['t1_ns']), (0, round(9.5 * NS)))
+
+    def test_wall_keeps_watching_and_fires_when_frames_stall_later(self):
+        det = d.FreezeDetector()
+        self.assertEqual(self.wall_run(det, end=8), [])
+        out = feed_all(det, [pmissing(8.5), obs(9, motion=0.0)])
+        self.assertEqual(len(out), 1)
+        self.assertEqual((out[0]['detail']['evidence'], out[0]['detail']['frames']), ('frames_stalled', 'stalled'))
+
+    def test_no_perf_data_with_keys_is_freeze_like_before(self):
+        out = self.still_with_input(d.FreezeDetector())
+        self.assertEqual((len(out), out[0]['detail']['evidence'], out[0]['detail']['frames']),
+                         (1, 'keys_no_effect', 'unknown'))
+
+    def test_perf_missing_means_frames_stalled(self):
+        det = d.FreezeDetector()
+        out = feed_all(det, [belief(0, 'gameplay'), obs(0, motion=0.0), key_down(0.5), pframe(2), pmissing(4)]
+                       + [obs(t, motion=0.0) for t in range(1, 8)])
+        self.assertEqual(len(out), 1)
+        self.assertEqual((out[0]['detail']['evidence'], out[0]['detail']['frames']), ('frames_stalled', 'stalled'))
+
+    def test_perf_missing_of_other_metric_is_ignored(self):
+        det = d.FreezeDetector()
+        out = self.wall_run(det, extra=[pmissing(2, metric='cpu')])
+        self.assertEqual(out, [])
+
+    def test_long_frame_window_means_frames_stalled(self):
+        det = d.FreezeDetector()
+        out = feed_all(det, [belief(0, 'gameplay'), obs(0, motion=0.0), key_down(0.5), pframe(3, ft_max=1500.0)]
+                       + [obs(t, motion=0.0) for t in range(1, 8)])
+        self.assertEqual((len(out), out[0]['detail']['frames']), (1, 'stalled'))
+
+    def test_empty_frame_window_means_frames_stalled(self):
+        det = d.FreezeDetector()
+        out = feed_all(det, [belief(0, 'gameplay'), obs(0, motion=0.0), key_down(0.5), pframe(3, n=0, ft_max=0.0)]
+                       + [obs(t, motion=0.0) for t in range(1, 8)])
+        self.assertEqual((len(out), out[0]['detail']['frames']), (1, 'stalled'))
+
+    def test_stall_ms_parameter(self):
+        evs = [belief(0, 'gameplay'), obs(0, motion=0.0), key_down(0.5), pframe(3, ft_max=600.0)] + \
+              [obs(t, motion=0.0) for t in range(1, 8)]
+        self.assertEqual(feed_all(d.FreezeDetector(), evs), [])
+        self.assertEqual(len(feed_all(d.FreezeDetector(stall_ms=500.0), evs)), 1)
+
+    def test_stalled_window_before_still_start_is_not_counted(self):
+        # 정지 시작(t=10) 전에 끝난 창(늦게 도착)은 이 구간의 것이 아니다. 시작 이후에 끝난 창은 센다.
+        det = d.FreezeDetector()
+        late = E(10.5, 'perf_frame', {'n': 5, 'ft_max': 3000.0, 't0_ns': 7 * NS, 't1_ns': 9 * NS})
+        out = feed_all(det, [belief(0, 'gameplay'), obs(10, motion=0.0), key_down(10.5), late]
+                       + [pframe(t) for t in range(11, 17)] + [obs(t, motion=0.0) for t in range(11, 17)])
+        self.assertEqual(out, [])
+        straddle = E(11.5, 'perf_frame', {'n': 5, 'ft_max': 3000.0, 't0_ns': 9 * NS, 't1_ns': 11 * NS})
+        out = feed_all(det, [straddle, obs(17, motion=0.0)])
+        self.assertEqual(len(out), 1)
+
+    def test_perf_window_without_t1_uses_event_time(self):
+        det = d.FreezeDetector()
+        out = feed_all(det, [belief(0, 'gameplay'), obs(0, motion=0.0), key_down(0.5),
+                             E(3, 'perf_frame', {'n': 0, 'ft_max': 0.0})] + [obs(t, motion=0.0) for t in range(1, 8)])
+        self.assertEqual(len(out), 1)
+
+    # ---- 움직임 신호
+    def test_self_motion_zero_with_hud_motion_is_freeze(self):
+        det = d.FreezeDetector()
+        out = feed_all(det, [belief(0, 'gameplay'), obs(0, motion=0.2, self_motion=0.0), key_down(0.5)]
+                       + [obs(t, motion=0.2, self_motion=0.0) for t in range(1, 8)])
+        self.assertEqual(len(out), 1)
+        self.assertEqual((out[0]['detail']['signal'], out[0]['detail']['motion']), ('self_motion', 0.0))
+
+    def test_self_motion_moving_with_still_hud_is_not_freeze(self):
+        det = d.FreezeDetector()
+        out = feed_all(det, [belief(0, 'gameplay'), obs(0, motion=0.0, self_motion=0.2), key_down(0.5)]
+                       + [obs(t, motion=0.0, self_motion=0.2) for t in range(1, 10)])
+        self.assertEqual(out, [])
+
+    # ---- 눌러 둔 키
+    def test_key_held_from_before_still_counts(self):
+        det = d.FreezeDetector()
+        out = feed_all(det, [belief(0, 'gameplay'), key_down(1), obs(2, motion=0.0)]
+                       + [obs(t, motion=0.0) for t in range(3, 10)])
+        self.assertEqual(len(out), 1)
+        self.assertEqual((out[0]['detail']['keys'], out[0]['detail']['evidence']), (1, 'keys_no_effect'))
+
+    def test_key_released_before_still_does_not_count(self):
+        for rel in (key_up(1.5), released(1.5)):
+            det = d.FreezeDetector()
+            out = feed_all(det, [belief(0, 'gameplay'), key_down(1), rel, obs(2, motion=0.0)]
+                           + [obs(t, motion=0.0) for t in range(3, 10)])
+            self.assertEqual(out, [])
+
+    def test_held_key_survives_still_period_reset(self):
+        # 키 누름은 물리 상태라 정지 구간이 초기화돼도 이어진다
+        det = d.FreezeDetector()
+        feed_all(det, [belief(0, 'gameplay'), key_down(0.5), obs(1, motion=0.5), obs(2, motion=0.0)])
+        out = feed_all(det, [obs(t, motion=0.0) for t in range(3, 9)])
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]['detail']['keys'], 1)
+
+    def test_repeated_down_of_a_held_key_is_not_a_new_press(self):
+        # 이미 눌려 있는 키의 down(키 반복)은 새 누름이 아니다. 새 키만 +1
+        det = d.FreezeDetector()
+        feed_all(det, [belief(0, 'gameplay'), key_down(0.5, 'w'), obs(1, motion=0.0),
+                       key_down(1.2, 'w'), key_down(1.4, 'w'), key_down(1.6, 'a')])
+        out = feed_all(det, [obs(t, motion=0.0) for t in range(2, 8)])
+        self.assertEqual(len(out), 1)
+        self.assertEqual((out[0]['detail']['keys'], out[0]['detail']['inputs']), (2, 2))
+
+    def test_released_keys_as_string_is_one_key(self):
+        # input_released의 keys가 문자열이면 글자별이 아니라 키 하나로 본다
+        det = d.FreezeDetector()
+        feed_all(det, [belief(0, 'gameplay'), key_down(0.5, 'w'), key_down(0.6, 'a'), released(0.7, 'w'),
+                       obs(1, motion=0.0)])
+        out = feed_all(det, [obs(t, motion=0.0) for t in range(2, 8)])
+        self.assertEqual((len(out), out[0]['detail']['keys']), (1, 1))   # a만 남는다
+        det = d.FreezeDetector()
+        feed_all(det, [belief(0, 'gameplay'), key_down(0.5, 'w'), released(0.7, 'wa'), obs(1, motion=0.0)])
+        out = feed_all(det, [obs(t, motion=0.0) for t in range(2, 8)])
+        self.assertEqual(len(out), 1)   # 'wa'라는 키 하나를 뗀 것이므로 w는 그대로 눌려 있다
+        det = d.FreezeDetector()
+        feed_all(det, [belief(0, 'gameplay'), key_down(0.5, 'w'), released(0.7, 'w'), obs(1, motion=0.0)])
+        self.assertEqual(feed_all(det, [obs(t, motion=0.0) for t in range(2, 8)]), [])
+
+    def test_released_keys_event_removes_held(self):
+        det = d.FreezeDetector()
+        feed_all(det, [belief(0, 'gameplay'), key_down(0.5, 'w'), key_down(0.6, 'a'), released(0.7, ['w', 'a']),
+                       obs(1, motion=0.0)])
+        self.assertEqual(feed_all(det, [obs(t, motion=0.0) for t in range(2, 10)]), [])
 
 
 class BlackScreenTest(unittest.TestCase):

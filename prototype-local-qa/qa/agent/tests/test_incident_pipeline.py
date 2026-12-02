@@ -167,7 +167,8 @@ class DetectorKindsTableTest(unittest.TestCase):
         table = {
             'CrashDetector': (('session_end',), ('crash',)),
             'TerrainStuckDetector': (('recovery_start', 'recovery_end'), ('terrain_stuck',)),
-            'FreezeDetector': (('belief_change', 'input_sent', 'observation'), ('freeze',)),
+            'FreezeDetector': (('belief_change', 'input_sent', 'input_released', 'observation',
+                               'perf_frame', 'perf_missing'), ('freeze',)),
             'BlackScreenDetector': (('belief_change', 'observation'), ('black_screen',)),
             'SoftlockDetector': (('transition', 'expectation_violation'), ('softlock',)),
             'ForbiddenDetector': (('belief_change',), ('forbidden_state',)),
