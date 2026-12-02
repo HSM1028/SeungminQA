@@ -134,5 +134,54 @@ class ProgressSelfMotionTest(unittest.TestCase):
         self.assertEqual([e[2]['signal'] for e in self.events], ['route_remaining'])
 
 
+def roi_card(**limits):
+    data = sim_card()
+    data['perception'] = {'motion_roi': {'exclude': [[0.0, 0.8, 0.2, 1.0]], **limits}}
+    return GameCard.from_dict(data)
+
+
+class CardLimitsTest(unittest.TestCase):
+    """카드 perception.motion_roi.low·ok는 self_motion을 쓸 때만 문턱이 된다. motion을 쓸 때는 생성자 값 그대로."""
+
+    def setUp(self):
+        self.tr = Tracker()
+
+    def test_bump_uses_card_low_for_self_motion_only(self):
+        mon = BumpMonitor(roi_card(low=0.002, ok=0.004))
+        # self_motion 0.005는 기본 low(0.01) 아래지만 카드 low(0.002) 위라 막힘이 아니다
+        self.assertEqual([mon.update(snap({'motion': 0.0, 'self_motion': 0.005}), self.tr, i * 100 * MS)
+                          for i in range(9)], [False] * 9)
+        # self_motion이 없는 관측(motion)은 기본 low 0.01로 본다
+        mon = BumpMonitor(roi_card(low=0.002, ok=0.004))
+        self.assertTrue([mon.update(snap({'motion': 0.005}), self.tr, i * 100 * MS) for i in range(9)][-1])
+
+    def test_stuck_uses_card_low_and_ok(self):
+        mon = StuckMonitor(roi_card(low=0.002, ok=0.004))
+        for t in range(0, 3201, 100):
+            mon.update(snap({'self_motion': 0.001}), self.tr, t * MS)
+        self.assertTrue(mon.stuck)
+        mon.update(snap({'self_motion': 0.005}), self.tr, 3300 * MS)   # 카드 ok 0.004 초과(기본 0.03보다 작다)
+        self.assertFalse(mon.stuck)
+
+    def test_stuck_with_motion_keeps_constructor_limits(self):
+        mon = StuckMonitor(roi_card(low=0.002, ok=0.004))
+        for t in range(0, 3201, 100):
+            mon.update(snap({'motion': 0.005}), self.tr, t * MS)       # 기본 low 0.01 아래 → 막힘
+        self.assertTrue(mon.stuck)
+
+    def test_progress_uses_card_ok_for_self_motion(self):
+        events = []
+        mon = ProgressMonitor(roi_card(low=0.002, ok=0.004), lambda *a: events.append(a))
+        mon.update(snap({'motion': 0.0, 'self_motion': 0.01}), self.tr, 2000 * MS)
+        self.assertEqual([e[2]['signal'] for e in events], ['self_motion'])
+
+    def test_card_without_roi_keeps_defaults(self):
+        for mon in (StuckMonitor(card()), BumpMonitor(card()), ProgressMonitor(card(), lambda *a: None)):
+            with self.subTest(mon=type(mon).__name__):
+                self.assertIsNone(mon._self)
+        defaults = StuckMonitor(roi_card())
+        self.assertEqual(defaults._self, (0.01, 0.03))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -71,10 +71,10 @@ class ThreeGameKeysTest(unittest.TestCase):
     def test_motion_roi_defaults_and_copy(self):
         card = GameCard.from_dict(self.with_perception(motion_roi={'exclude': [[0, 0.7, 0.25, 1]]}))
         self.assertEqual(card.motion_roi(), {'exclude': [[0, 0.7, 0.25, 1]], 'include': [0.0, 0.0, 1.0, 1.0],
-                                             'stat': 'mean'})
+                                             'stat': 'mean', 'low': 0.01, 'ok': 0.03})
         card.motion_roi()['exclude'][0][0] = 0.5
         self.assertEqual(card.motion_roi()['exclude'][0][0], 0)
-        full = {'exclude': [], 'include': [0.1, 0.1, 0.9, 0.9], 'stat': 'median'}
+        full = {'exclude': [], 'include': [0.1, 0.1, 0.9, 0.9], 'stat': 'median', 'low': 0.002, 'ok': 0.006}
         self.assertEqual(GameCard.from_dict(self.with_perception(motion_roi=full)).motion_roi(), full)
         self.assertEqual(GameCard.from_dict(self.with_perception(motion_roi={})).motion_roi()['exclude'], [])
 
@@ -86,6 +86,11 @@ class ThreeGameKeysTest(unittest.TestCase):
             ('perception.motion_roi.exclude', {'exclude': [[0.5, 0, 0.4, 1]]}),
             ('perception.motion_roi.include', {'include': [0, 0, 1]}),
             ('perception.motion_roi.stat', {'stat': 'max'}),
+            ('perception.motion_roi.low', {'low': -0.1}),
+            ('perception.motion_roi.ok', {'ok': 1.5}),
+            ('perception.motion_roi.ok', {'ok': True}),
+            ('perception.motion_roi: low가 ok보다', {'low': 0.05}),            # 기본 ok 0.03보다 크다
+            ('perception.motion_roi: low가 ok보다', {'low': 0.02, 'ok': 0.01}),
             ('perception.motion_roi.exclude: include 영역을 통째로',
              {'include': [0.4, 0.4, 0.6, 0.6], 'exclude': [[0, 0, 1, 1]]}),
             ('perception.motion_roi.exclude: include 영역을 통째로', {'exclude': [[0, 0, 1, 1]]}),

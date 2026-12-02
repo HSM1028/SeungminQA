@@ -314,6 +314,10 @@ DEFAULT_KNN = {'k': 3, 'min_confidence': 0.6}
 MOTION_STATS = ('mean', 'median')
 """perception.motion_roi.stat으로 쓸 수 있는 값."""
 
+DEFAULT_MOTION_LOW = 0.01
+DEFAULT_MOTION_OK = 0.03
+"""perception.motion_roi.low·ok를 적지 않았을 때의 값. runtime/monitors.py의 motion 문턱 기본값과 같다."""
+
 DEFAULT_TEMPLATE_GT = 0.8
 """detect 규칙 template의 문턱(gt)을 적지 않았을 때의 값."""
 
@@ -356,6 +360,13 @@ def _check_motion_roi(spec: Any, out: list[str]) -> None:
         out.append(f'{w}.exclude: include 영역을 통째로 덮는 사각형이 있음(잴 곳이 남지 않는다)')
     if 'stat' in spec and spec['stat'] not in MOTION_STATS:
         out.append(f'{w}.stat: {list(MOTION_STATS)} 중 하나여야 함')
+    for k in ('low', 'ok'):
+        if k in spec and (not _num(spec[k]) or not 0 <= spec[k] <= 1):
+            out.append(f'{w}.{k}: 0..1이어야 함')
+    low = spec.get('low', DEFAULT_MOTION_LOW)
+    ok = spec.get('ok', DEFAULT_MOTION_OK)
+    if _num(low) and _num(ok) and low > ok:
+        out.append(f'{w}: low가 ok보다 클 수 없음')
 
 
 def _check_knn(spec: Any, out: list[str]) -> None:
@@ -567,15 +578,18 @@ class GameCard:
         return self.base_dir / path
 
     def motion_roi(self) -> Optional[dict]:
-        """자기 움직임 영역 {'exclude': [사각형, ...], 'include': 사각형, 'stat': 'mean'|'median'}.
-        카드에 적지 않은 값은 기본값(뺄 영역 없음, 화면 전체, mean). perception.motion_roi가 없으면 None(self_motion을 내지 않는다)."""
+        """자기 움직임 영역 {'exclude': [사각형, ...], 'include': 사각형, 'stat': 'mean'|'median', 'low', 'ok'}.
+        카드에 적지 않은 값은 기본값(뺄 영역 없음, 화면 전체, mean, 0.01, 0.03). low·ok는 막힘·부딪힘·진행 판정이
+        self_motion에 쓰는 문턱이다. perception.motion_roi가 없으면 None(self_motion을 내지 않는다)."""
         spec = (self.data.get('perception') or {}).get('motion_roi')
         if spec is None:
             return None
         spec = copy.deepcopy(spec)
         return {'exclude': [list(r) for r in spec.get('exclude', [])],
                 'include': list(spec.get('include', [0.0, 0.0, 1.0, 1.0])),
-                'stat': spec.get('stat', 'mean')}
+                'stat': spec.get('stat', 'mean'),
+                'low': float(spec.get('low', DEFAULT_MOTION_LOW)),
+                'ok': float(spec.get('ok', DEFAULT_MOTION_OK))}
 
     def knn(self) -> Optional[dict]:
         """kNN 설정 {'path': 푼 경로(Path), 'k', 'min_confidence'}. perception.knn이 없으면 None(규칙만 쓴다)."""

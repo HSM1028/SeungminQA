@@ -154,6 +154,13 @@ def _motion(obs: Optional[Observation]) -> Optional[float]:
     return _motion_signal(obs)[1]
 
 
+def _self_limits(card) -> Optional[tuple[float, float]]:
+    """카드 perception.motion_roi의 (low, ok). self_motion을 쓸 때의 문턱이다. motion_roi가 없으면 None."""
+    roi = getattr(card, 'motion_roi', None)
+    spec = roi() if callable(roi) else None
+    return (float(spec['low']), float(spec['ok'])) if spec else None
+
+
 class StuckMonitor:
     """이동 키를 누르고 있는데 화면 변화가 없으면 막힘으로 본다.
 
@@ -167,6 +174,7 @@ class StuckMonitor:
         self.stuck_after_ms = stuck_after_ms
         self.motion_low = motion_low
         self.motion_ok = motion_ok
+        self._self = _self_limits(card)           # self_motion을 쓸 때만 카드의 문턱(low, ok)
         self.look_grace_ms = look_grace_ms
         self._low_since: Optional[int] = None
         self._suppress_until = 0
@@ -180,7 +188,8 @@ class StuckMonitor:
 
     def update(self, snap: Mapping[str, Any], tracker: TrackingActuator, now_ns: int) -> bool:
         belief: Belief = snap.get('belief')
-        motion = _motion(snap.get('obs'))
+        name, motion = _motion_signal(snap.get('obs'))
+        low, ok = self._self if name == SELF_MOTION and self._self else (self.motion_low, self.motion_ok)
         if belief is None or belief.state_class != 'gameplay' or motion is None \
                 or snap.get('mode') == 'probe' or now_ns < self._suppress_until:
             self._low_since = None
@@ -191,11 +200,11 @@ class StuckMonitor:
             return self.stuck                     # 방금 시점을 돌렸다. 이 표본으로는 판단하지 않는다
         moving = tracker.active_recently(self._keys, now_ns)
         if self.stuck:
-            if moving and motion > self.motion_ok:
+            if moving and motion > ok:
                 self.stuck = False
                 self._low_since = None
             return self.stuck
-        if not moving or motion >= self.motion_low:
+        if not moving or motion >= low:
             self._low_since = None
         elif self._low_since is None:
             self._low_since = now_ns
@@ -215,6 +224,7 @@ class BumpMonitor:
         self._keys = _move_keys(card)
         self.after_ms = after_ms
         self.motion_low = motion_low
+        self._self = _self_limits(card)           # self_motion을 쓸 때만 카드의 low
         self.look_grace_ms = look_grace_ms
         self._low_since: Optional[int] = None
         self.blocked = False
@@ -222,8 +232,9 @@ class BumpMonitor:
 
     def update(self, snap: Mapping[str, Any], tracker: TrackingActuator, now_ns: int) -> bool:
         belief: Belief = snap.get('belief')
-        motion = _motion(snap.get('obs'))
-        judged = belief is not None and belief.state_class == 'gameplay' and motion is not None             and snap.get('mode') != 'probe'             and (now_ns - tracker.last_look_ns) / 1e6 >= self.look_grace_ms             and tracker.active_recently(self._keys, now_ns) and motion < self.motion_low
+        name, motion = _motion_signal(snap.get('obs'))
+        low = self._self[0] if name == SELF_MOTION and self._self else self.motion_low
+        judged = belief is not None and belief.state_class == 'gameplay' and motion is not None             and snap.get('mode') != 'probe'             and (now_ns - tracker.last_look_ns) / 1e6 >= self.look_grace_ms             and tracker.active_recently(self._keys, now_ns) and motion < low
         if not judged:
             self._low_since = None
             self.blocked = False
@@ -299,6 +310,7 @@ class ProgressMonitor:
         self._emit = emit
         self.every_ms = every_ms
         self.motion_ok = motion_ok
+        self._self = _self_limits(card)           # self_motion을 쓸 때만 카드의 ok
         self._last_ns = -10**18
         self._route: Optional[float] = None
         self.route_step = 0.005                   # 남은 경로 비율이 이만큼 줄면 진행
@@ -321,8 +333,9 @@ class ProgressMonitor:
         if (now_ns - self._last_ns) / 1e6 < self.every_ms:
             return
         signal, motion = _motion_signal(obs)
+        ok = self._self[1] if signal == SELF_MOTION and self._self else self.motion_ok
         turned = (now_ns - tracker.last_look_ns) / 1e6 < 400
-        if motion is not None and motion > self.motion_ok and not turned \
+        if motion is not None and motion > ok and not turned \
                 and tracker.active_recently(self._keys, now_ns):
             self._fire(signal, motion, now_ns)
 
