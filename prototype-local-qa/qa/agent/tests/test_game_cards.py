@@ -85,6 +85,19 @@ class L3CardTest(unittest.TestCase):
                     self.assertTrue(all(0 <= c <= 1 for c in r) and r[0] < r[2] and r[1] < r[3], r)
                 self.assertIn(roi.get('stat', 'mean'), ('mean', 'median'))
 
+    def test_template_rules_have_small_rect(self):
+        # 전체 화면 템플릿은 720p에서 약 15 ms라 틱 예산을 먹는다(L1 K1, 12-03)
+        for game, data in self.cards():
+            for name, st in data['states'].items():
+                for rule in st['detect']:
+                    t = rule.get('template')
+                    if t is None:
+                        continue
+                    with self.subTest(game=game, state=name):
+                        rect = t.get('rect')
+                        self.assertIsNotNone(rect, '템플릿 규칙에는 rect가 있어야 한다')
+                        self.assertLess((rect[2] - rect[0]) * (rect[3] - rect[1]), 0.25, 'rect는 화면의 1/4보다 작게')
+
     def test_forbidden_states_are_forbidden_class(self):
         for game, data in self.cards():
             card = GameCard.from_dict(data)
