@@ -172,8 +172,10 @@ class Events:
             self.items.append((src, kind, dict(data)))
 
     def of(self, kind):
+        """그 종류의 (src, data). 입력 코어의 시각 필드(proc_ns, hook_ns)는 뺀다(test_input_proc가 따로 본다)."""
         with self._lock:
-            return [(s, d) for s, k, d in self.items if k == kind]
+            return [(s, {f: v for f, v in d.items() if f not in ('proc_ns', 'hook_ns')})
+                    for s, k, d in self.items if k == kind]
 
     def count(self, kind):
         return len(self.of(kind))
@@ -620,15 +622,17 @@ class ClientTest(unittest.TestCase):
         self.assertTrue(wait_until(lambda: self.events.count('input_rejected') >= 2))
         self.game.drop()
         self.assertTrue(wait_until(lambda: self.events.count('stop_latched') >= 1))
+        # 입력 코어의 시각(proc_ns, hook_ns)은 코어가 낸 사건에만 있다. 부모가 대신 내는 사건(연결 끊김 등)에는 없다
+        clocked = {'proc_ns', 'hook_ns'}
         for kind in ('input_sent', 'input_released', 'input_rejected', 'input_ack', 'stop_latched'):
             expected = set(EVENT_DATA[kind].split(', '))
-            seen = self.events.of(kind)
+            seen = [(s, d) for s, k, d in self.events.items if k == kind]
             self.assertTrue(seen, kind)
             for src, data in seen:
                 self.assertEqual(src, 'input', kind)
-                self.assertTrue(expected <= set(data), (kind, data))
+                self.assertTrue(expected - clocked <= set(data), (kind, data))
                 if kind != 'input_sent':
-                    self.assertEqual(expected, set(data), (kind, data))
+                    self.assertTrue(set(data) <= expected, (kind, data))
 
 
 if __name__ == '__main__':

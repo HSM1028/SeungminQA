@@ -1,17 +1,19 @@
 """입력 코어·서버 루프·클라이언트 시험. FakeWinBackend + 가짜 시계 + 가짜 전송 계층만 쓴다.
 실제 SendInput, 훅, 프로세스는 쓰지 않는다."""
+import ctypes as C
 import tempfile
 import threading
 import time
 import unittest
 from collections import deque
 from pathlib import Path
+from types import SimpleNamespace
 
 from agent.contracts import EVENT_DATA, MAX_HOLD_MS, Intent
 from agent.harness import keys
 from agent.harness.input_client import InputClient
-from agent.harness.input_proc import InputCore, run_server
-from agent.harness.winapi import FakeWinBackend, bind
+from agent.harness.input_proc import HookThread, InputCore, run_server
+from agent.harness.winapi import KBDLLHOOKSTRUCT, FakeWinBackend, bind
 
 W, A = keys.SCANCODES['w'], keys.SCANCODES['a']
 
@@ -25,6 +27,10 @@ class FakeClock:
 
     def advance(self, ms):
         self.now += int(ms * 1_000_000)
+
+
+def without_clock(data):
+    return {k: v for k, v in data.items() if k not in ('proc_ns', 'hook_ns')}
 
 
 def hold(key='w', ms=0, **kw):
@@ -60,6 +66,10 @@ class Rig(unittest.TestCase):
             self.core.step()
 
     def kinds(self, kind):
+        """시계 필드(proc_ns, hook_ns)를 뺀 data. 그 필드는 raw()로 본다."""
+        return [without_clock(d) for d in self.raw(kind)]
+
+    def raw(self, kind):
         return [d for _, k, d in self.events if k == kind]
 
     def down_names(self):
@@ -515,6 +525,154 @@ class TestErrors(Rig):
         self.assertEqual(self.down_names(), set())
 
 
+class TestProcClock(Rig):
+    """input_sent·stop_latched·input_released는 입력 프로세스 자신의 시계(proc_ns)를 싣는다.
+    f8을 훅으로 알면 stop_latched가 hook_ns(훅이 키다운을 본 시각)도 싣는다."""
+
+    def test_input_sent_carries_proc_ns_at_emit(self):
+        self.clock.advance(7)
+        self.core.submit(tap(ms=50, tag='t'))
+        self.run_ms(50)
+        sent = self.raw('input_sent')
+        self.assertEqual([d['proc_ns'] for d in sent], [7_000_000, 57_000_000])
+        self.assertEqual([d['down'] for d in sent], [True, False])
+        self.assertEqual({d['tag'] for d in sent}, {'t'})
+
+    def test_move_and_point_carry_proc_ns(self):
+        self.clock.advance(3)
+        self.core.submit(Intent('move', dx=4, dy=0))
+        self.clock.advance(2)
+        self.core.submit(Intent('point', x=0.5, y=0.5))
+        self.assertEqual([d['proc_ns'] for d in self.raw('input_sent')], [3_000_000, 5_000_000])
+
+    def test_input_released_carries_proc_ns(self):
+        self.core.submit(hold(ms=0))
+        self.clock.advance(20)
+        self.core.release_all('api')
+        self.assertEqual([d['proc_ns'] for d in self.raw('input_released')], [20_000_000])
+
+    def test_release_failure_event_also_carries_proc_ns(self):
+        self.core.submit(hold())
+        self.backend.fail_up = True
+        self.clock.advance(9)
+        self.core.release_all('api')
+        failures = [d for d in self.raw('input_released') if d['reason'].startswith('release_failed')]
+        self.assertTrue(failures)
+        self.assertEqual({d['proc_ns'] for d in failures}, {9_000_000})
+
+    def test_stop_latched_api_has_proc_ns_and_no_hook_ns(self):
+        self.clock.advance(11)
+        self.core.stop('api')
+        self.assertEqual(self.raw('stop_latched'), [{'source': 'api', 'hook_ns': None, 'proc_ns': 11_000_000}])
+
+    def test_f8_via_hook_reports_hook_ns_and_later_proc_ns(self):
+        self.core.submit(hold())
+        self.clock.advance(10)
+        self.core.notify_hotkey('f8', 10_000_000)            # 훅이 본 시각
+        self.clock.advance(5)                                # step이 오기까지 5 ms
+        self.core.step()
+        self.assertEqual(self.raw('stop_latched'), [{'source': 'f8', 'hook_ns': 10_000_000, 'proc_ns': 15_000_000}])
+        released = self.raw('input_released')
+        self.assertEqual([d['reason'] for d in released], ['stop'])
+        self.assertGreaterEqual(released[0]['proc_ns'], self.raw('stop_latched')[0]['proc_ns'])
+        self.assertEqual(self.down_names(), set())
+
+    def test_f8_via_hook_seen_by_submit_has_hook_ns(self):
+        self.core.notify_hotkey('f8', 4_000_000)
+        self.clock.advance(6)
+        self.core.submit(tap())
+        self.assertEqual(self.raw('stop_latched')[0]['hook_ns'], 4_000_000)
+
+    def test_f8_polling_fallback_has_no_hook_ns(self):
+        self.core.submit(hold())
+        self.backend.f8 = True
+        self.clock.advance(5)
+        self.core.step()
+        self.assertEqual(self.raw('stop_latched'), [{'source': 'f8', 'hook_ns': None, 'proc_ns': 5_000_000}])
+
+    def test_hotkey_without_time_gives_none(self):
+        self.core.notify_hotkey('f8')
+        self.core.step()
+        self.assertIsNone(self.raw('stop_latched')[0]['hook_ns'])
+
+    def test_first_hook_time_wins_within_one_drain(self):
+        self.core.notify_hotkey('f8', 100)
+        self.core.notify_hotkey('f8', 200)                   # 키 반복 등으로 같은 틱에 다시 알려도 처음 시각
+        self.core.step()
+        self.assertEqual(self.raw('stop_latched')[0]['hook_ns'], 100)
+
+    def test_hook_time_does_not_leak_into_the_next_latch(self):
+        self.core.notify_hotkey('f8', 100)
+        self.core.step()
+        self.assertTrue(self.core.reset_stop())
+        self.core.stop('api')
+        self.core.notify_hotkey('f8', 300)
+        self.core.step()
+        self.assertTrue(self.core.reset_stop())
+        self.core.notify_hotkey('f8')
+        self.core.step()
+        self.assertEqual([d['hook_ns'] for d in self.raw('stop_latched')], [100, None, None])
+
+    def test_f9_does_not_leave_a_hook_time_for_f8(self):
+        self.core.notify_hotkey('f9', 50)
+        self.core.step()
+        self.core.stop('file')
+        self.assertIsNone(self.raw('stop_latched')[0]['hook_ns'])
+
+    def test_other_events_are_unchanged(self):
+        self.core.notify_operator('keyboard')
+        self.core.step()
+        self.core.submit(Intent('tap', key='win', ms=50))
+        for d in self.raw('operator_input') + self.raw('input_rejected'):
+            self.assertNotIn('proc_ns', d)
+
+    def test_every_clocked_event_lists_its_fields_in_the_contract(self):
+        self.core.submit(hold())
+        self.core.notify_hotkey('f8', 1)
+        self.core.step()
+        for kind in ('input_sent', 'input_released', 'stop_latched'):
+            wanted = {f.strip() for f in EVENT_DATA[kind].split(',') if f.strip()}
+            self.assertIn('proc_ns', wanted)
+            for d in self.raw(kind):
+                self.assertEqual(set(d) & {'proc_ns', 'hook_ns'}, wanted & {'proc_ns', 'hook_ns'}, kind)
+        self.assertIn('hook_ns', EVENT_DATA['stop_latched'])
+
+
+class TestHookTime(unittest.TestCase):
+    """HookThread._keyboard는 F8 키다운을 본 시각을 time.perf_counter_ns()로 찍어 콜백에 넘긴다. Win32는 쓰지 않는다."""
+
+    def make(self, got):
+        hook = HookThread(lambda name, t: got.append((name, t)), lambda dev: got.append((dev, None)))
+        hook._api = SimpleNamespace(u=SimpleNamespace(CallNextHookEx=lambda *a: 0))
+        return hook
+
+    def press(self, hook, vk, wparam=0x0100, flags=0):
+        info = KBDLLHOOKSTRUCT(vk, 0, flags, 0, 0)
+        return hook._keyboard(0, wparam, C.addressof(info))
+
+    def test_f8_keydown_passes_the_hook_time(self):
+        got = []
+        hook = self.make(got)
+        before = time.perf_counter_ns()
+        self.press(hook, 0x77, flags=0x10)                   # 주입된 키다운
+        after = time.perf_counter_ns()
+        self.assertEqual([n for n, _ in got], ['f8'])
+        self.assertTrue(before <= got[0][1] <= after)
+
+    def test_keyup_and_other_keys_do_not_notify(self):
+        got = []
+        hook = self.make(got)
+        self.press(hook, 0x77, wparam=0x0101, flags=0x10)    # WM_KEYUP
+        self.press(hook, 0x41, flags=0x10)
+        self.assertEqual(got, [])
+
+    def test_physical_key_still_reports_operator(self):
+        got = []
+        hook = self.make(got)
+        self.press(hook, 0x41)
+        self.assertEqual(got, [('keyboard', None)])
+
+
 # ---------------------------------------------------------------- 서버 루프
 
 class ScriptedConn:
@@ -573,6 +731,9 @@ class TestServer(unittest.TestCase):
         run_server(self.conn, self.target, None, backend=self.backend, clock=self.clock, hooks=False, async_send=False)
 
     def events(self, kind):
+        return [without_clock(d) for d in self.raw_events(kind)]
+
+    def raw_events(self, kind):
         return [m[3] for m in self.conn.sent if m[0] == 'event' and m[2] == kind]
 
     def test_pipe_closing_releases_everything_and_ends(self):
@@ -635,6 +796,17 @@ class TestServer(unittest.TestCase):
         self.serve()
         self.assertEqual(self.backend.down, set())
         self.assertEqual(self.events('stop_latched'), [{'source': 'error'}])
+
+    def test_events_sent_to_the_parent_carry_proc_ns(self):
+        c = self.conn
+        c.at(0, c.push(('intent', tap('w', 50)))).at(0, c.push(('heartbeat',))).at(10, c.push(('stop',)))
+        c.at(30, c.hangup)
+        self.serve()
+        sent, latched = self.raw_events('input_sent'), self.raw_events('stop_latched')
+        self.assertEqual([d['down'] for d in sent], [True, False])
+        self.assertTrue(all(isinstance(d['proc_ns'], int) for d in sent))
+        self.assertLessEqual(sent[0]['proc_ns'], latched[0]['proc_ns'])
+        self.assertEqual(latched[0]['hook_ns'], None)
 
     def test_unknown_message_tag_is_ignored(self):
         c = self.conn

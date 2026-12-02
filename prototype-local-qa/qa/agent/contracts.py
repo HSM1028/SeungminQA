@@ -72,11 +72,11 @@ EVENT_DATA = {
     'capture_stale': 'age_ms',
     'capture_error': 'error',
     'intent': 'kind, key, ms, dx, dy, x, y, tag',
-    'input_sent': 'key, down, dx, dy, tag',                # 실제 SendInput 한 번. key가 None이면 마우스 이동
-    'input_released': 'keys, reason',
+    'input_sent': 'key, down, dx, dy, tag, proc_ns',       # 실제 SendInput 한 번. key가 None이면 마우스 이동. proc_ns: 입력 프로세스 시계(perf_counter_ns)
+    'input_released': 'keys, reason, proc_ns',
     'input_rejected': 'reason, kind, key',
     'input_ack': 'seq, frame, latency_ms',                 # 가상 입력: 게임이 그 입력을 적용했다
-    'stop_latched': 'source',                              # f8 | file | api
+    'stop_latched': 'source, hook_ns, proc_ns',            # f8 | file | api. hook_ns: 훅이 F8 키다운을 본 시각(훅이 아니면 None)
     'heartbeat_lost': 'gap_ms',
     'operator_input': 'device',                            # keyboard | mouse (사람의 물리 입력)
     'intervention_mark': '',
