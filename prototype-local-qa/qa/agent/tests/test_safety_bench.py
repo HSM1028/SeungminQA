@@ -1,8 +1,10 @@
 """W13 안전 실측 스크립트의 순수 계산 시험. Win32·창·프로세스·SendInput은 쓰지 않는다."""
 import contextlib
 import io
-import threading
+import subprocess
+import sys
 import unittest
+from pathlib import Path
 
 from agent.spikes import safety_bench as sb
 
@@ -25,8 +27,12 @@ def f8_trial(i=0, held='ctrl', down=1_000 * MS, hook=2, latch=6, keyup=9, gaks=1
 
 class TestImport(unittest.TestCase):
     def test_import_starts_nothing(self):
-        self.assertEqual(threading.active_count(), 1)
-        self.assertTrue(callable(sb.main))
+        # 새 인터프리터에서 import만 하고 스레드가 늘지 않았는지 본다(다른 시험이 남긴 스레드에 흔들리지 않게)
+        code = 'import threading, agent.spikes.safety_bench as m; print(threading.active_count(), callable(m.main))'
+        out = subprocess.run([sys.executable, '-c', code], cwd=str(Path(__file__).resolve().parents[2]),
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.split(), ['1', 'True'])
 
 
 class TestPercentiles(unittest.TestCase):
@@ -204,10 +210,12 @@ class TestF8(unittest.TestCase):
         self.assertEqual(s['verdicts']['f8_caught'], 'FAIL')
 
 
-def dm_trial(i=0, kill=1_000 * MS, keyup=120, gaks=121, held=True, done=1):
+def dm_trial(i=0, kill=1_000 * MS, keyup=120, gaks=121, held=True, done=1, early=None, child_pid=None, child_exit=None):
     return {'i': i, 'key': 'ctrl', 'held_ok': held, 'kill_ns': kill, 'kill_done_ns': kill + done * MS,
             'keyup_hook_ns': None if keyup is None else kill + keyup * MS,
-            'keyup_gaks_ns': None if gaks is None else kill + gaks * MS}
+            'keyup_early_ns': None if early is None else kill + early * MS,
+            'keyup_gaks_ns': None if gaks is None else kill + gaks * MS,
+            'child_pid': child_pid, 'child_exit_ns': None if child_exit is None else kill + child_exit * MS}
 
 
 class TestDeadman(unittest.TestCase):
@@ -234,16 +242,89 @@ class TestDeadman(unittest.TestCase):
         self.assertEqual(s['verdicts']['deadman'], 'FAIL')
 
     def test_released_before_kill_is_invalid_not_pass(self):
-        s = sb.summarize_deadman([dm_trial(0, keyup=-50), dm_trial(1, keyup=100)])
+        s = sb.summarize_deadman([dm_trial(0, early=-50, keyup=None, gaks=None), dm_trial(1, keyup=100)])
         self.assertEqual(s['released_before_kill'], [0])
+        self.assertEqual(s['never_released'], [])                    # 일찍 떼어진 것을 안 떼어짐으로 잘못 세지 않는다
         self.assertEqual(s['verdicts']['deadman'], 'INCOMPLETE')
         self.assertEqual(s['kill_to_keyup_ms']['n'], 1)
+
+    def test_early_release_with_a_later_keyup_is_still_invalid(self):
+        s = sb.summarize_deadman([dm_trial(0, early=-50, keyup=10)])
+        self.assertEqual((s['released_before_kill'], s['kill_to_keyup_ms']['n']), ([0], 0))
+        self.assertEqual(s['verdicts']['deadman'], 'INCOMPLETE')
+
+    def test_child_exit_is_reported(self):
+        s = sb.summarize_deadman([dm_trial(0, child_pid=11, child_exit=40), dm_trial(1, child_pid=12), dm_trial(2)])
+        self.assertEqual(s['child_exit']['known'], 2)
+        self.assertEqual(s['child_exit']['exited'], 1)
+        self.assertEqual(s['child_exit']['not_exited'], [12])
+        self.assertEqual(s['child_exit']['exit_ms']['max'], 40.0)
 
     def test_trials_where_the_key_never_went_down_are_ignored(self):
         s = sb.summarize_deadman([dm_trial(0, held=False, keyup=None, gaks=None), dm_trial(1, keyup=100)])
         self.assertEqual(s['held'], 1)
         self.assertEqual(s['verdicts']['deadman'], 'PASS')
         self.assertEqual(sb.summarize_deadman([dm_trial(0, held=False, keyup=None)])['verdicts']['deadman'], 'NO_DATA')
+
+
+class TestDeadmanCollector(unittest.TestCase):
+    """collect_deadman_keyups는 deadman 시행이 훅 기록에서 key-up을 찾는 바로 그 함수다."""
+    SCAN = 0x1d
+
+    def ev(self, t_ms, down, scan=None):
+        return (t_ms * MS, 0x11, self.SCAN if scan is None else scan, down, True)
+
+    def collect(self, events, down_ms=10, kill_ms=100, gaks=(), start=0):
+        return sb.collect_deadman_keyups(events, gaks, self.SCAN, down_ms * MS, kill_ms * MS, start)
+
+    def trial(self, events, **kw):
+        t = {'i': 0, 'key': 'ctrl', 'held_ok': True, 'keydown_ns': 10 * MS, 'kill_ns': 100 * MS, 'kill_done_ns': 101 * MS}
+        t.update(self.collect(events, **kw))
+        return t
+
+    def test_keyup_after_kill(self):
+        r = self.collect([self.ev(10, True), self.ev(180, False)])
+        self.assertEqual((r['keyup_early_ns'], r['keyup_hook_ns']), (None, 180 * MS))
+        s = sb.summarize_deadman([self.trial([self.ev(10, True), self.ev(180, False)])])
+        self.assertEqual(s['kill_to_keyup_ms']['max'], 80.0)
+        self.assertEqual(s['verdicts']['deadman'], 'PASS')
+
+    def test_early_release_is_found_and_not_reported_as_never_released(self):
+        events = [self.ev(10, True), self.ev(60, False)]               # 하트비트 없이 kill 전에 이미 뗌
+        r = self.collect(events)
+        self.assertEqual((r['keyup_early_ns'], r['keyup_hook_ns']), (60 * MS, None))
+        s = sb.summarize_deadman([self.trial(events)])
+        self.assertEqual(s['released_before_kill'], [0])
+        self.assertEqual(s['never_released'], [])
+        self.assertEqual(s['verdicts']['deadman'], 'INCOMPLETE')
+
+    def test_early_and_late_keyup_both_found(self):
+        r = self.collect([self.ev(10, True), self.ev(40, False), self.ev(70, False), self.ev(130, False)])
+        self.assertEqual((r['keyup_early_ns'], r['keyup_hook_ns']), (40 * MS, 130 * MS))
+
+    def test_no_keyup_at_all_is_never_released(self):
+        events = [self.ev(10, True)]
+        s = sb.summarize_deadman([self.trial(events)])
+        self.assertEqual(s['never_released'], [0])
+        self.assertEqual(s['verdicts']['deadman'], 'FAIL')
+
+    def test_other_keys_and_events_before_the_keydown_are_ignored(self):
+        events = [self.ev(2, False), self.ev(10, True), self.ev(50, False, scan=0x42), self.ev(120, False)]
+        r = self.collect(events)
+        self.assertEqual((r['keyup_early_ns'], r['keyup_hook_ns']), (None, 120 * MS))
+
+    def test_start_index_skips_earlier_trials(self):
+        events = [self.ev(120, False), self.ev(10, True), self.ev(150, False)]
+        r = self.collect(events, start=1)
+        self.assertEqual(r['keyup_hook_ns'], 150 * MS)
+
+    def test_keyup_exactly_at_kill_counts_as_after(self):
+        r = self.collect([self.ev(10, True), self.ev(100, False)])
+        self.assertEqual((r['keyup_early_ns'], r['keyup_hook_ns']), (None, 100 * MS))
+
+    def test_gaks_transition_is_taken_after_kill(self):
+        r = self.collect([self.ev(10, True), self.ev(120, False)], gaks=[(5 * MS, False), (12 * MS, True), (125 * MS, False)])
+        self.assertEqual(r['keyup_gaks_ns'], 125 * MS)
 
 
 def sent(tag, proc_ns, down=True, recv_ns=None):

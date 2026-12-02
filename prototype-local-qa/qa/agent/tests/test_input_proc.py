@@ -590,6 +590,17 @@ class TestProcClock(Rig):
         self.core.step()
         self.assertEqual(self.raw('stop_latched'), [{'source': 'f8', 'hook_ns': None, 'proc_ns': 5_000_000}])
 
+    def test_hook_time_arriving_after_the_drain_is_kept_by_the_poll_path(self):
+        self.core.submit(hold())
+
+        def f8_down():                                       # 드레인이 끝난 뒤 훅이 알리고, 같은 단계의 폴링도 F8을 본다
+            self.core.notify_hotkey('f8', 123)
+            return True
+        self.backend.f8_down = f8_down
+        self.clock.advance(5)
+        self.core.step()
+        self.assertEqual(self.raw('stop_latched'), [{'source': 'f8', 'hook_ns': 123, 'proc_ns': 5_000_000}])
+
     def test_hotkey_without_time_gives_none(self):
         self.core.notify_hotkey('f8')
         self.core.step()

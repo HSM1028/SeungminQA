@@ -9,6 +9,9 @@
     python -m agent.spikes.safety_bench latency  ... --count 300
     python -m agent.spikes.safety_bench cursor   ... --seconds 60 [--moves]
 
+주의: F8과 눌러 둘 키는 전경 창(= 대상 게임)으로도 간다. 게임에 따라 F8이 스크린샷, 녹화, 콘솔, 메뉴 같은 기능에 묶여 있을 수 있으니
+돌리기 전에 대상 게임의 F8 바인딩과 --key 키가 해가 없는지 확인한다(없으면 --key로 다른 키를 고르고 게임 쪽 F8을 푼다).
+
 qa 폴더(agent의 부모)에서 돌린다. 결과는 --out 폴더에 <이름>_<시각>.json과 .txt로 쓴다(그 밖에는 쓰지 않는다).
 
 측정 방법
@@ -212,6 +215,24 @@ def summarize_f8(trials: Sequence[dict], required: int = THRESHOLDS['f8_trials']
     }
 
 
+def collect_deadman_keyups(key_events: Sequence[tuple], gaks_transitions: Sequence[tuple], scan: int, down_ns: int,
+                           kill_ns: int, start: int = 0) -> dict:
+    """deadman 시행의 key-up 찾기. 훅 기록에서 키를 누른 뒤(down_ns) kill 전에 이미 떼어진 첫 key-up(keyup_early_ns)과
+    kill 뒤 첫 key-up(keyup_hook_ns)을 따로 찾는다. 앞의 것이 있으면 그 시행은 kill 때 키가 눌려 있지 않았으므로 무효다."""
+    early = after = None
+    for t, _vk, sc, dn, _inj in key_events[start:]:
+        if sc != scan or dn or t < down_ns:
+            continue
+        if t < kill_ns:
+            if early is None:
+                early = t
+        else:
+            after = t
+            break
+    return {'keyup_early_ns': early, 'keyup_hook_ns': after,
+            'keyup_gaks_ns': first_transition(gaks_transitions, False, kill_ns)}
+
+
 def deadman_trial_metrics(t: dict) -> dict:
     kill, done = t.get('kill_ns'), t.get('kill_done_ns')
     keyup, gaks = t.get('keyup_hook_ns'), t.get('keyup_gaks_ns')
@@ -226,7 +247,9 @@ def deadman_trial_metrics(t: dict) -> dict:
         'kill_to_keyup_gaks_ms': ms_between(kill, gaks),
         'keyup_gaks_minus_hook_ms': diff,
         'keyup_agree': None if diff is None else abs(diff) <= GAKS_TOLERANCE_MS,
-        'released_before_kill': ms is not None and ms < 0,
+        'released_before_kill': t.get('keyup_early_ns') is not None,
+        'child_pid': t.get('child_pid'),
+        'child_exit_ms': ms_between(kill, t.get('child_exit_ns')),    # kill -> 입력 프로세스 종료
     }
 
 
@@ -234,7 +257,8 @@ def summarize_deadman(trials: Sequence[dict], limit_ms: float = THRESHOLDS['dead
     rows = [deadman_trial_metrics(t) for t in trials]
     held = [r for r in rows if r['held_ok']]
     seen = [r for r in held if r['kill_to_keyup_ms'] is not None and not r['released_before_kill']]
-    never = [r['i'] for r in held if r['kill_to_keyup_ms'] is None]
+    child = [r for r in held if r['child_pid']]
+    never = [r['i'] for r in held if r['kill_to_keyup_ms'] is None and not r['released_before_kill']]
     early = [r['i'] for r in held if r['released_before_kill']]
     if not held:
         verdict = 'NO_DATA'
@@ -250,6 +274,9 @@ def summarize_deadman(trials: Sequence[dict], limit_ms: float = THRESHOLDS['dead
         'limit_ms': limit_ms,
         'kill_to_keyup_ms': percentiles(r['kill_to_keyup_ms'] for r in seen),
         'gaks': {'compared': len(checked), 'agree': sum(1 for a in checked if a), 'tolerance_ms': GAKS_TOLERANCE_MS},
+        'child_exit': {'known': len(child), 'exited': sum(1 for r in child if r['child_exit_ms'] is not None),
+                       'not_exited': [r['child_pid'] for r in child if r['child_exit_ms'] is None],
+                       'exit_ms': percentiles(r['child_exit_ms'] for r in child)},
         'rows': rows,
         'verdicts': {'deadman': verdict},
     }
@@ -411,6 +438,7 @@ def format_text(report: dict) -> str:
             f"데드맨: 키 잡은 시행 {s['held']}/{s['trials']} 안 떼어짐={s['never_released']} kill 전에 떼어짐={s['released_before_kill']}",
             f"kill -> key-up  {_dist(s['kill_to_keyup_ms'])}  기준 <= {s['limit_ms']:.0f} ms",
             f"GetAsyncKeyState 일치: {s['gaks']['agree']}/{s['gaks']['compared']}",
+            f"kill -> 입력 프로세스 종료  {_dist(s['child_exit']['exit_ms'])}  (pid를 안 시행 {s['child_exit']['known']}, 안 끝남 {s['child_exit']['not_exited']})",
             '주의: 파이프가 닫히는 경로와 하트비트 끊김 경로를 구분하지 못한다',
         ]
     elif name == 'latency':
@@ -597,6 +625,25 @@ class Target:
     backend: Any
     binding: Any
     dummy: Optional[subprocess.Popen] = None
+
+
+def wait_pid_exit(pid: int, timeout_s: float) -> Optional[bool]:
+    """pid의 프로세스가 timeout_s 안에 끝났으면 True, 아직 살아 있으면 False, 알 수 없으면(권한 등) None."""
+    import ctypes as C
+    from ctypes import wintypes as W
+    k = C.WinDLL('kernel32', use_last_error=True)
+    k.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
+    k.OpenProcess.restype = W.HANDLE
+    k.WaitForSingleObject.argtypes = [W.HANDLE, W.DWORD]
+    k.WaitForSingleObject.restype = W.DWORD
+    k.CloseHandle.argtypes = [W.HANDLE]
+    handle = k.OpenProcess(0x00100000, False, pid)             # SYNCHRONIZE
+    if not handle:
+        return True if C.get_last_error() == 87 else None      # ERROR_INVALID_PARAMETER: 그런 프로세스가 없다
+    try:
+        return k.WaitForSingleObject(handle, int(timeout_s * 1000)) == 0
+    finally:
+        k.CloseHandle(handle)
 
 
 def spin_until(t_ns: int) -> None:
@@ -791,6 +838,7 @@ def cmd_f8(target: Target, args, work: Path) -> dict:
             safety_key_up(backend, key)
             client.release_all()
     finally:
+        safety_key_up(backend, 'f8')                                 # F8 누름과 뗌 사이에서 중단돼도 F8이 눌린 채 남지 않게
         safety_key_up(backend, key)
         sampler.stop()
         tap.stop()
@@ -865,8 +913,9 @@ def _deadman_trial(i, target: Target, key, scan, vk, tap: RawTap, sampler: KeySt
     cmd = [sys.executable, '-m', MODULE, '_agent', '--hwnd', str(target.hwnd), '--key', key,
            '--ready-file', str(ready), '--stop-file', str(stop)]
     proc = subprocess.Popen(cmd, cwd=str(QA_ROOT))
-    trial: dict[str, Any] = {'i': i, 'key': key, 'held_ok': False, 'kill_ns': None, 'kill_done_ns': None,
-                             'keyup_hook_ns': None, 'keyup_gaks_ns': None}
+    trial: dict[str, Any] = {'i': i, 'key': key, 'held_ok': False, 'keydown_ns': None, 'kill_ns': None,
+                             'kill_done_ns': None, 'keyup_hook_ns': None, 'keyup_early_ns': None,
+                             'keyup_gaks_ns': None, 'child_pid': None, 'child_exit_ns': None}
     try:
         if not _wait(ready.exists, 40.0):
             notes.append(f'시행 {i}: 에이전트 프로세스가 준비되지 않았다')
@@ -877,18 +926,31 @@ def _deadman_trial(i, target: Target, key, scan, vk, tap: RawTap, sampler: KeySt
             notes.append(f'시행 {i}: 키가 눌리지 않았다({info})')
             return trial
         trial['held_ok'] = True
+        trial['keydown_ns'] = down
+        trial['child_pid'] = info.get('child_pid')
         time.sleep(rng.uniform(0.15, 0.45))                        # 하트비트 위상을 흩뜨린다
         trial['kill_ns'] = time.perf_counter_ns()
         proc.kill()
         trial['kill_done_ns'] = time.perf_counter_ns()
         end = time.monotonic() + 2.0
-        while time.monotonic() < end and first_key_event(tap.key_events, scan, False, trial['kill_ns'], kmark) is None:
+
+        def collect() -> dict:
+            return collect_deadman_keyups(tap.key_events, sampler.transitions[vk], scan, down, trial['kill_ns'], kmark)
+        while time.monotonic() < end and not any(v is not None for k, v in collect().items() if k != 'keyup_gaks_ns'):
             time.sleep(0.002)
         time.sleep(0.1)
-        trial['keyup_hook_ns'] = first_key_event(tap.key_events, scan, False, trial['kill_ns'], kmark)
-        trial['keyup_gaks_ns'] = first_transition(sampler.transitions[vk], False, trial['kill_ns'])
-        if trial['keyup_hook_ns'] is None:
+        trial.update(collect())
+        if trial['keyup_early_ns'] is not None:
+            notes.append(f'시행 {i}: kill 전에 키가 이미 떼어졌다(이 시행은 무효)')
+        elif trial['keyup_hook_ns'] is None:
             notes.append(f'시행 {i}: 에이전트를 죽여도 2초 안에 키가 떼어지지 않았다(벤치가 직접 뗀다)')
+        pid = trial['child_pid']
+        if pid:
+            remaining = max(0.0, 2.0 - (time.perf_counter_ns() - trial['kill_ns']) / 1e9)
+            if wait_pid_exit(int(pid), remaining):
+                trial['child_exit_ns'] = time.perf_counter_ns()
+            else:
+                notes.append(f'시행 {i}: 입력 프로세스(pid {pid})가 에이전트가 죽은 뒤 2초 안에 끝나지 않았거나 확인하지 못했다. 직접 확인한다')
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -1009,6 +1071,7 @@ def run_agent(args) -> int:
         pressed = sent and log.wait_for(
             lambda: any(e['kind'] == 'input_sent' and e['data'].get('down') is True for e in log.items), 3.0)
         info = {'ok': bool(pressed), 'sent': bool(sent), 'hook_status': client.hook_status,
+                'child_pid': getattr(getattr(client, '_proc', None), 'pid', None),
                 'rejected': [e['data'] for e in log.items if e['kind'] == 'input_rejected']}
     tmp = Path(args.ready_file + '.tmp')
     tmp.write_text(json.dumps(info), encoding='utf-8')

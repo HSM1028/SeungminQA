@@ -107,7 +107,8 @@ class InputCore:
         self._hb_lost = False
 
     def notify_hotkey(self, name: str, t_ns: Optional[int] = None) -> None:
-        """훅 스레드가 'f8'·'f9' 키다운을 알린다. 플래그와 본 시각(t_ns)만 적는다."""
+        """훅 스레드가 'f8'·'f9' 키다운을 알린다. 플래그와 본 시각(t_ns)만 적는다.
+        t_ns는 파이썬 훅 콜백이 찍은 시각이라 콜백이 GIL을 기다린 시간이 들어 있다(실제 키다운보다 늦을 수 있다)."""
         if name in ('f8', 'f9'):
             with self._lock:
                 self._pending_hotkeys.add(name)
@@ -122,7 +123,7 @@ class InputCore:
 
     def stop(self, source: str = 'api', hook_ns: Optional[int] = None) -> None:
         """정지 래치. 사건을 내고 전부 뗀다. reset_stop() 전에는 풀리지 않는다.
-        hook_ns: 훅이 F8 키다운을 본 시각. 훅으로 알게 된 f8일 때만 값이 있다."""
+        hook_ns: 훅이 F8 키다운을 본 시각. 훅으로 알게 된 f8일 때만 값이 있다. 파이썬 콜백이 찍으므로 GIL 대기를 포함한다."""
         if self._stopped:
             return
         self._stopped = True
@@ -328,7 +329,9 @@ class InputCore:
                 self.stop('file')
                 return
         if self._b.f8_down():       # 훅이 없거나 제거됐을 때를 위한 보조 확인
-            self.stop('f8')
+            with self._lock:        # 드레인 직후 훅이 알린 시각을 잃지 않게
+                hook_ns = self._hotkey_ns.get('f8')
+            self.stop('f8', hook_ns)
 
     def _check_heartbeat(self, now: int) -> None:
         gap = now - self._last_hb
