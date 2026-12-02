@@ -39,6 +39,16 @@ class IntervalsTest(unittest.TestCase):
         held = md.key_intervals([sent(100, 'w', True, proc_ms=95), sent(300, 'w', False, proc_ms=290)], ['w'])
         self.assertEqual(held['w'], [(95 * MS, 290 * MS)])
 
+    def test_parent_release_closes_the_key(self):
+        released = {'t_ns': 500 * MS, 'src': 'input', 'kind': 'input_released', 'session': 's',
+                    'data': {'keys': ['w'], 'reason': 'parent'}}
+        evs = [sent(100, 'w', True), released, belief(9000, 'gameplay')]
+        self.assertEqual(md.key_intervals(evs, ['w'])['w'], [(100 * MS, 500 * MS)])
+
+    def test_merge_spans(self):
+        held = {'w': [(1, 5), (10, 12)], 'a': [(4, 8)], 'd': []}
+        self.assertEqual(md.merge_spans(held), [(1, 8), (10, 12)])
+
     def test_look_times(self):
         evs = [sent(100, None, None, dx=5), sent(200, 'w', True), sent(50, None, None, dx=0), sent(30, None, None, dx=-3)]
         self.assertEqual(md.look_times(evs), [30 * MS, 100 * MS])
@@ -65,6 +75,34 @@ class LabelTest(unittest.TestCase):
 
     def test_before_first_belief_is_other(self):
         self.assertEqual(md.label_at(5, {}, [], [(10, 'gameplay')], True), 'other')
+
+
+class MemoTest(unittest.TestCase):
+    """사람이 플레이한 기록의 걷기·멈춤 메모(S0 메모 형식)."""
+
+    def setUp(self):
+        from datetime import datetime
+        self.start_local = datetime(2026, 12, 3, 20, 0, 0).astimezone()
+        self.start_ns = 5_000 * MS
+
+    def test_parse_maps_wall_clock_to_session_time(self):
+        text = '20:01:00\t20:01:30\twalk\n20:02:00\t20:02:10\tstand\n20:03:00\t20:03:05\tpause_map\nbad line\n'
+        memo = md.parse_labels(text, self.start_ns, self.start_local)
+        self.assertEqual(memo, [(self.start_ns + 60_000 * MS, self.start_ns + 90_000 * MS, 'walking'),
+                                (self.start_ns + 120_000 * MS, self.start_ns + 130_000 * MS, 'still')])
+
+    def test_after_midnight(self):
+        from datetime import datetime
+        late = datetime(2026, 12, 3, 23, 59, 0).astimezone()
+        memo = md.parse_labels('00:00:30\t00:00:40\tstand', 0, late)
+        self.assertEqual(memo, [(90_000 * MS, 100_000 * MS, 'still')])
+
+    def test_label_from_memo(self):
+        memo = [(10, 20, 'walking'), (30, 40, 'still')]
+        self.assertEqual(md.label_from_memo(15, memo), 'walking')
+        self.assertEqual(md.label_from_memo(40, memo), 'still')
+        self.assertIsNone(md.label_from_memo(25, memo))
+        self.assertIsNone(md.label_from_memo(5, memo))
 
 
 class StatsTest(unittest.TestCase):
@@ -149,6 +187,47 @@ class CollectTest(unittest.TestCase):
         by_t = {s['t_ns']: s['motion'] for s in full}
         for s in every3:
             self.assertAlmostEqual(s['motion'], by_t[s['t_ns']])
+
+    def test_human_session_split_from_memo(self):
+        """입력 사건이 없는(--dry-input) 기록도 메모로 걷기·멈춤을 가른다. 깨진 JPEG와 빠진 프레임은 건너뛴다."""
+        from datetime import datetime, timezone
+        rng = np.random.default_rng(2)
+        base = rng.integers(0, 255, (72, 128, 3), dtype=np.uint8)
+        start = datetime(2026, 12, 3, 11, 0, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            session = Path(tmp)
+            (session / 'frames').mkdir()
+            for i in range(40):
+                if i == 25:
+                    continue                                        # 빠진 프레임(간격 200 ms는 남는다)
+                t_ms = 1000 + i * 100
+                img = np.roll(base, i * 6, axis=1) if i < 20 else np.roll(base, 120, axis=1)
+                Image.fromarray(img).save(session / 'frames' / f'{int(t_ms * MS):019d}_{i}.jpg', quality=95)
+            (session / 'frames' / f'{int(5500 * MS):019d}_99.jpg').write_bytes(b'broken')
+            ev = {'t_ns': 1000 * MS, 'src': 'session', 'kind': 'session_start', 'session': 's',
+                  'data': {'game': 'x', 'input': 'os', 'started_utc': start.isoformat()}}
+            (session / 'timeline.jsonl').write_text(json.dumps(ev) + '\n' + json.dumps(belief(0, 'gameplay')) + '\n',
+                                                    encoding='utf-8')
+            local = start.astimezone()
+            hhmmss = lambda s: (local + __import__('datetime').timedelta(seconds=s)).strftime('%H:%M:%S')
+            memo = f'{hhmmss(0)}\t{hhmmss(2)}\twalk\n{hhmmss(2)}\t{hhmmss(4)}\tstand\n'
+            card = GameCard.from_dict(sim_card())
+            samples, meta = md.collect(session, card, labels_text=memo)
+            no_memo, _ = md.collect(session, card)
+        self.assertFalse(meta['input_events'])
+        self.assertEqual(meta['memo_spans'], 2)
+        self.assertEqual({s['group'] for s in no_memo}, {'unlabelled'})
+        rep = md.report(samples, 0.01, 0.03)
+        self.assertGreater(rep['groups']['walking']['motion']['n'], 5)
+        self.assertGreater(rep['groups']['still']['motion']['n'], 5)
+        # 경계의 한 쌍(멈춤 첫 표본이 마지막 걸음 프레임과 비교됨)만 틀린다
+        self.assertGreaterEqual(rep['split']['motion']['balanced_accuracy'], 0.95)
+
+    def test_memo_needs_session_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'frames').mkdir()
+            with self.assertRaises(ValueError):
+                md.collect(Path(tmp), GameCard.from_dict(sim_card()), labels_text='10:00:00\t10:00:01\twalk')
 
     def test_main_writes_only_out(self):
         with tempfile.TemporaryDirectory() as tmp:

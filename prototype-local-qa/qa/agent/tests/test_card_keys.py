@@ -91,6 +91,7 @@ class ThreeGameKeysTest(unittest.TestCase):
             ('perception.motion_roi.ok', {'ok': True}),
             ('perception.motion_roi: low가 ok보다', {'low': 0.05}),            # 기본 ok 0.03보다 크다
             ('perception.motion_roi: low가 ok보다', {'low': 0.02, 'ok': 0.01}),
+            ('perception.motion_roi: low가 ok보다', {'ok': 0.005}),             # 기본 low 0.01보다 작다
             ('perception.motion_roi.exclude: include 영역을 통째로',
              {'include': [0.4, 0.4, 0.6, 0.6], 'exclude': [[0, 0, 1, 1]]}),
             ('perception.motion_roi.exclude: include 영역을 통째로', {'exclude': [[0, 0, 1, 1]]}),

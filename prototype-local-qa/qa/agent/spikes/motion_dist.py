@@ -10,8 +10,11 @@
   still    게임플레이이고 이동 키가 STILL_AFTER_MS 넘게 떼어져 있고 시점 이동도 없다
   turning  최근 TURN_MS 안에 시점 이동(마우스 move)이 있었다
   other    게임플레이가 아니거나(메뉴·로딩 등) 위에 들지 않는다
-  눌림은 input_sent(OS 입력)의 down/up으로 안다. 사람이 플레이한 --dry-input 기록에는 input_sent가 없어 모두
-  unlabelled로 묶인다(전체 분포만 쓸 수 있다).
+  눌림은 input_sent(OS 입력)의 down/up과 input_released로 안다. walking은 "이동 키가 눌려 있었다"는 대리 표지라
+  막혀서 안 움직인 구간도 섞인다. 사람이 플레이한 --dry-input 기록에는 input_sent가 없어 모두 unlabelled로 묶인다.
+- 그런 기록은 --labels 메모로 가른다. S0 메모와 같은 형식(`20:13:05<TAB>20:13:40<TAB>walk`, PC 시계 시:분:초)이고
+  이름은 walk·stand·turn만 쓴다(그 밖의 줄, 예: pause_map은 건너뛴다). 메모 구간 안은 메모가 이긴다.
+  권장: 프레임 수집 중 손을 뗀 채 서 있기 1~2분(stand), 시점을 돌리지 않고 곧게 걷기 1~2분(walk)을 메모한다.
 - 결과: 무리·신호마다 표본 수와 분위수(p5..p95), 카드 low 미만 비율, ok 초과 비율, walking과 still을 가장 잘
   가르는 문턱(균형 정확도)을 낸다. JPEG 압축 때문에 실행 중의 값보다 조금 크게 나올 수 있다.
 - 읽기만 한다. --out을 주면 그 파일 하나만 쓴다.
@@ -44,6 +47,7 @@ _FRAME_RE = re.compile(r'^(\d{19})_(\d+)\.jpg$')
 
 def key_intervals(events: Iterable[dict], keys: Iterable[str]) -> dict[str, list[tuple[int, int]]]:
     """input_sent의 down/up으로 키별 눌린 구간 [(t0, t1)]. 끝까지 안 떼어진 키는 마지막 사건 시각에서 닫는다.
+    input_released의 keys도 뗀 것으로 본다(입력 프로세스가 죽어 부모가 대신 떼면 input_sent가 없다).
     시각은 proc_ns(입력 프로세스 시계)가 있으면 그것, 없으면 t_ns."""
     keys = set(keys)
     down: dict[str, int] = {}
@@ -52,13 +56,19 @@ def key_intervals(events: Iterable[dict], keys: Iterable[str]) -> dict[str, list
     for ev in events:
         t = int(ev.get('t_ns') or 0)
         last = max(last, t)
-        if ev.get('kind') != 'input_sent':
-            continue
+        kind = ev.get('kind')
         data = ev.get('data') or {}
+        t = int(data.get('proc_ns') or t)
+        if kind == 'input_released':
+            for key in data.get('keys') or []:
+                if key in down:
+                    out[key].append((down.pop(key), t))
+            continue
+        if kind != 'input_sent':
+            continue
         key = data.get('key')
         if key not in keys:
             continue
-        t = int(data.get('proc_ns') or t)
         if data.get('down') is True:
             down.setdefault(key, t)
         elif data.get('down') is False and key in down:
@@ -66,6 +76,17 @@ def key_intervals(events: Iterable[dict], keys: Iterable[str]) -> dict[str, list
     for key, t0 in down.items():
         out[key].append((t0, max(last, t0)))
     return out
+
+
+def merge_spans(held: dict[str, list[tuple[int, int]]]) -> list[tuple[int, int]]:
+    """키별 구간을 합쳐 겹치지 않는 정렬된 구간 목록으로(어느 이동 키든 눌려 있던 때)."""
+    merged: list[list[int]] = []
+    for t0, t1 in sorted(s for spans in held.values() for s in spans):
+        if merged and t0 <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], t1)
+        else:
+            merged.append([t0, t1])
+    return [(a, b) for a, b in merged]
 
 
 def look_times(events: Iterable[dict]) -> list[int]:
@@ -92,13 +113,17 @@ def class_timeline(events: Iterable[dict]) -> list[tuple[int, str]]:
 
 def class_at(timeline: list[tuple[int, str]], t: int) -> Optional[str]:
     """t 시점의 믿음 부류. 첫 믿음 전이면 None."""
-    i = bisect.bisect_right([x[0] for x in timeline], t) - 1
+    i = bisect.bisect_right(timeline, (t, '￿')) - 1
     return timeline[i][1] if i >= 0 else None
 
 
-def label_at(t: int, held: dict[str, list[tuple[int, int]]], looks: list[int], classes: list[tuple[int, str]],
+def label_at(t: int, held: Any, looks: list[int], classes: list[tuple[int, str]],
              have_input: bool) -> str:
-    """t 시점의 무리 이름(GROUPS 중 하나)."""
+    """t 시점의 무리 이름(GROUPS 중 하나). held는 merge_spans의 목록(또는 key_intervals의 dict).
+
+    belief_change가 하나도 없으면 모두 게임플레이로 본다(실행 기록에는 늘 있다).
+    walking은 이동 키가 눌려 있던 때라는 대리 표지다. 막혀서 안 움직인 구간도 들어 있다.
+    """
     if not have_input:
         return 'unlabelled'
     cls = class_at(classes, t) if classes else 'gameplay'
@@ -107,17 +132,51 @@ def label_at(t: int, held: dict[str, list[tuple[int, int]]], looks: list[int], c
     i = bisect.bisect_right(looks, t) - 1
     if i >= 0 and (t - looks[i]) / 1e6 < TURN_MS:
         return 'turning'
-    still_ns = int(STILL_AFTER_MS * 1e6)
-    pressed = recent = False
-    for spans in held.values():
-        for t0, t1 in spans:
-            if t0 <= t <= t1:
-                pressed = True
-            elif t1 < t <= t1 + still_ns:
-                recent = True
-    if pressed:
+    spans = merge_spans(held) if isinstance(held, dict) else held
+    j = bisect.bisect_right(spans, (t, float('inf'))) - 1      # 시작이 t 이하인 마지막 구간
+    if j >= 0 and spans[j][1] >= t:
         return 'walking'
-    return 'other' if recent else 'still'
+    if j >= 0 and t <= spans[j][1] + int(STILL_AFTER_MS * 1e6):
+        return 'other'                                          # 뗀 지 얼마 안 됐다(감시기는 아직 걷는 중으로 본다)
+    return 'still'
+
+
+LABEL_NAMES = {'walk': 'walking', 'walking': 'walking', 'stand': 'still', 'still': 'still',
+               'turn': 'turning', 'turning': 'turning'}
+"""--labels 메모의 이름 → 무리. 그 밖의 이름(상태 이름 등)은 건너뛴다."""
+
+
+def parse_labels(text: str, start_t_ns: int, start_local: Any) -> list[tuple[int, int, str]]:
+    """S0 메모 형식(`20:13:05<TAB>20:13:40<TAB>walk`, PC 시계의 시:분:초)을 [(t0_ns, t1_ns, 무리)]로.
+
+    시각은 세션 시작(session_start의 started_utc를 지역 시각으로 바꾼 start_local과 그 사건의 t_ns)에 맞춰
+    perf_counter 시각으로 옮긴다. 시작보다 12시간 넘게 이르면 다음 날로 본다(자정을 넘긴 기록).
+    """
+    from datetime import datetime, timedelta
+    out = []
+    for line in text.splitlines():
+        parts = [p.strip() for p in re.split(r'\t|\s{2,}', line.strip()) if p.strip()]
+        if len(parts) < 3 or parts[2].lower() not in LABEL_NAMES:
+            continue
+        try:
+            ts = [datetime.strptime(p, '%H:%M:%S').time() for p in parts[:2]]
+        except ValueError:
+            continue
+        ns = []
+        for tm in ts:
+            wall = datetime.combine(start_local.date(), tm, tzinfo=start_local.tzinfo)
+            if (wall - start_local) < timedelta(hours=-12):
+                wall += timedelta(days=1)
+            ns.append(start_t_ns + int((wall - start_local).total_seconds() * 1e9))
+        if ns[1] > ns[0]:
+            out.append((ns[0], ns[1], LABEL_NAMES[parts[2].lower()]))
+    return sorted(out)
+
+
+def label_from_memo(t: int, memo: list[tuple[int, int, str]]) -> Optional[str]:
+    """메모 구간에 든 시각이면 그 무리, 아니면 None."""
+    i = bisect.bisect_right(memo, (t, float('inf'), '￿')) - 1
+    return memo[i][2] if i >= 0 and memo[i][0] <= t <= memo[i][1] else None
 
 
 def summarize(values: list[float], low: float, ok: float) -> dict:
@@ -185,8 +244,25 @@ def _logged_self_motion(events: list[dict]) -> tuple[list[int], list[float]]:
     return [p[0] for p in pts], [p[1] for p in pts]
 
 
-def collect(session: Path, card, stride: int = 1) -> tuple[list[dict], dict]:
-    """세션 폴더에서 표본을 만든다. (표본 목록, 메타)."""
+def session_clock(events: list[dict]) -> Optional[tuple[int, Any]]:
+    """session_start의 (t_ns, 지역 시각 datetime). 없거나 읽지 못하면 None."""
+    from datetime import datetime
+    for ev in events:
+        if ev.get('kind') == 'session_start':
+            try:
+                utc = datetime.fromisoformat(str((ev.get('data') or {}).get('started_utc')))
+            except ValueError:
+                return None
+            return int(ev.get('t_ns') or 0), utc.astimezone()
+    return None
+
+
+def collect(session: Path, card, stride: int = 1, labels_text: Optional[str] = None) -> tuple[list[dict], dict]:
+    """세션 폴더에서 표본을 만든다. (표본 목록, 메타).
+
+    labels_text(S0 메모 형식)를 주면 메모 구간 안의 표본은 메모의 무리를 쓰고, 밖은 타임라인으로 정한다.
+    사람이 플레이한 --dry-input 기록은 입력 사건이 없으므로 메모가 걷기·멈춤을 가르는 유일한 근거다.
+    """
     from PIL import Image
 
     from agent.perception import signals as sg
@@ -196,7 +272,13 @@ def collect(session: Path, card, stride: int = 1) -> tuple[list[dict], dict]:
     tl = session / 'timeline.jsonl'
     events = read_events(str(tl)) if tl.exists() else []
     keys = _move_keys(card)
-    held = key_intervals(events, keys)
+    held = merge_spans(key_intervals(events, keys))
+    memo: list[tuple[int, int, str]] = []
+    if labels_text:
+        clock = session_clock(events)
+        if clock is None:
+            raise ValueError('타임라인에 session_start가 없어 메모 시각을 맞출 수 없다')
+        memo = parse_labels(labels_text, *clock)
     looks = look_times(events)
     classes = class_timeline(events)
     have_input = any(ev.get('kind') == 'input_sent' for ev in events)
@@ -218,6 +300,7 @@ def collect(session: Path, card, stride: int = 1) -> tuple[list[dict], dict]:
 
     # stride를 줘도 비교는 늘 이웃한 두 장(약 100 ms)이다. 실행 중 지각과 같은 간격이어야 문턱에 쓸 수 있다
     cache: dict[int, Any] = {}
+    used_logged: set[int] = set()
     for i in range(1, len(frames), max(1, stride)):
         (t0, p0), (t, p1) = frames[i - 1], frames[i]
         if (t - t0) / 1e6 > MAX_GAP_MS:
@@ -229,24 +312,30 @@ def collect(session: Path, card, stride: int = 1) -> tuple[list[dict], dict]:
         if prev is None or cur is None:
             skipped += 1
             continue
+        # 실행 중 표본(2 Hz)은 그 뒤 첫 쌍에만 붙인다(여러 쌍에 붙여 n을 부풀리지 않게)
         j = bisect.bisect_right(log_t, t) - 1
-        logged = log_v[j] if j >= 0 and (t - log_t[j]) / 1e6 <= 600 else None
+        logged = None
+        if j >= 0 and j not in used_logged and (t - log_t[j]) / 1e6 <= 600:
+            used_logged.add(j)
+            logged = log_v[j]
+        group = label_from_memo(t, memo) if memo else None
         samples.append({
-            't_ns': t, 'group': label_at(t, held, looks, classes, have_input),
+            't_ns': t, 'group': group or label_at(t, held, looks, classes, have_input),
             'motion': sg.motion(prev[0], cur[0]),
             'self_motion_mean': sg.masked_motion(prev[1], cur[1], mask, 'mean'),
             'self_motion_median': sg.masked_motion(prev[1], cur[1], mask, 'median'),
             'self_motion_logged': logged,
         })
-    meta = {'session': str(session), 'frames': len(frames), 'pairs': len(samples), 'unreadable': skipped,
-            'move_keys': keys, 'input_events': have_input, 'roi': roi, 'stride': stride,
+    meta = {'session': str(session), 'frames': len(frames), 'pairs': len(samples), 'unreadable_pairs': skipped,
+            'move_keys': keys, 'input_events': have_input, 'memo_spans': len(memo), 'roi': roi, 'stride': stride,
             'mask_cells': int(mask.sum())}
     return samples, meta
 
 
 def _text(rep: dict, meta: dict) -> str:
     lines = [f"세션 {meta['session']}  프레임 {meta['frames']}  쌍 {meta['pairs']}  이동 키 {meta['move_keys']}"
-             f"  입력 기록 {'있음' if meta['input_events'] else '없음(unlabelled)'}  마스크 칸 {meta['mask_cells']}",
+             f"  입력 기록 {'있음' if meta['input_events'] else '없음'}  메모 구간 {meta['memo_spans']}"
+             f"  마스크 칸 {meta['mask_cells']}",
              f"카드 문턱 low {rep['low']}  ok {rep['ok']}   (JPEG 기준이라 실행 값보다 조금 클 수 있다)", '']
     head = f"{'무리':<10} {'신호':<20} {'n':>6} " + ' '.join(f'{"p" + str(p):>8}' for p in QUANTILES) \
         + f" {'<low':>6} {'>ok':>6}"
@@ -263,7 +352,7 @@ def _text(rep: dict, meta: dict) -> str:
             lines.append(f"가르는 문턱 {sig:<20} {sp['threshold']:.4f}  균형 정확도 {sp['balanced_accuracy']:.3f}"
                          f"  (walking ≥ {sp['walking_at_or_above']:.2f}, still < {sp['still_below']:.2f})")
     if not any(rep['split'].values()):
-        lines.append('walking·still 표본이 둘 다 있어야 가르는 문턱을 낸다(에이전트가 입력한 기록에서 돌릴 것)')
+        lines.append('walking·still 표본이 둘 다 있어야 가르는 문턱을 낸다(에이전트가 입력한 기록이나 --labels 메모가 필요)')
     return '\n'.join(lines)
 
 
@@ -274,6 +363,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument('--card', help='카드 파일 경로(--game 대신)')
     ap.add_argument('--stride', type=int, default=1,
                     help='이웃한 쌍을 이만큼 건너뛰며 쓴다(빠르게 볼 때). 비교 간격은 늘 이웃한 두 장이다')
+    ap.add_argument('--labels', help='S0 메모 파일(시:분:초<TAB>시:분:초<TAB>walk|stand|turn). 사람 플레이 기록용')
     ap.add_argument('--out', help='결과 JSON을 쓸 파일')
     args = ap.parse_args(argv)
     from agent.world.gamecard import GameCard
@@ -282,7 +372,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     path = Path(args.card) if args.card else Path(__file__).resolve().parents[2] / 'games' / args.game / 'gamecard.json'
     card = GameCard.load(path)
     roi = card.motion_roi() or {'low': 0.01, 'ok': 0.03}
-    samples, meta = collect(Path(args.session), card, args.stride)
+    labels = Path(args.labels).read_text(encoding='utf-8-sig') if args.labels else None
+    samples, meta = collect(Path(args.session), card, args.stride, labels)
     rep = report(samples, roi['low'], roi['ok'])
     print(_text(rep, meta))
     if args.out:

@@ -175,6 +175,12 @@ class CardLimitsTest(unittest.TestCase):
         mon.update(snap({'motion': 0.0, 'self_motion': 0.01}), self.tr, 2000 * MS)
         self.assertEqual([e[2]['signal'] for e in events], ['self_motion'])
 
+    def test_progress_with_motion_ignores_card_ok(self):
+        events = []
+        mon = ProgressMonitor(roi_card(low=0.002, ok=0.004), lambda *a: events.append(a))
+        mon.update(snap({'motion': 0.01}), self.tr, 2000 * MS)     # 카드 ok는 넘지만 기본 0.03은 못 넘는다
+        self.assertEqual(events, [])
+
     def test_card_without_roi_keeps_defaults(self):
         for mon in (StuckMonitor(card()), BumpMonitor(card()), ProgressMonitor(card(), lambda *a: None)):
             with self.subTest(mon=type(mon).__name__):
