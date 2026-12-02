@@ -7,6 +7,10 @@ prototype-local-qa/qa 에서:
 확인 항목(plans/2026-11-21_QA머신_계획/20_단계와_게이트.md §3, 92 §6):
     window        카드의 창 제목으로 창을 찾고 프로세스가 카드의 build.process와 같은지
     anticheat     카드의 build.anticheat_processes(예: BattlEye) 중 떠 있는 것이 없는지. 있으면 입력을 보내지 않는다
+    affinity      --affinity 16-31을 주면 게임과 이 프로세스를 그 논리 CPU에 묶는다(PC 자원 공유 규칙, 12-11까지).
+                  이 프로세스가 띄우는 입력 프로세스·PresentMon·dry-input 세션은 묶임을 물려받는다. 묶은 뒤의
+                  capture·presentmon 결과가 "묶은 상태에서 게임이 정상으로 도는지"의 근거다
+    memory        시스템 메모리 합계: 남은 메모리 >= 4 GB 이고 사용률 <= 90 %. 게임 작업 집합도 적는다
     uipi          게임 프로세스의 무결성 수준이 이 프로세스보다 높지 않은지(높으면 SendInput이 조용히 막힌다)
     capture       60초 캡처: 새 이미지 30 fps 이상, 장당 p95 <= 15 ms (harness/capture.py, spikes/capture_bench.py 재사용)
     presentmon    캡처하는 동안 PresentMon이 게임 프레임을 받는지 (timeline/sources/presentmon.py 재사용)
@@ -47,8 +51,10 @@ CHANGE_FLOOR = 0.015
 CHANGE_RATIO = 2.0
 RECOMMENDED_SIZE = (1280, 720)
 
-ITEMS = ('window', 'anticheat', 'uipi', 'capture', 'presentmon', 'vram', 'input_walk', 'input_look', 'input_esc',
-         'false_human', 'agent_dry_run', 'waypoint', 'slm_latency')
+ITEMS = ('window', 'anticheat', 'affinity', 'uipi', 'capture', 'presentmon', 'vram', 'memory', 'input_walk',
+         'input_look', 'input_esc', 'false_human', 'agent_dry_run', 'waypoint', 'slm_latency')
+MEMORY_MIN_AVAIL_MB = 4096
+MEMORY_MAX_USED = 0.90
 
 
 @dataclass
@@ -254,6 +260,129 @@ def integrity_rid(pid: Optional[int]) -> tuple[Optional[int], str]:
             k32.CloseHandle(proc)
 
 
+def parse_cpu_set(text: str, cpu_count: int) -> int:
+    """'16-31', '16,18,20-23' → 친화도 마스크. 범위 밖이거나 비면 ValueError."""
+    mask = 0
+    for part in text.split(','):
+        part = part.strip()
+        if not part:
+            continue
+        lo, dash, hi = part.partition('-')
+        if dash and not hi:
+            raise ValueError(f'CPU 범위 {part!r}의 끝이 없다')
+        a, b = int(lo), int(hi) if dash else int(lo)
+        if a > b or a < 0 or b >= cpu_count:
+            raise ValueError(f'CPU 범위 {part!r}가 0..{cpu_count - 1} 밖이거나 거꾸로다')
+        for i in range(a, b + 1):
+            mask |= 1 << i
+    if not mask:
+        raise ValueError('CPU 집합이 비었다')
+    return mask
+
+
+def verdict_affinity(requested: Optional[int], game_mask: Optional[int], own_mask: Optional[int],
+                     error: str = '') -> Result:
+    data = {'requested': hex(requested) if requested else None, 'game': hex(game_mask) if game_mask else None,
+            'agent': hex(own_mask) if own_mask else None}
+    if not requested:
+        return Result('affinity', NOT_RUN, '--affinity를 주지 않았습니다', data)
+    problems = []
+    if game_mask != requested:
+        problems.append(f'게임 친화도 {data["game"]} != 요청 {data["requested"]}')
+    if own_mask != requested:
+        problems.append(f'에이전트 친화도 {data["agent"]} != 요청 {data["requested"]}')
+    if problems:
+        return Result('affinity', FAIL, '; '.join(problems) + (f' ({error})' if error else ''), data)
+    return Result('affinity', PASS, f'게임과 에이전트를 {data["requested"]}에 묶었습니다. 정상 동작 여부는 '
+                                    'capture·presentmon 결과로 본다', data)
+
+
+def set_affinity(pid: Optional[int], mask: int) -> tuple[Optional[int], str]:
+    """프로세스(pid=None이면 자기 자신)의 친화도를 mask로 바꾸고 바뀐 값을 읽어 돌려준다. 실패하면 (None, 까닭)."""
+    import ctypes
+    from ctypes import wintypes as W
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    k32.OpenProcess.restype = W.HANDLE
+    k32.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
+    k32.GetCurrentProcess.restype = W.HANDLE
+    k32.SetProcessAffinityMask.argtypes = [W.HANDLE, ctypes.c_size_t]
+    k32.GetProcessAffinityMask.argtypes = [W.HANDLE, ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)]
+    k32.CloseHandle.argtypes = [W.HANDLE]
+    h = k32.GetCurrentProcess() if pid is None else k32.OpenProcess(0x0200 | 0x1000, False, pid)  # SET_INFORMATION | QUERY_LIMITED
+    if not h:
+        return None, f'OpenProcess 실패({ctypes.get_last_error()})'
+    try:
+        if not k32.SetProcessAffinityMask(h, mask):
+            return None, f'SetProcessAffinityMask 실패({ctypes.get_last_error()})'
+        proc, system = ctypes.c_size_t(), ctypes.c_size_t()
+        if not k32.GetProcessAffinityMask(h, ctypes.byref(proc), ctypes.byref(system)):
+            return None, f'GetProcessAffinityMask 실패({ctypes.get_last_error()})'
+        return int(proc.value), ''
+    finally:
+        if pid is not None:
+            k32.CloseHandle(h)
+
+
+def verdict_memory(total_mb: Optional[float], avail_mb: Optional[float], game_ws_mb: Optional[float],
+                   error: str = '') -> Result:
+    data = {'total_mb': total_mb, 'avail_mb': avail_mb, 'game_working_set_mb': game_ws_mb}
+    if not total_mb or avail_mb is None:
+        return Result('memory', FAIL, f'메모리 상태를 읽지 못했습니다({error})', data)
+    used = 1 - avail_mb / total_mb
+    data['used_frac'] = round(used, 3)
+    game = f', 게임 작업 집합 {game_ws_mb:.0f} MB' if game_ws_mb is not None else (f' ({error})' if error else '')
+    text = f'합계 {total_mb:.0f} MB 중 남은 {avail_mb:.0f} MB(사용 {used:.0%}){game}'
+    if avail_mb < MEMORY_MIN_AVAIL_MB or used > MEMORY_MAX_USED:
+        return Result('memory', FAIL, f'{text}: 남은 메모리 < {MEMORY_MIN_AVAIL_MB} MB 이거나 사용 > {MEMORY_MAX_USED:.0%}', data)
+    return Result('memory', PASS, text, data)
+
+
+def query_memory(pid: Optional[int]) -> tuple[Optional[float], Optional[float], Optional[float], str]:
+    """(합계 MB, 남은 MB, 게임 작업 집합 MB). GlobalMemoryStatusEx, K32GetProcessMemoryInfo."""
+    import ctypes
+    from ctypes import wintypes as W
+
+    class MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [('dwLength', W.DWORD), ('dwMemoryLoad', W.DWORD), ('ullTotalPhys', ctypes.c_ulonglong),
+                    ('ullAvailPhys', ctypes.c_ulonglong), ('ullTotalPageFile', ctypes.c_ulonglong),
+                    ('ullAvailPageFile', ctypes.c_ulonglong), ('ullTotalVirtual', ctypes.c_ulonglong),
+                    ('ullAvailVirtual', ctypes.c_ulonglong), ('ullAvailExtendedVirtual', ctypes.c_ulonglong)]
+
+    class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+        _fields_ = [('cb', W.DWORD), ('PageFaultCount', W.DWORD), ('PeakWorkingSetSize', ctypes.c_size_t),
+                    ('WorkingSetSize', ctypes.c_size_t), ('QuotaPeakPagedPoolUsage', ctypes.c_size_t),
+                    ('QuotaPagedPoolUsage', ctypes.c_size_t), ('QuotaPeakNonPagedPoolUsage', ctypes.c_size_t),
+                    ('QuotaNonPagedPoolUsage', ctypes.c_size_t), ('PagefileUsage', ctypes.c_size_t),
+                    ('PeakPagefileUsage', ctypes.c_size_t)]
+
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    st = MEMORYSTATUSEX()
+    st.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+    if not k32.GlobalMemoryStatusEx(ctypes.byref(st)):
+        return None, None, None, f'GlobalMemoryStatusEx 실패({ctypes.get_last_error()})'
+    total, avail = st.ullTotalPhys / 2**20, st.ullAvailPhys / 2**20
+    game, err = None, ''
+    if pid:
+        k32.OpenProcess.restype = W.HANDLE
+        k32.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
+        k32.K32GetProcessMemoryInfo.argtypes = [W.HANDLE, ctypes.c_void_p, W.DWORD]
+        k32.CloseHandle.argtypes = [W.HANDLE]
+        h = k32.OpenProcess(0x1000, False, pid)
+        if not h:
+            err = f'게임 작업 집합: OpenProcess 실패({ctypes.get_last_error()})'
+        else:
+            try:
+                pmc = PROCESS_MEMORY_COUNTERS()
+                pmc.cb = ctypes.sizeof(pmc)
+                if k32.K32GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb):
+                    game = pmc.WorkingSetSize / 2**20
+                else:
+                    err = f'게임 작업 집합: K32GetProcessMemoryInfo 실패({ctypes.get_last_error()})'
+            finally:
+                k32.CloseHandle(h)
+    return total, avail, game, err
+
+
 def query_vram() -> tuple[list[dict], str]:
     try:
         out = subprocess.run(['nvidia-smi', '--query-gpu=name,memory.total,memory.used',
@@ -407,6 +536,27 @@ class S0Runner:
         r = verdict_anticheat(names, running, err)
         self.anticheat_ok = r.status != FAIL
         self.put(r)
+
+    def check_affinity(self) -> None:
+        """--affinity를 주면 이 프로세스부터 묶는다(뒤에 띄우는 자식이 물려받게). 게임은 창이 있을 때만."""
+        text = getattr(self.args, 'affinity', None)
+        if not text:
+            self.put(verdict_affinity(None, None, None))
+            return
+        mask = parse_cpu_set(text, os.cpu_count() or 1)
+        own, err = set_affinity(None, mask)
+        if not self.pid:
+            game, err2 = None, '게임 pid를 모름'
+        elif not (self.window_ok and self.anticheat_ok):
+            # 안티치트가 지키는 프로세스에 쓰기 핸들을 열지 않는다(입력을 막는 것과 같은 까닭)
+            game, err2 = None, '창 프로세스가 카드와 다르거나 안티치트 확인이 FAIL이라 게임은 묶지 않았다'
+        else:
+            game, err2 = set_affinity(self.pid, mask)
+        self.put(verdict_affinity(mask, game, own, '; '.join(e for e in (err, err2) if e)))
+
+    def check_memory(self) -> None:
+        total, avail, game, err = query_memory(self.pid)
+        self.put(verdict_memory(total, avail, game, err))
 
     def check_uipi(self) -> None:
         if not self.pid:
@@ -631,8 +781,9 @@ class S0Runner:
             return
         self.put(verdict_dry_run(summary))
 
-    STEPS = ((('window',), 'check_window'), (('anticheat',), 'check_anticheat'), (('uipi',), 'check_uipi'),
-             (('vram',), 'check_vram'), (('capture', 'presentmon'), 'check_capture_and_presentmon'),
+    STEPS = ((('window',), 'check_window'), (('anticheat',), 'check_anticheat'), (('affinity',), 'check_affinity'),
+             (('uipi',), 'check_uipi'), (('vram',), 'check_vram'),
+             (('capture', 'presentmon'), 'check_capture_and_presentmon'), (('memory',), 'check_memory'),
              (INPUT_ITEMS + ('false_human',), 'check_input'), (('agent_dry_run',), 'check_dry_run'))
 
     def run(self) -> list[Result]:
@@ -653,6 +804,15 @@ class S0Runner:
         return self.ordered()
 
 
+def _cpu_set_arg(text: str) -> str:
+    """argparse에서 바로 검사한다(창 확인을 다 돈 뒤에 틀린 값을 알게 되지 않게)."""
+    try:
+        parse_cpu_set(text, os.cpu_count() or 1)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    return text
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog='agent.spikes.s0_check', description='S0 환경 확인표(PASS/FAIL/NOT_RUN)')
     p.add_argument('--game', required=True, help='qa/games/<game>/gamecard.json')
@@ -662,6 +822,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--dry-run-seconds', type=float, default=60.0, help='0이면 agent_dry_run을 건너뛴다')
     p.add_argument('--countdown', type=float, default=5.0, help='입력 확인 전에 손을 뗄 시간(초)')
     p.add_argument('--no-input', action='store_true', help='입력 항목을 돌리지 않는다')
+    p.add_argument('--affinity', type=_cpu_set_arg,
+                   help='게임과 에이전트를 묶을 논리 CPU(예: 16-31). 주지 않으면 affinity는 NOT_RUN')
     p.add_argument('--out', help='결과 폴더. 기본은 artifacts/s0/<game>/<시각>')
     return p
 

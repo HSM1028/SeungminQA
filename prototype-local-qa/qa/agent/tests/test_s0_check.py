@@ -355,8 +355,8 @@ class RunnerInputTest(unittest.TestCase):
                 raise OSError('disk full')
             real_save(image, path)
         from unittest import mock
-        for name in ('check_window', 'check_anticheat', 'check_uipi', 'check_vram',
-                     'check_capture_and_presentmon', 'check_dry_run'):
+        for name in ('check_window', 'check_anticheat', 'check_affinity', 'check_uipi', 'check_vram',
+                     'check_capture_and_presentmon', 'check_memory', 'check_dry_run'):
             setattr(r, name, lambda: None)         # 실제 창·프로세스를 건드리지 않는다
         with mock.patch.object(s0, 'save_png', save):
             results = {x.item: x for x in r.run()}
@@ -378,6 +378,8 @@ class RunnerRunTest(unittest.TestCase):
         r.check_anticheat = lambda: r.put(s0.Result('anticheat', s0.NOT_RUN, 'x'))
         r.check_uipi = lambda: r.put(s0.Result('uipi', s0.NOT_RUN, 'x'))
         r.check_vram = lambda: r.put(s0.Result('vram', s0.PASS, 'x'))
+        r.check_affinity = lambda: None
+        r.check_memory = lambda: None
         r.check_capture_and_presentmon = lambda: None
         r.check_input = lambda: None
         r.check_dry_run = lambda: None
@@ -387,6 +389,74 @@ class RunnerRunTest(unittest.TestCase):
         self.assertEqual(results['vram'].status, s0.PASS)
         self.assertIn('slm_latency', results)
         self.assertTrue(written and written[-1] == len(results))
+
+
+class AffinityMemoryTest(unittest.TestCase):
+    def test_parse_cpu_set(self):
+        self.assertEqual(s0.parse_cpu_set('16-31', 32), 0xFFFF0000)
+        self.assertEqual(s0.parse_cpu_set('0,2, 4-5', 32), 0b110101)
+        for bad in ('16-32', '5-3', '', '-1', '16-'):
+            with self.assertRaises(ValueError):
+                s0.parse_cpu_set(bad, 32)
+
+    def test_verdict_affinity(self):
+        self.assertEqual(s0.verdict_affinity(None, None, None).status, s0.NOT_RUN)
+        m = 0xFFFF0000
+        self.assertEqual(s0.verdict_affinity(m, m, m).status, s0.PASS)
+        r = s0.verdict_affinity(m, None, m, 'OpenProcess 실패(5)')
+        self.assertEqual(r.status, s0.FAIL)
+        self.assertIn('OpenProcess', r.detail)
+
+    def test_verdict_memory(self):
+        self.assertEqual(s0.verdict_memory(65536, 30000, 9000).status, s0.PASS)
+        self.assertEqual(s0.verdict_memory(65536, 3000, 9000).status, s0.FAIL)     # 남은 메모리 < 4 GB
+        self.assertEqual(s0.verdict_memory(None, None, None, 'x').status, s0.FAIL)
+
+    def test_memory_used_fraction_branch(self):
+        self.assertEqual(s0.verdict_memory(65536, 5000, None).status, s0.FAIL)        # 남은 5 GB지만 92 % 사용
+        r = s0.verdict_memory(65536, 30000, None, '게임 작업 집합: OpenProcess 실패(5)')
+        self.assertEqual(r.status, s0.PASS)
+        self.assertIn('OpenProcess', r.detail)
+
+    def test_affinity_runs_before_capture(self):
+        names = [name for _, name in s0.S0Runner.STEPS]
+        self.assertLess(names.index('check_affinity'), names.index('check_capture_and_presentmon'))
+        self.assertLess(names.index('check_anticheat'), names.index('check_affinity'))
+
+    def test_parser_rejects_bad_cpu_set(self):
+        import contextlib
+        import io
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            s0.build_parser().parse_args(['--game', 'g', '--affinity', '16-99'])
+
+    def _affinity_runner(self, window_ok=True, anticheat_ok=True, pid=4242):
+        r = _runner(affinity='16-31')
+        r.window_ok, r.anticheat_ok, r.pid = window_ok, anticheat_ok, pid
+        return r
+
+    def test_check_affinity_pins_game_only_when_safe(self):
+        from unittest import mock
+        calls = []
+        def fake_set(pid, mask):
+            calls.append(pid)
+            return mask, ''
+        with mock.patch.object(s0, 'set_affinity', fake_set), mock.patch.object(s0.os, 'cpu_count', lambda: 32):
+            r = self._affinity_runner()
+            r.check_affinity()
+            self.assertEqual(calls, [None, 4242])
+            self.assertEqual(r.results['affinity'].status, s0.PASS)
+            for kw in (dict(window_ok=False), dict(anticheat_ok=False), dict(pid=None)):
+                calls.clear()
+                r = self._affinity_runner(**kw)
+                r.check_affinity()
+                self.assertEqual(calls, [None], f'{kw}: 에이전트만 묶어야 함')
+                self.assertEqual(r.results['affinity'].status, s0.FAIL)
+
+    def test_query_memory_reads_this_machine(self):
+        total, avail, game, err = s0.query_memory(None)
+        self.assertEqual(err, '')
+        self.assertGreater(total, avail)
+        self.assertIsNone(game)
 
 
 if __name__ == '__main__':

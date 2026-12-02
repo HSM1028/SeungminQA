@@ -15,8 +15,8 @@
 명령과 항목 설명은 `qa/games/gta5/S0_RUNBOOK.md` 1·2단계와 같다. 걸어 다니는 자유 이동 상태에서 돈다.
 
 ```
-..\.venv\Scripts\python -m agent.spikes.s0_check --game cyberpunk2077 --no-input
-..\.venv\Scripts\python -m agent.spikes.s0_check --game cyberpunk2077 --capture-seconds 10 --dry-run-seconds 0
+..\.venv\Scripts\python -m agent.spikes.s0_check --game cyberpunk2077 --no-input --affinity 16-31
+..\.venv\Scripts\python -m agent.spikes.s0_check --game cyberpunk2077 --capture-seconds 10 --dry-run-seconds 0 --affinity 16-31
 ```
 
 - 첫 줄은 입력 없이 창·프로세스, UIPI(관리자 권한 충돌), VRAM, 캡처 fps·p95, PresentMon, dry-input 세션 60초를 본다. 창 제목이 카드와 다르면 프로세스로 찾아 실제 제목을 적어 준다. 그 뒤로는 `--title "<실제 제목>"`을 붙인다.
@@ -47,3 +47,9 @@
 - 대화 진행 키가 F인지, 컷신 건너뛰기 키가 Space인지.
 - 라벨(gameplay, intro_splash, main_menu, pause_menu, hub_menu, dialogue, death, loading, cutscene, new_game, load_list, quit_confirm)을 만들어 kNN 자료로 쓴다. 금지 화면을 gameplay로 보는 경우 0이 완료 기준.
 - 세션은 K1이 카드에 반영되기 전에는 메인 메뉴를 gameplay로 보므로 `--dry-input`만 쓴다.
+
+## CPU·메모리 (PC 자원 공유 규칙, 12-11까지)
+- AP 측정 창 밖에서만 돌린다(창 목록은 `qa/games/gta5/S0_RUNBOOK.md` 머리).
+- 명령을 돌릴 PowerShell 창을 먼저 묶는다: `(Get-Process -Id $PID).ProcessorAffinity = 4294901760`. 게임은 s0_check의 `--affinity 16-31`이 묶는다. 게임을 다시 띄우면 `(Get-Process Cyberpunk2077).ProcessorAffinity = 4294901760`.
+- s0_check의 affinity(묶임 확인)와 memory(남은 메모리 ≥ 4 GB, 사용률 ≤ 90 %, 게임 작업 집합) 항목을 본다. 묶은 뒤의 capture·presentmon이 묶은 상태에서 정상으로 도는지의 근거다.
+- 프레임 수집 메모는 PC 작업 표시줄 시계(시:분:초)로 적는다. 한 줄: `시작<TAB>끝<TAB>상태 이름`, 구간은 겹치지 않게. L3가 `l3_labels.py import --wall`로 읽는다.

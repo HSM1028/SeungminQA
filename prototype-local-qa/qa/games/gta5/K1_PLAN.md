@@ -22,7 +22,7 @@ K1(템플릿·HSV 규칙, 규칙 → kNN 체인)이 main에 병합된 뒤 한다
 | 평가 결과 | `artifacts/labels/<game>/eval-<시각>.json` | 안 함. 숫자는 H에게 보낸다 |
 
 ## 3. 순서 (도구: `agent/spikes/l3_labels.py`)
-- `import`·`build`·`eval`은 이미지 일괄 처리다. **AP 측정 창 밖에서, 16–31에 묶은 PowerShell 창(`(Get-Process -Id $PID).ProcessorAffinity = 0xFFFF0000`)에서 한 번에 하나만** 돌린다(PC 자원 공유 규칙, 12-11까지).
+- `import`·`build`·`eval`은 이미지 일괄 처리다. **AP 측정 창 밖에서, 16–31에 묶은 PowerShell 창(`(Get-Process -Id $PID).ProcessorAffinity = 4294901760`)에서 한 번에 하나만** 돌린다(PC 자원 공유 규칙, 12-11까지).
 1. H가 준 수집 세션과 화면 메모로 `import --wall`(메모는 PC 시계 HH:MM:SS. 2 Hz, 구간 앞쪽 학습·뒤 30 % 보류, 그 사이 3초와 양 끝 1초는 버림). 두 번째 수집 세션이 생기면 그 세션은 `--split holdout`으로 통째로 보류에 넣는다.
 2. 템플릿 단서는 `crop`으로 자르고, 출력된 규칙 조각을 해당 상태의 `detect`에 넣는다(`ref_width` 1280). **학습 프레임에서만 자른다**(보류 프레임에서 자르면 그 프레임에 자기 자신과 맞아 정확도가 부풀려진다. 도구가 거부한다).
 3. `build`로 `knn.npz`를 만들고 카드에 `perception.knn`을 넣는다.
