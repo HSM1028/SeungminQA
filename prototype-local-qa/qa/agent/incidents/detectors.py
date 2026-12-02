@@ -20,12 +20,18 @@ def _cand(kind: str, severity: str, t0_ns: int, t1_ns: int, **detail: Any) -> Ca
 
 
 class Detector:
+    INPUT_KINDS: tuple[str, ...] = ()
+    CANDIDATE_KINDS: tuple[str, ...] = ()
+
     def feed(self, event: dict) -> list[Candidate]:
         raise NotImplementedError
 
 
 class TerrainStuckDetector(Detector):
     """복귀 사다리를 다 쓰고도 못 빠져나온 막힘."""
+
+    INPUT_KINDS: tuple[str, ...] = ('recovery_start', 'recovery_end')
+    CANDIDATE_KINDS: tuple[str, ...] = ('terrain_stuck',)
 
     def __init__(self) -> None:
         self._start_ns: Optional[int] = None
@@ -49,6 +55,9 @@ class TerrainStuckDetector(Detector):
 
 class SoftlockDetector(Detector):
     """같은 (상태, 행동)의 기대 위반이 연속으로 이어지는 소프트락."""
+
+    INPUT_KINDS: tuple[str, ...] = ('transition', 'expectation_violation')
+    CANDIDATE_KINDS: tuple[str, ...] = ('softlock',)
 
     def __init__(self, threshold: int = 3) -> None:
         self._threshold = threshold
@@ -89,6 +98,9 @@ class _BeliefClass:
 
 class FreezeDetector(Detector):
     """입력을 보냈는데도 화면이 멈춰 있는 상태가 seconds 넘게 이어지는 정지."""
+
+    INPUT_KINDS: tuple[str, ...] = ('belief_change', 'input_sent', 'observation')
+    CANDIDATE_KINDS: tuple[str, ...] = ('freeze',)
 
     def __init__(self, seconds: float = 5.0) -> None:
         self._limit_ns = int(seconds * 1e9)
@@ -133,6 +145,9 @@ class FreezeDetector(Detector):
 class BlackScreenDetector(Detector):
     """게임플레이 중 화면이 seconds 넘게 검은 상태."""
 
+    INPUT_KINDS: tuple[str, ...] = ('belief_change', 'observation')
+    CANDIDATE_KINDS: tuple[str, ...] = ('black_screen',)
+
     def __init__(self, seconds: float = 3.0) -> None:
         self._limit_ns = int(seconds * 1e9)
         self._belief = _BeliefClass()
@@ -165,6 +180,9 @@ class BlackScreenDetector(Detector):
 class CrashDetector(Detector):
     """세션이 크래시나 멈춤으로 끝났다."""
 
+    INPUT_KINDS: tuple[str, ...] = ('session_end',)
+    CANDIDATE_KINDS: tuple[str, ...] = ('crash',)
+
     def feed(self, event: dict) -> list[Candidate]:
         if event.get('kind') != 'session_end':
             return []
@@ -176,6 +194,9 @@ class CrashDetector(Detector):
 
 class ForbiddenDetector(Detector):
     """금지 상태에 들어갔다. 금지 상태에 머무는 동안은 다시 내지 않는다."""
+
+    INPUT_KINDS: tuple[str, ...] = ('belief_change',)
+    CANDIDATE_KINDS: tuple[str, ...] = ('forbidden_state',)
 
     def __init__(self) -> None:
         self._inside = False
@@ -196,6 +217,9 @@ class ForbiddenDetector(Detector):
 
 class ObjectiveBlockedDetector(Detector):
     """목표 진행 불가. 같은 목표는 다시 시작하기 전까지 한 번만 낸다."""
+
+    INPUT_KINDS: tuple[str, ...] = ('objective_start', 'objective_blocked')
+    CANDIDATE_KINDS: tuple[str, ...] = ('objective_blocked',)
 
     def __init__(self) -> None:
         self._blocked: set = set()

@@ -30,6 +30,15 @@ class IncidentPipeline:
         self._emitted: dict[str, int] = {}
         self._emit = emit
         self._detectors = list(detectors) if detectors is not None else default_detectors()
+        # 탐지기별 집계. 같은 클래스 이름이 또 나오면 Name#2, Name#3으로 구분한다.
+        self._det_stats: list[tuple[str, tuple, dict]] = []
+        seen: dict[str, int] = {}
+        for det in self._detectors:
+            name = type(det).__name__
+            seen[name] = seen.get(name, 0) + 1
+            key = name if seen[name] == 1 else f'{name}#{seen[name]}'
+            self._det_stats.append((key, tuple(getattr(det, 'INPUT_KINDS', ()) or ()),
+                                    {'events': 0, 'candidates': 0, 'suppressed': 0, 'errors': 0}))
         self._dedupe_ns = int(dedupe_s * 1e9)
         self._lock = threading.Lock()
         self._seq = 0
@@ -53,15 +62,21 @@ class IncidentPipeline:
             self._events += 1
             self._track(event)
             out = []
-            for det in self._detectors:
+            for det, (_, input_kinds, st) in zip(self._detectors, self._det_stats):
+                if not input_kinds or kind in input_kinds:
+                    st['events'] += 1
                 try:
                     found = det.feed(event)
                 except Exception:
                     self._errors += 1
+                    st['errors'] += 1
                     continue
                 for cand in found:
                     data = self._publish(cand)
-                    if data is not None:
+                    if data is None:
+                        st['suppressed'] += 1
+                    else:
+                        st['candidates'] += 1
                         out.append(data)
             return out
 
@@ -82,7 +97,8 @@ class IncidentPipeline:
             return {'events': self._events, 'candidates': self._seq,
                     'suppressed': self._suppressed, 'errors': self._errors,
                     'repeats': {'|'.join(str(p) for p in sig): n
-                                for sig, n in self._repeats.items()}}
+                                for sig, n in self._repeats.items()},
+                    'detectors': {key: dict(st) for key, _, st in self._det_stats}}
 
     # ------------------------------------------------------------ 문맥
 
