@@ -2,350 +2,475 @@
 <html lang="ko">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SeungminQA 진행 상황</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>SeungminQA 진행 현황</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+KR:wght@400;500;600;700&display=swap">
 <style>
-  :root {
-    color-scheme: light;
-    --page: #f4f3ef;
-    --surface-1: #fcfcfb;
-    --text-primary: #0b0b0b;
-    --text-secondary: #52514e;
-    --text-muted: #898781;
-    --grid: #e1e0d9;
-    --axis: #c3c2b7;
-    --border: rgba(11, 11, 11, 0.10);
-    --series-1: #2a78d6;
-    --track: #ecebe6;
-    --good: #0ca30c;
-    --warning: #fab219;
-    --serious: #ec835a;
-    --critical: #d03b3b;
-    --good-text: #006300;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root:not([data-theme="light"]) {
-      color-scheme: dark;
-      --page: #121211;
-      --surface-1: #1a1a19;
-      --text-primary: #f0efec;
-      --text-secondary: #c3c2b7;
-      --text-muted: #898781;
-      --grid: #2c2c2a;
-      --axis: #383835;
-      --border: rgba(255, 255, 255, 0.10);
-      --series-1: #3987e5;
-      --track: #262624;
-      --good-text: #0ca30c;
-    }
-  }
-  :root[data-theme="dark"] {
+/* 레이아웃: 한 줄 요약 → 숫자 4개 → 맵 학습 사다리 → 계획 대비 일정 → 마감 작업표 → 실험 기록 → 전체 단계 → 남은 것 */
+:root {
+  --bg: #f2f4f3;
+  --surface: #fbfcfb;
+  --ink: #121614;
+  --ink-2: #48514c;
+  --muted: #7a847f;
+  --line: #dbe1de;
+  --track: #e6ebe8;
+  --accent: #0d8484;      /* 아레나 단말기의 청록 */
+  --good: #1d8a3a;
+  --bad: #c43a2f;
+  --warn: #b97f00;
+  --idle: #87908b;
+  --font-body: "IBM Plex Sans KR", "Apple SD Gothic Neo", "Malgun Gothic", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0f1312; --surface: #161b19; --ink: #e7edea; --ink-2: #b2bcb7; --muted: #7d8883;
+    --line: #29302d; --track: #212826; --accent: #34b5b1;
+    --good: #43b866; --bad: #e65b50; --warn: #e2aa33; --idle: #6e7873;
     color-scheme: dark;
-    --page: #121211;
-    --surface-1: #1a1a19;
-    --text-primary: #f0efec;
-    --text-secondary: #c3c2b7;
-    --text-muted: #898781;
-    --grid: #2c2c2a;
-    --axis: #383835;
-    --border: rgba(255, 255, 255, 0.10);
-    --series-1: #3987e5;
-    --track: #262624;
-    --good-text: #0ca30c;
   }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0;
-    background: var(--page);
-    color: var(--text-primary);
-    font: 15px/1.6 "Pretendard", "Malgun Gothic", "Apple SD Gothic Neo", system-ui, sans-serif;
-  }
-  main { max-width: 1040px; margin: 0 auto; padding: 32px 16px 64px; }
-  header h1 { font-size: 28px; line-height: 1.25; margin: 0 0 6px; letter-spacing: -0.01em; }
-  header p { margin: 0; color: var(--text-secondary); }
-  .meta { color: var(--text-muted); font-size: 13px; margin-top: 8px; }
-  h2 { font-size: 19px; margin: 40px 0 12px; letter-spacing: -0.01em; }
-  h3 { font-size: 15px; margin: 0 0 4px; }
-  p { margin: 0 0 10px; }
-  .lead { color: var(--text-secondary); margin: -4px 0 14px; }
-  .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 18px 20px; }
-  .grid { display: grid; gap: 12px; }
-  .g4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  .g2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  @media (max-width: 760px) { .g4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } .g2 { grid-template-columns: 1fr; } }
-  .tile .num { font-size: 30px; font-weight: 700; line-height: 1.1; font-variant-numeric: tabular-nums; }
-  .tile .unit { font-size: 15px; font-weight: 500; color: var(--text-secondary); margin-left: 3px; }
-  .tile .lbl { color: var(--text-secondary); font-size: 13px; margin-top: 6px; }
-  .tile .sub { color: var(--text-muted); font-size: 12px; margin-top: 2px; }
-  table { width: 100%; border-collapse: collapse; font-size: 14px; }
-  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--grid); vertical-align: top; }
-  th { color: var(--text-secondary); font-weight: 600; font-size: 13px; white-space: nowrap; }
-  tr:last-child td { border-bottom: 0; }
-  td.n { font-variant-numeric: tabular-nums; white-space: nowrap; }
-  td:first-child { white-space: nowrap; }
-  .scroll { overflow-x: auto; }
-  code { font: 12.5px/1.4 ui-monospace, "Cascadia Code", Consolas, monospace; background: var(--track); padding: 1px 5px; border-radius: 4px; }
-  .badge { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; font-weight: 600; white-space: nowrap; color: var(--text-primary); }
-  .badge i { width: 14px; height: 14px; border-radius: 50%; display: inline-grid; place-items: center; font-style: normal; font-size: 10px; color: #fff; }
-  .b-done i { background: var(--good); }
-  .b-run i { background: var(--series-1); }
-  .b-part i { background: var(--warning); color: #0b0b0b; }
-  .b-wait i { background: var(--axis); color: var(--text-primary); }
-  .b-fail i { background: var(--critical); }
-  /* 막대: 한 계열, 얇은 막대, 값은 글자로 */
-  .chart { margin-top: 10px; }
-  .row { display: grid; grid-template-columns: 150px 1fr 74px; align-items: center; gap: 10px; padding: 5px 0; position: relative; }
-  .row .name { color: var(--text-secondary); font-size: 13px; }
-  .row .val { text-align: right; font-size: 13px; font-variant-numeric: tabular-nums; }
-  .bar { height: 12px; background: var(--track); border-radius: 0 4px 4px 0; border-left: 1px solid var(--axis); position: relative; }
-  .bar span { display: block; height: 100%; background: var(--series-1); border-radius: 0 4px 4px 0; min-width: 2px; }
-  .row:hover .bar span { filter: brightness(1.12); }
-  .row[data-tip]:hover::after {
-    content: attr(data-tip); position: absolute; left: 160px; top: -30px; z-index: 2;
-    background: var(--text-primary); color: var(--surface-1); padding: 4px 8px; border-radius: 6px; font-size: 12px; white-space: nowrap;
-  }
-  .note { color: var(--text-muted); font-size: 12.5px; margin-top: 8px; }
-  .story { border-left: 3px solid var(--axis); padding: 2px 0 2px 14px; margin: 0 0 16px; }
-  .story:last-child { margin-bottom: 0; }
-  .story .how { color: var(--text-secondary); }
-  .story .ev { color: var(--text-muted); font-size: 12.5px; }
-  ul { margin: 0; padding-left: 20px; }
-  li { margin: 3px 0; }
-  .flow { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; }
-  @media (max-width: 760px) { .flow { grid-template-columns: 1fr; } }
-  .flow div { background: var(--track); border-radius: 8px; padding: 10px 12px; font-size: 13px; }
-  .flow b { display: block; font-size: 14px; }
-  .flow small { color: var(--text-secondary); }
+}
+:root[data-theme="dark"] {
+  --bg: #0f1312; --surface: #161b19; --ink: #e7edea; --ink-2: #b2bcb7; --muted: #7d8883;
+  --line: #29302d; --track: #212826; --accent: #34b5b1;
+  --good: #43b866; --bad: #e65b50; --warn: #e2aa33; --idle: #6e7873;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--ink);
+  font-family: var(--font-body); font-size: 15px; line-height: 1.6;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 32px 56px;
+}
+.wrap { max-width: 1040px; margin: 0 auto; display: grid; gap: 40px; }
+h1, h2, h3 { margin: 0; text-wrap: balance; line-height: 1.3; }
+h1 { font-size: 30px; font-weight: 700; letter-spacing: -0.01em; }
+h2 { font-size: 19px; font-weight: 700; }
+h3 { font-size: 15px; font-weight: 600; }
+p { margin: 0; }
+.mono, .num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.eyebrow { font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); font-family: var(--font-mono); }
+.sec { display: grid; gap: 16px; min-width: 0; }
+.sec-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px 16px; }
+.sec-head p { color: var(--ink-2); font-size: 14px; max-width: 64ch; }
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+
+/* 머리 */
+header { display: grid; gap: 14px; }
+.meta { display: flex; flex-wrap: wrap; gap: 6px 18px; color: var(--muted); font-size: 13px; }
+.lede { font-size: 17px; color: var(--ink-2); max-width: 70ch; }
+.lede strong { color: var(--ink); font-weight: 600; }
+
+/* 숫자 */
+.tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.tile { padding: 16px 18px; display: grid; gap: 4px; align-content: start; }
+.tile .big { font-size: 30px; font-weight: 600; line-height: 1.15; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.tile .big small { font-size: 16px; color: var(--muted); font-weight: 400; }
+.tile .lbl { font-size: 13px; color: var(--ink-2); }
+.tile .sub { font-size: 12.5px; color: var(--muted); }
+.tile.hl .big { color: var(--good); }
+.bar { height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; display: flex; margin-top: 6px; }
+.bar i { display: block; height: 100%; }
+
+/* 상태 표시 */
+.pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; padding: 2px 9px 2px 8px; border-radius: 999px; white-space: nowrap; font-family: var(--font-mono); letter-spacing: 0.02em; }
+.pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.pass { color: var(--good); background: color-mix(in srgb, var(--good) 13%, transparent); }
+.fail { color: var(--bad); background: color-mix(in srgb, var(--bad) 12%, transparent); }
+.warn { color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, transparent); }
+.idle { color: var(--idle); background: color-mix(in srgb, var(--idle) 14%, transparent); }
+.cur { color: var(--accent); background: color-mix(in srgb, var(--accent) 13%, transparent); }
+
+/* 맵 학습 사다리 */
+.ladder { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
+.rung { padding: 14px; display: grid; gap: 8px; align-content: start; border-top: 4px solid var(--idle); }
+.rung.s-pass { border-top-color: var(--good); }
+.rung.s-fail { border-top-color: var(--bad); }
+.rung.s-cur { border-top-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+.rung .code { font-family: var(--font-mono); font-size: 22px; font-weight: 500; }
+.rung .name { font-size: 13.5px; font-weight: 600; }
+.rung .what { font-size: 12.5px; color: var(--ink-2); line-height: 1.5; }
+.rung .ev { font-size: 12px; color: var(--muted); font-family: var(--font-mono); }
+
+/* 일정 */
+.gantt-box { padding: 14px 14px 10px; overflow-x: auto; }
+.gantt { display: block; min-width: 720px; width: 100%; height: auto; }
+.g-grid { stroke: var(--line); stroke-width: 1; }
+.g-day { fill: var(--muted); font: 11px var(--font-mono); }
+.g-mon { fill: var(--ink-2); font: 600 11px var(--font-mono); }
+.g-row { fill: var(--ink); font: 600 13px var(--font-body); }
+.g-plan { fill: var(--track); stroke: var(--idle); stroke-width: 1; stroke-dasharray: 3 3; }
+.g-pass { fill: var(--good); }
+.g-fail { fill: var(--bad); }
+.g-cur { fill: var(--accent); }
+.g-note { fill: var(--ink-2); font: 12px var(--font-body); }
+.g-today { stroke: var(--accent); stroke-width: 2; }
+.g-today-t { fill: var(--accent); font: 600 11px var(--font-mono); }
+.g-dead { stroke: var(--bad); stroke-width: 2; stroke-dasharray: 4 3; }
+.g-dead-t { fill: var(--bad); font: 600 11px var(--font-mono); }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 12.5px; color: var(--ink-2); padding: 4px 4px 0; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.sw { width: 18px; height: 9px; border-radius: 2px; display: inline-block; }
+
+/* 표 */
+.tbl-box { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+th { text-align: left; font-weight: 600; font-size: 12px; color: var(--muted); letter-spacing: 0.04em; padding: 10px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+td { padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+tr:last-child td { border-bottom: 0; }
+td.k { font-family: var(--font-mono); font-weight: 500; white-space: nowrap; }
+td.d { font-family: var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--ink-2); font-size: 12.5px; }
+td .note { color: var(--muted); font-size: 12.5px; display: block; margin-top: 2px; }
+.grp td { background: color-mix(in srgb, var(--track) 55%, transparent); font-size: 12px; font-weight: 600; color: var(--ink-2); padding-block: 6px; letter-spacing: 0.03em; }
+.wtbl { min-width: 680px; }
+.etbl { min-width: 760px; }
+
+/* 전체 단계 */
+.stages { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
+.stage { padding: 12px 14px; display: grid; gap: 6px; align-content: start; }
+.stage .top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.stage p { font-size: 12.5px; color: var(--ink-2); line-height: 1.5; }
+
+/* 남은 것 */
+.cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.box { padding: 16px 18px; display: grid; gap: 10px; align-content: start; min-width: 0; }
+.box.next { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+.box ul { margin: 0; padding-left: 18px; display: grid; gap: 7px; font-size: 13.5px; color: var(--ink-2); }
+.box li strong { color: var(--ink); font-weight: 600; }
+.box .mono { font-size: 12.5px; }
+
+footer { color: var(--muted); font-size: 12.5px; display: grid; gap: 4px; border-top: 1px solid var(--line); padding-top: 16px; }
+
+@media (max-width: 880px) {
+  .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ladder { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 560px) {
+  h1 { font-size: 25px; }
+  .ladder { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cols { grid-template-columns: 1fr; }
+  .tile .big { font-size: 26px; }
+}
 </style>
 </head>
 <body>
-<main>
+
+<div class="wrap">
 
 <header>
-  <h1>SeungminQA 진행 상황</h1>
-  <p>월드모델, 로컬 SLM, 행동 트리(BT)를 묶어, 화면과 입력만으로 게임을 플레이하며 버그와 성능 문제를 사람 없이 잡아 보고하는 QA 머신.</p>
-  <div class="meta">2026-11-21 기준 · 수치는 모두 이 날 이 PC(RTX 5080, Windows 11)에서 잰 값 · 대부분 1회 실행이라 동작 확인이지 측정이 아니다</div>
+  <span class="eyebrow">상태 보고 · 2026-12-02 기준</span>
+  <h1>SeungminQA 진행 현황</h1>
+  <div class="meta">
+    <span>화면과 입력만으로 게임을 플레이하며 버그·성능 문제를 잡는 QA 머신</span>
+    <span>마감 <span class="mono">2026-12-14(월)</span></span>
+    <span>커밋 <span class="mono">70</span>개 · 마지막 <span class="mono">72644bb</span></span>
+  </div>
+  <p class="lede">마감의 중심이던 <strong>M4 게이트(아레나 과제 완주)가 12-02에 통과</strong>했다. 10분 안에 5회 중 5회를 완주했다(EXP-009). 계획에서 M4 판정 기한은 12-11이었으므로 <strong>9일 앞서 있다</strong>. 지금은 여유가 있으면 하기로 한 M5(지난 실행의 표지 재사용)를 구현했고, 측정 EXP-010은 5쌍 가운데 2쌍을 돌고 세 번째 쌍에서 멈췄다(CPU 사용량 때문에 사용자 요청으로 중단). 병행 작업 가운데 사람 플레이 기록, 사건 영상, S0 안전 실측은 시작하지 않았다.</p>
 </header>
 
-<h2>한눈에</h2>
-<div class="grid g4">
-  <div class="card tile"><div class="num">770<span class="unit">건</span></div><div class="lbl">자동 시험 통과</div><div class="sub">아레나 EditMode 65건은 따로</div></div>
-  <div class="card tile"><div class="num">4<span class="unit">개</span></div><div class="lbl">동시에 조작한 게임 프로세스</div><div class="sub">가상 입력, 전경 불필요</div></div>
-  <div class="card tile"><div class="num">2<span class="unit">개</span></div><div class="lbl">연결한 실험 대상</div><div class="sub">자체 아레나, Stardew Valley</div></div>
-  <div class="card tile"><div class="num">10<span class="unit">ms</span></div><div class="lbl">OS 입력이 게임에 닿는 시간</div><div class="sub">짝이 맞은 5건, 9.1~10.2 ms</div></div>
-</div>
-
-<h2>구조</h2>
-<p class="lead">BT가 초당 10번 게임을 직접 움직이고, 느린 모델은 옆에서 조언만 한다. 그래서 모델이 답하지 않아도 게임은 멈추지 않는다.</p>
-<div class="card">
-  <div class="flow">
-    <div><b>캡처</b><small>30 fps, 창 단위</small></div>
-    <div><b>지각</b><small>10 Hz, 화면 상태와 신호</small></div>
-    <div><b>월드모델</b><small>상태 믿음, 기대 전이</small></div>
-    <div><b>행동 트리</b><small>안전 &gt; 복귀 &gt; 탐침 &gt; 과제</small></div>
-    <div><b>입력</b><small>OS 입력 또는 가상 입력</small></div>
+<section class="tiles" aria-label="핵심 숫자">
+  <div class="tile panel">
+    <span class="lbl">마감까지</span>
+    <span class="big">12<small>일</small></span>
+    <span class="sub">11-28에 잡은 16일 가운데 4일을 썼다</span>
+    <div class="bar" aria-hidden="true"><i style="width:25%;background:var(--accent)"></i></div>
   </div>
-  <p class="note">SLM은 행동 트리 옆의 비동기 조언자다(목표 문구 해석, 모르는 화면 분류). 모든 구성요소가 같은 시계로 사건을 남기고, QA 탐지기는 그 기록을 구독만 한다.</p>
-</div>
+  <div class="tile panel hl">
+    <span class="lbl">아레나 과제 완주 (M4)</span>
+    <span class="big">5<small>/5</small></span>
+    <span class="sub">EXP-009, 255~458초. 통과선 3/5</span>
+  </div>
+  <div class="tile panel">
+    <span class="lbl">마감 작업 W1~W13</span>
+    <span class="big">8<small>/13 완료</small></span>
+    <span class="sub">진행 1 · 미착수 4</span>
+    <div class="bar" aria-hidden="true"><i style="width:61.5%;background:var(--good)"></i><i style="width:7.7%;background:var(--accent)"></i></div>
+  </div>
+  <div class="tile panel">
+    <span class="lbl">사전 등록 실험</span>
+    <span class="big">10<small>개</small></span>
+    <span class="sub">PASS 2 · FAIL 6 · 일부 통과 1 · 측정 중 1</span>
+    <div class="bar" aria-hidden="true"><i style="width:20%;background:var(--good)"></i><i style="width:60%;background:var(--bad)"></i><i style="width:10%;background:var(--warn)"></i></div>
+  </div>
+</section>
 
-<h2>단계 현황</h2>
-<div class="card scroll">
-<table>
-  <tr><th>단계</th><th>상태</th><th>된 것</th><th>남은 것</th></tr>
-  <tr><td>S0 기반</td><td><span class="badge b-part"><i>!</i>대부분 됨</span></td><td>캡처, 입력 프로세스, 시계, 타임라인, 지표. 아레나에서 실제 입력 통과</td><td>F8 정지와 강제 종료 시 키 해제의 실측, GTA V 환경 확인</td></tr>
-  <tr><td>S1 끊기지 않는 골격</td><td><span class="badge b-run"><i>▸</i>골격만</span></td><td>BT 엔진, 복귀 서브트리, 막힘 사다리, 탐침 4종. 가상 게임 시험 통과</td><td>실제 게임의 게임 카드, 경로 판독, 30분 무개입 세션</td></tr>
-  <tr><td>S2 목표 따라가기</td><td><span class="badge b-wait"><i>·</i>대기</span></td><td>SLM 요청 형식, 계획 채택 검증</td><td>과제 서브트리, 목표 해석을 실제로 쓰는 것</td></tr>
-  <tr><td>S3 장르 일반화</td><td><span class="badge b-wait"><i>·</i>대기</span></td><td>Stardew Valley 연결(실행, 창, 캡처)</td><td>실험용 세이브, 상태 규칙, 다른 게임</td></tr>
-  <tr><td>S4 학습형 월드모델</td><td><span class="badge b-wait"><i>·</i>대기</span></td><td>최소형(선형) 시험: 기준선을 못 이김</td><td>사전학습 인코더의 잠재 공간, 더 많은 기록</td></tr>
-  <tr><td>성능 계측·탐지</td><td><span class="badge b-wait"><i>·</i>계획만</span></td><td>계획 문서. PresentMon 설치돼 있음</td><td>수집기, 탐지기 5종, 기준선 비교</td></tr>
-  <tr><td>보고</td><td><span class="badge b-wait"><i>·</i>계획만</span></td><td>증거 묶음까지 구현</td><td>보고서 생성, 서명과 수명, GitHub·Discord 전달</td></tr>
-  <tr><td>Q 무인 QA</td><td><span class="badge b-run"><i>▸</i>골격만</span></td><td>탐지기 7종, 증거 묶음</td><td>보고 어댑터, 주입 버그 재현율 측정</td></tr>
-  <tr><td>이해 연구(4케이스)</td><td><span class="badge b-part"><i>!</i>정의됨</span></td><td>테스트케이스 12개, 군 4개, 실행기. 3D는 네 군 모두 실행 확인</td><td>정답 프레임, 액션·전략 대상, 측정</td></tr>
-  <tr><td>다중 인스턴스</td><td><span class="badge b-done"><i>✓</i>v0 동작</span></td><td>가상 입력으로 1·2·4개 동시 조작, 입력 모드 2개</td><td>멀티플레이 빌드, 안전장치 실측</td></tr>
-</table>
-</div>
-
-<h2>잰 것</h2>
-<p class="lead">막대는 한 가지 색으로 크기만 나타낸다. 값은 오른쪽에 적었다.</p>
-<div class="grid g2">
-
-  <div class="card">
-    <h3>20초 동안 판단한 횟수</h3>
-    <p class="how" style="color:var(--text-secondary)">아레나, 실제 입력, 군마다 1회. 목표는 초당 10번(200회).</p>
-    <div class="chart">
-      <div class="row" data-tip="틱 간격 최대 102 ms, 이동 26.8 m"><span class="name">E · BT+SLM+월드모델</span><div class="bar"><span style="width:100%"></span></div><span class="val">200회</span></div>
-      <div class="row" data-tip="틱 간격 최대 102 ms, 이동 26.0 m"><span class="name">C1 · SLM 제거</span><div class="bar"><span style="width:100%"></span></div><span class="val">200회</span></div>
-      <div class="row" data-tip="틱 간격 최대 101 ms, 이동 26.2 m"><span class="name">C2 · 월드모델 제거</span><div class="bar"><span style="width:100%"></span></div><span class="val">200회</span></div>
-      <div class="row" data-tip="틱 간격 최대 643 ms, 이동 18.5 m, 모델 응답 중앙값 489 ms"><span class="name">C3 · SLM 단독</span><div class="bar"><span style="width:20%"></span></div><span class="val">40회</span></div>
+<section class="sec">
+  <div class="sec-head">
+    <h2>맵 학습 사다리 M0 → M5</h2>
+    <p>과제 완주가 막혔던 원인이 탐색이어서, 위치 추정 → 장소 알아보기 → 위치 고치기 → 표지 기억 순으로 올라왔다. 통과하지 못한 단계는 원인을 적고 사용자 결정으로 넘어갔다.</p>
+  </div>
+  <div class="ladder">
+    <div class="rung panel s-pass">
+      <span class="code">M0</span>
+      <span class="pill pass">PASS</span>
+      <span class="name">녹화 채점 도구</span>
+      <span class="what">정답 로그로 지도·위치를 채점한다</span>
+      <span class="ev">11-22</span>
     </div>
-    <p class="note">E·C1·C2가 같은 것은 과제 서브트리가 없어 셋 다 기본 탐색만 했기 때문이다. C3는 모델이 답할 때까지 멈춘다.</p>
-  </div>
-
-  <div class="card">
-    <h3>화면 캡처 속도</h3>
-    <p style="color:var(--text-secondary)">목표 30 fps. 새 방식은 상한(30)에 맞춰 돈다.</p>
-    <div class="chart">
-      <div class="row" data-tip="전체 화면 2560×1440, 장당 약 59 ms"><span class="name">기존 GDI</span><div class="bar"><span style="width:56%"></span></div><span class="val">16.8 fps</span></div>
-      <div class="row" data-tip="아레나 창 1280×720, 장당 p95 1.1 ms"><span class="name">DXGI (dxcam)</span><div class="bar"><span style="width:100%"></span></div><span class="val">30.1 fps</span></div>
-      <div class="row" data-tip="아레나와 Stardew Valley 창 1280×720"><span class="name">WGC</span><div class="bar"><span style="width:100%"></span></div><span class="val">30.0 fps</span></div>
+    <div class="rung panel s-fail">
+      <span class="code">M1</span>
+      <span class="pill fail">FAIL · 접음</span>
+      <span class="name">지도 탐색</span>
+      <span class="what">방 10개 방문 300초 이내. 0/5, 재설계 뒤 1/5. M3 뒤 다시 재기로 함(D34)</span>
+      <span class="ev">EXP-001 · 002</span>
     </div>
-    <p class="note">GDI는 전체 화면, 나머지는 게임 창이라 해상도가 다르다. WGC는 전경이 아닌 창도 잡는다.</p>
-  </div>
-
-  <div class="card">
-    <h3>입력이 게임에 닿기까지</h3>
-    <p style="color:var(--text-secondary)">아레나. 낮을수록 좋다.</p>
-    <div class="chart">
-      <div class="row" data-tip="짝이 맞은 5건, 9.1~10.2 ms"><span class="name">OS 입력</span><div class="bar"><span style="width:30%"></span></div><span class="val">약 10 ms</span></div>
-      <div class="row" data-tip="확인 응답 기준 p50 22~32 ms, p95 26~33 ms"><span class="name">가상 입력</span><div class="bar"><span style="width:97%"></span></div><span class="val">22~33 ms</span></div>
+    <div class="rung panel s-fail">
+      <span class="code">M2</span>
+      <span class="pill fail">FAIL</span>
+      <span class="name">장소 서술자</span>
+      <span class="what">같은 방 0.601(통과선 0.90). 색 분포가 DINOv2보다 높았다</span>
+      <span class="ev">EXP-003</span>
     </div>
-    <p class="note">가상 입력은 다음 프레임에 적용되고 그다음 프레임에 응답한다. 연결 뒤 첫 입력만 150~280 ms 걸렸고 원인은 모른다. 미리 정한 기준(p95 20 ms)은 넘지 못했다.</p>
-  </div>
-
-  <div class="card">
-    <h3>다음 화면 예측 오차 (월드모델 최소형)</h3>
-    <p style="color:var(--text-secondary)">처음 보는 시드에서 평가. 낮을수록 좋다.</p>
-    <div class="chart">
-      <div class="row" data-tip="다음 화면 = 지금 화면"><span class="name">그대로 복사</span><div class="bar"><span style="width:69%"></span></div><span class="val">0.036</span></div>
-      <div class="row" data-tip="썸네일 선형 예측, 학습 715쌍"><span class="name">화면만 본 예측</span><div class="bar"><span style="width:94%"></span></div><span class="val">0.049</span></div>
-      <div class="row" data-tip="전진량과 회전량을 함께 넣은 선형 예측"><span class="name">화면 + 행동</span><div class="bar"><span style="width:100%"></span></div><span class="val">0.052</span></div>
+    <div class="rung panel s-pass">
+      <span class="code">M3</span>
+      <span class="pill pass">실행 PASS</span>
+      <span class="name">돌아온 곳 확인</span>
+      <span class="what">10분 위치 오차 3.64 m(통과선 4 m). 재생은 두 번 FAIL. 근소해서 이후 측정에선 못 넘음</span>
+      <span class="ev">EXP-004 · 005 · 006</span>
     </div>
-    <p class="note">반증 결과다. 픽셀 수준의 단순 모델은 "그대로 복사"보다 나쁘고, 행동을 넣어도 나아지지 않았다.</p>
+    <div class="rung panel s-pass">
+      <span class="code">M4</span>
+      <span class="pill pass">PASS</span>
+      <span class="name">표지 기억과 과제 완주</span>
+      <span class="what">출구·단말기 색 단서로 접근. 2/5로 FAIL 뒤 단말기 접근을 넣고 5/5</span>
+      <span class="ev">EXP-007 · 008 · 009</span>
+    </div>
+    <div class="rung panel s-cur">
+      <span class="code">M5</span>
+      <span class="pill cur">측정 2/5쌍</span>
+      <span class="name">표지 재사용</span>
+      <span class="what">두 번째 실행 완주가 첫 실행의 절반 이하인가. 확인 실행의 쌍 1개는 0.44</span>
+      <span class="ev">EXP-010</span>
+    </div>
   </div>
+</section>
+
+<section class="sec">
+  <div class="sec-head">
+    <h2>계획 대비 일정</h2>
+    <p>점선 막대는 11-28에 정한 계획, 색 막대는 실제로 판정이 난 날이다. M1은 계획대로, M2부터는 계획보다 3~9일 빨리 판정이 났다.</p>
+  </div>
+  <div class="panel gantt-box">
+    <svg class="gantt" viewBox="0 0 780 312" role="img" aria-label="11월 28일부터 12월 14일까지 단계별 계획과 실제 일정">
+      <!-- 날짜 칸: x = 120 + 37.5 × 일 번호(11-28 = 0) -->
+      <g>
+        <line class="g-grid" x1="120" y1="30" x2="120" y2="304"/>
+        <line class="g-grid" x1="157.5" y1="30" x2="157.5" y2="304"/>
+        <line class="g-grid" x1="195" y1="30" x2="195" y2="304"/>
+        <line class="g-grid" x1="232.5" y1="30" x2="232.5" y2="304"/>
+        <line class="g-grid" x1="270" y1="30" x2="270" y2="304"/>
+        <line class="g-grid" x1="307.5" y1="30" x2="307.5" y2="304"/>
+        <line class="g-grid" x1="345" y1="30" x2="345" y2="304"/>
+        <line class="g-grid" x1="382.5" y1="30" x2="382.5" y2="304"/>
+        <line class="g-grid" x1="420" y1="30" x2="420" y2="304"/>
+        <line class="g-grid" x1="457.5" y1="30" x2="457.5" y2="304"/>
+        <line class="g-grid" x1="495" y1="30" x2="495" y2="304"/>
+        <line class="g-grid" x1="532.5" y1="30" x2="532.5" y2="304"/>
+        <line class="g-grid" x1="570" y1="30" x2="570" y2="304"/>
+        <line class="g-grid" x1="607.5" y1="30" x2="607.5" y2="304"/>
+        <line class="g-grid" x1="645" y1="30" x2="645" y2="304"/>
+        <line class="g-grid" x1="682.5" y1="30" x2="682.5" y2="304"/>
+        <line class="g-grid" x1="720" y1="30" x2="720" y2="304"/>
+        <line class="g-grid" x1="757.5" y1="30" x2="757.5" y2="304"/>
+      </g>
+      <g text-anchor="middle">
+        <text class="g-mon" x="138.75" y="12">11월</text>
+        <text class="g-mon" x="251.25" y="12">12월</text>
+        <text class="g-day" x="138.75" y="25">28</text>
+        <text class="g-day" x="176.25" y="25">29</text>
+        <text class="g-day" x="213.75" y="25">30</text>
+        <text class="g-day" x="251.25" y="25">1</text>
+        <text class="g-day" x="288.75" y="25">2</text>
+        <text class="g-day" x="326.25" y="25">3</text>
+        <text class="g-day" x="363.75" y="25">4</text>
+        <text class="g-day" x="401.25" y="25">5</text>
+        <text class="g-day" x="438.75" y="25">6</text>
+        <text class="g-day" x="476.25" y="25">7</text>
+        <text class="g-day" x="513.75" y="25">8</text>
+        <text class="g-day" x="551.25" y="25">9</text>
+        <text class="g-day" x="588.75" y="25">10</text>
+        <text class="g-day" x="626.25" y="25">11</text>
+        <text class="g-day" x="663.75" y="25">12</text>
+        <text class="g-day" x="701.25" y="25">13</text>
+        <text class="g-day" x="738.75" y="25">14</text>
+      </g>
+
+      <!-- M1: 계획 0~2, 실제 0~2 -->
+      <text class="g-row" x="8" y="66">M1 탐색</text>
+      <rect class="g-plan" x="120" y="44" width="112.5" height="11" rx="2"/>
+      <rect class="g-fail" x="120" y="60" width="112.5" height="14" rx="2"/>
+      <text class="g-note" x="240" y="71">FAIL, 접음(D34)</text>
+
+      <!-- M2: 계획 3~5, 실제 2 -->
+      <text class="g-row" x="8" y="110">M2 장소</text>
+      <rect class="g-plan" x="232.5" y="88" width="112.5" height="11" rx="2"/>
+      <rect class="g-fail" x="195" y="104" width="37.5" height="14" rx="2"/>
+      <text class="g-note" x="240" y="115">FAIL (EXP-003)</text>
+
+      <!-- M3: 계획 6~9, 실제 3 -->
+      <text class="g-row" x="8" y="154">M3 위치 고치기</text>
+      <rect class="g-plan" x="345" y="132" width="150" height="11" rx="2"/>
+      <rect class="g-pass" x="232.5" y="148" width="37.5" height="14" rx="2"/>
+      <text class="g-note" x="277" y="159">실행 PASS (EXP-006)</text>
+
+      <!-- M4: 계획 10~13, 실제 3~4 -->
+      <text class="g-row" x="8" y="198">M4 과제 완주</text>
+      <rect class="g-plan" x="495" y="176" width="150" height="11" rx="2"/>
+      <rect class="g-pass" x="232.5" y="192" width="75" height="14" rx="2"/>
+      <text class="g-note" x="315" y="203">PASS (EXP-009) · 9일 앞섬</text>
+
+      <!-- M5: 계획 14~15, 실제 4~ -->
+      <text class="g-row" x="8" y="242">M5 표지 재사용</text>
+      <rect class="g-plan" x="645" y="220" width="75" height="11" rx="2"/>
+      <rect class="g-cur" x="270" y="236" width="37.5" height="14" rx="2"/>
+      <text class="g-note" x="315" y="247">EXP-010 2/5쌍 뒤 중단</text>
+
+      <!-- W9 마감 정리: 계획 16 -->
+      <text class="g-row" x="8" y="286">마감 정리</text>
+      <rect class="g-plan" x="720" y="264" width="37.5" height="11" rx="2"/>
+      <text class="g-note" x="315" y="291">STATUS·일지·진행 페이지</text>
+
+      <!-- 오늘, 마감 -->
+      <line class="g-today" x1="288.75" y1="30" x2="288.75" y2="304"/>
+      <text class="g-today-t" x="292" y="40">오늘</text>
+      <line class="g-dead" x1="757.5" y1="30" x2="757.5" y2="304"/>
+      <text class="g-dead-t" x="753" y="40" text-anchor="end">마감</text>
+    </svg>
+    <div class="legend">
+      <span><i class="sw" style="background:var(--track);border:1px dashed var(--idle)"></i>계획</span>
+      <span><i class="sw" style="background:var(--good)"></i>PASS</span>
+      <span><i class="sw" style="background:var(--bad)"></i>FAIL</span>
+      <span><i class="sw" style="background:var(--accent)"></i>진행 중</span>
+    </div>
+  </div>
+</section>
+
+<section class="sec">
+  <div class="sec-head">
+    <h2>마감 작업 W1~W13</h2>
+    <p><span class="mono">90_작업계획_12-14_마감.md</span>의 작업표. 필수 넷 가운데 맵 학습 M1~M4 판정과 인코더 설치는 끝났고, 사람 플레이 기록(D20)과 사건 영상(D21)은 남았다.</p>
+  </div>
+  <div class="panel tbl-box">
+    <table class="wtbl">
+      <thead><tr><th>W</th><th>작업</th><th>상태</th><th>계획</th><th>실제</th></tr></thead>
+      <tbody>
+        <tr class="grp"><td colspan="5">줄기 (순서대로)</td></tr>
+        <tr><td class="k">W1</td><td>PyTorch(CUDA)·DINOv2 설치 <span class="note">ViT-S fp16 장당 2.0 ms, ViT-B fp16 2.1 ms</span></td><td><span class="pill pass">완료</span></td><td class="d">11-28~30</td><td class="d">11-28</td></tr>
+        <tr><td class="k">W2</td><td>STATUS.md 정리 <span class="note">단계 표, 실험 목록, D7 번호 중복(D26으로)</span></td><td><span class="pill pass">완료</span></td><td class="d">11-28~30</td><td class="d">11-28</td></tr>
+        <tr><td class="k">W3·W4</td><td>M1 측정과 판정</td><td><span class="pill fail">FAIL 판정</span></td><td class="d">11-28~30</td><td class="d">11-28~30</td></tr>
+        <tr><td class="k">W5</td><td>M2 장소 서술자</td><td><span class="pill fail">FAIL 판정</span></td><td class="d">12-01~03</td><td class="d">11-30</td></tr>
+        <tr><td class="k">W6</td><td>M3 돌아온 곳 확인으로 위치 고치기</td><td><span class="pill pass">PASS 판정</span></td><td class="d">12-04~07</td><td class="d">12-01</td></tr>
+        <tr><td class="k">W7</td><td>M4 표지 기억, 과제 완주</td><td><span class="pill pass">PASS 판정</span></td><td class="d">12-08~11</td><td class="d">12-02</td></tr>
+        <tr><td class="k">W8</td><td>M5 지난 실행의 표지 재사용 <span class="note">여유가 있으면. 단위 시험 2,132건 통과, 사전 등록 커밋 72644bb. 측정 2/5쌍 뒤 중단</span></td><td><span class="pill cur">측정 중</span></td><td class="d">12-12~13</td><td class="d">12-02~</td></tr>
+        <tr><td class="k">W9</td><td>마감 정리 (STATUS, 일지, 진행 페이지)</td><td><span class="pill idle">예정</span></td><td class="d">12-14</td><td class="d">—</td></tr>
+        <tr class="grp"><td colspan="5">병행 (줄기와 파일이 겹치지 않음)</td></tr>
+        <tr><td class="k">W10</td><td>사람 플레이 기록(D20) <span class="note">기록이나 코드에서 흔적을 찾지 못했다</span></td><td><span class="pill idle">미착수</span></td><td class="d">12-01~03</td><td class="d">—</td></tr>
+        <tr><td class="k">W11</td><td>사건 묶음에 20초 영상(D21)</td><td><span class="pill idle">미착수</span></td><td class="d">12-01~03</td><td class="d">—</td></tr>
+        <tr><td class="k">W12</td><td>D22(상용 게임 화면은 비공개 채널에만)를 보고 계획에 반영</td><td><span class="pill pass">완료</span></td><td class="d">11-28~30</td><td class="d">11-28</td></tr>
+        <tr><td class="k">W13</td><td>S0 안전 실측 <span class="note">F8 비상 정지 30/30, 데드맨 350 ms, 의도 → SendInput p99 10 ms</span></td><td><span class="pill idle">미착수</span></td><td class="d">12-04~07</td><td class="d">—</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="sec">
+  <div class="sec-head">
+    <h2>실험 기록</h2>
+    <p>모두 측정 전에 사전 등록을 커밋했다. 아레나 시드 3, 가상 입력. EXP-006부터는 SLM을 끈 상태다.</p>
+  </div>
+  <div class="panel tbl-box">
+    <table class="etbl">
+      <thead><tr><th>실험</th><th>단계</th><th>질문</th><th>판정</th><th>핵심 수치</th><th>날짜</th></tr></thead>
+      <tbody>
+        <tr><td class="k">EXP-001</td><td>M1</td><td>지도 탐색이 방 10개를 5분 안에 다 도는가</td><td><span class="pill fail">FAIL</span></td><td>300초 안 0/5</td><td class="d">11-28</td></tr>
+        <tr><td class="k">EXP-002</td><td>M1</td><td>둘러보고 열린 쪽으로 걷는 시각 탐색으로 다시</td><td><span class="pill fail">FAIL</span></td><td>300초 안 1/5, 600초 안 2/5</td><td class="d">11-29</td></tr>
+        <tr><td class="k">EXP-003</td><td>M2</td><td>화면 한 장의 서술자로 전에 본 곳을 찾는가</td><td><span class="pill fail">FAIL</span></td><td>같은 방 0.601 / 0.90, 3 m 이내 0.347 / 0.60</td><td class="d">11-30</td></tr>
+        <tr><td class="k">EXP-004</td><td>M3</td><td>돌아온 곳 확인이 10분 위치 오차를 4 m 이하로 (재생)</td><td><span class="pill fail">FAIL</span></td><td>4.28 m (보정 없이 15.0 m)</td><td class="d">12-01</td></tr>
+        <tr><td class="k">EXP-005</td><td>M3</td><td>지나간 기억도 고치면 내려가는가 (재생)</td><td><span class="pill fail">FAIL</span></td><td>4.28 m, 고치기를 켜면 6.62 m</td><td class="d">12-01</td></tr>
+        <tr><td class="k">EXP-006</td><td>M3</td><td>실행 중에 켜면 4 m 이하인가</td><td><span class="pill pass">PASS</span></td><td>3.64 m (보정 전 17.7 m). SLM 꺼진 채 돈 구성 이탈</td><td class="d">12-01</td></tr>
+        <tr><td class="k">EXP-007</td><td>M4</td><td>색 단서로 출구·단말기를 찾고 기억이 길잡이가 되는가 (녹화)</td><td><span class="pill warn">일부 통과</span></td><td>출구 재현율 0.994, 방위 오차 10.4°. 단말기 0.717 / 0.80 미달</td><td class="d">12-01</td></tr>
+        <tr><td class="k">EXP-008</td><td>M4</td><td>과제 완주 10분 안 5회 중 3회 이상인가</td><td><span class="pill fail">FAIL</span></td><td>2/5. 못 한 3회는 단말기를 못 켬</td><td class="d">12-01</td></tr>
+        <tr><td class="k">EXP-009</td><td>M4</td><td>단말기에도 색 단서 접근을 넣고 다시</td><td><span class="pill pass">PASS</span></td><td>5/5 (Wilson 0.57~1.0), 단말기 켠 시각 중앙값 46초</td><td class="d">12-02</td></tr>
+        <tr><td class="k">EXP-010</td><td>M5</td><td>표지를 불러온 두 번째 실행의 완주가 절반 이하인가</td><td><span class="pill cur">측정 중</span></td><td>통과선: 5쌍 중 3쌍이 비 0.5 이하. 예측 4쌍. 2쌍 돌고 a2에서 중단</td><td class="d">12-02~</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="sec">
+  <div class="sec-head">
+    <h2>전체 단계</h2>
+    <p>맵 학습 밖의 단계. GTA V와 보고 실전송처럼 사용자 결정이나 계정 문제로 이번 마감에서 뺀 것이 많다.</p>
+  </div>
+  <div class="stages">
+    <div class="stage panel"><div class="top"><h3>S0 기반</h3><span class="pill warn">진행 중</span></div><p>코드·시험 완료, 캡처 30 fps·입력 지연 9~10 ms 확인. 의도 → SendInput, 비상 정지, 데드맨, GTA V가 NOT_RUN</p></div>
+    <div class="stage panel"><div class="top"><h3>S1 끊기지 않는 골격</h3><span class="pill warn">골격만</span></div><p>BT, 지각, 월드모델, 복귀, 탐침 4종, 감시자. 가상 게임 시험 통과. GTA V 카드 없음</p></div>
+    <div class="stage panel"><div class="top"><h3>과제 서브트리</h3><span class="pill pass">완주 5/5</span></div><p>글자 읽기, 문 열기, 단말기 켜기, 출구까지. 11-21에는 0/3이었다</p></div>
+    <div class="stage panel"><div class="top"><h3>성능 P0~P3</h3><span class="pill warn">부분</span></div><p>프레임 시간·CPU·메모리 수집, 800 ms 정지 탐지 3회 모두 2/2. 누수 탐지와 빌드 간 회귀는 NOT_RUN</p></div>
+    <div class="stage panel"><div class="top"><h3>Q 무인 QA</h3><span class="pill warn">골격만</span></div><p>탐지기 7종과 증거 묶음. 보고 어댑터와 재현율 측정은 없음</p></div>
+    <div class="stage panel"><div class="top"><h3>보고 R0~R4</h3><span class="pill idle">계획만</span></div><p>보고 대상(D26) 대기. 증거 묶음까지만 구현</p></div>
+    <div class="stage panel"><div class="top"><h3>다중 인스턴스</h3><span class="pill warn">부분</span></div><p>I1~I3 동작 확인(4개 동시 간섭 0). I4 전경 임대, I5 멀티플레이 대기</p></div>
+    <div class="stage panel"><div class="top"><h3>이해 연구 4케이스</h3><span class="pill warn">2/4 연결</span></div><p>3D 아레나, 2D 스타듀밸리 연결. 액션·전략은 대상 미정(D13·D14)</p></div>
+    <div class="stage panel"><div class="top"><h3>S2 · S3</h3><span class="pill idle">대기</span></div><p>목표 따라가기, 장르 일반화</p></div>
+    <div class="stage panel"><div class="top"><h3>S4 학습형 월드모델</h3><span class="pill idle">대기</span></div><p>선형 예측기가 "그대로 복사" 기준선을 못 이김(0.052 대 0.036). 10시간 기록이 먼저</p></div>
+  </div>
+</section>
+
+<section class="sec">
+  <div class="sec-head">
+    <h2>남은 것과 위험</h2>
+  </div>
+  <div class="cols">
+    <div class="box panel next">
+      <h3>바로 다음</h3>
+      <ul>
+        <li><strong>EXP-010 재개.</strong> 쌍 a0·b0, a1·b1을 돌았고 a2에서 중단했다. 남은 3쌍(첫 실행 600초 + 두 번째 실행 300초)에 약 50분 동석이 필요하다. 끝나기 전에는 에이전트 코드를 고칠 수 없다(사전 등록 규칙).</li>
+        <li><strong>Q 게이트와 R0 계획(제안).</strong> <span class="mono">91_Q게이트와_R0_계획.md</span>. 결정 D42~D50이 필요하다.</li>
+        <li><strong>병행 작업 W10·W11·W13.</strong> 줄기가 앞서 있어 남은 12일에 넣을 자리가 있다. W13만 OS 입력이라 그동안 키보드·마우스를 못 쓴다(약 15분).</li>
+        <li><strong>M1 게이트 재측정.</strong> D34에서 "M3 뒤 다시 잰다"고 정했는데 아직 하지 않았다.</li>
+      </ul>
+    </div>
+    <div class="box panel">
+      <h3>알려진 결함</h3>
+      <ul>
+        <li>단말기 0.7~0.9 m 앞에서 55~78° 비껴 서서 첫 누르기가 헛돈다. EXP-009 5회 중 4회. 손대지 않았다(D40).</li>
+        <li>출구를 본 적이 없을 때의 처리가 없다. 완주 5회 중 2회가 450초를 넘겼다.</li>
+        <li>기억한 표지로 돌아가기가 실행에서 4번 돌아 도착 0번. M5에서 칸 고르기를 고쳤다.</li>
+        <li>M3 통과선(4 m)을 넘은 실행은 세 측정 합쳐 15회 중 5회. 지금의 완주는 위치 정확도보다 색 단서와 탐색에 기댄다.</li>
+      </ul>
+    </div>
+    <div class="box panel">
+      <h3>결과를 읽을 때 주의할 점</h3>
+      <ul>
+        <li>M4 통과는 아레나의 색 지식(출구의 초록 판, 단말기의 청록 화면)에 기댄다. 다른 게임에 그대로 옮겨지지 않는다.</li>
+        <li>EXP-009는 FAIL을 보고 고친 뒤 같은 맵·같은 시드로 다시 잰 것이다. 두 번 재서 한 번 통과이고 독립 검증이 아니다.</li>
+        <li>SLM과 함께 돌 때의 간섭은 NOT_RUN이다. EXP-006 이후 측정은 모두 SLM을 껐다.</li>
+        <li>M5의 표지 좌표는 시작 자세가 원점이라, 시작 자세가 늘 같은 게임에서만 성립한다.</li>
+      </ul>
+    </div>
+    <div class="box panel">
+      <h3>이번 마감에서 뺀 것 (결정 대기)</h3>
+      <ul>
+        <li>GTA V: BattlEye 설정(D3), 실험용 세이브(D6)</li>
+        <li>스타듀밸리 테스트케이스: 세이브와 모드 구성(D15)</li>
+        <li>액션·전략 케이스: 대상 게임(D13·D14)</li>
+        <li>아레나 성능 버그 B05·B06 추가(D17)</li>
+        <li>보고 실전송: 보고 대상(D26)</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <span>출처: <span class="mono">plans/2026-11-21_QA머신_계획/STATUS.md</span>(12-02 갱신), <span class="mono">90_작업계획_12-14_마감.md</span>, <span class="mono">research/experiments/EXP-010-…/prereg.md</span>, git 기록.</span>
+  <span>W10·W11·W13의 "미착수"는 STATUS.md와 커밋, 코드에서 해당 기록을 찾지 못한 것을 근거로 했다.</span>
+</footer>
 
 </div>
-
-<div class="card scroll" style="margin-top:12px">
-<table>
-  <tr><th>그 밖의 실측</th><th>값</th><th>조건</th></tr>
-  <tr><td>실제 창에서의 제어 주기</td><td class="n">200틱, 틱 간격 최대 124 ms</td><td>아레나, 20초. 틱 계산 p99 0.44 ms, 지각 p95 7.3 ms</td></tr>
-  <tr><td>아레나 정답 로그와 에이전트 시계</td><td class="n">차이 0.005 ms</td><td>시계를 고친 뒤. UTC 대비 어긋남 -0.80~0.09 ms</td></tr>
-  <tr><td>SLM 형식 준수</td><td class="n">30 / 30</td><td>닫힌 어휘 요청 3종 × 10회. 화면 분류 중앙값 297 ms, 첫 호출 9초</td></tr>
-  <tr><td>막힘 감지와 복귀</td><td class="n">2회, 각 약 0.25초</td><td>아레나 실제 입력 20초</td></tr>
-  <tr><td>두 프로세스 동시</td><td class="n">300틱씩, 34.8 m와 32.9 m</td><td>30초, 다른 에이전트의 입력 0건</td></tr>
-  <tr><td>네 프로세스 동시</td><td class="n">300틱씩, 캡처 30 fps</td><td>30초, 틱 간격 최대 102 ms</td></tr>
-  <tr><td>Stardew Valley 캡처</td><td class="n">30 fps, 1280×720</td><td>SMAPI 4.3.2, 모드 105개. 입력은 보내지 않음</td></tr>
-</table>
-</div>
-
-<h2>실제로 돌려 보고 알게 된 것</h2>
-<p class="lead">연구 기록과 포트폴리오에서 "무엇이 막혔고, 왜였고, 어떻게 풀었나"로 쓸 수 있는 이야기들이다.</p>
-<div class="card">
-  <div class="story">
-    <h3>측정 장치의 시계가 틀려 있었다</h3>
-    <p class="how">아레나 정답 로그의 시각을 에이전트 시계와 그대로 맞출 수 있다고 설계에 적혀 있었다. 기록을 열어 보니 첫 값이 3.3초였고, 시스템 카운터는 그때 157,683초였다. 프로세스 시작 기준의 값이었던 것이다. 원시 카운터를 직접 읽게 고친 뒤 차이는 0.005 ms가 됐다.</p>
-    <p class="ev">근거: <code>artifacts/arena-v0/gate-20261102-r3/</code>, <code>artifacts/s0/arena-clock/truth.jsonl</code></p>
-  </div>
-  <div class="story">
-    <h3>시험 86건과 독립 리뷰를 통과한 코드가 실제 두 번째 실행에서 멈췄다</h3>
-    <p class="how">짧게 누르는 입력이 끝날 때마다 입력 프로세스가 오류로 정지했다. 행동 트리는 길게 누르는 입력만 써서 드러나지 않았고, "SLM 단독" 비교군을 처음 돌리자 10.8초에 드러났다. 시험은 키가 떼어졌는지만 보고, 정지하지 않았는지는 보지 않았다. 비교군은 연구 장치이면서 시험 장치이기도 했다.</p>
-    <p class="ev">근거: <code>artifacts/research/3d/3D-TC3/C3/</code>, <code>agent/tests/test_input_proc.py</code></p>
-  </div>
-  <div class="story">
-    <h3>모듈은 각각 맞는데 이어 붙이니 걷지 않았다</h3>
-    <p class="how">화면 분류기는 "다른 규칙이 다 틀렸을 때의 기본 상태"를 신뢰도 0.5로 주고, 상태 믿음은 0.6 이상만 받아들였다. 단위 시험은 모두 통과했지만 에이전트는 영원히 "모르는 화면"에 있었다. 가상 게임으로 전체를 이어 돌리는 시험을 먼저 만든 덕에 잡혔다.</p>
-    <p class="ev">근거: <code>agent/tests/simgame.py</code>, <code>agent/tests/test_runtime_agent.py</code></p>
-  </div>
-  <div class="story">
-    <h3>SLM은 틀릴 때도 확신한다</h3>
-    <p class="how">Stardew Valley 타이틀 화면에 상태 이름 6개를 주고 물으니 3번 모두 "게임 메뉴", 신뢰도 1.0이라고 답했다. 정답은 "타이틀"이다. 상태 이름만으로는 구분하지 못하고, 모델이 말하는 신뢰도는 쓸 수 없다. 그래서 SLM의 답은 검증을 통과해야만 쓰이게 했다.</p>
-    <p class="ev">근거: <code>artifacts/research/connect/stardew/frame-title.png</code></p>
-  </div>
-  <div class="story">
-    <h3>"간섭 있음"이라고 적을 뻔했다</h3>
-    <p class="how">두 게임을 동시에 돌린 기록에서 "자기 에이전트가 보낸 적 없는 키 누름"이 1건 나왔다. 사건의 시각을 열어 보니 간섭이 아니었다. 연결 뒤 첫 입력만 150~280 ms 늦게 적용돼, 내가 정한 대조 범위를 벗어난 자기 입력이었다. 숫자 하나보다 사건의 순서와 간격을 봐야 한다.</p>
-    <p class="ev">근거: <code>artifacts/ipc/i2/</code>, <code>artifacts/ipc/crosstalk.py</code></p>
-  </div>
-  <div class="story">
-    <h3>"끊김 없이"의 실제 결함은 구조에 있었다</h3>
-    <p class="how">행동 트리의 순차 노드는 조건을 처음 한 번만 본다. 그래서 탐침 도중에 상황이 바뀌어도 탐침이 계속됐고, 감독은 "선점됐다"고 오판했다. 조건을 매 틱 다시 보는 노드로 바꿨다. 어디에 어떤 노드를 쓰느냐가 선점의 전부였다.</p>
-    <p class="ev">근거: <code>agent/runtime/trees.py</code>, <code>agent/probe/library.py</code></p>
-  </div>
-  <div class="story">
-    <h3>Windows가 막는 것을 우회하지 않았다</h3>
-    <p class="how">구현을 맡은 작업자가 "백그라운드 프로세스의 전경 전환 차단"을 우회하는 코드를 넣었다. 사용자가 쓰던 창을 빼앗지 않게 하려는 차단이라 걷어냈다. 전환이 막히면 사용자가 게임 창을 클릭한다.</p>
-    <p class="ev">근거: <code>agent/harness/winapi.py</code>의 <code>set_foreground</code></p>
-  </div>
-</div>
-
-<h2>연구·포트폴리오에 쓸 수 있는 소재</h2>
-<p class="lead">지금 있는 것만 적었다. "쓸 수 있는 정도"는 주장으로 내놓을 수 있는 수준이다.</p>
-<div class="card scroll">
-<table>
-  <tr><th>소재</th><th>보여 줄 수 있는 것</th><th>근거</th><th>쓸 수 있는 정도</th></tr>
-  <tr><td>정답을 아는 QA 시험 환경</td><td>시드로 만드는 맵, 주입 버그 4종, 정답 좌표 로그, 채점기. 같은 시드는 같은 맵</td><td><code>arena/</code>, <code>agent/eval/oracle_arena.py</code></td><td><span class="badge b-done"><i>✓</i>수치 있음</span></td></tr>
-  <tr><td>끊기지 않는 구조</td><td>불변식 8개와 그것을 지키는 시험. 모델이 10초 늦어도 틱이 그대로</td><td><code>10_아키텍처.md</code> §4, <code>test_runtime_agent.py</code></td><td><span class="badge b-part"><i>!</i>가상 게임에서만</span></td></tr>
-  <tr><td>구성요소를 하나씩 뺀 비교</td><td>실험군 1개와 비교군 3개. SLM 단독은 초당 2번밖에 판단하지 못한다</td><td><code>qa/research/</code>, <code>artifacts/research/3d/</code></td><td><span class="badge b-part"><i>!</i>1회, 20초</span></td></tr>
-  <tr><td>프로세스별 가상 입력</td><td>한 PC에서 게임 4개를 전경 없이 동시에 조작. 프로토콜 사양과 양쪽 구현</td><td><code>VIRTUAL_INPUT_PROTOCOL.md</code>, <code>artifacts/ipc/</code></td><td><span class="badge b-part"><i>!</i>동작 확인</span></td></tr>
-  <tr><td>입력 안전 설계</td><td>대상 창 확인, 정지 래치, 하트비트, 사람 입력 감지, 보내지 않는 키 조합</td><td><code>agent/harness/input_proc.py</code>와 시험 89건</td><td><span class="badge b-part"><i>!</i>F8은 미실측</span></td></tr>
-  <tr><td>버그를 유발하는 플레이</td><td>벽 비비기, 모서리 끼기, 점프·상호작용 연타. 예산, 중복 방지, 탐침 뒤 복귀 판정</td><td><code>40_비정상_플레이_QA.md</code>, <code>agent/probe/</code></td><td><span class="badge b-wait"><i>·</i>가상 게임에서만</span></td></tr>
-  <tr><td>반증 기록</td><td>가장 단순한 월드모델은 기준선을 못 이긴다. 무엇이 필요한지의 근거</td><td><code>artifacts/s0/wm/linear-train35-test7.json</code></td><td><span class="badge b-done"><i>✓</i>수치 있음</span></td></tr>
-  <tr><td>측정 장치를 먼저 검증한 이야기</td><td>구동기·채점기·시계의 결함 4개를 에이전트보다 먼저 찾았다</td><td><code>research/notebook/</code> 2편</td><td><span class="badge b-done"><i>✓</i>기록 있음</span></td></tr>
-  <tr><td>AI와 일한 방식</td><td>역할을 나눈 구현(작업자 14명)과 독립 리뷰. 리뷰가 잡은 13건, 실제 실행이 잡은 1건</td><td><code>research/notebook/2026-11-21_*.md</code></td><td><span class="badge b-done"><i>✓</i>기록 있음</span></td></tr>
-</table>
-</div>
-<p class="note">규모: 에이전트 코드 약 1만 줄, 시험 약 9천 줄, 아레나 C# 약 3,800줄. 커밋 13개.</p>
-
-<h2>아직 확인하지 못한 것</h2>
-<div class="grid g2">
-  <div class="card">
-    <h3>안전</h3>
-    <ul>
-      <li>F8 비상 정지(짧게 눌렀을 때 30번 중 30번 잡는지)</li>
-      <li>에이전트가 죽었을 때 눌린 키가 떼어지는지</li>
-      <li>가상 입력에서의 정지와 연결 끊김 처리</li>
-    </ul>
-  </div>
-  <div class="card">
-    <h3>측정</h3>
-    <ul>
-      <li>거의 모든 수치가 1회 실행이다. 반복과 신뢰구간이 없다</li>
-      <li>30분 무개입 세션을 한 번도 돌리지 않았다</li>
-      <li>진행·막힘 판정이 화면 변화에만 기댄다. 차량과 사람이 움직이는 게임에서는 속을 수 있다</li>
-    </ul>
-  </div>
-  <div class="card">
-    <h3>대상</h3>
-    <ul>
-      <li>GTA V는 실행할 수 없다(계정 비밀번호 찾는 중)</li>
-      <li>Stardew Valley는 타이틀 화면만 봤다. 입력을 보낸 적이 없다</li>
-      <li>액션·전략 케이스의 대상이 정해지지 않았다</li>
-    </ul>
-  </div>
-  <div class="card">
-    <h3>구성요소</h3>
-    <ul>
-      <li>학습형 월드모델은 없다. 지금은 구조형뿐이다</li>
-      <li>SLM이 실제 게임 진행에 쓰인 적이 없다(과제가 없어서)</li>
-      <li>보고 어댑터(GitHub, Discord)가 없다</li>
-    </ul>
-  </div>
-</div>
-
-<h2>정해 주셔야 하는 것</h2>
-<div class="card scroll">
-<table>
-  <tr><th>결정</th><th>내용</th><th>권장</th></tr>
-  <tr><td>Stardew Valley 준비</td><td>실험용 세이브를 따로 만든다. 지금 모드 구성(105개) 그대로 할지</td><td>실험은 같은 구성에서만 비교한다</td></tr>
-  <tr><td>액션 케이스의 대상</td><td>설치된 후보는 R.E.P.O.와 Muse Dash</td><td>R.E.P.O.(혼자 하는 방)</td></tr>
-  <tr><td>전략 케이스의 대상</td><td>오프라인 전략 게임이 설치돼 있지 않다</td><td>로보토미 코퍼레이션 설치</td></tr>
-  <tr><td>멀티플레이 실험의 대상</td><td>가상 입력 수신기를 넣을 직접 만든 게임</td><td>—</td></tr>
-  <tr><td>GTA V의 BattlEye</td><td>런처 설정에서 끄면 스토리 모드만 실행된다</td><td>공식 설정으로 끈다</td></tr>
-  <tr><td>게이트 수치와 일정</td><td>단계별 통과 기준, 논문·체크포인트 날짜</td><td>—</td></tr>
-</table>
-</div>
-
-<h2>다음</h2>
-<div class="card">
-  <ul>
-    <li>아레나에 과제 서브트리(단말기 찾기, 상호작용, 출구 찾기)를 넣는다. 그래야 네 군의 수치가 갈린다.</li>
-    <li>F8 정지와 강제 종료 시 키 해제를 실제로 잰다.</li>
-    <li>Stardew Valley에서 사용자가 플레이하는 동안 프레임을 기록해 정답을 붙인다.</li>
-    <li>이해 연구의 사전 등록(예측 수치와 반증 조건)을 쓰고 3D 케이스부터 반복 측정한다.</li>
-  </ul>
-  <p class="note">자세한 내용: <code>plans/2026-11-21_QA머신_계획/STATUS.md</code>, <code>research/notebook/2026-11-21_S0_기반과_골격.md</code></p>
-</div>
-
-</main>
 </body>
 </html>
