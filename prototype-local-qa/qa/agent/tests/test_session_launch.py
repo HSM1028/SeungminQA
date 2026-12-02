@@ -242,6 +242,27 @@ class RunSessionLaunchTest(unittest.TestCase):
         self.assertIn('게임 창을 찾지 못했습니다', summary['end_reason'])
         self.assertIn('launch: steam://rungameid/413150', summary['notes'])
 
+    def test_classifier_is_noted(self):
+        summary, _, _ = self.run_quick(launch=True)
+        self.assertIn('classifier: rules', summary['notes'])
+
+    def test_bad_knn_ends_before_launch(self):
+        stardew = Path(sess.QA_DIR) / 'games' / 'stardew' / 'gamecard.json'
+        data = json.loads(stardew.read_text(encoding='utf-8'))
+        data['perception'] = {'knn': {'path': 'missing_frames'}}
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / 'games' / 'broken'
+            folder.mkdir(parents=True)
+            (folder / 'gamecard.json').write_text(json.dumps(data), encoding='utf-8')
+            with mock.patch.object(sess, 'QA_DIR', Path(tmp)), \
+                    mock.patch.object(sess, '_launch', side_effect=AssertionError('띄우면 안 된다')) as launch, \
+                    mock.patch.dict(sys.modules, {'agent.report': None}):
+                summary = run_session(SessionOptions(game='broken', out=str(Path(tmp) / 'out'), slm=False,
+                                                     perf=False, launch=True))
+        launch.assert_not_called()
+        self.assertTrue(summary['end_reason'].startswith('error: ValueError'), summary['end_reason'])
+        self.assertIn('perception.knn', summary['end_reason'])
+
     def test_r0_failure_keeps_reason_and_is_only_a_note(self):
         summary, on_disk, _ = self.run_quick(launch=True)
         self.assertIsNone(on_disk['r0'])

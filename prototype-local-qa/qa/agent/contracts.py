@@ -73,7 +73,7 @@ EVENT_DATA = {
     'capture_error': 'error',
     'intent': 'kind, key, ms, dx, dy, x, y, tag',
     'input_sent': 'key, down, dx, dy, tag, proc_ns',       # 실제 SendInput 한 번. key가 None이면 마우스 이동. proc_ns: 입력 프로세스 시계(perf_counter_ns)
-    'input_released': 'keys, reason, proc_ns',
+    'input_released': 'keys, reason, proc_ns',              # proc_ns·hook_ns는 입력 코어가 낸 사건에만 있다. 부모가 대신 낸 사건(연결 끊김 등)에는 없으니 .get으로 읽는다
     'input_rejected': 'reason, kind, key',
     'input_ack': 'seq, frame, latency_ms',                 # 가상 입력: 게임이 그 입력을 적용했다
     'stop_latched': 'source, hook_ns, proc_ns',            # f8 | file | api. hook_ns: 훅이 F8 키다운을 본 시각(훅이 아니면 None)
@@ -232,7 +232,8 @@ CARD_KEYS = {
     'states.<s>.detect[].template':
         '{"path": 템플릿 그림, "rect"?: 찾을 영역(기본 화면 전체), "gt"?: 문턱 0..1(기본 0.8), '
         '"ref_width"?: 템플릿을 자른 프레임 전체의 너비(px). 주면 지금 프레임 너비에 맞춰 템플릿 크기를 바꾼다. 없으면 그대로} '
-        '회색조로 바꿔 cv2.TM_CCOEFF_NORMED로 찾고, 영역 안 최댓값이 gt보다 크면 참. 템플릿이 영역보다 크면 거짓',
+        '회색조로 바꿔 cv2.TM_CCOEFF_NORMED로 찾고, 영역 안 최댓값이 gt보다 크면 참. 템플릿이 영역보다 크면 거짓. '
+        '전체 화면 탐색은 규칙 하나에 1280x720 약 15 ms, 1920x1080 약 36 ms라 rect를 늘 준다(10 Hz 예산 100 ms)',
     'states.<s>.detect[].hsv_frac':
         '{"rect"?: 영역(기본 화면 전체), "hsv_lo": [h, s, v], "hsv_hi": [h, s, v], "gt"?: 0..1, "lt"?: 0..1} '
         '영역에서 색 범위 안(양 끝 포함)에 드는 픽셀 비율이 gt보다 크고 lt보다 작다. gt·lt 중 하나 이상, 둘 다면 gt < lt. '

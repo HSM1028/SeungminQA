@@ -488,6 +488,12 @@ def run_session(opt: SessionOptions) -> dict:
     agent = None
     notes: list[str] = []
     try:
+        classifier = None
+        if opt.driver != 'slm_only':
+            # 카드가 kNN을 지정하면 규칙 → kNN 체인이다. 템플릿·kNN 자료가 틀리면 게임을 띄우기 전에 error로 끝낸다
+            from agent.perception.classifier import build_classifier
+            classifier = build_classifier(card)
+            notes.append(f'classifier: {classifier.describe()}')
         title = opt.title or card.data['build']['window_title']
         input_mode = card.resolve_input(opt.input)       # 게임 카드가 허용한 모드만
         virtual = input_mode == 'virtual'
@@ -578,10 +584,6 @@ def run_session(opt: SessionOptions) -> dict:
             game_trees = json.loads(trees_path.read_text(encoding='utf-8')) \
                 if opt.task and trees_path.exists() else {}
             prior = _load_prior(opt.map_in, opt.map_key, card.game, notes)
-            # 카드가 kNN을 지정하면 규칙 → kNN 체인이다. 자료가 틀리면 여기서 실패해 error로 끝난다
-            from agent.perception.classifier import build_classifier
-            classifier = build_classifier(card)
-            notes.append(f'classifier: {classifier.describe()}')
             agent = Agent(card, capture, actuator, clock=clock, emit=emit, advisor=advisor, classifier=classifier,
                           probe=opt.probe, hz=opt.hz, seed=opt.seed, world_model=opt.world_model,
                           extra_library=game_trees.get('library'), task_subtrees=game_trees.get('tasks'),

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import zipfile
 from pathlib import Path
 from typing import Any, Mapping, Optional, Protocol, Sequence
 
@@ -375,7 +376,7 @@ def _load_knn(card: Any, spec: Mapping[str, Any]) -> ThumbnailKnn:
                 knn.k = int(spec['k'])
         else:
             raise ValueError('경로가 없다')
-    except (OSError, ValueError, KeyError) as e:
+    except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as e:   # 빈 파일, 잘린 npz
         raise ValueError(f'perception.knn.path를 읽을 수 없다 ({path}): {e}') from e
     if not knn.labels():
         raise ValueError(f'perception.knn: 라벨 프레임이 하나도 없다 ({path})')
