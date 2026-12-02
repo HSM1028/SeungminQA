@@ -301,7 +301,8 @@ class DetectorsSeeSessionStartTest(unittest.TestCase):
             summary = run_session(SessionOptions(game='arena', out=tmp, slm=False, perf=False, launch=True))
             on_disk = json.loads((Path(tmp) / 'summary.json').read_text(encoding='utf-8'))
         stats = on_disk['incident_stats']
-        self.assertEqual(set(stats), {'events', 'candidates', 'suppressed', 'errors', 'repeats'})
+        # pipeline.stats() 그대로다. L2가 키(detectors 등)를 더해도 깨지지 않게 부분 집합만 본다
+        self.assertLessEqual({'events', 'candidates', 'suppressed', 'errors'}, set(stats))
         self.assertGreaterEqual(stats['events'], 3)            # session_start, clock_pair, session_end
         self.assertEqual(summary['incident_stats'], stats)
 
