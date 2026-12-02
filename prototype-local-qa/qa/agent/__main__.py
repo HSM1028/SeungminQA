@@ -23,6 +23,9 @@ def main(argv=None) -> int:
     run.add_argument('--exe', help='게임 실행 파일. 주면 실행하고 세션이 끝날 때 종료시킨다. '
                                    '안 주면 이미 떠 있는 창에 붙는다')
     run.add_argument('--exe-args', default='', help='게임 실행 인자(한 문자열)')
+    run.add_argument('--launch', action='store_true',
+                     help='게임 카드의 build.launch(Steam URI 등)로 게임을 띄운 뒤 창에 붙는다. '
+                          '세션이 끝나도 게임을 끄지 않는다(--exe와 함께 쓰지 않는다)')
     run.add_argument('--title', help='창 제목. 기본은 게임 카드의 window_title')
     run.add_argument('--backend', default='wgc', choices=['wgc', 'dxcam', 'gdi'])
     run.add_argument('--dry-input', action='store_true', help='입력을 보내지 않는다(캡처·지각·BT만 확인)')
@@ -85,9 +88,12 @@ def main(argv=None) -> int:
         return 0
     if (args.map_in or args.map_out) and not args.map_key:
         parser.error('--map-in, --map-out에는 --map-key가 필요합니다')
+    if args.exe and args.launch:
+        parser.error('--exe와 --launch는 함께 쓸 수 없습니다')
     from agent.runtime.session import SessionOptions, run_session
     summary = run_session(SessionOptions(
-        game=args.game, seconds=args.seconds, exe=args.exe, exe_args=args.exe_args, title=args.title,
+        game=args.game, seconds=args.seconds, exe=args.exe, exe_args=args.exe_args, launch=args.launch,
+        title=args.title,
         backend=args.backend, dry_input=args.dry_input, slm=not args.no_slm, probe=not args.no_probe,
         out=args.out, seed=args.seed, perf=not args.no_perf, task=not args.no_task,
         input=args.input, input_port=args.input_port,

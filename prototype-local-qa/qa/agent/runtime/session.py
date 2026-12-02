@@ -32,7 +32,6 @@ QA_DIR = Path(__file__).resolve().parents[2]
 HANG_CHECKS = 5
 """창이 이 횟수만큼 연속으로 응답하지 않으면 멈춘 것으로 본다(약 1초 간격)."""
 PROTOTYPE_DIR = QA_DIR.parent
-WINDOW_WAIT_S = 60
 
 
 class NullActuator:
@@ -60,6 +59,7 @@ class SessionOptions:
     seconds: float = 60.0
     exe: Optional[str] = None
     exe_args: str = ''
+    launch: bool = False              # 게임 카드의 build.launch(Steam URI 등)로 게임을 띄운 뒤 창에 붙는다. exe와 함께 쓰지 않는다
     title: Optional[str] = None
     backend: str = 'wgc'
     dry_input: bool = False
@@ -218,6 +218,123 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
+STILL_ACTIVE = 259
+"""GetExitCodeProcess가 아직 살아 있는 프로세스에 주는 값."""
+EXIT_WAIT_S = 5.0
+"""창이 사라진 뒤 게임 프로세스가 끝나기를 기다리는 초. 창을 먼저 닫고 정리하는 게임이 있다."""
+
+
+def end_reason_for_exit(code: Optional[int]) -> str:
+    """게임 창이 사라졌을 때의 종료 사유. code는 게임 프로세스의 종료 코드.
+
+    0이 아닌 종료 코드는 crash(예외 코드 0xC0000005 등). 0, 모름(None), 아직 살아 있음(STILL_ACTIVE)은 game_exit다.
+    """
+    return 'crash' if code not in (None, 0, STILL_ACTIVE) else 'game_exit'
+
+
+class _Kernel32Process:
+    """OpenProcess·WaitForSingleObject·GetExitCodeProcess·CloseHandle을 ctypes로 부른다."""
+
+    def __init__(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+        self._c = ctypes
+        k = ctypes.WinDLL('kernel32', use_last_error=True)
+        k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k.OpenProcess.restype = wintypes.HANDLE
+        k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k.WaitForSingleObject.restype = wintypes.DWORD
+        k.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k.GetExitCodeProcess.restype = wintypes.BOOL
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        k.CloseHandle.restype = wintypes.BOOL
+        self._k = k
+        self._dword = wintypes.DWORD
+
+    def open(self, pid: int) -> Optional[int]:
+        # PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE: 관리자 권한으로 도는 게임에도 대개 열린다
+        return self._k.OpenProcess(0x1000 | 0x00100000, False, pid) or None
+
+    def wait(self, handle: int, ms: int) -> None:
+        self._k.WaitForSingleObject(handle, ms)
+
+    def exit_code(self, handle: int) -> Optional[int]:
+        code = self._dword()
+        return int(code.value) if self._k.GetExitCodeProcess(handle, self._c.byref(code)) else None
+
+    def close(self, handle: int) -> None:
+        self._k.CloseHandle(handle)
+
+
+class GameProcess:
+    """붙은 게임 프로세스의 핸들. 창을 찾자마자 그 창의 pid로 연다(나중에 열면 pid가 재사용됐을 수 있다).
+
+    런처로 띄웠거나 이미 떠 있던 게임은 우리 자식이 아니라 Popen.poll()로 종료 코드를 알 수 없다.
+    핸들을 쥐고 있으면 프로세스가 끝난 뒤에도 종료 코드를 읽을 수 있다. 열지 못하면 opened가 False다.
+    """
+
+    def __init__(self, pid: int, api: Any = None) -> None:
+        self.pid = pid
+        self._api = api if api is not None else _Kernel32Process()
+        self._handle = self._api.open(pid)
+        self.opened = self._handle is not None
+
+    def exit_code(self, wait_s: float = 0.0) -> Optional[int]:
+        """종료 코드. wait_s까지 끝나기를 기다린다. 아직 살아 있으면 STILL_ACTIVE, 핸들이 없거나 못 읽으면 None."""
+        if self._handle is None:
+            return None
+        if wait_s > 0:
+            self._api.wait(self._handle, int(wait_s * 1000))
+        return self._api.exit_code(self._handle)
+
+    def close(self) -> None:
+        if self._handle is not None:
+            self._api.close(self._handle)
+            self._handle = None
+
+
+def _open_game_process(hwnd: int, notes: list) -> Optional[GameProcess]:
+    """창 주인 프로세스의 핸들. 못 열면 까닭을 notes에 적고 None(종료 사유는 예전처럼 판정한다)."""
+    try:
+        from agent.harness.winapi import RealWinBackend
+        ident = RealWinBackend().identity(hwnd)
+        if not ident:
+            notes.append('game_process: 창의 프로세스를 알지 못해 종료 코드를 볼 수 없습니다')
+            return None
+        proc = GameProcess(ident[0])
+    except Exception as exc:                      # noqa: BLE001
+        notes.append(f'game_process: {type(exc).__name__}: {exc}')
+        return None
+    if not proc.opened:
+        notes.append(f'game_process: pid {proc.pid}의 핸들을 열지 못해 종료 코드를 볼 수 없습니다')
+        return None
+    return proc
+
+
+def _launch(target: str) -> None:
+    """카드의 build.launch를 셸로 연다(steam:// 같은 URI나 실행 파일 경로). 띄운 프로세스는 우리 것이 아니다."""
+    import os
+    os.startfile(target)                          # noqa: S606  카드에 적힌 값만 연다
+
+
+def _render_r0(out: Path, notes: list) -> Optional[dict]:
+    """세션 끝 R0 보고서. 실패해도 세션 결과는 그대로이고 까닭만 notes에 남긴다."""
+    try:
+        from agent.report import render_session
+    except Exception as exc:                      # noqa: BLE001  보고서 모듈이 아직 없거나 깨졌다
+        notes.append(f'r0: 보고서 모듈을 불러오지 못했습니다: {type(exc).__name__}: {exc}')
+        return None
+    try:
+        result = render_session(out)
+    except Exception as exc:                      # noqa: BLE001
+        notes.append(f'r0: 보고서를 만들지 못했습니다: {type(exc).__name__}: {exc}')
+        return None
+    errors = result.get('errors') if isinstance(result, dict) else None
+    if errors:
+        notes.append(f'r0: 보고서 오류 {len(errors)}건: {errors[0]}')
+    return result
+
+
 def _wait_window_of(pid: int, timeout_s: float) -> int:
     """그 프로세스의 창. 같은 게임을 여러 개 띄우면 제목이 같으므로 pid로 찾는다."""
     from agent.harness.winapi import find_window_by_pid
@@ -330,6 +447,8 @@ def run_session(opt: SessionOptions) -> dict:
     emit('session', 'clock_pair', clock_pair(clock))
 
     process = None
+    game_proc: Optional[GameProcess] = None
+    exit_code: Optional[int] = None
     backend = capture = recorder = advisor = actuator = None
     perf_sources: list = []
     incidents_stop = threading.Event()
@@ -349,16 +468,27 @@ def run_session(opt: SessionOptions) -> dict:
             exe_args += card.virtual_args(port, token)
         if virtual and (port is None or not token):
             raise RuntimeError('가상 입력에는 포트와 토큰이 필요합니다(--input-port, --input-token)')
+        if opt.exe and opt.launch:
+            raise RuntimeError('--exe와 --launch는 함께 쓸 수 없습니다')
         if opt.exe:
             process = subprocess.Popen([opt.exe, *exe_args])
+        elif opt.launch:
+            target = card.launch()
+            if not target:
+                raise RuntimeError('게임 카드에 build.launch가 없어 게임을 띄울 수 없습니다')
+            _launch(target)
+            notes.append(f'launch: {target}')
+        started = bool(opt.exe or opt.launch)     # 우리가 띄웠으면 창이 뜰 때까지 기다린다
+        wait_s = card.window_wait_s()
         match = card.data['build'].get('window_title_match', 'exact')
-        hwnd = _wait_window_of(process.pid, WINDOW_WAIT_S) if process is not None else 0
+        hwnd = _wait_window_of(process.pid, wait_s) if process is not None else 0
         if not hwnd:                          # 런처가 띄운 게임이거나 이미 떠 있는 창
-            hwnd = _wait_window(title, WINDOW_WAIT_S if opt.exe else 3, match)
+            hwnd = _wait_window(title, wait_s if started else 3, match)
         if not hwnd:
             raise RuntimeError(f'게임 창을 찾지 못했습니다: {title!r}')
+        game_proc = _open_game_process(hwnd, notes)   # 창을 찾자마자 연다. 비정상 종료를 가르는 데 쓴다
 
-        backend = _make_backend(opt.backend, hwnd, 15 if opt.exe else 2)
+        backend = _make_backend(opt.backend, hwnd, 15 if started else 2)
         if opt.perf:
             # 성능은 게임 프로세스 단위로 잰다. 수집에 실패해도 세션은 계속하고 perf_missing으로 남는다
             from agent.harness.winapi import RealWinBackend as _Win
@@ -433,7 +563,7 @@ def run_session(opt: SessionOptions) -> dict:
             _note_unused_prior(prior, agent.prior, notes)
 
         def watch() -> None:
-            nonlocal reason
+            nonlocal reason, exit_code
             hang = _HangWatch()
             blind = _CaptureWatch()
             noted = blind_noted = False
@@ -449,9 +579,14 @@ def run_session(opt: SessionOptions) -> dict:
                 elif checks % 5 == 0:             # 약 1초마다 창이 살아 있고 응답하는지 본다
                     state = _window_state(hwnd)
                     if state == 'gone':
-                        # 런처는 게임을 띄우고 0으로 끝난다. 그래서 프로세스가 아니라 창을 본다
-                        code = process.poll() if process is not None else None
-                        reason = 'crash' if code else 'game_exit'
+                        # 런처는 게임을 띄우고 0으로 끝난다. 그래서 창을 보고, 종료 코드는 창 주인 프로세스의 핸들에서 읽는다
+                        if game_proc is not None:
+                            exit_code = game_proc.exit_code(EXIT_WAIT_S)
+                        if exit_code is None and process is not None:
+                            exit_code = process.poll()
+                        if exit_code == STILL_ACTIVE:
+                            notes.append(f'게임 창이 사라졌지만 프로세스가 {EXIT_WAIT_S:g}초 뒤에도 살아 있습니다')
+                        reason = end_reason_for_exit(exit_code)
                         stop.set()
                     elif state == 'minimized':
                         # 실측: 창이 최소화되자 캡처가 마지막 화면만 되풀이해 줬고, 에이전트는 눈먼 줄 모른 채
@@ -492,6 +627,7 @@ def run_session(opt: SessionOptions) -> dict:
             lambda: capture.stop() if capture else None,
             lambda: backend.close() if backend else None,
             lambda: advisor.stop() if advisor else None,
+            lambda: game_proc.close() if game_proc else None,
         ):
             try:
                 closer()
@@ -532,11 +668,12 @@ def run_session(opt: SessionOptions) -> dict:
         'label': opt.label,
         'config': {'driver': opt.driver, 'slm': opt.slm, 'world_model': opt.world_model,
                    'probe': opt.probe, 'dry_input': opt.dry_input, 'backend': opt.backend,
-                   'input': input_mode, 'task': opt.task, 'perf': opt.perf},
+                   'input': input_mode, 'task': opt.task, 'perf': opt.perf, 'launch': opt.launch},
         'input_mode': input_mode,
         'input_stats': actuator.stats() if hasattr(actuator, 'stats') else None,
         'out': str(out),
         'end_reason': reason,
+        'game_exit_code': exit_code,                  # 게임 창이 사라졌을 때 읽은 종료 코드(그 밖에는 None)
         'notes': notes,
         'events': len(events),
         'agent': agent_report,
@@ -547,9 +684,17 @@ def run_session(opt: SessionOptions) -> dict:
         'perf': perf_report(events),
         'prior': _prior_summary(opt, agent, saved),
     }
+    _write_summary(out, summary)
+    # R0는 summary.json을 읽어 보고서를 만든다. 그 뒤 결과(또는 실패 까닭)를 더해 summary를 다시 쓴다.
+    # 실패해도 end_reason과 다른 값은 그대로다
+    summary['r0'] = _render_r0(out, notes)
+    _write_summary(out, summary)
+    return summary
+
+
+def _write_summary(out: Path, summary: dict) -> None:
     (out / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2, default=str),
                                       encoding='utf-8')
-    return summary
 
 
 def doctor() -> dict:
