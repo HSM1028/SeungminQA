@@ -350,6 +350,7 @@ class S0Runner:
         self.window_ok = False                    # 창의 프로세스가 카드와 같다(입력을 보내도 되는 첫 조건)
         self.anticheat_ok = False
         self.title: Optional[str] = args.title
+        self.errors: list[str] = []               # 단계에서 난 예외(보고서에 함께 쓴다)
         self._last_after = None
 
     def put(self, r: Result) -> None:
@@ -601,9 +602,11 @@ class S0Runner:
                     ct.stop()
                 if backend is not None:
                     backend.close()
+            exc = sys.exc_info()[1]
+            why = f': {type(exc).__name__}: {exc}' if exc is not None else ''
             for item in self.INPUT_ITEMS:          # 예외로 빠져나와 남지 않은 항목도 적는다
                 if item not in self.results:
-                    self.put(Result(item, FAIL, '입력 확인이 중간에 끝났습니다'))
+                    self.put(Result(item, FAIL, f'입력 확인이 중간에 끝났습니다{why}'))
             self.put(verdict_false_human(events.since(mark0, 'operator_input'), ran))
             stops = events.since(mark0, 'stop_latched')
             if stops:
@@ -628,18 +631,23 @@ class S0Runner:
             return
         self.put(verdict_dry_run(summary))
 
-    STEPS = (('window', 'check_window'), ('anticheat', 'check_anticheat'), ('uipi', 'check_uipi'),
-             ('vram', 'check_vram'), ('capture', 'check_capture_and_presentmon'), ('input_walk', 'check_input'),
-             ('agent_dry_run', 'check_dry_run'))
+    STEPS = ((('window',), 'check_window'), (('anticheat',), 'check_anticheat'), (('uipi',), 'check_uipi'),
+             (('vram',), 'check_vram'), (('capture', 'presentmon'), 'check_capture_and_presentmon'),
+             (INPUT_ITEMS + ('false_human',), 'check_input'), (('agent_dry_run',), 'check_dry_run'))
 
     def run(self) -> list[Result]:
-        for item, name in self.STEPS:
+        for items, name in self.STEPS:
             try:
                 getattr(self, name)()
             except Exception as exc:              # noqa: BLE001  한 항목의 오류로 나머지 확인과 보고서를 잃지 않는다
-                self.say(f'{name} 오류: {type(exc).__name__}: {exc}')
-                if item not in self.results or self.results[item].status != FAIL:
-                    self.put(Result(item, FAIL, f'오류: {type(exc).__name__}: {exc}'))
+                text = f'{name} 오류: {type(exc).__name__}: {exc}'
+                self.errors.append(text)          # 이미 나온 결과는 덮지 않는다. 결과가 없는 항목만 FAIL로 채운다
+                self.say(text)
+                for item in items:
+                    if item not in self.results:
+                        self.put(Result(item, FAIL, f'오류: {type(exc).__name__}: {exc}'))
+                if self.on_result is not None:
+                    self.on_result(self.ordered())
         self.put(Result('waypoint', NOT_RUN, '지도·웨이포인트를 쓰지 않는다(92 §1, 배회 탐색)'))
         self.put(Result('slm_latency', NOT_RUN, '판정 실행에서 SLM을 끈다(92 §2)'))
         return self.ordered()
@@ -658,10 +666,14 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def write_report(out: Path, game: str, started: str, args: argparse.Namespace, results: list) -> str:
-    doc = {'game': game, 'started': started, 'args': vars(args), 'results': [asdict(r) for r in results]}
+def write_report(out: Path, game: str, started: str, args: argparse.Namespace, results: list,
+                 errors: tuple = ()) -> str:
+    doc = {'game': game, 'started': started, 'args': vars(args), 'results': [asdict(r) for r in results],
+           'errors': list(errors)}
     (out / 's0.json').write_text(json.dumps(doc, ensure_ascii=False, indent=2, default=str), encoding='utf-8')
     md = render_markdown(game, results, started)
+    if errors:
+        md += '\n## 오류\n\n' + ''.join(f'- {e}\n' for e in errors)
     (out / 's0.md').write_text(md, encoding='utf-8')
     return md
 
@@ -676,9 +688,10 @@ def main(argv=None) -> int:
     out = Path(args.out) if args.out else PROTOTYPE_DIR / 'artifacts' / 's0' / args.game / started
     out.mkdir(parents=True, exist_ok=True)
     cap.enable_dpi_awareness()
-    runner = S0Runner(args, card, out, on_result=lambda rs: write_report(out, args.game, started, args, rs))
+    runner = S0Runner(args, card, out)
+    runner.on_result = lambda rs: write_report(out, args.game, started, args, rs, tuple(runner.errors))
     results = runner.run()
-    md = write_report(out, args.game, started, args, results)
+    md = write_report(out, args.game, started, args, results, tuple(runner.errors))
     print(md)
     print(f'결과: {out}')
     return 1 if any(r.status == FAIL for r in results) else 0

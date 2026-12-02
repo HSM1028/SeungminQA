@@ -347,6 +347,26 @@ class RunnerInputTest(unittest.TestCase):
         self.assertEqual(r.results['input_walk'].status, s0.FAIL)
 
 
+    def test_exception_after_walk_pass_keeps_pass(self):
+        r = self.wire(_runner())
+        real_save = s0.save_png
+        def save(image, path):
+            if 'input_look' in str(path):
+                raise OSError('disk full')
+            real_save(image, path)
+        from unittest import mock
+        for name in ('check_window', 'check_anticheat', 'check_uipi', 'check_vram',
+                     'check_capture_and_presentmon', 'check_dry_run'):
+            setattr(r, name, lambda: None)         # 실제 창·프로세스를 건드리지 않는다
+        with mock.patch.object(s0, 'save_png', save):
+            results = {x.item: x for x in r.run()}
+        self.assertEqual(results['input_walk'].status, s0.PASS)
+        self.assertEqual(results['input_look'].status, s0.FAIL)
+        self.assertIn('disk full', results['input_look'].detail)
+        self.assertTrue(any('disk full' in e for e in r.errors))
+        self.assertTrue(self.clients[0].closed)
+
+
 class RunnerRunTest(unittest.TestCase):
     def test_step_error_becomes_fail_and_report_keeps_going(self):
         written = []

@@ -14,7 +14,8 @@
 ..\.venv\Scripts\python -m agent doctor
 ..\.venv\Scripts\python -m agent.spikes.s0_check --game gta5 --no-input
 ```
-- 항목: window, uipi, vram, capture(60초), presentmon(같은 60초), agent_dry_run(`agent run --dry-input`과 같은 세션 60초).
+- 항목: window, anticheat, uipi, vram, capture(60초), presentmon(같은 60초), agent_dry_run(`agent run --dry-input`과 같은 세션 60초).
+- **anticheat가 FAIL(GTA5_Enhanced_BE.exe나 BEService가 떠 있음)이면 2단계로 가지 않는다.** 2단계 스크립트도 이때 입력을 보내지 않는다. BattlEye를 끄고 게임을 다시 띄운 뒤에도 BEService가 남아 있으면 그 사실을 L3에 알린다(카드의 목록이 추정이다).
 - **window가 "프로세스가 카드와 다릅니다 … GTA5_Enhanced_BE.exe"면 BattlEye가 켜진 것이다. 2단계로 가지 않는다.**
 - window가 "카드의 창 제목으로는 찾지 못했고 프로세스로 찾았습니다"면 나머지 항목은 그 창으로 돈다. 실제 제목을 L3에 알리고, 2·3단계는 `--title "<실제 제목>"`을 붙인다.
 - uipi FAIL(게임이 더 높은 권한)이면 2단계 입력은 막힐 것이다. 게임을 관리자 권한 없이 다시 띄운다.
@@ -24,7 +25,7 @@
 ```
 ..\.venv\Scripts\python -m agent.spikes.s0_check --game gta5 --capture-seconds 10 --dry-run-seconds 0
 ```
-- 보내는 입력: W 2초(input_walk) → 마우스 오른쪽 480 단위와 되돌리기(input_look) → Esc로 일시정지 메뉴 열기, 다시 Esc로 닫기(input_esc). Enter·Alt는 보내지 않는다.
+- 보내는 입력: W 2초(input_walk) → 마우스 오른쪽 480 단위와 되돌리기(input_look) → Esc로 일시정지 메뉴 열기(input_esc), 화면이 바뀐 것을 봤을 때만 다시 Esc로 닫기. 첫 Esc가 FAIL이면 두 번째 Esc는 보내지 않으니 메뉴가 열려 있으면 사람이 닫는다. Enter·Alt는 보내지 않는다.
 - false_human: 손을 뗐는데 사람 입력이 잡히면 FAIL이다(게임의 커서 되돌림 오인). K5 쪽 문제로 기록한다.
 - input_* 판정은 앞뒤 프레임 차이로 하는 휴리스틱이다. `input_*_before.png`, `input_*_after.png`, `input_esc_closed.png`를 눈으로 확인하고, 판정이 틀렸으면 s0.md 옆에 적는다.
 - 끝나면 게임이 자유 이동으로 돌아왔는지 본다. 메뉴가 열려 있으면 사람이 닫는다.
