@@ -30,7 +30,6 @@ import·build·eval은 이미지 일괄 처리라 AP 측정 창 밖에서, 논�
 from __future__ import annotations
 
 import argparse
-import inspect
 import json
 import shutil
 import sys
@@ -300,10 +299,7 @@ def make_classifier(data: dict, card_dir: Path, knn_path: Path):
         knn = C.ThumbnailKnn.load(knn_path)
         if 'k' in spec:
             knn.k = int(spec['k'])
-    if 'base_dir' in inspect.signature(C.RuleClassifier).parameters:
-        rules = C.RuleClassifier(data['states'], base_dir=card_dir)     # K1 뒤(템플릿 경로 기준)
-    else:
-        rules = C.RuleClassifier(data['states'])                        # K1 전
+    rules = C.RuleClassifier(data['states'], base_dir=card_dir)         # 템플릿 경로는 카드 폴더 기준(런타임과 같다)
     return C.ChainClassifier([rules, knn], min_confidence=spec.get('min_confidence', DEFAULT_MIN_CONFIDENCE))
 
 

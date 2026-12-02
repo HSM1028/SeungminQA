@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 from agent.harness import keys
-from agent.perception.classifier import RuleClassifier
+from agent.perception.classifier import build_classifier
 from agent.runtime import trees
 from agent.world.gamecard import GameCard, validate_card
 
@@ -54,7 +54,7 @@ class L3CardTest(unittest.TestCase):
         for game, data in self.cards():
             with self.subTest(game=game):
                 card = GameCard.from_dict(data)
-                RuleClassifier(data['states'])            # 모르는 detect 키가 있으면 여기서 예외
+                build_classifier(card)                    # 런타임과 같은 길: 규칙(템플릿 그림 읽기 포함) → kNN 자료 읽기
                 library = trees.core_library(card)
                 self.assertEqual(trees.missing_defaults(card, library), [])
                 root = trees.build_root(card, library)
