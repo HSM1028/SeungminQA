@@ -264,6 +264,25 @@ class EventTest(unittest.TestCase):
         self.assertIn('landmark_seen', EVENT_KINDS)
         self.assertEqual(set(data), set(EVENT_DATA['landmark_seen'].split(', ')))
 
+    def test_first_sighting_of_a_seeded_landmark_emits_landmark_seen(self):
+        seeded = (9.0, 9.0)
+        memory = LandmarkMemory()
+        memory.seed('exit', *seeded, 5)
+        r = Rig(memory=memory)
+        r.step(0)
+        self.assertEqual(r.events, [])                         # 연속 2장이 돼야 적는다
+        r.step(1)
+        self.assertEqual(len(r.events), 1)
+        src, kind, data = r.events[0]
+        self.assertEqual((src, kind), ('world', 'landmark_seen'))
+        self.assertEqual((data['cause'], data['episodes'], data['frames'], data['src']), ('moved', 1, 6, 'color'))
+        cam = make_card().camera()
+        lx, lz, _, _ = project_to_plane(POSE.x, POSE.z, POSE.yaw, CUE['u'], CUE['v'], 0.0, cam['hfov_deg'],
+                                        cam['vfov_deg'], cam['eye_m'], EXIT_SPEC['height_m'])
+        self.assertNotEqual((lx, lz), seeded)
+        self.assertEqual((data['x'], data['z']), (round(lx, 2), round(lz, 2)))   # 미리 채운 값이 아니라 관측 값
+        self.assertEqual(memory.get('exit').src, 'color')
+
     def test_first_is_new_closer_in_the_same_episode_is_moved(self):
         r = Rig()
         self.run_frames(r, 12)

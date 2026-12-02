@@ -30,6 +30,9 @@ SEEN_TOL_DEG = 22.5
 """열려 보이는 칸의 향할 방향에서 이 각 안에 믿는 노드가 있으면 그쪽으로 이미 가 본 것으로 본다."""
 SEEN_FAR_M = 15.0
 """'그쪽으로 이미 가 봤다'를 판정하는 최대 거리(생성자 seen_far_m의 기본값). 방 한 변(12 m)보다 조금 길다."""
+TOWARD_DEG = 110.0
+"""목표 방위에서 이 각 안의 칸을 '목표 쪽'으로 본다. 12-02 EXP-009 녹화의 한 장 기준 근사에서 90, 110, 130도의 차이는 작았다
+(통로를 고른 비율 0.52~0.57, 각도만 볼 때 0.39). 근거: artifacts/task/m5pre/m5pick2.txt"""
 
 _STEP_DEG = 360.0 / SECTORS
 _MS = 1_000_000
@@ -377,8 +380,12 @@ class SpatialMap:
 
         지도 그래프의 경로는 쓰지 않는다. 벽·문간·문은 이 목표를 받는 화면 탐색의 hop이 처리한다.
         후보는 BLOCKED가 아니고 avoid((노드 id, 칸 번호))에 없는 칸 가운데 문이 보였거나, 걸어 봤거나(OPEN),
-        view가 open_min 이상인 칸이다(choose와 달리 가 본 칸도 후보). 순서는 칸의 방향(_heading)과 목표 방위의 각 차가
-        작은 칸, 같으면 pose.yaw에서 덜 도는 칸, 같으면 번호가 작은 칸이다.
+        view가 open_min 이상인 칸이다(choose와 달리 가 본 칸도 후보). 순서는 다음과 같다.
+        1. 칸의 방향(_heading)이 목표 방위에서 TOWARD_DEG 안인 '목표 쪽' 칸이 먼저다.
+        2. 목표 쪽 칸끼리는 문이 보인 칸, 그다음 view가 큰 칸(view가 None이면 0), 같으면 목표 방위와의 각 차가 작은 칸,
+        같으면 pose.yaw에서 덜 도는 칸, 같으면 번호가 작은 칸이다.
+        3. 목표 쪽이 아닌 칸끼리는 각 차가 작은 칸, 같으면 pose.yaw에서 덜 도는 칸, 같으면 번호가 작은 칸이다.
+        왜: 목표 쪽이 벽일 때 각도만 보면 벽 쪽 칸을 하나씩 걸어 보다 멈추기를 되풀이한다(12-02 EXP-009).
         why는 문이 보인 칸이면 'door'(벽 앞 멈춤 규칙이 문을 막지 않게), 아니면 'goal'이다.
         """
         cur = self._cur
@@ -393,7 +400,13 @@ class SpatialMap:
                     or (cur.view[k] is not None and cur.view[k] >= self._open_min)):
                 continue
             heading = self._heading(cur, k, 'door' if cur.door[k] else 'goal')
-            key = (_turn(heading, want), _turn(pose.yaw, heading), k)
+            off = _turn(heading, want)
+            turn = _turn(pose.yaw, heading)
+            if off <= TOWARD_DEG:
+                view = cur.view[k] if cur.view[k] is not None else 0.0
+                key = (0, not cur.door[k], -view, off, turn, k)
+            else:
+                key = (1, 0, 0.0, off, turn, k)
             if best_key is None or key < best_key:
                 best, best_key = k, key
         if best is None:

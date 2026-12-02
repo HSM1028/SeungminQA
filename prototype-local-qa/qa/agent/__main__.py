@@ -37,6 +37,9 @@ def main(argv=None) -> int:
     run.add_argument('--no-task', action='store_true', help='과제 서브트리 없이 기본 탐색만 한다')
     run.add_argument('--out', help='세션 폴더. 기본은 artifacts/sessions/<game>/<시각>')
     run.add_argument('--seed', type=int, default=0)
+    run.add_argument('--map-in', help='지난 실행의 표지 파일. 주면 시작할 때 읽어 표지 기억을 미리 채운다(--map-key 필요)')
+    run.add_argument('--map-out', help='이번 실행이 본 표지를 끝날 때 쓸 파일(--map-key 필요)')
+    run.add_argument('--map-key', help='같은 맵임을 가리는 운영자 키(예: arena-seed3)')
 
     sub.add_parser('doctor', help='환경 점검')
 
@@ -80,13 +83,16 @@ def main(argv=None) -> int:
         events = read_events(str(Path(args.session_dir) / 'timeline.jsonl'))
         print(json.dumps(continuity.summarize(events), ensure_ascii=False, indent=2, default=str))
         return 0
+    if (args.map_in or args.map_out) and not args.map_key:
+        parser.error('--map-in, --map-out에는 --map-key가 필요합니다')
     from agent.runtime.session import SessionOptions, run_session
     summary = run_session(SessionOptions(
         game=args.game, seconds=args.seconds, exe=args.exe, exe_args=args.exe_args, title=args.title,
         backend=args.backend, dry_input=args.dry_input, slm=not args.no_slm, probe=not args.no_probe,
         out=args.out, seed=args.seed, perf=not args.no_perf, task=not args.no_task,
         input=args.input, input_port=args.input_port,
-        input_token=args.input_token))
+        input_token=args.input_token,
+        map_in=args.map_in, map_out=args.map_out, map_key=args.map_key))
     brief = {k: summary[k] for k in ('session', 'out', 'end_reason', 'notes', 'events', 'incidents')}
     print(json.dumps(brief, ensure_ascii=False, indent=2))
     # crash, hang, forbidden, error는 1을 돌려준다

@@ -615,6 +615,20 @@ class GoToEndTest(unittest.TestCase):
         self.assertEqual(rig.step(1000)[0], F)
         self.assert_refuted_before_end(rig, 'timeout', 1000)
 
+    def test_refuting_a_seeded_landmark_forgets_it_and_reports_no_backoff(self):
+        rig = GRig(leaf=make_goto(ms=1000), lm=None)
+        rig.lms.seed(KIND, 0.0, 30.0, 5)                                         # 지난 실행의 표지. frames가 확정 문턱 이상
+        rig.step(0)
+        self.assertEqual(rig.step(1000)[0], F)
+        self.assertEqual(rig.of('landmark_refuted'), [{'kind': KIND, 'refutes': 1, 'retry_ms': 0.0}])
+        kinds = [k for _, k, _ in rig.events]
+        self.assertEqual(kinds.count('goto_end'), 1)
+        self.assertLess(kinds.index('landmark_refuted'), kinds.index('goto_end'))
+        self.assertEqual(rig.last_end()['result'], 'timeout')
+        self.assertIsNone(rig.lms.get(KIND))
+        self.assertFalse(landmark_known(cond_ctx(1000, landmarks=rig.lms), KIND))
+        self.assertFalse(landmark_known(cond_ctx(1000 + 30_000, landmarks=rig.lms), KIND))
+
     def test_a_success_from_the_explore_leaf_itself_is_a_timeout(self):
         rig = GRig(leaf=make_goto(ms=1000))                                      # start가 0, 첫 tick이 500: 탐색 잎이 먼저 찬다
         rig.step(500)

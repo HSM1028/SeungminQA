@@ -156,6 +156,54 @@ class TickTest(unittest.TestCase):
         self.assertEqual(report['tree_errors'], 0)
 
 
+def prior_doc(**marks) -> dict:
+    return {'version': 1, 'game': 'arena', 'map_key': 'arena-seed3', 'source': 'run-1', 'frame': 'start_pose',
+            'landmarks': marks}
+
+
+class PriorTest(unittest.TestCase):
+    def test_prior_seeds_the_memory_and_the_service(self):
+        doc = prior_doc(terminal={'x': 4.0, 'z': -2.0, 'frames': 5}, exit={'x': 1.5, 'z': 9.0, 'frames': 3})
+        agent = Rig(GameCard.load(ARENA_CARD), prior=doc).agent
+        for kind, (x, z, frames) in {'exit': (1.5, 9.0, 3), 'terminal': (4.0, -2.0, 5)}.items():
+            mark = agent.landmarks.get(kind)
+            self.assertEqual((mark.x, mark.z, mark.frames, mark.src), (x, z, frames, 'prior'), kind)
+        expected = {'map_key': 'arena-seed3', 'source': 'run-1', 'seeded': ['exit', 'terminal']}
+        self.assertEqual(agent.prior, expected)
+        self.assertEqual(agent.services['prior'], expected)
+        report = agent.report()
+        self.assertEqual(report['prior'], expected)
+        self.assertEqual(report['landmarks']['memory']['exit']['episodes'], 0)
+        json.dumps(report['prior'])
+
+    def test_no_prior_leaves_the_memory_empty_and_the_service_none(self):
+        agent = Rig(GameCard.load(ARENA_CARD)).agent
+        self.assertIsNone(agent.prior)
+        self.assertIsNone(agent.services['prior'])
+        self.assertIsNone(agent.report()['prior'])
+        self.assertEqual(agent.report()['landmarks']['memory'], {})
+        self.assertIsNone(agent.landmarks.get('exit'))
+
+    def test_prior_kind_not_on_the_card_is_ignored(self):
+        doc = prior_doc(vault={'x': 1.0, 'z': 2.0, 'frames': 4})
+        agent = Rig(GameCard.load(ARENA_CARD), prior=doc).agent
+        self.assertIsNone(agent.prior)
+        self.assertIsNone(agent.services['prior'])
+        self.assertEqual(agent.report()['landmarks']['memory'], {})
+        mixed = Rig(GameCard.load(ARENA_CARD), prior=prior_doc(
+            vault={'x': 1.0, 'z': 2.0, 'frames': 4}, exit={'x': 1.5, 'z': 9.0, 'frames': 3})).agent
+        self.assertEqual(mixed.prior['seeded'], ['exit'])
+        self.assertIsNone(mixed.landmarks.get('vault'))
+
+    def test_world_model_off_ignores_the_prior(self):
+        doc = prior_doc(exit={'x': 1.5, 'z': 9.0, 'frames': 3})
+        agent = Rig(GameCard.load(ARENA_CARD), world_model=False, prior=doc).agent
+        self.assertIsNone(agent.landmarks)
+        self.assertIsNone(agent.prior)
+        self.assertIsNone(agent.services['prior'])
+        self.assertIsNone(agent.report()['prior'])
+
+
 class ArenaTreeLoadTest(unittest.TestCase):
     def library(self) -> dict:
         return json.loads(ARENA_TREES.read_text(encoding='utf-8'))

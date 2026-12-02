@@ -25,6 +25,7 @@ from agent.runtime.agent import Agent
 from agent.timeline.bus import TimelineBus
 from agent.timeline.clock import clock_pair
 from agent.timeline.store import JsonlWriter, read_events
+from agent.world import prior as prior_file
 from agent.world.gamecard import GameCard
 
 QA_DIR = Path(__file__).resolve().parents[2]
@@ -76,6 +77,9 @@ class SessionOptions:
     seed: int = 0
     hz: float = 10.0
     model: str = 'qwen3.5-4b'
+    map_in: Optional[str] = None      # 지난 실행의 표지 파일. 주면 시작할 때 읽어 표지 기억을 미리 채운다
+    map_out: Optional[str] = None     # 이번 실행이 본 표지를 끝날 때 쓸 파일
+    map_key: Optional[str] = None     # 같은 맵임을 가리는 운영자 키(예: arena-seed3). map_in·map_out과 같이 준다
     extra: dict = field(default_factory=dict)
 
 
@@ -238,6 +242,71 @@ def _make_backend(name: str, hwnd: int, timeout_s: float):
             time.sleep(0.5)
 
 
+def _load_prior(map_in: Optional[str], map_key: Optional[str], game: str, notes: list) -> Optional[dict]:
+    """지난 실행의 표지 문서. 주지 않았으면 None(조용히). 못 읽으면 까닭을 notes에 적고 None."""
+    if map_in is None:
+        return None
+    if not map_key:
+        notes.append('prior: map_key가 없어 지도 없이 돕니다')
+        return None
+    try:
+        return prior_file.load(map_in, game, map_key)
+    except ValueError as exc:
+        notes.append(f'prior: 불러오지 못해 지도 없이 돕니다: {exc}')
+        return None
+
+
+def _note_unused_prior(doc: Optional[dict], agent_prior: Optional[dict], notes: list) -> None:
+    """표지 파일을 읽었는데 에이전트가 채운 표지가 없으면 notes에 적는다."""
+    if doc is not None and agent_prior is None:
+        notes.append('prior: 표지 파일을 읽었지만 채운 표지가 없습니다(카드에 없는 종류이거나 표지 기억이 없는 구성)')
+
+
+def _prior_summary(opt: 'SessionOptions', agent: Any, saved: bool) -> dict:
+    """summary의 prior 블록. 채점 도구 agent.eval.prior_eval이 이 키(key, in, out, loaded, saved)로 쌍의 유효성을 가린다.
+    키를 바꾸면 그쪽도 바꾼다."""
+    return {'key': opt.map_key, 'in': opt.map_in, 'out': opt.map_out,
+            'loaded': getattr(agent, 'prior', None) is not None, 'saved': saved}
+
+
+def _save_prior(map_out: Optional[str], map_key: Optional[str], game: str, source: str,
+                agent_report: Optional[dict], capture_stats: dict, notes: list) -> bool:
+    """이번 실행이 실제로 본 표지(episodes >= 1)만 파일로 남긴다. 남겼으면 True, 건너뛰면 까닭을 notes에 적고 False.
+
+    실행 중의 마지막 위치가 아니라 첫 에피소드에서 가장 가까이 본 위치(x0, z0)를 남긴다(실행 후반의 표류가 섞이지 않게).
+    x0, z0가 없거나 유한한 수가 아닌 표지는 건너뛴다. 근거: artifacts/task/m5pre/prior-estimators.txt
+    """
+    if map_out is None:
+        return False
+    if not map_key:
+        notes.append('prior: map_key가 없어 표지를 저장하지 않았습니다')
+        return False
+    marks = (agent_report or {}).get('landmarks')
+    if marks is None:
+        notes.append('prior: 표지 기억이 없어 표지를 저장하지 않았습니다')
+        return False
+    if capture_stats.get('frames') and capture_stats.get('grabbed', 0) / capture_stats['frames'] < 0.9:
+        notes.append('prior: 캡처가 무효라 표지를 저장하지 않았습니다')
+        return False
+    def finite(n: Any) -> bool:
+        return isinstance(n, (int, float)) and not isinstance(n, bool) and abs(n) < float('inf')   # nan은 비교가 거짓
+
+    seen = {k: {'x': v['x0'], 'z': v['z0'], 'frames': v['frames']}
+            for k, v in (marks.get('memory') or {}).items()
+            if v['episodes'] >= 1 and finite(v.get('x0')) and finite(v.get('z0'))}
+    if not seen:
+        notes.append('prior: 이번 실행에서 본 표지가 없어 저장하지 않았습니다')
+        return False
+    try:
+        path = Path(map_out)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        prior_file.save(prior_file.snapshot(game, map_key, seen, source), path)
+    except OSError as exc:
+        notes.append(f'prior: 저장하지 못했습니다: {exc}')
+        return False
+    return True
+
+
 def run_session(opt: SessionOptions) -> dict:
     card_path = QA_DIR / 'games' / opt.game / 'gamecard.json'
     card = GameCard.load(card_path)
@@ -356,10 +425,12 @@ def run_session(opt: SessionOptions) -> dict:
             trees_path = QA_DIR / 'games' / opt.game / 'trees.json'
             game_trees = json.loads(trees_path.read_text(encoding='utf-8')) \
                 if opt.task and trees_path.exists() else {}
+            prior = _load_prior(opt.map_in, opt.map_key, card.game, notes)
             agent = Agent(card, capture, actuator, clock=clock, emit=emit, advisor=advisor,
                           probe=opt.probe, hz=opt.hz, seed=opt.seed, world_model=opt.world_model,
                           extra_library=game_trees.get('library'), task_subtrees=game_trees.get('tasks'),
-                          goal=game_trees.get('default_goal'))
+                          goal=game_trees.get('default_goal'), prior=prior)
+            _note_unused_prior(prior, agent.prior, notes)
 
         def watch() -> None:
             nonlocal reason
@@ -453,6 +524,8 @@ def run_session(opt: SessionOptions) -> dict:
                 bundles.append(str(write_bundle(ev['data'], events, out / 'frames', out / 'incidents')))
             except Exception as exc:              # noqa: BLE001
                 notes.append(f'bundle: {type(exc).__name__}: {exc}')
+    agent_report = agent.report() if agent is not None else None
+    saved = _save_prior(opt.map_out, opt.map_key, card.game, session_id, agent_report, stats, notes)
     summary = {
         'session': session_id,
         'game': opt.game,
@@ -466,12 +539,13 @@ def run_session(opt: SessionOptions) -> dict:
         'end_reason': reason,
         'notes': notes,
         'events': len(events),
-        'agent': agent.report() if agent is not None else None,
+        'agent': agent_report,
         'capture': capture.stats() if capture is not None else None,
         'recorder': recorder.stats() if recorder is not None else None,
         'incidents': bundles,
         'metrics': continuity.summarize(events),
         'perf': perf_report(events),
+        'prior': _prior_summary(opt, agent, saved),
     }
     (out / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2, default=str),
                                       encoding='utf-8')

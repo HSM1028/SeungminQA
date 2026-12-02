@@ -88,6 +88,9 @@ class Landmark:
     refutes: int
     retry_ns: int        # 이 시각 전에는 best가 주지 않는다
     src: str
+    x0: float            # 이번 실행의 첫 에피소드에서 가장 가까이 본 위치. 실행 사이에 남기는 값이다(표류가 가장 적을 때의 값)
+    z0: float
+    dist0: float         # 첫 에피소드에서 지금까지 가장 가까이 본 거리(x0, z0를 정한 관측). x, z의 채택과 따로 센다
 
 
 class LandmarkMemory:
@@ -99,6 +102,11 @@ class LandmarkMemory:
       'first'는 첫 에피소드에서만 위치를 정한다.
     - 새로 보면(어느 관측이든) 반박 횟수와 쉬는 시간을 지운다.
     - refute는 표지를 지우지 않고 쉬는 시간만 건다(가 봤더니 없더라). 반박이 쌓일수록 오래 쉰다.
+    - seed는 지난 실행의 표지를 미리 채운다(src='prior'). 관측 전에만 하고, frames를 그대로 둬서 확정 규칙이 걸린다.
+    - 미리 채운 표지는 첫 관측이 위치를 언제나 바꾼다('first'여도). 그 뒤로는 보통 표지와 같다.
+    - 미리 채운 표지를 refute하면 지운다(지난 실행의 값을 더 믿지 않는다).
+    - x0, z0는 첫 에피소드에서 가장 가까이 본 위치로, 실행 중 쓰는 x, z와 따로 정해 두 번째 에피소드부터는 바꾸지 않는다.
+      실행 사이에 남기는 값이다(후반의 위치 표류가 섞이지 않는다).
     - observe, best, refute, get이 돌려주는 Landmark는 내부 객체 그대로다. 밖에서 고치면 기억도 바뀐다
       (사본을 만들지 않는 것이 가장 단순해서다). 읽기만 한다.
     """
@@ -114,19 +122,25 @@ class LandmarkMemory:
         lm = self._marks.get(kind)
         if lm is None:
             lm = Landmark(kind=kind, x=x, z=z, dist=dist, first_ns=t_ns, last_ns=t_ns, frames=1,
-                          episodes=1, refutes=0, retry_ns=0, src=src)
+                          episodes=1, refutes=0, retry_ns=0, src=src, x0=x, z0=z, dist0=dist)
             self._marks[kind] = lm
             return lm, 'new'
         if t_ns < lm.last_ns:
             raise ValueError(f't_ns went backwards: {t_ns} < {lm.last_ns}')
-        new_episode = (t_ns - lm.last_ns) > self._cfg.episode_gap_ms * _NS_PER_MS
+        seeded = lm.src == 'prior'
+        new_episode = seeded or (t_ns - lm.last_ns) > self._cfg.episode_gap_ms * _NS_PER_MS
         lm.frames += 1
         lm.last_ns = t_ns
         lm.refutes = 0
         lm.retry_ns = 0
+        if seeded:
+            lm.first_ns = t_ns
+            lm.x0, lm.z0, lm.dist0 = x, z, dist      # 첫 실제 관측이 첫 에피소드의 시작이다
+        elif not new_episode and lm.episodes == 1 and dist < lm.dist0:
+            lm.x0, lm.z0, lm.dist0 = x, z, dist
         if new_episode:
             lm.episodes += 1
-            adopt = self._cfg.update == 'latest'
+            adopt = seeded or self._cfg.update == 'latest'
         else:
             adopt = (self._cfg.update == 'latest' or lm.episodes == 1) and dist < lm.dist
         if not adopt:
@@ -134,6 +148,16 @@ class LandmarkMemory:
         moved = (x, z) != (lm.x, lm.z)
         lm.x, lm.z, lm.dist, lm.src = x, z, dist, src
         return lm, 'moved' if moved else 'seen'
+
+    def seed(self, kind: str, x: float, z: float, frames: int) -> Landmark:
+        """지난 실행에서 온 표지를 미리 채운다(src='prior'). 그 종류가 이미 있으면 ValueError.
+        frames를 그대로 둬서 best의 확정 규칙(frames >= confirm_frames)이 걸린다."""
+        if kind in self._marks:
+            raise ValueError(f'landmark already exists: {kind!r}')
+        lm = Landmark(kind=kind, x=x, z=z, dist=math.inf, first_ns=0, last_ns=0, frames=frames,
+                      episodes=0, refutes=0, retry_ns=0, src='prior', x0=x, z0=z, dist0=math.inf)
+        self._marks[kind] = lm
+        return lm
 
     def best(self, kind: str, now_ns: int) -> Optional[Landmark]:
         """쓸 수 있는 표지. 확정됐고(frames >= confirm_frames) now_ns >= retry_ns일 때만, 아니면 None."""
@@ -143,10 +167,16 @@ class LandmarkMemory:
         return lm
 
     def refute(self, kind: str, now_ns: int) -> Optional[Landmark]:
-        """그 표지가 틀렸다(가 봤더니 없다). 쉬는 시간을 건다. 표지는 지우지 않는다. 없는 종류면 None."""
+        """그 표지가 틀렸다(가 봤더니 없다). 쉬는 시간을 건다. 표지는 지우지 않는다. 없는 종류면 None.
+        미리 채운 표지(src='prior')는 지우고 지운 객체를 돌려준다(refutes는 1, retry_ns는 now_ns)."""
         lm = self._marks.get(kind)
         if lm is None:
             return None
+        if lm.src == 'prior':
+            del self._marks[kind]
+            lm.refutes = 1
+            lm.retry_ns = now_ns     # 쉬는 시간이 없다. landmark_refuted의 retry_ms가 0으로 나가게
+            return lm
         lm.refutes += 1
         backoff = self._cfg.backoff_ms
         lm.retry_ns = now_ns + int(round(backoff[min(lm.refutes, len(backoff)) - 1] * _NS_PER_MS))
@@ -157,6 +187,7 @@ class LandmarkMemory:
         return self._marks.get(kind)
 
     def stats(self) -> dict:
-        """{kind: {'x', 'z', 'frames', 'episodes', 'refutes'}}."""
-        return {k: {'x': m.x, 'z': m.z, 'frames': m.frames, 'episodes': m.episodes, 'refutes': m.refutes}
+        """{kind: {'x', 'z', 'frames', 'episodes', 'refutes', 'x0', 'z0'}}. x0, z0는 첫 에피소드에서 가장 가까이 본 위치."""
+        return {k: {'x': m.x, 'z': m.z, 'frames': m.frames, 'episodes': m.episodes, 'refutes': m.refutes,
+                    'x0': m.x0, 'z0': m.z0}
                 for k, m in self._marks.items()}

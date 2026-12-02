@@ -357,6 +357,66 @@ class ArenaTreeReactionsTest(unittest.TestCase):
         rig.run(10)
         self.assertIn('explore_map', self.path(rig))
         self.assertNotIn('approach_terminal', self.path(rig))
+        self.assertNotIn('go_to_terminal', self.path(rig))      # 표지를 모르면 가지 않는다
+        self.assertEqual(rig.kinds('goto_start'), [])
+
+    def observe_terminal(self, rig) -> None:
+        for _ in range(3):                                      # 3장을 봐야 확정된다(LandmarkConfig.confirm_frames)
+            rig.agent.landmarks.observe('terminal', rig.clock(), 0.0, 40.0, 5.0)
+
+    def test_known_terminal_without_a_cue_runs_go_to(self):
+        rig = self.make('Find the terminal', landmarks=True)
+        self.install_cue(rig, 'terminal')
+        self.to_terminal_phase(rig)
+        self.assertEqual(rig.kinds('goto_start'), [])           # 표지를 모르면 가지 않는다
+        self.observe_terminal(rig)
+        self.run_until(rig, lambda: rig.kinds('goto_start'), limit=20)
+        self.assertEqual(rig.kinds('goto_start')[0]['kind'], 'terminal')
+        self.assertIn('go_to_terminal', self.path(rig))
+        self.assertNotIn('explore_map', self.path(rig))         # 탐색 가지는 돌지 않는다
+        self.assertNotIn('approach_cue', self.path(rig))
+        self.assertEqual(rig.agent.report()['tree_errors'], 0)
+
+    def test_terminal_cue_beats_go_to(self):
+        rig = self.make('Find the terminal', landmarks=True)
+        cue = self.install_cue(rig, 'terminal')
+        self.to_terminal_phase(rig)
+        self.observe_terminal(rig)
+        cue['on'] = True                                        # 표지를 알아도 단서가 보이면 접근이 먼저다
+        self.run_until(rig, lambda: 'approach_cue' in self.path(rig), limit=20)
+        self.assertIn('approach_terminal', self.path(rig))
+        self.assertNotIn('go_to_terminal', self.path(rig))
+        self.assertEqual(rig.kinds('goto_start'), [])
+
+    def test_hold_e_beats_go_to_terminal(self):
+        rig = self.make('Find the terminal', landmarks=True)
+        self.install_cue(rig, 'terminal')
+        self.to_terminal_phase(rig)
+        self.observe_terminal(rig)
+        self.run_until(rig, lambda: 'go_to_terminal' in self.path(rig), limit=20)
+        rig.ocr.screen['prompt'] = 'Hold E'                     # 가는 중에 단말기 안내가 읽힌다
+        self.run_until(rig, lambda: 'e' in rig.game.held(), limit=10)
+        self.assertNotIn('go_to_terminal', self.path(rig))      # 맨 앞의 켜기 가지가 가기를 끊었다
+        self.assertIn('activate', self.path(rig))
+        rig.run(10)
+        self.assertGreaterEqual(rig.e_held_ticks, 5)            # 단말기를 누르고 있다
+
+    def test_seeded_terminal_runs_go_to_from_the_first_tick(self):
+        rig = self.make('Find the terminal', landmarks=True)
+        self.install_cue(rig, 'terminal')
+        rig.agent.landmarks.seed('terminal', 0.0, 40.0, 3)      # 지난 실행의 표지(frames가 확정 장수 이상)
+        self.run_until(rig, lambda: rig.kinds('goto_start'), limit=30)
+        self.assertEqual(rig.kinds('goto_start')[0]['kind'], 'terminal')
+        self.assertNotIn('explore_map', self.path(rig))
+        self.assertEqual(rig.agent.report()['tree_errors'], 0)
+
+    def test_exit_branch_is_unchanged(self):
+        trees = json.loads((QA_DIR / 'games' / 'arena' / 'trees.json').read_text(encoding='utf-8'))
+        children = trees['library']['seek_exit_once']['children']
+        self.assertEqual([c.get('name') or c.get('ref') for c in children],
+                         ['open_what_is_in_front', 'approach_exit', 'go_to_exit', 'explore_map'])
+        self.assertEqual(children[2]['children'][0]['args'], {'kind': 'exit'})
+        self.assertEqual(children[2]['children'][2]['child']['args'], {'kind': 'exit', 'ms': 90000})
 
     def test_hold_e_read_while_approaching_the_terminal_cuts_the_approach(self):
         rig = self.make('Find the terminal', landmarks=True)
@@ -424,12 +484,18 @@ class ArenaTreeReactionsTest(unittest.TestCase):
         trees = json.loads((QA_DIR / 'games' / 'arena' / 'trees.json').read_text(encoding='utf-8'))
         children = trees['library']['seek_terminal_once']['children']
         self.assertEqual([c.get('name') or c.get('ref') for c in children],
-                         ['activate', 'open_what_is_in_front', 'approach_terminal', 'explore_map'])
+                         ['activate', 'open_what_is_in_front', 'approach_terminal', 'go_to_terminal', 'explore_map'])
         cue, cooldown = children[2]['children']
         self.assertEqual(cue['args'], {'kind': 'terminal', 'max_age_ms': 1000})
         self.assertEqual(cooldown['ms'], 3000)
         self.assertEqual(cooldown['child']['ms'], 8000)
         self.assertEqual(cooldown['child']['child']['args'], {'kind': 'terminal', 'ms': 6000})
+        known, unseen, go = children[3]['children']
+        self.assertEqual((known['condition'], known['args']), ('landmark_known', {'kind': 'terminal'}))
+        self.assertEqual((unseen['type'], unseen['child']['condition'], unseen['child']['args']),
+                         ('Inverter', 'cue_seen', {'kind': 'terminal', 'max_age_ms': 1000}))
+        self.assertEqual(go['ms'], 95000)
+        self.assertEqual((go['child']['action'], go['child']['args']), ('go_to_landmark', {'kind': 'terminal', 'ms': 90000}))
         card = json.loads((QA_DIR / 'games' / 'arena' / 'gamecard.json').read_text(encoding='utf-8'))
         self.assertEqual(card['perception']['landmarks']['terminal'],
                          {'hsv_lo': [85, 150, 80], 'hsv_hi': [100, 255, 255], 'min_area': 0.0003, 'height_m': 1.0})

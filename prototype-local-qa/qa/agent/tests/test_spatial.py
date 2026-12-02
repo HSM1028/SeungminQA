@@ -889,6 +889,43 @@ class ChooseTowardTest(unittest.TestCase):
         self.node.view[2] = self.node.view[6] = 0.9
         self.assertEqual(self.toward(self.EAST, yaw=270).dir, 2)                 # 지금 보는 방향이 6번 쪽이어도 목표에 가까운 칸
 
+    def test_deeper_view_wins_over_a_closer_angle_toward_the_goal(self):
+        self.node.view[2], self.node.view[1] = 0.5, 0.9
+        self.assertEqual(self.toward(self.EAST).dir, 1)                          # 각 차는 2번이 작지만 1번이 더 깊이 보인다
+
+    def test_equal_views_fall_back_to_the_closer_angle(self):
+        self.node.view[2], self.node.view[1] = 0.9, 0.9
+        self.assertEqual(self.toward(self.EAST).dir, 2)
+
+    def test_a_door_toward_the_goal_wins_over_a_deeper_view(self):
+        self.node.view[2], self.node.door[2] = 0.1, True
+        self.node.view[1] = 0.9
+        t = self.toward(self.EAST)
+        self.assertEqual((t.dir, t.why), (2, 'door'))
+
+    def test_a_sector_beyond_toward_deg_loses_to_any_sector_toward_the_goal(self):
+        self.node.view[2] = 0.5                                                  # 목표 쪽(0도 차)
+        self.node.view[5] = 1.0                                                  # 135도 차라 목표 쪽이 아니다
+        self.node.view[6] = 1.0
+        self.assertEqual(self.toward(self.EAST).dir, 2)
+
+    def test_sectors_away_from_the_goal_keep_the_angle_order(self):
+        self.node.view[7], self.node.view[0] = 0.5, 1.0                          # 목표 180도에서 135도, 180도 차
+        self.assertEqual(self.toward(self.SOUTH).dir, 7)                         # 목표 쪽이 없으면 깊이가 아니라 각 차
+
+    def test_a_walked_sector_without_a_view_ranks_after_viewed_sectors(self):
+        self.assertTrue(self.m.set_dir(0, 2, OPEN))                              # view가 None인 걸어 본 칸
+        self.node.view[1] = 0.5
+        self.assertEqual(self.toward(self.EAST).dir, 1)
+        self.node.view[1] = None
+        self.assertEqual(self.toward(self.EAST).dir, 2)                          # 다른 후보가 없으면 그 칸이다
+
+    def test_toward_deg_boundary(self):
+        self.node.view[2], self.node.prefer[2] = 0.5, 200.0                      # 목표 90도에서 정확히 110도 차
+        self.node.view[3], self.node.prefer[3] = 1.0, 201.0                      # 111도 차
+        self.assertEqual(self.toward(self.EAST).dir, 2)                          # 110도는 목표 쪽이고 111도는 아니다
+        self.node.prefer[2] = 201.0                                              # 둘 다 111도 차라 목표 쪽이 아니다
+        self.assertEqual(self.toward(self.EAST).dir, 2)                          # 깊이(3번)가 아니라 각 차·번호 순서
     def test_no_candidate_or_no_node_gives_none(self):
         self.assertIsNone(self.toward(self.EAST))
         self.node.dirs[:] = [BLOCKED] * SECTORS

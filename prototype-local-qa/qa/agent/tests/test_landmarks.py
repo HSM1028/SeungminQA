@@ -261,7 +261,139 @@ class LandmarkMemoryTest(unittest.TestCase):
         m.observe('exit', 0, 1.0, 2.0, 3.0)
         m.observe('exit', 5000 * MS, 1.5, 2.5, 2.0)
         m.refute('exit', 6000 * MS)
-        self.assertEqual(m.stats(), {'exit': {'x': 1.5, 'z': 2.5, 'frames': 2, 'episodes': 2, 'refutes': 1}})
+        self.assertEqual(m.stats(), {'exit': {'x': 1.5, 'z': 2.5, 'frames': 2, 'episodes': 2, 'refutes': 1,
+                                              'x0': 1.0, 'z0': 2.0}})
+
+    def test_first_episode_position_follows_the_closest_sighting(self):
+        m = LandmarkMemory()
+        lm, _ = m.observe('exit', 0, 5.0, 5.0, 4.0)
+        self.assertEqual((lm.x0, lm.z0), (5.0, 5.0))               # 처음 본 관측
+        lm, _ = m.observe('exit', 100 * MS, 5.5, 5.2, 3.0)         # 더 가깝다
+        self.assertEqual((lm.x0, lm.z0), (5.5, 5.2))
+        lm, _ = m.observe('exit', 200 * MS, 9.0, 9.0, 6.0)         # 더 멀다
+        self.assertEqual((lm.x0, lm.z0), (5.5, 5.2))
+        lm, _ = m.observe('exit', 300 * MS, 6.0, 5.5, 2.0)         # 더 가깝다
+        self.assertEqual((lm.x0, lm.z0), (6.0, 5.5))
+
+    def test_first_episode_position_is_frozen_after_the_first_episode(self):
+        m = LandmarkMemory(LandmarkConfig(update='latest'))
+        m.observe('exit', 0, 5.0, 5.0, 3.0)
+        lm, ev = m.observe('exit', 5000 * MS, 7.0, 7.0, 8.0)       # 두 번째 에피소드가 x, z를 바꾼다
+        self.assertEqual((ev, lm.x, lm.z, lm.episodes), ('moved', 7.0, 7.0, 2))
+        self.assertEqual((lm.x0, lm.z0), (5.0, 5.0))
+        lm, ev = m.observe('exit', 5100 * MS, 7.5, 7.0, 0.5)       # 훨씬 가까이 봐도 그대로
+        self.assertEqual((ev, lm.x, lm.z), ('moved', 7.5, 7.0))
+        self.assertEqual((lm.x0, lm.z0), (5.0, 5.0))
+        lm, _ = m.observe('exit', 20000 * MS, 1.0, 1.0, 0.1)       # 세 번째 에피소드도 그대로
+        self.assertEqual((lm.x0, lm.z0), (5.0, 5.0))
+
+    def test_first_episode_position_with_the_first_rule(self):
+        m = LandmarkMemory(LandmarkConfig(update='first'))
+        lm, _ = m.observe('exit', 0, 5.0, 5.0, 3.0)
+        self.assertEqual((lm.x0, lm.z0), (5.0, 5.0))
+        lm, _ = m.observe('exit', 100 * MS, 5.2, 5.0, 2.0)
+        self.assertEqual((lm.x0, lm.z0, lm.x, lm.z), (5.2, 5.0, 5.2, 5.0))
+        lm, _ = m.observe('exit', 200 * MS, 9.0, 9.0, 6.0)
+        self.assertEqual((lm.x0, lm.z0), (5.2, 5.0))
+        lm, _ = m.observe('exit', 5000 * MS, 7.0, 7.0, 0.5)        # 뒤 에피소드는 가까워도 그대로
+        self.assertEqual((lm.x0, lm.z0, lm.x, lm.z), (5.2, 5.0, 5.2, 5.0))
+
+    def test_stats_carry_the_first_episode_position(self):
+        m = LandmarkMemory()
+        m.observe('exit', 0, 1.0, 2.0, 3.0)
+        m.observe('exit', 100 * MS, 1.2, 2.2, 2.0)
+        m.observe('exit', 5000 * MS, 8.0, 9.0, 4.0)
+        m.seed('terminal', 3.0, 4.0, 2)
+        stats = m.stats()
+        self.assertEqual((stats['exit']['x0'], stats['exit']['z0']), (1.2, 2.2))
+        self.assertEqual((stats['exit']['x'], stats['exit']['z']), (8.0, 9.0))
+        self.assertEqual((stats['terminal']['x0'], stats['terminal']['z0']), (3.0, 4.0))
+
+
+class SeededLandmarkTest(unittest.TestCase):
+    def test_seed_is_usable_at_once_when_confirmed(self):
+        m = LandmarkMemory(LandmarkConfig(confirm_frames=3))
+        lm = m.seed('exit', 5.0, 6.0, 3)
+        self.assertEqual((lm.kind, lm.x, lm.z, lm.frames, lm.episodes, lm.refutes, lm.retry_ns, lm.src),
+                         ('exit', 5.0, 6.0, 3, 0, 0, 0, 'prior'))
+        self.assertEqual((lm.dist, lm.first_ns, lm.last_ns), (math.inf, 0, 0))
+        self.assertIs(m.best('exit', 0), lm)
+        self.assertIs(m.get('exit'), lm)
+
+    def test_seed_below_confirm_frames_is_not_usable(self):
+        m = LandmarkMemory(LandmarkConfig(confirm_frames=3))
+        lm = m.seed('exit', 5.0, 6.0, 2)
+        self.assertIsNone(m.best('exit', 10_000 * MS))
+        self.assertIs(m.get('exit'), lm)
+
+    def test_seed_twice_or_after_observe_raises(self):
+        m = LandmarkMemory()
+        m.seed('exit', 1.0, 1.0, 3)
+        with self.assertRaises(ValueError):
+            m.seed('exit', 2.0, 2.0, 3)
+        self.assertEqual((m.get('exit').x, m.get('exit').z), (1.0, 1.0))
+        m.observe('terminal', 0, 1.0, 1.0, 4.0)
+        with self.assertRaises(ValueError):
+            m.seed('terminal', 2.0, 2.0, 3)
+
+    def test_live_sighting_replaces_seed_even_with_first_rule(self):
+        for update in ('first', 'latest'):
+            with self.subTest(update=update):
+                m = LandmarkMemory(LandmarkConfig(update=update))
+                m.seed('exit', 5.0, 6.0, 3)
+                lm, ev = m.observe('exit', 0, 7.0, 8.0, 4.0)      # t_ns == 0도 새 에피소드로 센다
+                self.assertEqual(ev, 'moved')
+                self.assertEqual((lm.x, lm.z, lm.dist, lm.src, lm.episodes, lm.frames),
+                                 (7.0, 8.0, 4.0, 'color', 1, 4))
+                self.assertIs(m.get('exit'), lm)
+
+    def test_after_replacement_it_behaves_like_a_live_landmark(self):
+        m = LandmarkMemory(LandmarkConfig(update='first', confirm_frames=1))
+        m.seed('exit', 5.0, 6.0, 3)
+        m.observe('exit', 1000 * MS, 7.0, 8.0, 4.0)
+        lm, ev = m.observe('exit', 1100 * MS, 9.0, 9.0, 6.0)      # 같은 에피소드, 더 멀다
+        self.assertEqual((ev, lm.x, lm.dist, lm.episodes), ('seen', 7.0, 4.0, 1))
+        lm, ev = m.observe('exit', 1200 * MS, 7.5, 8.0, 2.0)      # 같은 에피소드, 더 가깝다
+        self.assertEqual((ev, lm.x, lm.dist, lm.src), ('moved', 7.5, 2.0, 'color'))
+        lm = m.refute('exit', 2000 * MS)
+        self.assertIsNotNone(m.get('exit'))                        # 지우지 않고 쉬는 시간을 건다
+        self.assertEqual((lm.refutes, lm.retry_ns), (1, 2000 * MS + 30_000 * MS))
+        self.assertIsNone(m.best('exit', 2000 * MS))
+
+    def test_seeded_landmark_takes_its_first_episode_position_from_the_first_live_sighting(self):
+        for update in ('first', 'latest'):
+            with self.subTest(update=update):
+                m = LandmarkMemory(LandmarkConfig(update=update))
+                lm = m.seed('exit', 5.0, 6.0, 3)
+                self.assertEqual((lm.x0, lm.z0), (5.0, 6.0))       # 쓰이지 않는 자리 채움
+                lm, _ = m.observe('exit', 0, 7.0, 8.0, 4.0)
+                self.assertEqual((lm.x0, lm.z0), (7.0, 8.0))
+                lm, _ = m.observe('exit', 100 * MS, 9.0, 9.0, 6.0)  # 같은 에피소드, 더 멀다
+                self.assertEqual((lm.x0, lm.z0), (7.0, 8.0))
+                lm, _ = m.observe('exit', 200 * MS, 7.5, 8.0, 2.0)  # 같은 에피소드, 더 가깝다
+                self.assertEqual((lm.x0, lm.z0), (7.5, 8.0))
+                lm, _ = m.observe('exit', 5000 * MS, 1.0, 1.0, 0.5)  # 두 번째 에피소드
+                self.assertEqual((lm.x0, lm.z0), (7.5, 8.0))
+
+    def test_refute_forgets_a_seeded_landmark(self):
+        m = LandmarkMemory(LandmarkConfig(confirm_frames=1))
+        seeded = m.seed('exit', 5.0, 6.0, 3)
+        got = m.refute('exit', 1000 * MS)
+        self.assertIs(got, seeded)
+        self.assertEqual(got.refutes, 1)
+        self.assertEqual(got.retry_ns, 1000 * MS)
+        self.assertIsNone(m.get('exit'))
+        self.assertIsNone(m.best('exit', 10_000_000 * MS))
+        self.assertNotIn('exit', m.stats())
+        self.assertIsNone(m.refute('exit', 2000 * MS))
+
+    def test_refute_keeps_a_live_landmark(self):
+        m = LandmarkMemory(LandmarkConfig(confirm_frames=1))
+        m.observe('exit', 0, 1.0, 1.0, 4.0)
+        lm = m.refute('exit', 1000 * MS)
+        self.assertIs(m.get('exit'), lm)
+        self.assertEqual((lm.refutes, lm.retry_ns), (1, 1000 * MS + 30_000 * MS))
+        self.assertIn('exit', m.stats())
 
 
 class NoForbiddenImportTest(unittest.TestCase):

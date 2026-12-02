@@ -76,11 +76,13 @@ class Agent:
                  register: Optional[Callable] = None,
                  hz: float = 10.0, inline_perception: bool = False, seed: int = 0,
                  world_model: bool = True, goal: Optional[Mapping[str, Any]] = None,
-                 ocr: Any = None, depth: Any = None, place: Any = None) -> None:
+                 ocr: Any = None, depth: Any = None, place: Any = None,
+                 prior: Optional[Mapping[str, Any]] = None) -> None:
         """depth: 화면 탐색(map.explorer가 visual)일 때의 깊이 지각. None이면 카드로 스스로 만들고,
         False면 만들지 않고, 객체면 그것을 쓴다(start·stop·stats·available을 가진 것). 그 밖의 구성에서는 쓰지 않는다.
         place: 돌아온 곳 확인(map.loop)을 켠 카드일 때의 장소 지각. depth와 같은 규약이고,
-        지도나 map.loop가 없으면 객체를 받아도 쓰지 않는다."""
+        지도나 map.loop가 없으면 객체를 받아도 쓰지 않는다.
+        prior: prior.load가 돌려준 지난 실행의 표지 문서. 표지 기억이 만들어졌을 때만, 카드에 있는 종류만 미리 채운다."""
         self.card = card
         self.clock = clock
         self.emit = emit
@@ -168,9 +170,18 @@ class Agent:
         # 표지 기억(M4): 카드에 색 단서(perception.landmarks)가 있고 지도가 켜졌을 때만 만든다. 틱 스레드만 만진다
         self.landmarks = None
         self.landmark_monitor = None
+        self.prior: Optional[dict] = None
         if world_model and card.map_config() is not None and card.landmarks():
             self.landmarks = LandmarkMemory()
             self.landmark_monitor = LandmarkMonitor(card, self.landmarks, emit)
+            # 지난 실행의 표지: 카드에 있는 종류만 미리 채운다(src='prior'). 없는 종류는 건너뛴다
+            seeded = []
+            for kind, mark in ((prior or {}).get('landmarks') or {}).items():
+                if kind in card.landmarks():
+                    self.landmarks.seed(kind, mark['x'], mark['z'], mark['frames'])
+                    seeded.append(kind)
+            if seeded:
+                self.prior = {'map_key': prior.get('map_key'), 'source': prior.get('source'), 'seeded': sorted(seeded)}
         # 화면 탐색: 화면에서 벽·안내·문 신호를 더 읽고, 별도 스레드의 깊이 지각이 블랙보드 view를 채운다
         self.depth = None
         self._depth_started = False                  # run()이 깊이 지각의 스레드를 시작했다
@@ -208,7 +219,7 @@ class Agent:
         self.services = {
             'card': card, 'world': self.world, 'expect': self.expect, 'probe': self.director,
             'slm': self.slm, 'frame_source': source, 'subtrees': self.subtrees, 'seed': seed,
-            'map': self.space, 'landmarks': self.landmarks,
+            'map': self.space, 'landmarks': self.landmarks, 'prior': self.prior,
             # 깊이 지각이 올라오는 중이면 탐색이 첫 view를 기다린다. 없거나 쓸 수 없게 되면 기다리지 않는다
             'view_pending': lambda: (self._depth_started and self.depth is not None
                                      and bool(getattr(self.depth, 'available', False))),
@@ -349,6 +360,7 @@ class Agent:
             if self.mapper is not None else None,
             'landmarks': {**self.landmark_monitor.stats(), 'memory': self.landmarks.stats()}
             if self.landmark_monitor is not None else None,
+            'prior': self.prior,
             'tree_errors': self.tree.error_count,
             'monitor_errors': self.monitor_errors,
             'last_monitor_error': self.last_monitor_error,
