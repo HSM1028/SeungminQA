@@ -13,7 +13,7 @@ from agent.bt import BehaviorTree, TickContext, default_registry, load_tree, val
 from agent.contracts import (
     Actuator, Blackboard, Clock, Emit, FrameSource, Observation, Status, default_clock, null_emit,
 )
-from agent.perception.classifier import RuleClassifier
+from agent.perception.classifier import build_classifier
 from agent.perception.fast import FastPerception
 from agent.runtime import trees
 from agent.perception.ocr import OcrUnavailable, TesseractOcr
@@ -107,7 +107,7 @@ class Agent:
             # 비교군(월드모델 끔): 전이 그래프가 없고 기대를 세우지 않는다. 믿음은 그때그때의 관측 그대로다
             bare = dict(card.data)
             bare['transitions'] = []
-            self.world = WorldModel(type(card).from_dict(bare), emit)
+            self.world = WorldModel(type(card).from_dict(bare, getattr(card, 'base_dir', None)), emit)
             confirm = 1
         # 규칙 분류기는 "다른 규칙이 다 틀렸을 때의 기본 상태"를 신뢰도 0.5로 준다. 그것도 믿어야 한다.
         self.beliefs = BeliefUpdater(card, clock, emit, confirm_frames=confirm, min_confidence=0.5)
@@ -205,14 +205,15 @@ class Agent:
             elif place is not False:
                 self.place = place
         self.perception = FastPerception(
-            source, classifier or RuleClassifier(card.data['states']), self._on_observation,
-            clock=clock, emit=emit, hz=hz, extra_signals=extra_signals)
+            source, classifier or build_classifier(card), self._on_observation,
+            clock=clock, emit=emit, hz=hz, extra_signals=extra_signals,
+            motion_roi=card.motion_roi())
         # 느린 지각: 화면의 글자(과제 문구, 상호작용 안내)를 읽는다. OCR이 없으면 글자 없이 돈다
         rois = (card.data.get('screen') or {}).get('text_rois') or {}
         self.slow = None
         if rois:
             try:
-                self.slow = SlowPerception(source, rois, ocr or TesseractOcr(preprocess=True), self.bb,
+                self.slow = SlowPerception(source, rois, ocr or TesseractOcr(lang=card.ocr_lang(), preprocess=True), self.bb,
                                            clock=clock, emit=emit)
             except OcrUnavailable:
                 self.slow = None

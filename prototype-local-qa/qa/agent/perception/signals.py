@@ -15,6 +15,10 @@ _LUMA = np.array([0.299, 0.587, 0.114], dtype=np.float32)
 FLOW_MAX_SHIFT = (4, 3)
 """flow_bias가 썸네일을 미는 최대 칸 수 (가로, 세로)."""
 
+SELF_MOTION_SIZE = (64, 36)
+"""self_motion용 썸네일 크기 (너비, 높이). 기본 썸네일(32x18, 576칸)은 미니맵·HUD 사각형을 빼면 남는 칸이 거칠다.
+64x36은 2304칸으로 1280x720에서 한 칸이 20 px다. 비용은 프레임당 박스 축소 한 번 더다."""
+
 
 def _resize(image: np.ndarray, size: tuple[int, int]) -> Image.Image:
     """박스 평균으로 size=(너비, 높이)로 줄인다."""
@@ -48,6 +52,41 @@ def motion(prev_thumb: Optional[np.ndarray], thumb: np.ndarray) -> float:
     if prev_thumb is None:
         return 0.0
     return float(np.clip(np.abs(thumb - prev_thumb).mean(), 0.0, 1.0))
+
+
+def _cells(rect: Sequence[float], shape: tuple[int, int]) -> tuple[slice, slice]:
+    """비율 사각형이 조금이라도 겹치는 칸의 (행, 열) 구간. 칸 경계에 걸친 부동소수 오차는 1e-9로 눌러 한 칸이 새지 않게 한다."""
+    h, w = shape
+    x0, y0, x1, y1 = (min(1.0, max(0.0, float(v))) for v in rect)
+    cx0 = min(int(np.floor(x0 * w + 1e-9)), w - 1)
+    cy0 = min(int(np.floor(y0 * h + 1e-9)), h - 1)
+    cx1 = min(w, max(int(np.ceil(x1 * w - 1e-9)), cx0 + 1))
+    cy1 = min(h, max(int(np.ceil(y1 * h - 1e-9)), cy0 + 1))
+    return slice(cy0, cy1), slice(cx0, cx1)
+
+
+def cell_mask(shape: tuple[int, int], include: Sequence[float], exclude: Sequence[Sequence[float]] = ()) -> np.ndarray:
+    """썸네일 shape=(높이, 너비)의 칸 마스크(bool). include와 겹치는 칸에서 exclude와 겹치는 칸을 뺀 것이 참이다.
+    뺄 영역은 조금이라도 겹치면 뺀다(HUD 가장자리가 움직임으로 새지 않게)."""
+    mask = np.zeros(shape, dtype=bool)
+    mask[_cells(include, shape)] = True
+    for rect in exclude:
+        mask[_cells(rect, shape)] = False
+    return mask
+
+
+def masked_motion(prev_thumb: Optional[np.ndarray], thumb: np.ndarray, mask: np.ndarray,
+                  stat: str = 'mean') -> Optional[float]:
+    """마스크가 참인 칸의 칸별 절대 차이의 mean 또는 median(0..1). 남는 칸이 없으면 None, prev가 None이면 0."""
+    if stat not in ('mean', 'median'):
+        raise ValueError(f'stat은 mean 또는 median이어야 한다: {stat!r}')
+    if not mask.any():
+        return None
+    if prev_thumb is None:
+        return 0.0
+    diff = np.abs(thumb - prev_thumb)[mask]
+    value = diff.mean() if stat == 'mean' else np.median(diff)
+    return float(np.clip(value, 0.0, 1.0))
 
 
 def darkness(thumb: np.ndarray) -> float:

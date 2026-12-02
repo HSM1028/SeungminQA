@@ -127,6 +127,24 @@ class EvaluateTest(OfflineTestBase):
         self.assertGreaterEqual(r['per_frame_ms_p95'], r['per_frame_ms_p50'])
         json.dumps(r)
 
+    def test_card_template_path_resolves_from_the_card_folder(self):
+        """오프라인 채점도 실행과 같은 분류기(build_classifier)를 쓴다. 템플릿 상대 경로는 카드 폴더 기준이다."""
+        rng = np.random.default_rng(1)
+        patch = rng.integers(0, 255, (10, 12, 3), dtype=np.uint8)
+        card_dir = self.dir / 'card'
+        card_dir.mkdir()
+        Image.fromarray(patch).save(card_dir / 'tpl.png')
+        data = make_card_dict()
+        data['states']['menu']['detect'] = [{'template': {'path': 'tpl.png', 'gt': 0.9}}]
+        (card_dir / 'gamecard.json').write_text(json.dumps(data), encoding='utf-8')
+        card = GameCard.load(card_dir / 'gamecard.json')
+        path = write_frames(self.dir, [GRAY, GRAY], truths=['menu', 'menu'])
+        marked = solid(GRAY)
+        marked[5:15, 20:32] = patch
+        Image.fromarray(marked).save(self.dir / 'frames' / '0000.png')
+        r = offline.evaluate(path, 'C1', GROUPS, card)
+        self.assertEqual(r['confusion'], {'menu': {'menu': 1, 'unknown': 1}})
+
     def test_wrong_truth_shows_in_confusion(self):
         path = write_frames(self.dir, [BRIGHT, DARK], truths=['loading', 'loading'])
         r = offline.evaluate(path, 'C1', GROUPS, self.card)

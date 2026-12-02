@@ -7,7 +7,7 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 
-from agent.contracts import Clock, Emit, FrameSource, Observation, default_clock, null_emit
+from agent.contracts import SELF_MOTION, Clock, Emit, FrameSource, Observation, default_clock, null_emit
 from agent.perception import signals as sg
 
 _STAGES = ('grab', 'signals', 'classify', 'publish', 'total')
@@ -36,13 +36,17 @@ class FastPerception:
     분류기가 실패한 프레임은 관측 없이 None이다(프레임은 처리한 것으로 친다).
     콜백이 실패해도 관측은 돌려준다.
     Observation.t_ns는 프레임의 t_ns다. extra_signals의 값은 기본 신호를 덮어쓸 수 있다.
+    motion_roi(GameCard.motion_roi())가 있으면 self_motion 신호를 더한다: 64x36 회색조 썸네일(sg.SELF_MOTION_SIZE)의
+    칸 중 include에서 exclude를 뺀 칸의 칸별 변화(mean 또는 median). 앞 프레임이 없으면 0, 남는 칸이 없으면 신호를 내지 않는다.
+    없으면(None) 신호도 동작도 그대로다.
     """
 
     def __init__(self, source: FrameSource, classifier: Any,
                  on_observation: Callable[[Observation], None],
                  clock: Clock = default_clock, emit: Emit = null_emit,
                  hz: float = 10, event_hz: float = 2,
-                 extra_signals: Optional[list[Callable[[np.ndarray], dict]]] = None) -> None:
+                 extra_signals: Optional[list[Callable[[np.ndarray], dict]]] = None,
+                 motion_roi: Optional[dict] = None) -> None:
         if hz <= 0:
             raise ValueError('hz는 0보다 커야 한다')
         self._source = source
@@ -56,6 +60,13 @@ class FastPerception:
         self._lock = threading.RLock()
         self._last_frame_id: Optional[int] = None
         self._prev_thumb: Optional[np.ndarray] = None
+        self._self_stat = (motion_roi or {}).get('stat', 'mean')
+        self._self_mask: Optional[np.ndarray] = None
+        if motion_roi is not None:
+            shape = (sg.SELF_MOTION_SIZE[1], sg.SELF_MOTION_SIZE[0])
+            self._self_mask = sg.cell_mask(shape, motion_roi.get('include', [0.0, 0.0, 1.0, 1.0]),
+                                           motion_roi.get('exclude', []))
+        self._prev_self_thumb: Optional[np.ndarray] = None
         self._last_event_ns: Optional[int] = None
         self._processed = 0
         self._errors = 0
@@ -83,6 +94,12 @@ class FastPerception:
             'flow_y': fy,
         }
         self._prev_thumb = thumb
+        if self._self_mask is not None:
+            self_thumb = sg.thumbnail(image, sg.SELF_MOTION_SIZE)
+            value = sg.masked_motion(self._prev_self_thumb, self_thumb, self._self_mask, self._self_stat)
+            self._prev_self_thumb = self_thumb
+            if value is not None:
+                out[SELF_MOTION] = value
         for fn in self._extra:
             try:
                 out.update(fn(image))

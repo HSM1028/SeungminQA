@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -99,6 +100,9 @@ def _check_states(states: Any, out: list[str]) -> None:
             out.append(f'{w}: 이름 unknown은 부류도 unknown이어야 함')
         if not isinstance(st.get('detect'), list):
             out.append(f'{w}.detect: 목록이 아님')
+        else:
+            for i, rule in enumerate(st['detect']):
+                _check_detect_rule(f'{w}.detect[{i}]', rule, out)
 
 
 def _check_transitions(trs: Any, states: Any, out: list[str]) -> None:
@@ -298,6 +302,127 @@ def _check_perception(spec: Any, out: list[str]) -> None:
                 out.append(f'perception.landmarks.{kind}.min_area: 0..1이어야 함')
             if 'height_m' in m and (not _num(m['height_m']) or m['height_m'] < 0):
                 out.append(f'perception.landmarks.{kind}.height_m: 0 이상이어야 함')
+    if spec.get('motion_roi') is not None:        # null은 없는 것과 같다
+        _check_motion_roi(spec['motion_roi'], out)
+    if spec.get('knn') is not None:
+        _check_knn(spec['knn'], out)
+
+
+DEFAULT_KNN = {'k': 3, 'min_confidence': 0.6}
+"""perception.knn에서 적지 않은 값."""
+
+MOTION_STATS = ('mean', 'median')
+"""perception.motion_roi.stat으로 쓸 수 있는 값."""
+
+DEFAULT_TEMPLATE_GT = 0.8
+"""detect 규칙 template의 문턱(gt)을 적지 않았을 때의 값."""
+
+DEFAULT_WINDOW_WAIT_S = 60
+"""build.window_wait_s를 적지 않았을 때의 값."""
+
+DEFAULT_OCR_LANG = 'eng'
+
+_OCR_LANG = re.compile(r'^[A-Za-z_]+(\+[A-Za-z_]+)*$')
+
+
+def _rect(v: Any) -> bool:
+    """비율 좌표 [x0, y0, x1, y1]: 0..1이고 x0 < x1, y0 < y1."""
+    return (isinstance(v, (list, tuple)) and len(v) == 4 and all(_num(c) and 0 <= c <= 1 for c in v)
+            and v[0] < v[2] and v[1] < v[3])
+
+
+_HSV_MAX = (179, 255, 255)
+
+
+def _hsv(v: Any) -> bool:
+    """OpenCV 단위의 HSV [h, s, v]: H 0..179, S·V 0..255."""
+    return (isinstance(v, (list, tuple)) and len(v) == 3
+            and all(_num(c) and 0 <= c <= m for c, m in zip(v, _HSV_MAX)))
+
+
+def _check_motion_roi(spec: Any, out: list[str]) -> None:
+    w = 'perception.motion_roi'
+    if not isinstance(spec, dict):
+        out.append(f'{w}: 객체가 아님')
+        return
+    exclude = spec.get('exclude', [])
+    if not isinstance(exclude, list) or not all(_rect(r) for r in exclude):
+        out.append(f'{w}.exclude: 비율 사각형 [x0, y0, x1, y1]의 목록이어야 함')
+    if 'include' in spec and not _rect(spec['include']):
+        out.append(f'{w}.include: 비율 사각형 [x0, y0, x1, y1]이어야 함')
+    inc = spec.get('include', [0, 0, 1, 1])
+    if _rect(inc) and isinstance(exclude, list) and any(
+            _rect(r) and r[0] <= inc[0] and r[1] <= inc[1] and r[2] >= inc[2] and r[3] >= inc[3] for r in exclude):
+        out.append(f'{w}.exclude: include 영역을 통째로 덮는 사각형이 있음(잴 곳이 남지 않는다)')
+    if 'stat' in spec and spec['stat'] not in MOTION_STATS:
+        out.append(f'{w}.stat: {list(MOTION_STATS)} 중 하나여야 함')
+
+
+def _check_knn(spec: Any, out: list[str]) -> None:
+    w = 'perception.knn'
+    if not isinstance(spec, dict):
+        out.append(f'{w}: 객체가 아님')
+        return
+    if not _text(spec.get('path')):
+        out.append(f'{w}.path: 비어 있지 않은 문자열이어야 함')
+    if 'k' in spec and (not _int(spec['k']) or spec['k'] < 1):
+        out.append(f'{w}.k: 1 이상 정수여야 함')
+    if 'min_confidence' in spec and (not _num(spec['min_confidence']) or not 0 <= spec['min_confidence'] <= 1):
+        out.append(f'{w}.min_confidence: 0..1이어야 함')
+
+
+def _check_detect_rule(where: str, rule: Any, out: list[str]) -> None:
+    """detect 규칙 하나의 template·hsv_frac 형식. 다른 조건 키는 분류기가 만들 때 검사한다."""
+    if not isinstance(rule, dict):
+        return
+    if 'template' in rule:
+        t = rule['template']
+        w = f'{where}.template'
+        if not isinstance(t, dict):
+            out.append(f'{w}: 객체가 아님')
+        else:
+            if not _text(t.get('path')):
+                out.append(f'{w}.path: 비어 있지 않은 문자열이어야 함')
+            if 'rect' in t and not _rect(t['rect']):
+                out.append(f'{w}.rect: 비율 사각형 [x0, y0, x1, y1]이어야 함')
+            if 'gt' in t and (not _num(t['gt']) or not 0 <= t['gt'] <= 1):
+                out.append(f'{w}.gt: 0..1이어야 함')
+            if 'ref_width' in t and (not _int(t['ref_width']) or t['ref_width'] < 1):
+                out.append(f'{w}.ref_width: 1 이상 정수여야 함')
+    if 'hsv_frac' in rule:
+        h = rule['hsv_frac']
+        w = f'{where}.hsv_frac'
+        if not isinstance(h, dict):
+            out.append(f'{w}: 객체가 아님')
+        else:
+            if 'rect' in h and not _rect(h['rect']):
+                out.append(f'{w}.rect: 비율 사각형 [x0, y0, x1, y1]이어야 함')
+            ok = True
+            for k in ('hsv_lo', 'hsv_hi'):
+                if not _hsv(h.get(k)):
+                    ok = False
+                    out.append(f'{w}.{k}: [H 0..179, S 0..255, V 0..255] 숫자 세 개여야 함')
+            if ok and any(lo > hi for lo, hi in zip(h['hsv_lo'], h['hsv_hi'])):
+                out.append(f'{w}: hsv_lo가 hsv_hi보다 큰 채널이 있음(색상은 돌아 넘지 않는다. 빨강은 규칙 둘로)')
+            if 'gt' not in h and 'lt' not in h:
+                out.append(f'{w}: gt나 lt 중 하나는 있어야 함')
+            bounds_ok = True
+            for k in ('gt', 'lt'):
+                if k in h and (not _num(h[k]) or not 0 <= h[k] <= 1):
+                    bounds_ok = False
+                    out.append(f'{w}.{k}: 0..1이어야 함')
+            if bounds_ok and 'gt' in h and 'lt' in h and h['gt'] >= h['lt']:
+                out.append(f'{w}: gt가 lt보다 작아야 함(아니면 늘 거짓)')
+
+
+def _check_screen(spec: Any, out: list[str]) -> None:
+    """screen 섹션(선택). 지금은 ocr_lang만 검사한다(text_rois는 쓰는 쪽이 읽는다)."""
+    if not isinstance(spec, dict):
+        out.append('screen: 객체가 아님')
+        return
+    lang = spec.get('ocr_lang')
+    if lang is not None and (not isinstance(lang, str) or not _OCR_LANG.match(lang)):
+        out.append('screen.ocr_lang: "eng", "kor+eng" 같은 Tesseract 언어 이름이어야 함')
 
 
 def _check_loop(loop: Any, out: list[str]) -> None:
@@ -363,6 +488,12 @@ def validate_card(data: Any) -> list[str]:
             for f in ('process', 'window_title'):
                 if not _text(b.get(f)):
                     out.append(f'build.{f}: 비어 있지 않은 문자열이어야 함')
+            if 'launch' in b and b['launch'] is not None and not _text(b['launch']):
+                out.append('build.launch: null 또는 비어 있지 않은 문자열이어야 함')
+            if 'window_wait_s' in b and (not _num(b['window_wait_s']) or b['window_wait_s'] <= 0):
+                out.append('build.window_wait_s: 양수여야 함')
+    if data.get('screen') is not None:           # 쓰는 쪽이 null을 없는 것으로 읽는다(freespace.py)
+        _check_screen(data['screen'], out)
     for f in ('capabilities', 'objective_types'):
         if f in data and not isinstance(data[f], dict):
             out.append(f'{f}: 객체가 아님')
@@ -403,15 +534,20 @@ def validate_card(data: Any) -> list[str]:
 
 @dataclass(frozen=True, eq=False)
 class GameCard:
-    """검증을 통과한 카드. 안의 데이터는 복사본이고, 조회 결과도 복사본이라 밖에서 못 바꾼다."""
+    """검증을 통과한 카드. 안의 데이터는 복사본이고, 조회 결과도 복사본이라 밖에서 못 바꾼다.
+
+    base_dir는 카드의 상대 경로(템플릿, kNN 자료)를 푸는 기준 폴더다. load가 카드 파일의 폴더로 채운다.
+    """
     data: Any
+    base_dir: Optional[Path] = None
 
     @classmethod
-    def from_dict(cls, d: Any) -> 'GameCard':
+    def from_dict(cls, d: Any, base_dir: Any = None) -> 'GameCard':
+        """dict로 카드를 만든다. 다른 카드를 고쳐 다시 만들 때는 상대 경로가 풀리도록 base_dir=card.base_dir를 넘긴다."""
         problems = validate_card(d)
         if problems:
             raise CardError(problems)
-        return cls(copy.deepcopy(d))
+        return cls(copy.deepcopy(d), Path(base_dir) if base_dir is not None else None)
 
     @classmethod
     def load(cls, path: Any) -> 'GameCard':
@@ -421,7 +557,47 @@ class GameCard:
                 d = json.load(f)
         except (OSError, ValueError) as e:
             raise CardError([f'카드를 읽을 수 없음: {e}']) from e
-        return cls.from_dict(d)
+        return cls.from_dict(d, Path(path).resolve().parent)
+
+    def resolve_path(self, p: Any) -> Path:
+        """카드에 적힌 경로. 절대 경로는 그대로, 상대 경로는 base_dir 기준(없으면 현재 폴더 기준)."""
+        path = Path(p)
+        if path.is_absolute() or self.base_dir is None:
+            return path
+        return self.base_dir / path
+
+    def motion_roi(self) -> Optional[dict]:
+        """자기 움직임 영역 {'exclude': [사각형, ...], 'include': 사각형, 'stat': 'mean'|'median'}.
+        카드에 적지 않은 값은 기본값(뺄 영역 없음, 화면 전체, mean). perception.motion_roi가 없으면 None(self_motion을 내지 않는다)."""
+        spec = (self.data.get('perception') or {}).get('motion_roi')
+        if spec is None:
+            return None
+        spec = copy.deepcopy(spec)
+        return {'exclude': [list(r) for r in spec.get('exclude', [])],
+                'include': list(spec.get('include', [0.0, 0.0, 1.0, 1.0])),
+                'stat': spec.get('stat', 'mean')}
+
+    def knn(self) -> Optional[dict]:
+        """kNN 설정 {'path': 푼 경로(Path), 'k', 'min_confidence'}. perception.knn이 없으면 None(규칙만 쓴다)."""
+        spec = (self.data.get('perception') or {}).get('knn')
+        if spec is None:
+            return None
+        out = copy.deepcopy(DEFAULT_KNN)
+        out.update({k: copy.deepcopy(v) for k, v in spec.items() if k in ('k', 'min_confidence')})
+        out['path'] = self.resolve_path(spec['path'])
+        return out
+
+    def launch(self) -> Optional[str]:
+        """게임을 띄우는 문자열(build.launch). 없으면 None."""
+        return self.data['build'].get('launch') or None
+
+    def window_wait_s(self) -> float:
+        """게임 창을 기다리는 초(build.window_wait_s). 없으면 DEFAULT_WINDOW_WAIT_S."""
+        return float(self.data['build'].get('window_wait_s', DEFAULT_WINDOW_WAIT_S))
+
+    def ocr_lang(self) -> str:
+        """Tesseract 언어(screen.ocr_lang). 없으면 'eng'."""
+        return (self.data.get('screen') or {}).get('ocr_lang') or DEFAULT_OCR_LANG
 
     @property
     def game(self) -> str:

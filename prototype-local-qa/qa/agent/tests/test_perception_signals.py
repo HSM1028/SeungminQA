@@ -163,5 +163,115 @@ class FlowBiasTest(unittest.TestCase):
         self.assertLessEqual(abs(fy), 1.0)
 
 
+def hud_frame(seed=0, hud=None):
+    """1280x720 장면. hud=(x0, y0, x1, y1) 픽셀 사각형이 있으면 그 안을 seed가 1이면 어둡게(40), 아니면 밝게(220) 채운다."""
+    img = np.random.default_rng(100).integers(0, 255, (720, 1280, 3), dtype=np.uint8)
+    img = np.repeat(np.repeat(img[::40, ::40], 40, axis=0), 40, axis=1)[:720, :1280].copy()
+    if hud is not None:
+        x0, y0, x1, y1 = hud
+        img[y0:y1, x0:x1] = 40 if seed == 1 else 220
+    return img
+
+
+MINIMAP = [0.8, 0.0, 1.0, 0.3]
+MINIMAP_PX = (1024, 0, 1280, 216)
+
+
+class CellMaskTest(unittest.TestCase):
+    SHAPE = (36, 64)
+
+    def test_default_include_is_everything(self):
+        self.assertTrue(sg.cell_mask(self.SHAPE, [0, 0, 1, 1]).all())
+
+    def test_exclude_removes_overlapping_cells(self):
+        m = sg.cell_mask(self.SHAPE, [0, 0, 1, 1], [MINIMAP])
+        self.assertEqual(m.shape, self.SHAPE)
+        self.assertFalse(m[0, 51:].any())          # 0.8*64 = 51.2 -> 51번 칸부터 뺀다(조금이라도 겹치면 뺀다)
+        self.assertTrue(m[0, :51].all())
+        self.assertFalse(m[:11, 63].any())         # 0.3*36 = 10.8 -> 0..10행
+        self.assertTrue(m[11:, 51:].all())
+
+    def test_cell_edges_do_not_leak_on_float_error(self):
+        # 0.1*30 같은 값이 칸 경계 바로 위로 올라가도 한 칸이 더 빠지면 안 된다
+        m = sg.cell_mask((10, 30), [0, 0, 1, 1], [[0.0, 0.0, 0.1, 1.0]])
+        self.assertEqual(int((~m[0]).sum()), 3)
+
+    def test_include_limits_cells(self):
+        m = sg.cell_mask(self.SHAPE, [0, 0.5, 1, 1])
+        self.assertFalse(m[:18].any())
+        self.assertTrue(m[18:].all())
+
+    def test_include_minus_exclude(self):
+        m = sg.cell_mask(self.SHAPE, [0, 0, 0.5, 0.5], [[0.25, 0.0, 0.5, 0.5]])
+        self.assertEqual(int(m.sum()), 18 * 16)
+
+    def test_everything_excluded_leaves_nothing(self):
+        self.assertFalse(sg.cell_mask(self.SHAPE, [0, 0, 0.5, 0.5], [[0, 0, 0.6, 0.6]]).any())
+
+
+class MaskedMotionTest(unittest.TestCase):
+    SHAPE = (36, 64)
+
+    def thumbs(self, a, b):
+        return sg.thumbnail(a, sg.SELF_MOTION_SIZE), sg.thumbnail(b, sg.SELF_MOTION_SIZE)
+
+    def test_size_constant(self):
+        self.assertEqual(sg.SELF_MOTION_SIZE, (64, 36))
+
+    def test_first_frame_is_zero(self):
+        mask = sg.cell_mask(self.SHAPE, [0, 0, 1, 1])
+        self.assertEqual(sg.masked_motion(None, sg.thumbnail(hud_frame(), sg.SELF_MOTION_SIZE), mask), 0.0)
+
+    def test_empty_mask_is_none(self):
+        mask = np.zeros(self.SHAPE, dtype=bool)
+        t = sg.thumbnail(hud_frame(), sg.SELF_MOTION_SIZE)
+        self.assertIsNone(sg.masked_motion(t, t, mask))
+        self.assertIsNone(sg.masked_motion(None, t, mask))     # 첫 프레임이어도 잴 칸이 없으면 None
+
+    def test_full_mask_mean_equals_plain_motion(self):
+        a, b = self.thumbs(solid(30), solid(130))
+        mask = sg.cell_mask(self.SHAPE, [0, 0, 1, 1])
+        self.assertAlmostEqual(sg.masked_motion(a, b, mask), sg.motion(a, b), places=6)
+
+    def test_hud_only_change_is_zero_when_masked(self):
+        a, b = self.thumbs(hud_frame(1, MINIMAP_PX), hud_frame(2, MINIMAP_PX))
+        plain = sg.motion(a, b)
+        masked = sg.masked_motion(a, b, sg.cell_mask(self.SHAPE, [0, 0, 1, 1], [MINIMAP]))
+        self.assertGreater(plain, 0.01)
+        self.assertEqual(masked, 0.0)
+
+    def test_scene_change_outside_hud_is_seen(self):
+        a = hud_frame(1, MINIMAP_PX)
+        b = hud_frame(1, MINIMAP_PX)
+        b[300:700, 100:900] = 255 - b[300:700, 100:900]
+        ta, tb = self.thumbs(a, b)
+        self.assertGreater(sg.masked_motion(ta, tb, sg.cell_mask(self.SHAPE, [0, 0, 1, 1], [MINIMAP])), 0.05)
+
+    def test_median_ignores_a_small_moving_patch_but_mean_does_not(self):
+        a = np.zeros(self.SHAPE, dtype=np.float32)
+        b = a.copy()
+        b[:4, :8] = 1.0                                     # 2304칸 중 32칸(1.4%)만 크게 바뀐다
+        mask = np.ones(self.SHAPE, dtype=bool)
+        self.assertGreater(sg.masked_motion(a, b, mask, 'mean'), 0.01)
+        self.assertEqual(sg.masked_motion(a, b, mask, 'median'), 0.0)
+
+    def test_median_of_odd_cells(self):
+        a = np.zeros((1, 3), dtype=np.float32)
+        b = np.array([[0.1, 0.5, 0.2]], dtype=np.float32)
+        self.assertAlmostEqual(sg.masked_motion(a, b, np.ones((1, 3), dtype=bool), 'median'), 0.2, places=6)
+        self.assertAlmostEqual(sg.masked_motion(a, b, np.ones((1, 3), dtype=bool), 'mean'), 0.8 / 3, places=6)
+
+    def test_unknown_stat_rejected(self):
+        t = sg.thumbnail(solid(1), sg.SELF_MOTION_SIZE)
+        with self.assertRaises(ValueError):
+            sg.masked_motion(t, t, np.ones(self.SHAPE, dtype=bool), 'max')
+
+    def test_result_is_a_python_float_in_range(self):
+        a, b = self.thumbs(solid(0), solid(255))
+        v = sg.masked_motion(a, b, sg.cell_mask(self.SHAPE, [0, 0, 1, 1]))
+        self.assertIs(type(v), float)
+        self.assertLessEqual(v, 1.0)
+
+
 if __name__ == '__main__':
     unittest.main()

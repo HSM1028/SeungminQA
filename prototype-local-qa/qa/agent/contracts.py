@@ -72,11 +72,11 @@ EVENT_DATA = {
     'capture_stale': 'age_ms',
     'capture_error': 'error',
     'intent': 'kind, key, ms, dx, dy, x, y, tag',
-    'input_sent': 'key, down, dx, dy, tag',                # 실제 SendInput 한 번. key가 None이면 마우스 이동
-    'input_released': 'keys, reason',
+    'input_sent': 'key, down, dx, dy, tag, proc_ns',       # 실제 SendInput 한 번. key가 None이면 마우스 이동. proc_ns: 입력 프로세스 시계(perf_counter_ns)
+    'input_released': 'keys, reason, proc_ns',              # proc_ns·hook_ns는 입력 코어가 낸 사건에만 있다. 부모가 대신 낸 사건(연결 끊김 등)에는 없으니 .get으로 읽는다
     'input_rejected': 'reason, kind, key',
     'input_ack': 'seq, frame, latency_ms',                 # 가상 입력: 게임이 그 입력을 적용했다
-    'stop_latched': 'source',                              # f8 | file | api
+    'stop_latched': 'source, hook_ns, proc_ns',            # f8 | file | api. hook_ns: 훅이 F8 키다운을 본 시각(훅이 아니면 None)
     'heartbeat_lost': 'gap_ms',
     'operator_input': 'device',                            # keyboard | mouse (사람의 물리 입력)
     'intervention_mark': '',
@@ -222,6 +222,39 @@ STATE_CLASSES = ('gameplay', 'loading', 'cutscene', 'menu', 'dialog', 'dead', 'f
 
 UNKNOWN_STATE = 'unknown'
 
+SELF_MOTION = 'self_motion'
+"""가림 영역을 뺀 화면 변화 신호의 이름(Observation.signals 참조)."""
+
+CARD_KEYS = {
+    # 게임 카드의 선택 키(12-11 세 게임 적용, K0). 키 경로: 형식과 기본값. 사각형은 비율 좌표 [x0, y0, x1, y1](0..1).
+    # HSV는 OpenCV 단위(H 0..179, S·V 0..255). 상대 경로는 카드 파일이 있는 폴더 기준이다.
+    # 조회는 world/gamecard.py의 GameCard 메서드(괄호 안)가 한다. 검증기는 아래 키의 형식만 보고 모르는 키는 무시한다.
+    'states.<s>.detect[].template':
+        '{"path": 템플릿 그림, "rect"?: 찾을 영역(기본 화면 전체), "gt"?: 문턱 0..1(기본 0.8), '
+        '"ref_width"?: 템플릿을 자른 프레임 전체의 너비(px). 주면 지금 프레임 너비에 맞춰 템플릿 크기를 바꾼다. 없으면 그대로} '
+        '회색조로 바꿔 cv2.TM_CCOEFF_NORMED로 찾고, 영역 안 최댓값이 gt보다 크면 참. 템플릿이 영역보다 크면 거짓. '
+        '전체 화면 탐색은 규칙 하나에 1280x720 약 15 ms, 1920x1080 약 36 ms라 rect를 늘 준다(10 Hz 예산 100 ms)',
+    'states.<s>.detect[].hsv_frac':
+        '{"rect"?: 영역(기본 화면 전체), "hsv_lo": [h, s, v], "hsv_hi": [h, s, v], "gt"?: 0..1, "lt"?: 0..1} '
+        '영역에서 색 범위 안(양 끝 포함)에 드는 픽셀 비율이 gt보다 크고 lt보다 작다. gt·lt 중 하나 이상, 둘 다면 gt < lt. '
+        '채널마다 lo <= hi이고 색상은 돌아 넘지 않는다(빨강은 규칙 둘로)',
+    'perception.motion_roi':
+        '{"exclude": [사각형, ...] 미니맵·HUD처럼 움직임에서 뺄 영역, "include"?: 사각형(기본 화면 전체), '
+        '"stat"?: "mean" | "median"(남은 칸별 변화의 평균 또는 중앙값, 기본 mean)} → 신호 self_motion (motion_roi()). '
+        '칸은 64x36 회색조 썸네일의 칸이고(1280x720에서 20px), include·exclude 모두 사각형과 조금이라도 겹치는 칸을 '
+        '포함·제외한다. 앞 프레임이 없으면 0(motion과 같다), 남는 칸이 없으면 self_motion을 내지 않는다',
+    'perception.knn':
+        '{"path": 라벨 프레임 폴더(<path>/<상태 이름>/*.png|jpg) 또는 ThumbnailKnn.save가 쓴 .npz, '
+        '"k"?: 이웃 수(기본 3), "min_confidence"?: 체인에서 규칙 답을 그대로 쓸 문턱(기본 0.6)} '
+        '있으면 분류기가 규칙 → kNN 체인이 된다 (knn())',
+    'build.launch':
+        '게임을 띄우는 문자열. "steam://rungameid/<id>" 같은 URI나 실행 파일 경로. 실행을 요청했을 때만 쓴다 (launch())',
+    'build.window_wait_s':
+        '게임 창이 뜰 때까지 기다리는 초(양수, 기본 60). 런처가 오래 걸리는 게임에 쓴다 (window_wait_s())',
+    'screen.ocr_lang':
+        'Tesseract 언어("eng", "kor", "eng+kor" 등, 기본 "eng") (ocr_lang())',
+}
+
 
 @dataclass(frozen=True)
 class Observation:
@@ -233,7 +266,9 @@ class Observation:
                motion(0..1 화면 변화), dark(0..1), letterbox(bool),
                route_bearing(도, 왼쪽 음수), route_remaining(0..1), prompt(str),
                near_wall(0..1, 1이 바로 앞), prompt_on(bool, 안내 상자가 떠 있다),
-               door_seen(bool), door_bearing(도, 정면 0·왼쪽 음수), door_width(0..1 화면 폭 비율).
+               door_seen(bool), door_bearing(도, 정면 0·왼쪽 음수), door_width(0..1 화면 폭 비율),
+               self_motion(0..1, 카드에 perception.motion_roi가 있을 때만. 미니맵·HUD 같은 가림 영역을 뺀
+               화면 변화다. 막힘·부딪힘·진행 판정은 이 값이 있으면 motion보다 먼저 쓴다).
     landmarks  {kind: {'u','v','area','width'}}. 화면에서 찾은 색 단서. u는 오른쪽이 +, v는 아래가 +(-1..1),
                area·width는 화면 대비 비율. 카드에 perception.landmarks가 있을 때만 있다.
     """

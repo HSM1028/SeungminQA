@@ -16,7 +16,7 @@ from typing import Any, Mapping, Optional
 
 import numpy as np
 
-from agent.contracts import Actuator, Belief, Blackboard, Emit, Intent, Observation, Pose
+from agent.contracts import SELF_MOTION, Actuator, Belief, Blackboard, Emit, Intent, Observation, Pose
 from agent.slm import requests as slm_requests
 from agent.world.landmarks import project_to_plane
 from agent.world.odometry import STILL_MOTION
@@ -138,11 +138,20 @@ def _move_keys(card) -> list[str]:
     return out
 
 
-def _motion(obs: Optional[Observation]) -> Optional[float]:
+def _motion_signal(obs: Optional[Observation]) -> tuple[Optional[str], Optional[float]]:
+    """막힘·부딪힘·진행 판정이 쓰는 화면 변화 신호의 (이름, 값). self_motion(가림 영역을 뺀 값)이 숫자로 있으면 그것을,
+    없으면 motion을 쓴다. 둘 다 없으면 (None, None)."""
     if obs is None:
-        return None
-    value = obs.signals.get('motion')
-    return float(value) if isinstance(value, (int, float)) else None
+        return None, None
+    for name in (SELF_MOTION, 'motion'):
+        value = obs.signals.get(name)
+        if isinstance(value, (int, float)):
+            return name, float(value)
+    return None, None
+
+
+def _motion(obs: Optional[Observation]) -> Optional[float]:
+    return _motion_signal(obs)[1]
 
 
 class StuckMonitor:
@@ -311,11 +320,11 @@ class ProgressMonitor:
             return
         if (now_ns - self._last_ns) / 1e6 < self.every_ms:
             return
-        motion = _motion(obs)
+        signal, motion = _motion_signal(obs)
         turned = (now_ns - tracker.last_look_ns) / 1e6 < 400
         if motion is not None and motion > self.motion_ok and not turned \
                 and tracker.active_recently(self._keys, now_ns):
-            self._fire('motion', motion, now_ns)
+            self._fire(signal, motion, now_ns)
 
     def _fire(self, signal: str, value: float, now_ns: int) -> None:
         self._last_ns = now_ns

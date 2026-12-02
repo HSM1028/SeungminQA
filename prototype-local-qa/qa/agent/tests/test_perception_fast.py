@@ -287,5 +287,82 @@ class SetupTest(unittest.TestCase):
         self.assertEqual(rig.feed(1).state, UNKNOWN_STATE)
 
 
+class SelfMotionTest(unittest.TestCase):
+    """motion_roi가 있을 때만 self_motion을 낸다. 없으면 신호 집합이 예전과 같다."""
+    OLD_KEYS = {'motion', 'dark', 'letterbox', 'place', 'flow_x', 'flow_y'}
+    ROI = {'exclude': [[0.8, 0.0, 1.0, 0.3]], 'include': [0.0, 0.0, 1.0, 1.0], 'stat': 'mean'}
+
+    def feed_img(self, rig, frame_id, image):
+        rig.source.put(frame_id, image, t_ns=rig.clock())
+        return rig.fp.step()
+
+    def scene(self, seed):
+        base = np.random.default_rng(7).integers(0, 255, (18, 32, 3), dtype=np.uint8)
+        img = np.repeat(np.repeat(base, 10, axis=0), 10, axis=1).copy()      # 180x320
+        img[0:54, 256:320] = 40 if seed == 1 else 220                        # HUD 구석
+        return img
+
+    def test_without_motion_roi_signal_keys_are_the_old_ones(self):
+        rig = Rig()
+        for i, v in enumerate((0, 255, 10)):
+            self.assertEqual(set(rig.feed(i + 1, value=v).signals), self.OLD_KEYS)
+        rig = Rig(motion_roi=None)
+        self.assertEqual(set(rig.feed(1).signals), self.OLD_KEYS)
+
+    def test_signals_are_unchanged_by_motion_roi_except_the_new_key(self):
+        a, b = Rig(), Rig(motion_roi=self.ROI)
+        for i, v in enumerate((0, 255, 40)):
+            old, new = a.feed(i + 1, value=v).signals, b.feed(i + 1, value=v).signals
+            self.assertIn('self_motion', new)
+            self.assertEqual({k: x for k, x in new.items() if k != 'self_motion'}, old)
+
+    def test_first_frame_is_zero_then_follows_scene(self):
+        rig = Rig(motion_roi=self.ROI)
+        self.assertEqual(rig.feed(1, value=0).signals['self_motion'], 0.0)
+        self.assertAlmostEqual(rig.feed(2, value=255).signals['self_motion'], 1.0, places=5)
+        self.assertEqual(rig.feed(3, value=255).signals['self_motion'], 0.0)
+
+    def test_hud_change_moves_motion_but_not_self_motion(self):
+        rig = Rig(motion_roi=self.ROI)
+        first = self.feed_img(rig, 1, self.scene(1))
+        second = self.feed_img(rig, 2, self.scene(2))
+        self.assertEqual(second.signals['self_motion'], 0.0)
+        self.assertGreater(second.signals['motion'], 0.02)
+        self.assertEqual(first.signals['self_motion'], 0.0)
+
+    def test_stat_median_is_used(self):
+        roi = dict(self.ROI, stat='median')
+        rig = Rig(motion_roi=roi)
+        small = np.full((H, W, 3), 100, dtype=np.uint8)
+        moved = small.copy()
+        moved[:20, :40] = 255                     # 화면의 아주 작은 조각만 바뀐다
+        self.feed_img(rig, 1, small)
+        self.assertEqual(self.feed_img(rig, 2, moved).signals['self_motion'], 0.0)
+        rig2 = Rig(motion_roi=self.ROI)
+        self.feed_img(rig2, 1, small)
+        self.assertGreater(self.feed_img(rig2, 2, moved).signals['self_motion'], 0.0)
+
+    def test_no_cell_left_omits_the_signal(self):
+        roi = {'exclude': [[0.0, 0.0, 1.0, 1.0]], 'include': [0.0, 0.0, 1.0, 1.0], 'stat': 'mean'}
+        rig = Rig(motion_roi=roi)
+        self.assertEqual(set(rig.feed(1).signals), self.OLD_KEYS)
+        self.assertEqual(set(rig.feed(2, value=255).signals), self.OLD_KEYS)
+
+    def test_classifier_and_json_see_self_motion(self):
+        clf = FixedClassifier()
+        rig = Rig(clf, motion_roi=self.ROI)
+        rig.feed(1)
+        self.assertIn('self_motion', clf.calls[0])
+        json.dumps(dict(rig.observations[0].signals))
+
+    def test_extra_signals_may_override_self_motion(self):
+        rig = Rig(motion_roi=self.ROI, extra_signals=[lambda image: {'self_motion': 0.5}])
+        self.assertEqual(rig.feed(1).signals['self_motion'], 0.5)
+
+    def test_motion_roi_with_defaults_only_exclude(self):
+        rig = Rig(motion_roi={'exclude': [[0.8, 0.0, 1.0, 0.3]]})
+        self.assertEqual(rig.feed(1).signals['self_motion'], 0.0)
+
+
 if __name__ == '__main__':
     unittest.main()

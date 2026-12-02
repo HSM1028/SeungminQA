@@ -12,6 +12,7 @@ from __future__ import annotations
 import ctypes as C
 import queue
 import threading
+import time
 from ctypes import wintypes as W
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,6 +33,7 @@ OPERATOR_EVENT_GAP_MS = 250      # operator_input 사건 최소 간격(기기별
 SELF_MOVE_GRACE_MS = 50          # point로 커서를 옮긴 직후의 마우스 알림은 사람 입력으로 보지 않는다
 RETRY_BASE_MS = 250              # 해제 실패 재시도 간격(두 배씩, 최대 RETRY_MAX_MS)
 RETRY_MAX_MS = 2000
+CLOCKED_EVENTS = frozenset({'input_sent', 'stop_latched', 'input_released'})   # data에 proc_ns(입력 프로세스 시계)를 붙이는 사건
 
 
 def _ns(ms: float) -> int:
@@ -60,6 +62,7 @@ class InputCore:
         self._pause_ns = _ns(operator_pause_ms)
         self._lock = threading.Lock()                 # 훅 스레드와 공유하는 플래그만 보호한다
         self._pending_hotkeys: set[str] = set()
+        self._hotkey_ns: dict[str, int] = {}          # 훅이 키다운을 본 시각(먼저 본 것만)
         self._pending_devices: set[str] = set()
         self._held: dict[str, _Held] = {}
         self._failed: set[str] = set()                # 해제가 실패해 재시도 중인 키
@@ -103,11 +106,14 @@ class InputCore:
         self._last_hb = now
         self._hb_lost = False
 
-    def notify_hotkey(self, name: str) -> None:
-        """훅 스레드가 'f8'·'f9' 키다운을 알린다. 플래그만 세운다."""
+    def notify_hotkey(self, name: str, t_ns: Optional[int] = None) -> None:
+        """훅 스레드가 'f8'·'f9' 키다운을 알린다. 플래그와 본 시각(t_ns)만 적는다.
+        t_ns는 파이썬 훅 콜백이 찍은 시각이라 콜백이 GIL을 기다린 시간이 들어 있다(실제 키다운보다 늦을 수 있다)."""
         if name in ('f8', 'f9'):
             with self._lock:
                 self._pending_hotkeys.add(name)
+                if t_ns is not None:
+                    self._hotkey_ns.setdefault(name, t_ns)
 
     def notify_operator(self, device: str) -> None:
         """훅 스레드가 사람의 물리 입력('keyboard'|'mouse')을 알린다. 플래그만 세운다."""
@@ -115,12 +121,13 @@ class InputCore:
             with self._lock:
                 self._pending_devices.add(device)
 
-    def stop(self, source: str = 'api') -> None:
-        """정지 래치. 사건을 내고 전부 뗀다. reset_stop() 전에는 풀리지 않는다."""
+    def stop(self, source: str = 'api', hook_ns: Optional[int] = None) -> None:
+        """정지 래치. 사건을 내고 전부 뗀다. reset_stop() 전에는 풀리지 않는다.
+        hook_ns: 훅이 F8 키다운을 본 시각. 훅으로 알게 된 f8일 때만 값이 있다. 파이썬 콜백이 찍으므로 GIL 대기를 포함한다."""
         if self._stopped:
             return
         self._stopped = True
-        self._emit('stop_latched', {'source': source})
+        self._emit('stop_latched', {'source': source, 'hook_ns': hook_ns})
         self._release_all('stop')
         if self._stop_file is not None:           # 프로세스가 다시 떠도 사람이 풀기 전에는 정지로 남는다
             try:
@@ -297,12 +304,12 @@ class InputCore:
 
     def _drain(self, now: int) -> None:
         with self._lock:
-            hot, devs = self._pending_hotkeys, self._pending_devices
-            self._pending_hotkeys, self._pending_devices = set(), set()
+            hot, devs, seen_ns = self._pending_hotkeys, self._pending_devices, self._hotkey_ns
+            self._pending_hotkeys, self._pending_devices, self._hotkey_ns = set(), set(), {}
         if 'f9' in hot:
             self._emit('intervention_mark', {})
         if 'f8' in hot:
-            self.stop('f8')
+            self.stop('f8', seen_ns.get('f8'))
         for dev in sorted(devs):
             if dev == 'mouse' and now < self._ignore_mouse_until:
                 continue
@@ -322,7 +329,9 @@ class InputCore:
                 self.stop('file')
                 return
         if self._b.f8_down():       # 훅이 없거나 제거됐을 때를 위한 보조 확인
-            self.stop('f8')
+            with self._lock:        # 드레인 직후 훅이 알린 시각을 잃지 않게
+                hook_ns = self._hotkey_ns.get('f8')
+            self.stop('f8', hook_ns)
 
     def _check_heartbeat(self, now: int) -> None:
         gap = now - self._last_hb
@@ -414,6 +423,8 @@ class InputCore:
 
     def _emit(self, kind: str, data: Mapping[str, Any]) -> None:
         try:
+            if kind in CLOCKED_EVENTS:
+                data = {**data, 'proc_ns': self._clock()}      # 부모의 수신 시각과 섞이지 않는 보낸 시각
             self._emit_fn(SRC, kind, data)
         except Exception:
             pass
@@ -436,7 +447,7 @@ class HookThread:
     설치 실패는 예외가 아니라 status('failed:...')로 알린다.
     """
 
-    def __init__(self, on_hotkey: Callable[[str], None], on_operator: Callable[[str], None],
+    def __init__(self, on_hotkey: Callable[[str, int], None], on_operator: Callable[[str], None],
                  mouse_move_counts: bool = True) -> None:
         self._on_hotkey = on_hotkey
         self._on_operator = on_operator
@@ -499,7 +510,7 @@ class HookThread:
             if code >= 0:
                 info = KBDLLHOOKSTRUCT.from_address(lparam)
                 if wparam in (_WM_KEYDOWN, _WM_SYSKEYDOWN) and info.vkCode in _VK_HOTKEYS:
-                    self._on_hotkey(_VK_HOTKEYS[info.vkCode])
+                    self._on_hotkey(_VK_HOTKEYS[info.vkCode], time.perf_counter_ns())
                 if not info.flags & _KB_INJECTED:
                     self._on_operator('keyboard')
         except Exception:
