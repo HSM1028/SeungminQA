@@ -11,7 +11,7 @@ from PIL import Image
 
 from agent.contracts import UNKNOWN_STATE, Observation, null_emit
 from agent.perception import signals as sg
-from agent.perception.classifier import RuleClassifier
+from agent.perception.classifier import build_classifier
 from agent.slm.client import SlmError
 from agent.slm.requests import OTHER, classify_screen
 from agent.world.gamecard import GameCard
@@ -88,7 +88,7 @@ def make_classifier(group: dict, card: GameCard, slm_client: Any = None) -> Call
     if driver == 'slm_only':
         return ask
 
-    rules = RuleClassifier(card.data['states'])
+    rules = build_classifier(card)          # 카드 폴더 기준 템플릿 경로, 카드가 지정한 kNN 체인까지 실행과 같게
     prev: list[Optional[np.ndarray]] = [None]
 
     def classify(image: np.ndarray) -> tuple[str, float]:
