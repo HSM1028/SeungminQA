@@ -27,6 +27,7 @@
 - S0 입력 없는 확인 **PASS 8, FAIL 0, NOT_RUN 7**(`artifacts/s0/cyberpunk2077/20261203-180634/`). 창 제목 `Cyberpunk 2077 (C) 2020 by CD Projekt RED`(카드의 앞부분 일치로 찾음), UIPI 같은 권한, WGC 캡처 58.6 fps, PresentMon 약 481 fps, 게임 작업 집합 4.8 GB, 입력 없는 세션 60초 `done`. 카드에 `anticheat_processes`가 없어 anticheat는 NOT_RUN.
 - 프레임 수집 1500초(`artifacts/sessions/cyberpunk2077/20261203-180905/`): 종료 `done`, 15000틱, 오류 0, R0 세 보고서 자동 생성. **그러나 25분 내내 타이틀 화면(PRESS SPACE TO CONTINUE)이었다.** 사람이 플레이하지 않아 intro_splash 외 라벨 자료가 없다. 다시 수집한다.
 - 이 세션의 사건 50건(frame_hitch 49, stutter 1)은 모두 타이틀 화면에서 났다. 규칙 분류기라 상태가 `gameplay`로 붙었고, ft_max가 56.8초인 창이 있다(초당 약 530프레임 무제한 렌더 중 멈춤). 오탐 후보로 R5 조정 때 쓴다. 게임 프레임 상한(예: 60)을 걸지 정해야 한다.
+- 두 번째 수집(18:56~19:21, `artifacts/sessions/cyberpunk2077/20261203-185636/`)도 종료 `done`, 오류 0, R0 생성이었으나 **다시 25분 내내 타이틀 화면**이었다(사건 51건 모두 타이틀 화면). dry-input에서는 사람 입력을 기록하지 않아 사람이 플레이를 시도했는지는 기록으로 알 수 없다. 사람이 PC 앞에 있을 때만 다시 돈다.
 - 게임 화면 글자는 영어로 보인다(타이틀 화면). Steam 언어 설정은 한국어. 메뉴 언어는 다음 수집에서 확인한다.
 
 **다음 순서(오늘 12-03):**
