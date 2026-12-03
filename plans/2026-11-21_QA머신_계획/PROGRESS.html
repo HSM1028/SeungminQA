@@ -102,9 +102,9 @@ pre{margin:0;padding:14px 16px;font:13.5px/1.55 var(--mono);background:var(--tra
 <main class="band"><div class="wrap">
 
 <header class="sec">
-  <h1>코드는 다 붙었고, 실게임은 오늘 밤 GTA V부터 시작한다</h1>
-  <div class="meta"><span>2026-12-03(목) 17:40 기준</span><span>main <code>b604d30</code></span><span>마감 12-11(금), 8일 남음</span><span>계획 <code>92_작업계획_12-11_세게임.md</code></span></div>
-  <p class="lede">세 게임(GTA V 스토리, 사이버펑크 2077, 언로드) 적용에 필요한 <b>코어·보고·탐지 작업 8개와 게임 카드 초안 3장이 오늘 새벽 main에 병합</b>됐다. 남은 일은 거의 전부 <b>실게임 시간</b>이다. 지금까지 실게임 실행은 0회이고, 필요한 약 13.5시간을 AP 프로젝트와 나눈 저녁 창 안에서 직렬로 돌려야 한다. 오늘 20:30 창에서 GTA V S0 확인과 프레임 수집으로 시작한다.</p>
+  <h1>코드는 다 붙었고, 실게임은 오늘 밤 사이버펑크 2077부터 시작한다</h1>
+  <div class="meta"><span>2026-12-03(목) 18:00 기준</span><span>main <code>b604d30</code></span><span>마감 12-11(금), 8일 남음</span><span>계획 <code>92_작업계획_12-11_세게임.md</code></span></div>
+  <p class="lede">세 게임(GTA V 스토리, 사이버펑크 2077, 언로드) 적용에 필요한 <b>코어·보고·탐지 작업 8개와 게임 카드 초안 3장이 오늘 새벽 main에 병합</b>됐다. 남은 일은 거의 전부 <b>실게임 시간</b>이다. 지금까지 실게임 실행은 0회이고, 필요한 약 13.5시간을 AP 프로젝트와 나눈 저녁 창 안에서 직렬로 돌려야 한다. 12-03 17:50에 순서를 바꿔 <b>GTA V는 미루고</b>, 오늘 20:30 창에서 <b>사이버펑크 2077</b> S0 확인과 프레임 수집으로 시작한다. 세이브 백업은 끝났다.</p>
 </header>
 
 <section class="tiles" aria-label="핵심 숫자">
@@ -128,7 +128,7 @@ pre{margin:0;padding:14px 16px;font:13.5px/1.55 var(--mono);background:var(--tra
 
 <section class="sec" aria-labelledby="h-prep">
   <h2 id="h-prep">사용자 준비 (<code>92</code> §9)</h2>
-  <p>완료 여부를 아직 듣지 못했다. GTA V 항목은 오늘 20:30 전에 필요하다. 세이브 백업은 요청하면 통합 세션이 복사한다(<code>C:\QA_Backups</code>는 아직 없다).</p>
+  <p>사이버펑크 세이브 백업은 통합 세션이 해 두었다. 나머지는 Steam과 게임 안에서 사람이 바꿔야 한다. 사이버펑크 항목은 오늘 20:30에 필요하다.</p>
   <div class="two" id="prep"></div>
 </section>
 
@@ -170,14 +170,14 @@ pre{margin:0;padding:14px 16px;font:13.5px/1.55 var(--mono);background:var(--tra
 
 <section class="sec" aria-labelledby="h-resume">
   <h2 id="h-resume">이어받기</h2>
-  <p>상태의 원본은 <code>STATUS.md</code>의 "12-11 세 게임 적용" 절이다. GTA V 순서의 원본은 <code>prototype-local-qa/qa/games/gta5/S0_RUNBOOK.md</code>다. 모든 명령은 main checkout의 <code>prototype-local-qa/qa</code>에서, CPU 16–31에 묶은 PowerShell 창에서 돌린다.</p>
+  <p>상태의 원본은 <code>STATUS.md</code>의 "12-11 세 게임 적용" 절이다. 사이버펑크 순서의 원본은 <code>prototype-local-qa/qa/games/cyberpunk2077/S0_RUNBOOK.md</code>다. 모든 명령은 main checkout의 <code>prototype-local-qa/qa</code>에서, CPU 16–31에 묶은 PowerShell 창에서 돌린다.</p>
   <div class="cmd"><button class="copy" type="button" data-for="c1">복사</button><pre id="c1">(Get-Process -Id $PID).ProcessorAffinity = 4294901760
 ..\.venv\Scripts\python -m unittest discover -s agent/tests -t .
 ..\.venv\Scripts\python -m agent doctor
-..\.venv\Scripts\python -m agent.spikes.s0_check --game gta5 --no-input --affinity 16-31
-..\.venv\Scripts\python -m agent.spikes.s0_check --game gta5 --capture-seconds 10 --dry-run-seconds 0 --affinity 16-31
-..\.venv\Scripts\python -m agent run --game gta5 --dry-input --no-slm --no-probe --no-task --seconds 1500</pre></div>
-  <p class="foot">anticheat가 FAIL이면(BattlEye 실행 파일이나 서비스가 떠 있음) 두 번째 <code>s0_check</code>로 가지 않는다. 판정 실행의 프레임·보고서는 지우지 않는다.</p>
+..\.venv\Scripts\python -m agent.spikes.s0_check --game cyberpunk2077 --no-input --affinity 16-31
+..\.venv\Scripts\python -m agent.spikes.s0_check --game cyberpunk2077 --capture-seconds 10 --dry-run-seconds 0 --affinity 16-31
+..\.venv\Scripts\python -m agent run --game cyberpunk2077 --dry-input --no-slm --no-probe --seconds 1500</pre></div>
+  <p class="foot">uipi나 입력 항목이 FAIL이면(게임이 더 높은 권한 등) 프레임 수집만 하고, 12-05에 사이버펑크의 진행·중지를 판정한다. 창 제목이 카드와 다르면 그 뒤 명령에 <code>--title</code>을 붙인다. 판정 실행의 프레임·보고서는 지우지 않는다.</p>
 </section>
 
 </div></main>
@@ -187,9 +187,9 @@ pre{margin:0;padding:14px 16px;font:13.5px/1.55 var(--mono);background:var(--tra
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const stages=['카드 초안','S0 확인표','프레임 수집','라벨·kNN','조정 실행','판정 30분 × 3'];
 const games=[
- {n:'GTA V 스토리',s:'사람이 자유 이동까지 준비',c:[['done','12-03 01시','상태 12개'],['next','오늘 20:30','70분'],['next','오늘 밤','25분, 사람 플레이'],['','12-04','AP 창 밖'],['','12-05~07','60분'],['','12-08·10','100분']]},
- {n:'사이버펑크 2077',s:'Continue부터 자동 진입',c:[['done','12-03 01시','상태 13개'],['','12-04 밤','70분'],['','12-04 밤','25분'],['','12-05',''],['','12-05~07','60분'],['','12-08·09','100분']]},
- {n:'언로드',s:'메인 → 혼자 시작 → 플레이',c:[['done','12-03 01시','상태 17개'],['','12-04 밤','40분'],['','12-04 밤','20분'],['','12-05',''],['','12-05~07','50분'],['','12-09·10','100분']]}];
+ {n:'사이버펑크 2077',s:'Continue부터 자동 진입',c:[['done','12-03 01시','상태 13개'],['next','오늘 20:30','70분'],['next','오늘 밤','25분, 사람 플레이'],['','12-04','AP 창 밖'],['','12-05~07','60분'],['','12-08·09','100분']]},
+ {n:'언로드',s:'메인 → 혼자 시작 → 플레이',c:[['done','12-03 01시','상태 17개'],['','12-04 밤','40분'],['','12-04 밤','20분'],['','12-05',''],['','12-05~07','50분'],['','12-09·10','100분']]},
+ {n:'GTA V 스토리',s:'미룸 · 날짜는 사용자가 정함',c:[['done','12-03 01시','상태 12개'],['','미정','70분'],['','미정','25분'],['','미정',''],['','미정','60분'],['','미정','100분']]}];
 document.getElementById('board').innerHTML=
  '<div class="brow head"><div></div>'+stages.map(s=>`<div>${esc(s)}</div>`).join('')+'</div>'+
  games.map(g=>`<div class="brow"><div class="gname">${esc(g.n)}<span>${esc(g.s)}</span></div>`+
@@ -198,25 +198,26 @@ document.getElementById('board').innerHTML=
 const tonight=[
  ['hold','17:00–20:00','AP 측정 창','문서 읽기, 코드 편집, 시험 파일 하나까지만. 지금 이 보고와 STATUS 갱신이 여기에 든다.'],
  ['','20:00','전체 단위 시험 1회','CPU 16–31에 묶어 돌린다. 병합 뒤 첫 전체 실행이다. 실패하면 GTA 전에 고친다.'],
- ['','20:30','GTA V 입력 없는 확인 (약 3분)','doctor, 그리고 s0_check --no-input: 창, 안티치트, CPU 묶음, 권한(UIPI), VRAM, 캡처 60초, PresentMon, 메모리, 입력 없는 세션 60초.'],
- ['','20:40','GTA V 입력 확인 (약 1분)','W 2초, 시점 돌리기, Esc 메뉴 열고 닫기. 카운트다운 동안 손을 뗀다. 멈추려면 F8. 앞뒤 프레임 PNG를 눈으로 확인한다.'],
- ['','20:50','프레임 수집 25분','에이전트는 입력 없이 기록만 하고 사람이 플레이한다. gameplay, 지도, 메뉴, ONLINE 탭(선택만), 확인창(Esc로 취소), 휴대폰, 사망을 각 10초 이상. PC 시계로 구간 메모.'],
- ['','21:20 이후','라벨과 kNN','l3_labels.py import --wall → crop → build → eval. 보류 정확도 ≥ 0.95, 금지 화면을 gameplay로 본 경우 0건이 통과선. 23:30 전에 끝낸다.']];
+ ['','20:30','사람 준비 (약 20분)','Steam 속성에서 클라우드 저장 끄기와 실행 옵션 --launcher-skip, 게임 안 화면 설정, 일반 세이브를 불러와 넓은 거리에서 새 수동 저장. 저장 시각을 알려 준다.'],
+ ['','20:50','입력 없는 확인 (약 3분)','doctor, 그리고 s0_check --no-input: 창 제목, 권한(UIPI), CPU 묶음, VRAM, 캡처 60초, PresentMon, 메모리, 입력 없는 세션 60초.'],
+ ['','21:00','입력 확인 (약 1분)','게임 창을 한 번 클릭해 두고 돌린다. W 2초, 시점 돌리기, Esc 일시정지 열고 닫기. 카운트다운 동안 손을 뗀다. 멈추려면 F8. 앞뒤 프레임 PNG를 눈으로 확인한다.'],
+ ['','21:10','프레임 수집 25분','게임을 다시 켜서 로고 → 메인 메뉴 → Continue → 로딩부터 기록한다. 걷기·달리기, 대화, 전화, Esc 메뉴, 지도·저널·인벤토리, 사망 → Load Last Save, Load Game 목록과 Exit 확인 창(화면만, Esc로 취소). PC 시계로 구간 메모.'],
+ ['','21:40 이후','라벨과 kNN','l3_labels.py import --wall → crop → build → eval. 게임 언어가 한국어라 ocr_lang과 메뉴 템플릿을 한국어로 잡는다. Continue·Load Last Save 좌표를 프레임으로 맞춘다. 23:30 전에 끝낸다.']];
 document.getElementById('tonight').innerHTML=tonight.map(r=>`<div class="step ${r[0]}"><div class="t">${esc(r[1])}</div><div><h3>${esc(r[2])}</h3><p>${esc(r[3])}</p></div></div>`).join('');
 
 const prep=[
- ['GTA V Enhanced · 오늘 필요',['Profiles 폴더를 OneDrive 밖으로 백업','런처의 클라우드 저장 끄기','BattlEye 끄기. 항목이 없으면 멈추고 알려 주기','창 모드 1280×720, 그래픽 낮음, HDR·모션 블러 끔','조건에 맞는 곳에서 새 칸에 저장, 칸 번호와 장소 알려 주기']],
- ['사이버펑크 2077 · 12-04',['세이브 폴더 백업','Steam 클라우드 끄기','실행 옵션 --launcher-skip(추정)','창 모드 1280×720, 낮음 프리셋, 쉬움','엔딩 직전이 아닌 세이브로 새 수동 저장, 시각 알려 주기']],
- ['언로드 · 12-04',['혼자 시작 버튼 순서(LAN 1인 / TUTORIAL)','Steam이 켜져 있어야 하는지','쓸 빌드와 창 모드 1280×720 고정 방법','30분을 돌 곳(베이스캠프 / 매장)','사망·관전·실패 화면에서 빠져나오는 조작, 키 배치']]];
+ ['사이버펑크 2077 · 오늘 필요',['세이브 백업: 끝남(C:\\QA_Backups\\2026-12-03\\CP2077, 218 MB, 원본과 같음)','Steam 클라우드 끄기: 아직 켜진 것으로 보임','실행 옵션 --launcher-skip: 지금 비어 있음','창 모드 1280×720, 낮음 프리셋, 모션 블러·필름 그레인·색수차 끔, 쉬움','엔딩 직전이 아닌 세이브로 새 수동 저장, 시각 알려 주기(지금 최신은 10-24 자동 저장)','게임 언어: Steam 설정상 한국어']],
+ ['언로드 · 12-04',['혼자 시작 버튼 순서(LAN 1인 / TUTORIAL)','Steam이 켜져 있어야 하는지','쓸 빌드와 창 모드 1280×720 고정 방법','30분을 돌 곳(베이스캠프 / 매장)','사망·관전·실패 화면에서 빠져나오는 조작, 키 배치']],
+ ['GTA V Enhanced · 미룸',['Profiles 폴더 백업','런처의 클라우드 저장 끄기','BattlEye 끄기. 항목이 없으면 멈추고 알려 주기','창 모드 1280×720, 그래픽 낮음','새 칸에 저장, 칸 번호와 장소']]];
 document.getElementById('prep').innerHTML=prep.map(p=>`<div class="panel card"><h3>${esc(p[0])}</h3><ul>${p[1].map(x=>`<li>${esc(x)}</li>`).join('')}</ul><span class="sub wait">확인 안 됨</span></div>`).join('');
 
 const days=[
- ['12-03 목','17:00–20:00','20:30–23:30','전체 시험, GTA S0·수집',1],
- ['12-04 금','13:30–18:00','22:30–01:00','사이버펑크·언로드 S0·수집',0],
+ ['12-03 목','17:00–20:00','20:30–23:30','전체 시험, 사이버펑크 S0·수집',1],
+ ['12-04 금','13:30–18:00','22:30–01:00','언로드 S0·수집, 사이버펑크 라벨',0],
  ['12-05 토','13:00–18:00','19:00–22:30','W13(언로드), 첫 입력 실행, 진행·중지 판정',0],
  ['12-06 일','10:00–19:00','19:30–22:30','10분 × 2 + 30분 × 1, 오탐 조정',0],
  ['12-07 월','09:00–20:00','20:30–23:30','10분 + 30분, EXP-011 사전 등록',0],
- ['12-08 화','09:00–20:00','20:30–23:30','판정: GTA × 2, 사이버펑크 × 1',0],
+ ['12-08 화','09:00–20:00','20:30–23:30','판정: 사이버펑크 × 1, (GTA 자리는 미정)',0],
  ['12-09 수','','19:00–23:00','판정: 사이버펑크 × 2, 언로드 × 2',0],
  ['12-10 목','','10–13, 19–23','판정 나머지, 재실행, 사건 표본 확인',0],
  ['12-11 금','','10:00–13:00','여유, 문서',0]];
@@ -245,7 +246,8 @@ const gate=[
 document.getElementById('gate').innerHTML=gate.map(g=>`<tr><td>${esc(g[0])}</td><td>${esc(g[1])}</td><td>${g[2]}</td></tr>`).join('');
 
 const risk=[
- ['Enhanced 런처에 BattlEye 끄기 항목이 있는지 모름','켠 채로는 자동 입력을 넣지 않는다','항목이 없으면 GTA를 중지 후보로 올리고 사용자에게 묻는다'],
+ ['게임 언어가 한국어','카드의 OCR(eng)과 영어 메뉴 글자 가정이 맞지 않음','ocr_lang을 kor+eng로, 템플릿을 수집 프레임의 한국어 글자로 자른다(kor 학습 자료는 설치됨)'],
+ ['GTA V를 미룸(BattlEye 끄기 항목 확인 전)','세 게임 중 하나가 마감 안에 판정 못 받을 수 있음','사용자가 날짜를 다시 정한다. 그동안 GTA 판정 자리는 재실행 여유로 쓴다'],
  ['상용 게임이 SendInput·캡처를 받지 않음(관리자 권한 충돌 포함)','그 게임은 판정 불가','12-05에 진행·중지를 판정해 기록. 안티치트는 우회하지 않는다'],
  ['도심 차량·NPC가 막힘·진행 판정을 흐림','오탐, 놓친 끼임','self_motion과 카드 문턱. 수집 프레임의 분포로 문턱을 정한다'],
  ['병합 뒤 전체 시험을 돌린 기록 없음','숨은 회귀','오늘 20:00 전체 시험'],
