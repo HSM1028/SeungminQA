@@ -582,6 +582,10 @@ def run_session(opt: SessionOptions) -> dict:
             agent = SlmOnlyAgent(card, capture, actuator, clock=clock, emit=emit,
                                  model=opt.model, hz=opt.hz,
                                  objective=opt.objective, extra_controls=opt.slm_controls)
+        elif opt.driver == 'route_slm':
+            from agent.runtime.route_slm import RouteSlmAgent
+            agent = RouteSlmAgent(card, capture, actuator, clock=clock, emit=emit, advisor=advisor,
+                                  hz=opt.hz, objective=opt.objective, extra_controls=opt.slm_controls)
         else:
             trees_path = QA_DIR / 'games' / opt.game / 'trees.json'
             game_trees = json.loads(trees_path.read_text(encoding='utf-8')) \

@@ -59,6 +59,8 @@ EVENT_KINDS = frozenset({
     'landmark_seen', 'landmark_refuted', 'goto_start', 'goto_end',
     # 시각 탐색(깊이 지각, 둘러보기, 문)
     'view', 'scan', 'explore_stop', 'door_seen',
+    # 미니맵 경로 구동기(route_slm)
+    'route', 'route_stuck', 'route_action', 'action_blocked',
     # 타임라인 자체
     'drop',
 })
@@ -95,6 +97,10 @@ EVENT_DATA = {
     'objective_done': 'id, ok, ms',
     'objective_blocked': 'id, reason',
     'progress': 'signal, value',                           # 진행 사건
+    'route': 'visible, angle, dist_px',                     # 미니맵 경로 관측(1초에 한 번)
+    'route_stuck': 'count, still_ms, angle',
+    'route_action': 'action, ms',                          # route_slm이 실행한 SLM 행동
+    'action_blocked': 'action, ms, repeats',
     'slm_request': 'id, kind, belief_version',
     'slm_response': 'id, kind, ms, ok',
     'slm_timeout': 'id, kind, ms',

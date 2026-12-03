@@ -34,11 +34,12 @@ def main(argv=None) -> int:
                           '(전경 불필요). 생략하면 게임 카드의 기본값')
     run.add_argument('--input-port', type=int, help='가상 입력 포트. --exe를 주면 자동으로 고른다')
     run.add_argument('--input-token', help='가상 입력 토큰')
-    run.add_argument('--driver', choices=['bt', 'slm_only'], default='bt',
-                     help='구동기. bt: 본 시스템, slm_only: 비교군(SLM이 화면을 보고 행동 하나씩 고른다)')
-    run.add_argument('--objective', default='', help='slm_only 구동기에 줄 목표 문장')
+    run.add_argument('--driver', choices=['bt', 'slm_only', 'route_slm'], default='bt',
+                     help='구동기. bt: 본 시스템, slm_only: 비교군(SLM이 화면을 보고 행동 하나씩 고른다), '
+                          'route_slm: 미니맵 경로를 따라 걷고 SLM은 경로 밖 판단만 한다')
+    run.add_argument('--objective', default='', help='slm_only·route_slm 구동기에 줄 목표 문장')
     run.add_argument('--slm-control', action='append', default=[], metavar='NAME=KEY',
-                     help='slm_only 구동기에만 주는 추가 조작(예: map=m). 여러 번 줄 수 있다')
+                     help='slm_only·route_slm 구동기에만 주는 추가 조작(예: map=m). 여러 번 줄 수 있다')
     run.add_argument('--no-slm', action='store_true')
     run.add_argument('--no-probe', action='store_true')
     run.add_argument('--no-perf', action='store_true', help='성능 수집과 성능 탐지를 끈다')
@@ -101,8 +102,8 @@ def main(argv=None) -> int:
         if not sep or not name or not key:
             parser.error(f'--slm-control은 NAME=KEY 형식이어야 합니다: {item}')
         slm_controls[name] = key
-    if (args.objective or args.slm_control) and args.driver != 'slm_only':
-        parser.error('--objective, --slm-control은 --driver slm_only와 함께만 쓸 수 있습니다')
+    if (args.objective or args.slm_control) and args.driver not in ('slm_only', 'route_slm'):
+        parser.error('--objective, --slm-control은 --driver slm_only 또는 route_slm과 함께만 쓸 수 있습니다')
     from agent.runtime.session import SessionOptions, run_session
     summary = run_session(SessionOptions(
         game=args.game, seconds=args.seconds, exe=args.exe, exe_args=args.exe_args, launch=args.launch,
