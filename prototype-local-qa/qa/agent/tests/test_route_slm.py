@@ -127,6 +127,57 @@ class NavTest(unittest.TestCase):
         self.assertEqual(first, [600])
         self.assertEqual(second, [600])
 
+    def test_alternating_branches_do_not_shake(self) -> None:
+        # 12-04 실측: 퀘스트 구역 테두리와 진짜 경로를 틀마다 번갈아 읽어 134/-73이 번갈아 나왔다
+        rig = Rig(seen(134))
+        moves = []
+        for k in range(12):
+            rig.detector.obs = seen((134, -73)[k % 2])
+            moves += [i.dx for i in rig.step() if i.kind == 'move']
+        self.assertTrue(moves)
+        self.assertTrue(all(dx > 0 for dx in moves), moves)        # 처음 따른 가지(오른쪽)만 따른다
+        self.assertEqual(rig.agent.route_jumps, 6)
+
+    def test_jump_tick_sends_nothing(self) -> None:
+        rig = Rig(seen(10))
+        rig.step()
+        rig.detector.obs = seen(-120)
+        got = rig.step()
+        self.assertEqual([i for i in got if i.kind in ('move', 'hold', 'release')], [])
+
+    def test_persistent_new_branch_wins_after_switch_n(self) -> None:
+        rig = Rig(seen(10))
+        rig.step()
+        rig.detector.obs = seen(-100)                             # 경로가 정말 왼쪽 뒤로 바뀌었다
+        moves = [[i.dx for i in rig.step() if i.kind == 'move'] for _ in range(4)]
+        self.assertEqual(moves[:3], [[], [], []])
+        self.assertEqual(moves[3], [-600])                          # SWITCH_N(4)번째에 바꾼다
+
+    def test_inconsistent_jumps_restart_switch_count(self) -> None:
+        rig = Rig(seen(10))
+        rig.step()
+        moves = []
+        for a in (-100, 120, -100, 120, -100, 120):               # 다른 가지끼리도 서로 안 맞는다
+            rig.detector.obs = seen(a)
+            moves += [i.dx for i in rig.step() if i.kind == 'move']
+        self.assertEqual(moves, [])
+
+    def test_resync_after_hidden_route(self) -> None:
+        rig = Rig(seen(10))
+        rig.step()
+        rig.detector.obs = HIDDEN
+        for _ in range(11):                                       # RESYNC_MS(1000)보다 오래 안 보인다
+            rig.step()
+        rig.detector.obs = seen(-100)
+        self.assertIn(('move', None, -600), sig(rig.step()))       # 새 판독을 그대로 받는다
+
+    def test_turning_follows_predicted_angle(self) -> None:
+        # 70도에서 600단위(30도)를 돌렸으면 예상은 40도다. 20도는 직전 판독(70)과 50도 다르지만 같은 가지다
+        rig = Rig(seen(70))
+        rig.step()
+        rig.detector.obs = seen(20)
+        self.assertIn(('move', None, 200), sig(rig.step()))
+
     def test_small_angle_does_not_turn(self) -> None:
         got = Rig(seen(-3)).step()
         self.assertEqual([i for i in got if i.kind == 'move'], [])
@@ -394,7 +445,7 @@ class ReportTest(unittest.TestCase):
         report = rig.agent.report()
         self.assertEqual(report['driver'], 'route_slm')
         for key in ('ticks', 'rejected', 'errors', 'intents_sent', 'intents_refused', 'objective',
-                    'extra_controls', 'model_ms_p50', 'model_ms_p95', 'route_visible_ratio', 'nav_ticks',
+                    'extra_controls', 'model_ms_p50', 'model_ms_p95', 'route_visible_ratio', 'nav_ticks', 'route_jumps',
                     'stuck_count', 'blocked_count', 'slm_actions', 'slm_results'):
             self.assertIn(key, report)
         self.assertFalse(report['forbidden_entered'])

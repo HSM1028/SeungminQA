@@ -25,9 +25,17 @@ ROUTE_NOTE = ('follow_route means: keep walking along the minimap GPS route (the
               'an enemy, an open menu. ')
 TURN_DEADZONE_DEG = 4.0
 TURN_GAIN = 0.5
+"""남은 각도의 몇 할을 한 틱에 돌리는가. 캡처 지연 동안 같은 보정을 겹쳐 보내 지나치는 것을 줄인다."""
 BEHIND_DEG = 150.0
 """이보다 크면 경로가 등 뒤다. +/-180 근처에서 부호가 틀마다 바뀌어 좌우로 흔들리지 않게 직전 회전 방향을 지킨다."""
-"""남은 각도의 몇 할을 한 틱에 돌리는가. 캡처 지연 동안 같은 보정을 겹쳐 보내 지나치는 것을 줄인다."""
+JUMP_DEG = 45.0
+"""직전에 따르던 각도(이번 틱에 돌린 만큼 뺀 예상값 포함)와 이보다 크게 다른 판독은 다른 가지로 본다.
+미니맵에 경로와 같은 색의 퀘스트 구역 테두리가 붙으면 탐지기가 두 가지를 틀마다 번갈아 골라
+좌우로 떨었다(12-04 실측 134도와 -73도). 튀는 판독은 그 틱에 따르지 않는다."""
+SWITCH_N = 4
+"""다른 가지가 이만큼 연달아 서로 맞게 나오면 그쪽으로 바꾼다(경로가 정말 바뀐 경우)."""
+RESYNC_MS = 1000.0
+"""따르던 각도를 이보다 오래 받아들이지 못했으면(경로 안 보임, SLM 행동) 다음 판독을 그대로 받는다."""
 FORWARD_MAX_DEG = 60.0
 SPRINT_MAX_DEG = 20.0
 STUCK_MS = 2500.0
@@ -49,6 +57,11 @@ NON_REPEAT = (WAIT, FOLLOW_ROUTE, LOOK_LEFT, LOOK_RIGHT) + MOVE_CONTROLS
 
 def _ns(ms: float) -> int:
     return int(ms * 1e6)
+
+
+def _diff(a: float, b: float) -> float:
+    """두 각도의 차(0~180). +/-180 근처의 부호 바뀜은 차이로 보지 않는다."""
+    return abs((a - b + 180.0) % 360.0 - 180.0)
 
 
 class RouteSlmAgent:
@@ -95,6 +108,11 @@ class RouteSlmAgent:
         self._last_tick_ns: Optional[int] = None
         self._prev_thumb: Optional[np.ndarray] = None
         self._turn_sign = 0                       # 직전 회전 방향(+1 오른쪽, -1 왼쪽)
+        self._track_deg: Optional[float] = None   # 따르는 가지의 각도(이번 틱에 돌린 만큼 뺀 예상값)
+        self._track_prev: Optional[float] = None  # 그 직전 판독(캡처 지연으로 돌린 것이 아직 안 보일 때)
+        self._track_ns = -10**18                  # 따르는 가지를 마지막으로 받아들인 시각
+        self._cand: list[float] = []              # 따르는 가지와 다른 판독이 연달아 나온 것
+        self.route_jumps = 0
         self._pause_until_ns = -10**18            # SLM 행동·끼임 풀기 동안 NAV를 멈추는 기한
         self._fwd_since_ns: Optional[int] = None  # forward를 이어서 누르기 시작한 시각
         self._last_motion_ns = -10**18            # 화면 움직임이 MOTION_OK 이상이던 마지막 시각
@@ -163,8 +181,27 @@ class RouteSlmAgent:
             if key:
                 self.actuator.send(Intent('release', key))
 
+    def _accept(self, angle: float, now: int) -> bool:
+        """이번 판독을 따르는가. 따르던 가지와 맞거나, 다른 가지가 SWITCH_N번 연달아 서로 맞게 나왔으면 True."""
+        fresh = self._track_deg is None or (now - self._track_ns) / 1e6 > RESYNC_MS
+        near = fresh or any(_diff(angle, ref) <= JUMP_DEG
+                            for ref in (self._track_deg, self._track_prev) if ref is not None)
+        if not near:
+            self.route_jumps += 1
+            if self._cand and _diff(angle, self._cand[-1]) > JUMP_DEG:
+                self._cand = []
+            self._cand.append(angle)
+            if len(self._cand) < SWITCH_N:
+                return False
+        self._cand = []
+        self._track_prev = angle
+        self._track_ns = now
+        return True
+
     def _nav(self, obs: RouteObs, now: int) -> None:
         angle = obs.angle_deg
+        if not self._accept(angle, now):
+            return                                # 튀는 판독: 이번 틱은 돌지도 걷기를 바꾸지도 않는다
         self.nav_ticks += 1
         if abs(angle) > BEHIND_DEG and self._turn_sign:
             angle = self._turn_sign * abs(angle)
@@ -172,6 +209,9 @@ class RouteSlmAgent:
             dx = max(-self.max_turn_units, min(self.max_turn_units, round(angle * self.units_per_deg * TURN_GAIN)))
             self._turn_sign = 1 if dx > 0 else -1
             self.actuator.send(Intent('move', dx=int(dx)))
+            self._track_deg = angle - dx / self.units_per_deg
+        else:
+            self._track_deg = angle
         forward = self._key('forward')
         if abs(angle) < FORWARD_MAX_DEG:
             if forward:
@@ -360,6 +400,7 @@ class RouteSlmAgent:
             'perception': None,
             'route_visible_ratio': self._visible_ticks / self._obs_ticks if self._obs_ticks else 0.0,
             'nav_ticks': self.nav_ticks,
+            'route_jumps': self.route_jumps,
             'stuck_count': self.stuck_count,
             'blocked_count': self.blocked_count,
             'slm_actions': dict(self.slm_actions),
