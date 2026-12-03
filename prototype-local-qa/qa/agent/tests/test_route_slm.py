@@ -119,6 +119,14 @@ class NavTest(unittest.TestCase):
         self.assertIn(('release', 'shift', 0), sig(got))
         self.assertIn(('move', None, 600), sig(got))                # 70 * 20 * 0.5 = 700, 600에서 자른다
 
+    def test_behind_keeps_turn_direction(self) -> None:
+        rig = Rig(seen(175))
+        first = [i.dx for i in rig.step() if i.kind == 'move']
+        rig.detector.obs = seen(-175)                             # 등 뒤에서 부호만 바뀐 읽기
+        second = [i.dx for i in rig.step() if i.kind == 'move']
+        self.assertEqual(first, [600])
+        self.assertEqual(second, [600])
+
     def test_small_angle_does_not_turn(self) -> None:
         got = Rig(seen(-3)).step()
         self.assertEqual([i for i in got if i.kind == 'move'], [])

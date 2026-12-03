@@ -45,6 +45,8 @@ BOTTOM_BAND = 0.20
 """ROI 아래 이 비율은 화살표·경로 후보에서 뺀다(AREA: SAFE, COMBAT 띠의 붉은 가장자리가 섞인다)."""
 
 LOOK = 22
+SEED_SLACK = 12.0
+"""화살표에서 가장 가까운 경로 거리보다 이만큼(ROI 픽셀) 안에 닿는 덩어리를 경로 후보로 본다."""
 """경로를 따라 몇 칸 앞을 겨누는가(ROI 픽셀)."""
 
 
@@ -128,17 +130,32 @@ def detect_route(rgb: np.ndarray, roi: Sequence[float]) -> RouteObs:
 
     ax, ay = arrow
     d = np.hypot(xs - ax, ys - ay)
-    j = int(np.argmin(d))
-    dmin = float(d[j])
-    start = (int(ys[j]), int(xs[j]))
-    dist, prev = _bfs(keep, start)
-    far = tuple(int(v) for v in np.unravel_index(int(np.argmax(dist)), dist.shape))
+    dmin = float(d.min())
+    # 화살표가 경로 첫머리를 가려 경로가 여러 덩어리로 끊길 수 있다. 화살표 가까이(dmin + SEED_SLACK) 닿는
+    # 덩어리마다 가장 가까운 점에서 BFS를 돌리고, 직선거리로 가장 멀리 뻗은 덩어리를 경로로 고른다.
+    # 경로에 붙은 노란 퀘스트 구역 테두리(작은 닫힌 고리)는 멀리 뻗지 않아 지게 된다(12-04 실측).
+    n, labels = cv2.connectedComponents(keep.astype(np.uint8), connectivity=8)
+    best = None
+    for c in range(1, n):
+        sel = labels[ys, xs] == c
+        if not sel.any() or d[sel].min() > dmin + SEED_SLACK:
+            continue
+        cy, cx, cd = ys[sel], xs[sel], d[sel]
+        j = int(np.argmin(cd))
+        cstart = (int(cy[j]), int(cx[j]))
+        cdist, cprev = _bfs(labels == c, cstart)
+        ry, rx = np.nonzero(cdist >= 0)
+        k = int(np.argmax(np.hypot(rx - ax, ry - ay)))
+        reach = float(np.hypot(rx[k] - ax, ry[k] - ay))
+        if best is None or reach > best[0]:
+            best = (reach, cstart, (int(ry[k]), int(rx[k])), cprev, float(cd[j]))
+    _, start, far, prev, dstart = best
     path = [far]
     while path[-1] != start:
         path.append(prev[path[-1]])
     path.reverse()                                   # 시작점 -> 가장 먼 픽셀
     ty, tx = path[min(LOOK, len(path) - 1)]
-    if dmin > LOOK:                                  # 경로가 멀면 가장 가까운 점부터 간다
+    if dstart > LOOK:                                # 경로가 멀면 가장 가까운 점부터 간다
         ty, tx = start
     angle = float(np.degrees(np.arctan2(tx - ax, -(ty - ay))))
     return RouteObs(arrow=arrow, visible=True, angle_deg=angle, dist_px=dmin, path_px=len(path))

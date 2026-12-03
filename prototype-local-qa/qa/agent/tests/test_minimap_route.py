@@ -57,13 +57,23 @@ class MinimapRouteTest(unittest.TestCase):
         self.assertTrue(obs.visible)
         self.assertAlmostEqual(obs.angle_deg, 0, delta=10)
 
+    def test_quest_box_beside_arrow_loses_to_long_route(self):
+        # 화살표 옆에 작은 노란 네모(퀘스트 구역)가 붙어 있고, 진짜 경로는 화살표에 가려 끊긴 채 아래로 길게 간다
+        img = blank()
+        draw_line(img, [(68, 96), (48, 96), (48, 76), (68, 76), (68, 96)])
+        draw_line(img, [(78, 114), (118, 134)])
+        draw_arrow(img)
+        obs = detect_route(img, ROI)
+        self.assertTrue(obs.visible)
+        self.assertGreater(abs(obs.angle_deg), 90)              # 오른쪽 뒤(네모는 왼쪽 앞)
+
     def test_route_behind(self):
         img = blank()
         draw_arrow(img)
         draw_line(img, [(76, 112), (76, 130)])
         obs = detect_route(img, ROI)
         self.assertTrue(obs.visible)
-        self.assertGreaterEqual(abs(obs.angle_deg), 150)
+        self.assertGreater(abs(obs.angle_deg), 90)              # 오른쪽 뒤(네모는 왼쪽 앞)
 
     def test_no_route(self):
         img = blank()

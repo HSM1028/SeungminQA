@@ -25,6 +25,8 @@ ROUTE_NOTE = ('follow_route means: keep walking along the minimap GPS route (the
               'an enemy, an open menu. ')
 TURN_DEADZONE_DEG = 4.0
 TURN_GAIN = 0.5
+BEHIND_DEG = 150.0
+"""이보다 크면 경로가 등 뒤다. +/-180 근처에서 부호가 틀마다 바뀌어 좌우로 흔들리지 않게 직전 회전 방향을 지킨다."""
 """남은 각도의 몇 할을 한 틱에 돌리는가. 캡처 지연 동안 같은 보정을 겹쳐 보내 지나치는 것을 줄인다."""
 FORWARD_MAX_DEG = 60.0
 SPRINT_MAX_DEG = 20.0
@@ -92,6 +94,7 @@ class RouteSlmAgent:
         self._visible_ticks = 0
         self._last_tick_ns: Optional[int] = None
         self._prev_thumb: Optional[np.ndarray] = None
+        self._turn_sign = 0                       # 직전 회전 방향(+1 오른쪽, -1 왼쪽)
         self._pause_until_ns = -10**18            # SLM 행동·끼임 풀기 동안 NAV를 멈추는 기한
         self._fwd_since_ns: Optional[int] = None  # forward를 이어서 누르기 시작한 시각
         self._last_motion_ns = -10**18            # 화면 움직임이 MOTION_OK 이상이던 마지막 시각
@@ -163,8 +166,11 @@ class RouteSlmAgent:
     def _nav(self, obs: RouteObs, now: int) -> None:
         angle = obs.angle_deg
         self.nav_ticks += 1
+        if abs(angle) > BEHIND_DEG and self._turn_sign:
+            angle = self._turn_sign * abs(angle)
         if abs(angle) > TURN_DEADZONE_DEG:
             dx = max(-self.max_turn_units, min(self.max_turn_units, round(angle * self.units_per_deg * TURN_GAIN)))
+            self._turn_sign = 1 if dx > 0 else -1
             self.actuator.send(Intent('move', dx=int(dx)))
         forward = self._key('forward')
         if abs(angle) < FORWARD_MAX_DEG:
