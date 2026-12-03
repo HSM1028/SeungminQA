@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import json
 import threading
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 import numpy as np
 
+from agent.harness.keys import RESERVED, is_known
 from agent.contracts import Clock, Emit, FrameSource, Actuator, Intent, default_clock, null_emit
 from agent.perception.signals import motion as frame_motion, thumbnail
 from agent.runtime.monitors import MOVE_CONTROLS, TrackingActuator
@@ -64,14 +65,25 @@ def choose_action(actions: list[str], objective: str = '') -> Request:
     return system, 'Choose the next action.', schema, validate
 
 
-def action_list(card) -> list[str]:
-    """카드의 key가 있는 조작 + (look이 있으면) look_left/right + 항상 wait."""
+def action_list(card, extra_controls: Optional[Mapping[str, str]] = None) -> list[str]:
+    """카드의 key가 있는 조작 + (look이 있으면) look_left/right + 추가 조작 + 항상 wait.
+
+    추가 조작(행동 이름 -> 키 이름)은 카드를 바꾸지 않고 이 구동기에만 주는 조작이다.
+    카드에서 이미 행동이 된 이름(키가 있는 조작), look, 예약 이름, 예약 키, 모르는 키는 ValueError.
+    카드에 키 없이(null) 비워 둔 조작 이름은 쓸 수 있다(예: 사이버펑크 카드의 interact).
+    """
     out = []
     for name, control in card.data['controls'].items():
         if name not in ('look', WAIT) and isinstance(control, dict) and control.get('key'):
             out.append(name)
     if card.control('look'):
         out += [LOOK_LEFT, LOOK_RIGHT]
+    for name, key in (extra_controls or {}).items():
+        if name in (WAIT, LOOK_LEFT, LOOK_RIGHT, 'look') or name in out:
+            raise ValueError(f'extra control name already used: {name}')
+        if key in RESERVED or not is_known(key):
+            raise ValueError(f'extra control {name}: key not allowed: {key}')
+        out.append(name)
     out.append(WAIT)
     return out
 
@@ -81,7 +93,7 @@ class SlmOnlyAgent:
                  clock: Clock = default_clock, emit: Emit = null_emit,
                  model: str = 'qwen3.5-4b', hz: float = 10.0, client: Any = None,
                  objective: str = '', hold_ms: int = 400, tap_ms: int = 80,
-                 look_units: int = 200) -> None:
+                 look_units: int = 200, extra_controls: Optional[Mapping[str, str]] = None) -> None:
         self.card = card
         self.source = source
         self.clock = clock
@@ -94,7 +106,8 @@ class SlmOnlyAgent:
         self.client = client if client is not None else LmStudioClient(model=model)
         self.actuator = TrackingActuator(actuator, emit, clock)
         self.forbidden_entered = False            # 화면 상태를 판정하지 않는다
-        self.actions = action_list(card)
+        self.extra_controls = dict(extra_controls or {})
+        self.actions = action_list(card, self.extra_controls)
         self._request = choose_action(self.actions, objective)
         self.ticks = 0
         self.errors = 0
@@ -168,6 +181,9 @@ class SlmOnlyAgent:
             dx = -self.look_units if action == LOOK_LEFT else self.look_units
             self.actuator.send(Intent('move', dx=dx))
             return False
+        if action in self.extra_controls:
+            self.actuator.send(Intent('tap', self.extra_controls[action], ms=self.tap_ms))
+            return False
         control = self.card.control(action) or {}
         key = control['key']
         if action in MOVE_CONTROLS:
@@ -219,6 +235,8 @@ class SlmOnlyAgent:
             'model_ms_p95': p95,
             'rejected': self.rejected,
             'errors': self.errors,
+            'extra_controls': dict(self.extra_controls),
+            'objective': self.objective,
             'intents_sent': self.actuator.sent,
             'intents_refused': self.actuator.refused,
             'forbidden_entered': self.forbidden_entered,

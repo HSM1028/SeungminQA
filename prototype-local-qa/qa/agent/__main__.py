@@ -34,6 +34,11 @@ def main(argv=None) -> int:
                           '(전경 불필요). 생략하면 게임 카드의 기본값')
     run.add_argument('--input-port', type=int, help='가상 입력 포트. --exe를 주면 자동으로 고른다')
     run.add_argument('--input-token', help='가상 입력 토큰')
+    run.add_argument('--driver', choices=['bt', 'slm_only'], default='bt',
+                     help='구동기. bt: 본 시스템, slm_only: 비교군(SLM이 화면을 보고 행동 하나씩 고른다)')
+    run.add_argument('--objective', default='', help='slm_only 구동기에 줄 목표 문장')
+    run.add_argument('--slm-control', action='append', default=[], metavar='NAME=KEY',
+                     help='slm_only 구동기에만 주는 추가 조작(예: map=m). 여러 번 줄 수 있다')
     run.add_argument('--no-slm', action='store_true')
     run.add_argument('--no-probe', action='store_true')
     run.add_argument('--no-perf', action='store_true', help='성능 수집과 성능 탐지를 끈다')
@@ -90,6 +95,14 @@ def main(argv=None) -> int:
         parser.error('--map-in, --map-out에는 --map-key가 필요합니다')
     if args.exe and args.launch:
         parser.error('--exe와 --launch는 함께 쓸 수 없습니다')
+    slm_controls = {}
+    for item in args.slm_control:
+        name, sep, key = item.partition('=')
+        if not sep or not name or not key:
+            parser.error(f'--slm-control은 NAME=KEY 형식이어야 합니다: {item}')
+        slm_controls[name] = key
+    if (args.objective or args.slm_control) and args.driver != 'slm_only':
+        parser.error('--objective, --slm-control은 --driver slm_only와 함께만 쓸 수 있습니다')
     from agent.runtime.session import SessionOptions, run_session
     summary = run_session(SessionOptions(
         game=args.game, seconds=args.seconds, exe=args.exe, exe_args=args.exe_args, launch=args.launch,
@@ -98,7 +111,8 @@ def main(argv=None) -> int:
         out=args.out, seed=args.seed, perf=not args.no_perf, task=not args.no_task,
         input=args.input, input_port=args.input_port,
         input_token=args.input_token,
-        map_in=args.map_in, map_out=args.map_out, map_key=args.map_key))
+        map_in=args.map_in, map_out=args.map_out, map_key=args.map_key,
+        driver=args.driver, objective=args.objective, slm_controls=slm_controls))
     brief = {k: summary[k] for k in ('session', 'out', 'end_reason', 'notes', 'events', 'incidents')}
     print(json.dumps(brief, ensure_ascii=False, indent=2))
     # crash, hang, forbidden, error는 1을 돌려준다

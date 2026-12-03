@@ -107,6 +107,48 @@ class ActionListTest(unittest.TestCase):
         self.assertIsNotNone(validate('wait'))
 
 
+class ExtraControlsTest(unittest.TestCase):
+    EXTRA = {'map': 'm', 'journal': 'j'}
+
+    def test_extra_before_wait_and_in_schema(self) -> None:
+        names = action_list(GameCard.from_dict(sim_card()), self.EXTRA)
+        self.assertEqual(names, FULL[:-1] + ['map', 'journal', 'wait'])
+        rig = Rig([pick('map')], extra_controls=self.EXTRA)
+        rig.step()
+        self.assertEqual(rig.client.calls[0]['schema']['properties']['action']['enum'], names)
+
+    def test_choosing_extra_taps_its_key(self) -> None:
+        rig = Rig([pick('map'), pick('journal')], extra_controls=self.EXTRA, tap_ms=70)
+        rig.step()
+        rig.step()
+        self.assertEqual([(i.kind, i.key, i.ms) for i in rig.game.intents],
+                         [('tap', 'm', 70), ('tap', 'j', 70)])
+        self.assertFalse(rig.agent._moved)
+
+    def test_invalid_extra_controls_raise(self) -> None:
+        card = GameCard.from_dict(sim_card())
+        for extra in ({'x': 'f8'}, {'x': 'f9'}, {'x': 'alt'}, {'x': 'nokey'},
+                      {'forward': 'm'}, {'look': 'm'}, {'wait': 'm'}, {'look_left': 'm'}):
+            with self.assertRaises(ValueError, msg=str(extra)):
+                action_list(card, extra)
+        with self.assertRaises(ValueError):
+            Rig([pick('wait')], extra_controls={'x': 'alt'})
+
+    def test_null_card_control_name_can_be_extra(self) -> None:
+        data = sim_card()
+        data['controls']['interact'] = None
+        actions = action_list(GameCard.from_dict(data), {'interact': 'f'})
+        self.assertEqual(actions[-2:], ['interact', 'wait'])
+
+    def test_objective_reaches_system_once(self) -> None:
+        rig = Rig([pick('wait')], objective='follow the mission', extra_controls=self.EXTRA)
+        rig.step()
+        system = rig.client.calls[0]['system']
+        self.assertEqual(system.count('Objective: '), 1)
+        self.assertIn('follow the mission', system)
+        self.assertIn('map, journal, wait', system)
+
+
 class ActTest(unittest.TestCase):
     def test_forward_moves_game(self) -> None:
         rig = Rig([pick('forward')])
@@ -332,6 +374,14 @@ class ContractTest(unittest.TestCase):
         self.assertFalse(rig.agent.forbidden_entered)
         self.assertEqual(report['actions'], {'forward': 1})
         self.assertEqual(report['intents_sent'], 1)
+
+    def test_report_has_extra_controls_and_objective(self) -> None:
+        rig = Rig([pick('wait')], objective='go', extra_controls={'map': 'm'})
+        report = rig.agent.report()
+        self.assertEqual(report['extra_controls'], {'map': 'm'})
+        self.assertEqual(report['objective'], 'go')
+        empty = Rig([pick('wait')]).agent.report()
+        self.assertEqual((empty['extra_controls'], empty['objective']), ({}, ''))
 
 
 if __name__ == '__main__':

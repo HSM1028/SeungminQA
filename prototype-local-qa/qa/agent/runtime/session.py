@@ -67,6 +67,8 @@ class SessionOptions:
     probe: bool = True
     world_model: bool = True
     driver: str = 'bt'                # 'bt' | 'slm_only'(비교군: SLM이 직접 행동을 고른다)
+    objective: str = ''               # slm_only 구동기에 줄 목표 문장
+    slm_controls: dict = field(default_factory=dict)  # slm_only 구동기에만 주는 추가 조작(행동 이름 -> 키 이름)
     label: str = ''                   # 실험에서 붙이는 이름(케이스·테스트케이스·군)
     input: Optional[str] = None       # 'os'(SendInput, 전경 필요) | 'virtual'(게임 안 수신기, 전경 불필요). None이면 게임 카드의 기본값
     input_port: Optional[int] = None  # 가상 입력 포트. exe를 직접 띄우면 빈 포트를 고른다
@@ -578,7 +580,8 @@ def run_session(opt: SessionOptions) -> dict:
         if opt.driver == 'slm_only':
             from agent.runtime.slm_only import SlmOnlyAgent
             agent = SlmOnlyAgent(card, capture, actuator, clock=clock, emit=emit,
-                                 model=opt.model, hz=opt.hz)
+                                 model=opt.model, hz=opt.hz,
+                                 objective=opt.objective, extra_controls=opt.slm_controls)
         else:
             trees_path = QA_DIR / 'games' / opt.game / 'trees.json'
             game_trees = json.loads(trees_path.read_text(encoding='utf-8')) \
@@ -695,7 +698,8 @@ def run_session(opt: SessionOptions) -> dict:
         'session': session_id,
         'game': opt.game,
         'label': opt.label,
-        'config': {'driver': opt.driver, 'slm': opt.slm, 'world_model': opt.world_model,
+        'config': {'driver': opt.driver, 'objective': opt.objective,
+                   'slm_controls': dict(opt.slm_controls), 'slm': opt.slm, 'world_model': opt.world_model,
                    'probe': opt.probe, 'dry_input': opt.dry_input, 'backend': opt.backend,
                    'input': input_mode, 'task': opt.task, 'perf': opt.perf, 'launch': opt.launch},
         'input_mode': input_mode,
