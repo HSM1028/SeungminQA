@@ -17,6 +17,9 @@ bb['objective_dist'] = {'m': 이번 읽기(int|None), 'raw': OCR 원문, 'valid'
 375 -> 80(25초)처럼 크게 줄었고, 801초 목표가 바뀐 뒤에는 가장자리 마커가 500·550·600을 오가며 실제로 475·450으로 줄었다.
 시간 여유 없이 10번 연속만 요구하면 이 확정들이 아예 안 났다. 이 규칙으로는 191·824초에 확정된다(옛 규칙 187·803초).
 대가: 확정값이 오래 묵은 뒤(마커가 오래 안 보임)의 오독은 그만큼 쉽게 들어온다(20초 묵으면 250 M 차이까지 두 번).
+다만 0이거나 자리가 빠진 꼴(읽은 숫자가 확정값 숫자보다 짧고 그 안에 들어 있다: 500 -> 0·00·50)인 값이 jump_m보다 크게 다르면
+묵은 시간과 상관없이 항상 큰 변화로 본다. 가장 잦고 위험한 오독이다(21차 '0M'·'00M'): 가짜 작은 값은 M2 거짓 성공과
+LoopHeading 거짓 성공으로 바로 이어진다. stats suspect_reads가 그런 읽기 수다.
 격자(카드 grid_m, grid_from_m): grid_from_m 이상인 값이 grid_m의 배수가 아니면 형식에 맞지 않은 읽기로 본다(m None, 짝을 끊는다).
 사이버펑크는 100 M 이상을 25 M 단위로 보인다(사람 녹화 20261204-000857: 950·900·…·650, 475·450·425·400·375, 550·500만 두 번 넘게
 이어졌고 730·590·508·460·430·153은 한두 번 튄 오독). 20차(20261205-065130) 왼쪽 끝 '500M'을 '590M'으로 읽은 확정 3번이 이것으로 걸린다.
@@ -118,6 +121,13 @@ def binarize(crop: np.ndarray, params: DistParams) -> np.ndarray:
     return cv2.copyMakeBorder(b, _BORDER, _BORDER, _BORDER, _BORDER, cv2.BORDER_CONSTANT, value=255)
 
 
+def dropped_digits(m: int, stable_m: Optional[int]) -> bool:
+    """m이 0이거나, m의 숫자가 stable_m 숫자보다 짧고 그 안에 들어 있다(자리가 빠진 꼴: 500 -> 0, 50)."""
+    if stable_m is None or m == stable_m:
+        return False
+    return m == 0 or (len(str(m)) < len(str(stable_m)) and str(m) in str(stable_m))
+
+
 def parse_dist(text: str, params: DistParams) -> Optional[int]:
     """공백을 뺀 글자 전체가 pattern과 맞으면 첫 묶음의 정수, 아니면 None. 격자(grid_m) 밖의 값도 None."""
     s = ''.join(str(text).split())
@@ -167,6 +177,7 @@ class MarkerDistReader:
         self._far_m: Optional[int] = None        # 큰 변화 읽기의 마지막 값
         self._far_len = 0                         # 큰 변화 읽기가 jump_band_m 안에서 이어진 횟수
         self._off_grid = 0                        # 형식은 맞지만 격자 밖이라 버린 읽기 수
+        self._suspect = 0                         # 0이거나 자리가 빠진 꼴이라 묵은 시간과 상관없이 큰 변화로 본 읽기 수
         self._stable_m: Optional[int] = None
         self._stable_t_ns: Optional[int] = None
         self._stop = threading.Event()
@@ -187,8 +198,12 @@ class MarkerDistReader:
         if self._stable_m is None or self._stable_t_ns is None:
             return False
         p = self._params
+        diff = abs(m - self._stable_m)
+        if diff > p.jump_m and dropped_digits(m, self._stable_m):
+            self._suspect += 1
+            return True                            # 0·자리 빠짐은 묵은 시간과 상관없이 큰 변화다
         allow = p.jump_m + p.walk_mps * max(0.0, (t_ns - self._stable_t_ns) / 1e9)
-        return abs(m - self._stable_m) > allow
+        return diff > allow
 
     @property
     def available(self) -> bool:
@@ -308,4 +323,5 @@ class MarkerDistReader:
             return {'processed': self._processed, 'errors': self._errors,
                     'last_error': self._last_error, 'available': self._available,
                     'reads': self._reads, 'stable_m': self._stable_m, 'off_grid_reads': self._off_grid,
+                    'suspect_reads': self._suspect,
                     'ocr_p50_ms': float(p50), 'ocr_p95_ms': float(p95)}
