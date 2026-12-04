@@ -301,7 +301,7 @@ CARD_KEYS = {
         '"walk_ms": 100..10000 정수}(있으면 다섯 키 모두 필수. 경로 잎이 막히면 제자리에서 한쪽으로 돌고 걷는다. 이어 막히면 같은 쪽으로 '
         'step_deg씩 늘려 돌고 누적이 flip_deg를 넘으면 반대쪽으로 바꾼다. 없으면 BT의 explore_roam 돌아가기), '
         '"roi"?: 사각형(기본 screen.hud_rois.minimap, 둘 다 없으면 오류)} '
-        '있으면 지각이 신호 route_visible·route_bearing을 내고 BT 가지 follow_route가 켜진다 (minimap_route()). '
+        '있으면 지각이 신호 route_visible·route_bearing·route_arrow를 내고 BT 가지 follow_route가 켜진다 (minimap_route()). '
         '픽셀 값은 모두 ROI 안의 픽셀이다. 코어에 기본값이 없어(기본값이 곧 한 게임의 상수가 된다) '
         'arrow·route·look_px·seed_slack_px는 필수다. 채널마다 lo <= hi, 색상은 돌아 넘지 않는다',
     'build.launch':
@@ -376,6 +376,7 @@ class Observation:
                motion(0..1 화면 변화), dark(0..1), letterbox(bool),
                route_visible(bool, 카드에 perception.minimap_route가 있을 때만. 미니맵에서 경로를 찾았다),
                route_bearing(도, 왼쪽 음수. 경로가 안 보이면 0.0), route_remaining(0..1), prompt(str),
+               route_arrow(bool, route_visible과 같은 조건. 미니맵에서 플레이어 화살표를 찾았다 = 미니맵 HUD가 보인다),
                route_branches(list[도], 카드에 branch_ring_px가 있을 때만. 첫 원소가 route_bearing, 안 보이면 []),
                near_wall(0..1, 1이 바로 앞), prompt_on(bool, 안내 상자가 떠 있다),
                door_seen(bool), door_bearing(도, 정면 0·왼쪽 음수), door_width(0..1 화면 폭 비율),
