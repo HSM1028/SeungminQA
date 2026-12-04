@@ -279,6 +279,10 @@ CARD_KEYS = {
         'motion을 쓸 때는 지금 값 그대로. 값은 spikes/motion_dist.py로 기록에서 고른다. '
         '칸은 64x36 회색조 썸네일의 칸이고(1280x720에서 20px), include·exclude 모두 사각형과 조금이라도 겹치는 칸을 '
         '포함·제외한다. 앞 프레임이 없으면 0(motion과 같다), 남는 칸이 없으면 self_motion을 내지 않는다',
+    'perception.place_stuck':
+        '{"max_bits": 0..64 정수, "after_ms": 1000..120000 정수} 이동 키를 누르는 동안 신호 place(장면 해시)가 창 시작 해시에서 '
+        'max_bits 이하로 after_ms 이어지면 화면 변화와 상관없이 StuckMonitor가 막힘으로 본다(그림자·빛이 움직여 self_motion이 '
+        '문턱을 넘는 벽 앞). 그렇게 선 막힘은 place가 max_bits보다 멀어져야 풀린다. 없으면 뒷받침 없음 (place_stuck())',
     'perception.knn':
         '{"path": 라벨 프레임 폴더(<path>/<상태 이름>/*.png|jpg) 또는 ThumbnailKnn.save가 쓴 .npz, '
         '"k"?: 이웃 수(기본 3), "min_confidence"?: 체인에서 규칙 답을 그대로 쓸 문턱(기본 0.6), '
