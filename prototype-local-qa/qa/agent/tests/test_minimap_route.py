@@ -481,6 +481,34 @@ class BranchRingTest(unittest.TestCase):
                 self.assertTrue(any('perception.minimap_route.turn_deadzone_deg' in p
                                     for p in problems(turn_deadzone_deg=bad)), bad)
 
+    def test_card_check_for_detour(self):
+        good = {'bout_ms': 5000, 'step_deg': 40, 'max_deg': 120, 'flip_deg': 500.5, 'walk_ms': 1000}
+
+        def problems(**over):
+            d = copy.deepcopy(VIRTUAL_CARD)
+            detour = dict(good, **over)
+            d['perception'] = {'minimap_route': dict(copy.deepcopy(SPEC), detour={k: v for k, v in detour.items()
+                                                                                  if v is not None})}
+            return [p for p in validate_card(d) if 'perception.minimap_route.detour' in p]
+
+        self.assertEqual(problems(), [])
+        self.assertEqual(problems(bout_ms=0, step_deg=1, max_deg=1, flip_deg=30, walk_ms=100), [])
+        self.assertEqual(problems(bout_ms=60000, step_deg=180, max_deg=180, flip_deg=1080, walk_ms=10000), [])
+        for key in good:                                           # 키가 하나 없으면 오류 하나
+            with self.subTest(missing=key):
+                self.assertEqual(len(problems(**{key: None})), 1)
+        for bad in (dict(max_deg=39), dict(bout_ms=-1), dict(bout_ms=60001), dict(bout_ms=1.5), dict(step_deg=0.5),
+                    dict(step_deg=181, max_deg=181), dict(max_deg=181), dict(flip_deg=29), dict(flip_deg=1081), dict(flip_deg=119),
+                    dict(walk_ms=99), dict(walk_ms=10001), dict(walk_ms=True), dict(step_deg='40')):
+            with self.subTest(bad=bad):
+                self.assertTrue(problems(**bad), bad)
+        for name in ('bout_ms', 'step_deg', 'max_deg', 'flip_deg', 'walk_ms'):
+            with self.subTest(single=name):
+                self.assertEqual(len(problems(**{name: -5})), 1)
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['perception'] = {'minimap_route': dict(copy.deepcopy(SPEC), detour=[1])}
+        self.assertEqual(len([p for p in validate_card(d) if 'detour' in p]), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

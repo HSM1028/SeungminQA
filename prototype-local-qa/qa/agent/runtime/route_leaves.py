@@ -4,7 +4,8 @@
 조향 규칙은 RouteSteer에 있고(입력을 보내지 않는다), 잎은 그 결과를 입력으로 바꾼다.
 갈래 신호 route_branches(후보 각도 목록)가 오면 두 관측 사이 지도 회전을 갈래 묶음 전체로 추정해 따르던 갈래를 계속 따른다
 (미니맵은 시점과 함께 돌아 탐지기의 주 갈래가 회전마다 바뀌어도 좌우로 떨지 않는다. 자기 회전량은 쓰지 않는다).
-관측 한 장에 한 번만 움직인다(같은 frame_id로는 다시 돌지 않는다). 막힘은 이 잎이 다루지 않고 BT의 stuck 가지가 맡는다.
+관측 한 장에 한 번만 움직인다(같은 frame_id로는 다시 돌지 않는다). 막힘은 이 잎이 다루지 않고 BT의 stuck 가지가 맡는다
+(카드에 perception.minimap_route.detour가 있으면 bb.blocked 돌아가기만 이 잎이 한다. RouteDetour).
 서비스(ctx.services): card, route_stats(dict, 없으면 통계를 적지 않는다).
 """
 from __future__ import annotations
@@ -15,7 +16,7 @@ from typing import NamedTuple, Optional
 
 from agent.bt.registry import HOLD_LEASE_MS, Registry
 from agent.contracts import MAX_MOVE, Intent, Status
-from agent.runtime.leaves import _key, look_units
+from agent.runtime.leaves import DEFAULT_TAP_MS, _key, look_units
 
 SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
 
@@ -154,6 +155,64 @@ class RouteSteer:
         return True
 
 
+class RouteDetour:
+    """막혀서 돌아가는 걸음의 기억(입력을 보내지 않고 시계도 읽지 않는다. 시각은 호출자가 준다).
+
+    막힘이 이어지는 동안(마지막 걸음이 끝난 뒤 bout_ms 안에 다시 막히면 같은 묶음)은 같은 쪽으로 돌되 step_deg씩 늘려
+    (최대 max_deg) 벽을 한쪽으로 끼고 돈다. 묶음에서 돈 각도의 합이 flip_deg를 넘기려 하면 반대쪽으로 바꾸고 step_deg부터 다시 센다.
+    새 묶음의 첫 방향은 경로 쪽 남은 각도(track_deg, 오른쪽 +)의 부호를 따른다(없거나 0이면 오른쪽).
+    새 묶음의 첫 걸음은 jump=True면 돌지 않고 점프다(돌 각도 0을 돌려준다. k·cum·steps는 세지 않고 jumps만 센다).
+    묶음 안의 다음 걸음은 그 쪽으로 step_deg부터 돈다.
+    """
+
+    def __init__(self, bout_ms: float = 0, step_deg: float = 1.0, max_deg: float = 1.0, flip_deg: float = 30.0,
+                 walk_ms: float = 100) -> None:
+        self.configure(bout_ms, step_deg, max_deg, flip_deg, walk_ms)
+        self.last_end: Optional[int] = None       # 마지막 걸음이 끝난 시각
+        self.side = 1                             # 도는 쪽(+1 오른쪽)
+        self.k = 0                                # 묶음 안의 걸음 번호
+        self.cum = 0.0                            # 이 쪽으로 돈 누적 각도
+        self.last_flip = False                    # 직전 begin이 쪽을 바꿨는가
+        self.steps = 0
+        self.flips = 0
+        self.bouts = 0
+        self.jumps = 0
+
+    def configure(self, bout_ms: float, step_deg: float, max_deg: float, flip_deg: float, walk_ms: float) -> None:
+        self.bout_ms = float(bout_ms)
+        self.step_deg = float(step_deg)
+        self.max_deg = float(max_deg)
+        self.flip_deg = float(flip_deg)
+        self.walk_ms = float(walk_ms)
+
+    def begin(self, now_ns: int, track_deg: Optional[float], jump: bool = False) -> tuple[int, float]:
+        """돌아가는 걸음 하나를 시작한다. (쪽 +1/-1, 돌 각도)를 돌려준다. 돌 각도 0은 점프 걸음이다(jump=True이고 새 묶음일 때만)."""
+        self.last_flip = False
+        if self.last_end is None or (now_ns - self.last_end) / 1e6 > self.bout_ms:
+            self.side = -1 if (track_deg is not None and track_deg < 0) else 1
+            self.k = 0
+            self.cum = 0.0
+            self.bouts += 1
+            if jump:
+                self.jumps += 1
+                return self.side, 0.0
+        self.k += 1
+        turn = min(self.step_deg * self.k, self.max_deg)
+        self.last_flip = self.cum + turn > self.flip_deg
+        if self.last_flip:
+            self.side = -self.side
+            self.cum = 0.0
+            self.k = 1
+            turn = min(self.step_deg, self.max_deg)
+            self.flips += 1
+        self.cum += turn
+        self.steps += 1
+        return self.side, turn
+
+    def end(self, now_ns: int) -> None:
+        self.last_end = now_ns
+
+
 STAT_KEYS = ('obs', 'accepted', 'jumps', 'switches', 'alt', 'moves')
 
 
@@ -186,11 +245,29 @@ class FollowMinimapRoute:
     갈래 신호 때문에 FAILURE를 내지 않는다.
     통계(services['route_stats']가 dict일 때): obs(소비한 새 관측 수), accepted, jumps, switches,
     alt(받아들인 조향 가운데 주 판독과 다른 갈래를 따른 수), moves.
+    돌아가기(카드 perception.minimap_route.detour가 있을 때만. 없으면 신호 blocked를 무시한다): snap['blocked']가 True면
+    조향 대신 한 걸음을 한다. 새 묶음(RouteDetour)의 첫 걸음은 카드에 jump 조작(key)이 있으면 앞을 누른 채 점프(tap, tag 'jump')하고
+    walk_ms 동안 걷는다. 그 밖의 걸음은 앞·달리기를 떼고 제자리에서 돈 뒤(관측 한 장에 한 번, 한 번에 30도 이하, tag 'detour')
+    walk_ms 동안 앞으로 걷는다. 도는 쪽과 각도는 RouteDetour가 정한다(같은 묶음이면 같은 쪽으로 점점 크게, 경로 쪽 남은 각도
+    RouteSteer._track의 부호가 묶음의 첫 방향). 걷는 동안 새로 막히면(걷기 시작 뒤 blocked가 한 번 False였다가 다시 True) 걸음을 일찍 끝내고(blocked) 다음 걸음을
+    바로 시작한다. 점프는 시점을 돌리지 않아 막힘 신호가 그대로 남으므로, 안 풀리면 walk_ms를 다 걷고(walked) 다음 걸음으로 간다.
+    돌아가는 동안에도 RouteSteer는 관측마다 돌려 경로를 놓치지 않지만 그 조향은 쓰지 않는다. 사건 bt/route_detour
+    (kind jump|turn, bout, step, turn이면 side·turn_deg·flip), bt/route_detour_end(reason walked|blocked|aborted|halted, ms).
+    돌아가는 걸음이 끝나기 전에는 ms가 지나도 SUCCESS로 끝내지 않는다. 기억(RouteDetour)은 halt를 거쳐도 남긴다.
     """
 
     def __init__(self, ms: float = 20_000) -> None:
         self.ms = ms
         self._steer = RouteSteer()
+        self._dt = RouteDetour()
+        self._dt_on = False                           # 카드에 detour가 있다
+        self._dt_phase: Optional[str] = None          # 돌아가는 걸음의 단계: None(없음), 'turn', 'walk'
+        self._dt_remain = 0.0                         # 더 돌 각도(오른쪽 +)
+        self._dt_t0 = 0                               # 걸음 시작 시각
+        self._dt_walk_t0 = 0                          # 걷기 시작 시각
+        self._dt_clear = False                        # 걷기 시작 뒤 막힘 신호가 한 번이라도 False였다
+        self._jump: Optional[str] = None
+        self._jump_ms = DEFAULT_TAP_MS
         self._last_frame_id: Optional[int] = None
         self._forward: Optional[str] = None
         self._sprint: Optional[str] = None
@@ -204,6 +281,13 @@ class FollowMinimapRoute:
         self._steer.deadzone_deg = TURN_DEADZONE_DEG if dz is None else float(dz)
         self._forward = _key(ctx, 'forward')
         self._sprint = _key(ctx, 'sprint')
+        detour = spec.get('detour')
+        self._dt_on = bool(detour)
+        if self._dt_on:
+            self._dt.configure(*(detour[k] for k in ('bout_ms', 'step_deg', 'max_deg', 'flip_deg', 'walk_ms')))
+            self._jump = _key(ctx, 'jump')
+            jump_spec = ctx.services['card'].control('jump') or {}
+            self._jump_ms = int(jump_spec.get('ms', DEFAULT_TAP_MS))
         self._t0 = ctx.now_ns
 
     def tick(self, ctx) -> Status:
@@ -218,7 +302,8 @@ class FollowMinimapRoute:
             for name in STAT_KEYS:
                 stats.setdefault(name, 0)
         steer = None
-        if obs.frame_id != self._last_frame_id:
+        new_frame = obs.frame_id != self._last_frame_id
+        if new_frame:
             self._last_frame_id = obs.frame_id
             _bump(stats, 'obs')
             if ctx.services['card'].state_class(obs.state) != 'gameplay':
@@ -229,24 +314,91 @@ class FollowMinimapRoute:
             _bump(stats, 'jumps', self._steer.jumps - jumps)
             _bump(stats, 'switches', self._steer.switches - switches)
             _bump(stats, 'alt', self._steer.alt - alt)
-        if steer is not None:
+        ok = self._detour_tick(ctx, new_frame) if self._dt_on else None     # 조향은 버리고 돌아가는 걸음을 한다
+        if ok is None and steer is not None:
             _bump(stats, 'accepted')
             if signals.get('combat') is True and steer.forward:
                 steer = steer._replace(sprint=True)        # 전투 중에는 걷는 동안 달려서 지나간다(각도와 무관)
             self._walk = (steer.forward, steer.sprint)
             ok = self._send(ctx, steer, stats)
-        else:
+        elif ok is None:
             ok = self._renew(ctx)
         if not ok:
+            self._detour_end(ctx, 'aborted')
             self._release(ctx)
             return FAILURE
         return self._running(ctx)
 
     def halt(self, ctx) -> None:
+        self._detour_end(ctx, 'halted')
         self._release(ctx)
 
     def _running(self, ctx) -> Status:
+        if self._dt_phase is not None:
+            return RUNNING
         return SUCCESS if (ctx.now_ns - self._t0) / 1e6 >= self.ms else RUNNING
+
+    def _detour_tick(self, ctx, new_frame: bool) -> Optional[bool]:
+        """돌아가는 걸음이 이번 틱을 맡으면 보내기 성공 여부를, 아니면(막히지 않았고 걸음도 없다) None을 돌려준다."""
+        blocked = ctx.snap.get('blocked') is True
+        if self._dt_phase is None:
+            return self._detour_begin(ctx, new_frame) if blocked else None
+        if self._dt_phase == 'walk':
+            if not blocked:
+                self._dt_clear = True
+            elif self._dt_clear:                       # 걷는 중 새로 막혔다(점프는 시점을 안 돌려 막힘 신호가 그대로 남는다)
+                self._detour_end(ctx, 'blocked')
+                return self._detour_begin(ctx, new_frame)
+            ok = self._walk_inputs(ctx, True, False, False)
+            if ok and (ctx.now_ns - self._dt_walk_t0) / 1e6 >= self._dt.walk_ms:
+                self._detour_end(ctx, 'walked')
+            return ok
+        return self._detour_turn(ctx, new_frame)
+
+    def _detour_begin(self, ctx, new_frame: bool) -> bool:
+        side, turn = self._dt.begin(ctx.now_ns, self._steer._track, self._jump is not None)
+        self._dt_t0 = ctx.now_ns
+        bout = self._dt.bouts
+        if not turn:                                  # 새 묶음의 첫 걸음: 앞을 누른 채 점프하고 걷는다
+            ctx.emit('bt', 'route_detour', {'kind': 'jump', 'bout': bout, 'step': 0})
+            self._detour_walk(ctx)
+            if not ctx.actuator.send(Intent('tap', key=self._jump, ms=self._jump_ms, tag='jump')):
+                return False
+            return self._walk_inputs(ctx, True, False, True)   # 달리기는 뗀다(전투 중 달리던 경우)
+        self._release(ctx)                            # 앞·달리기를 떼고 제자리에서 돈다
+        self._dt_phase = 'turn'
+        self._dt_remain = side * turn
+        ctx.emit('bt', 'route_detour', {'kind': 'turn', 'side': side, 'turn_deg': turn, 'step': self._dt.k, 'bout': bout,
+                                        'flip': self._dt.last_flip})
+        return self._detour_turn(ctx, new_frame)
+
+    def _detour_turn(self, ctx, new_frame: bool) -> bool:
+        """관측 한 장에 한 번만 돈다(한 번에 MAX_TURN_DEG 이하). 다 돌았으면 걷기로 넘어간다."""
+        if not new_frame:
+            return True
+        chunk = max(-MAX_TURN_DEG, min(MAX_TURN_DEG, self._dt_remain))
+        dx = max(-MAX_MOVE, min(MAX_MOVE, look_units(ctx.services['card'], chunk)))
+        if not ctx.actuator.send(Intent('move', dx=dx, tag='detour')):
+            return False
+        self._dt_remain -= chunk
+        if abs(self._dt_remain) < 1e-9:
+            self._detour_walk(ctx)
+            return self._walk_inputs(ctx, True, False, False)
+        return True
+
+    def _detour_walk(self, ctx) -> None:
+        self._dt_phase = 'walk'
+        self._dt_walk_t0 = ctx.now_ns
+        self._dt_clear = ctx.snap.get('blocked') is not True   # 막힘이 풀린 뒤에 다시 서야 걸음을 일찍 끝낸다
+        self._walk = (True, False)
+
+    def _detour_end(self, ctx, reason: str) -> None:
+        """돌아가는 걸음이 있으면 끝내고 기억에 알린다(키는 건드리지 않는다)."""
+        if self._dt_phase is None:
+            return
+        self._dt_phase = None
+        self._dt.end(ctx.now_ns)
+        ctx.emit('bt', 'route_detour_end', {'reason': reason, 'ms': round((ctx.now_ns - self._dt_t0) / 1e6)})
 
     def _send(self, ctx, steer: Steer, stats) -> bool:
         card = ctx.services['card']
@@ -281,7 +433,8 @@ class FollowMinimapRoute:
         return FAILURE
 
     def _stop(self, ctx) -> None:
-        """누르고 있던 키가 있으면 떼고 걷기 상태 기억을 지운다."""
+        """누르고 있던 키가 있으면 떼고 걷기 상태 기억을 지운다. 돌아가는 걸음이 있으면 끝낸다."""
+        self._detour_end(ctx, 'aborted')
         if self._pressed:
             self._release(ctx)
         self._walk = None

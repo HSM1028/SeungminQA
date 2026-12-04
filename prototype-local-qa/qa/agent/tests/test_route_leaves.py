@@ -6,8 +6,8 @@ from types import SimpleNamespace
 from agent.bt import default_registry, load_tree, validate_tree
 from agent.contracts import MAX_MOVE, Observation, Status
 from agent.runtime.leaves import look_units
-from agent.runtime.route_leaves import (MATCH_DEG, MAX_SHIFT_DEG, RESYNC_MS, SWITCH_N, FollowMinimapRoute, RouteSteer, _diff,
-                                        register_route_leaves)
+from agent.runtime.route_leaves import (MATCH_DEG, MAX_SHIFT_DEG, RESYNC_MS, SWITCH_N, FollowMinimapRoute, RouteDetour,
+                                        RouteSteer, _diff, register_route_leaves)
 from agent.tests.simgame import sim_card
 from agent.world.gamecard import GameCard
 
@@ -672,6 +672,281 @@ class TreeTest(unittest.TestCase):
         spec['child']['args'] = {'ms': 5000}
         self.assertEqual(validate_tree(spec, self.registry()), [])
         load_tree(spec, self.registry())
+
+
+class RouteDetourTest(unittest.TestCase):
+    def make(self, **kw):
+        cfg = dict(bout_ms=1000, step_deg=40, max_deg=100, flip_deg=1000, walk_ms=1000)
+        cfg.update(kw)
+        return RouteDetour(**cfg)
+
+    def test_first_side_follows_the_track_sign(self):
+        for track, side in ((5.0, 1), (-5.0, -1), (None, 1), (0.0, 1)):
+            with self.subTest(track=track):
+                self.assertEqual(self.make().begin(0, track)[0], side)
+
+    def test_turns_grow_by_step_and_stop_at_max_within_a_bout(self):
+        det, now, got = self.make(), 0, []
+        for _ in range(5):
+            got.append(det.begin(now, -1.0))
+            det.end(now)
+            now += 500 * MS
+        self.assertEqual(got, [(-1, 40.0), (-1, 80.0), (-1, 100.0), (-1, 100.0), (-1, 100.0)])
+        self.assertEqual((det.bouts, det.steps, det.flips), (1, 5, 0))
+
+    def test_flips_when_the_cumulative_turn_would_exceed_flip_deg(self):
+        det = self.make(flip_deg=150)
+        got = []
+        for k in range(5):
+            got.append(det.begin(k * 500 * MS, 3.0))
+            self.assertEqual(det.last_flip, k in (2, 4))
+            det.end(k * 500 * MS)
+        # 40, 80(합 120), 100은 220이라 넘는다: 반대쪽으로 바꾸고 step부터 다시, 합 40
+        self.assertEqual(got, [(1, 40.0), (1, 80.0), (-1, 40.0), (-1, 80.0), (1, 40.0)])
+        self.assertEqual((det.flips, det.bouts), (2, 1))
+
+    def test_new_bout_after_bout_ms_recomputes_side_and_restarts_the_count(self):
+        det = self.make()
+        self.assertEqual(det.begin(0, 5.0), (1, 40.0))
+        det.end(0)
+        self.assertEqual(det.begin(1000 * MS, -5.0), (1, 80.0))            # bout_ms 정확히는 같은 묶음
+        det.end(1000 * MS)
+        self.assertEqual(det.begin(2001 * MS, -5.0), (-1, 40.0))           # 1001 ms 지났다: 새 묶음
+        self.assertEqual(det.bouts, 2)
+
+    def test_jump_step_is_the_first_step_of_a_new_bout_only(self):
+        det = self.make()
+        self.assertEqual(det.begin(0, -3.0, jump=True), (-1, 0.0))
+        self.assertEqual((det.k, det.cum, det.steps, det.jumps, det.bouts), (0, 0.0, 0, 1, 1))
+        det.end(0)
+        self.assertEqual(det.begin(100 * MS, 9.0, jump=True), (-1, 40.0))   # 같은 묶음: 첫 돌기, 쪽은 묶음 첫 값
+        det.end(100 * MS)
+        self.assertEqual(det.begin(5000 * MS, 9.0, jump=True), (1, 0.0))    # 새 묶음은 다시 점프
+        self.assertEqual((det.jumps, det.bouts, det.steps), (2, 2, 1))
+
+
+DETOUR = {'bout_ms': 5000, 'step_deg': 40, 'max_deg': 120, 'flip_deg': 500, 'walk_ms': 1000}
+
+
+def detour_card(jump=False, **over) -> GameCard:
+    card = sim_card()
+    card['screen'] = {'hud_rois': {'minimap': [0.85, 0.035, 0.969, 0.27]}}
+    card['perception'] = {'minimap_route': {
+        'arrow': {'hsv_lo': [50, 100, 100], 'hsv_hi': [70, 255, 255], 'area_px': [10, 200]},
+        'route': {'hsv_lo': [5, 100, 100], 'hsv_hi': [25, 255, 255], 'min_extent_px': 10, 'min_area_px': 20},
+        'look_px': 5, 'seed_slack_px': 12, 'detour': dict(DETOUR, **over)}}
+    card['controls']['look'] = {'units_per_degree': 20}
+    card['controls']['sprint'] = {'key': 'shift'}
+    if not jump:
+        del card['controls']['jump']
+    return GameCard.from_dict(card)
+
+
+def detour_rig(card) -> Rig:
+    rig = Rig(card)
+    rig.events = []
+    rig.ctx.emit = lambda src, kind, data: rig.events.append((kind, data))
+    return rig
+
+
+def tags(rig) -> list:
+    return [(i.kind, i.tag) for i in rig.sent]
+
+
+def kinds(rig, name) -> list:
+    return [d for k, d in rig.events if k == name]
+
+
+class DetourLeafTest(unittest.TestCase):
+    def test_blocked_turns_in_place_on_new_frames_then_walks_then_steers_again(self):
+        rig = detour_rig(detour_card(step_deg=70, max_deg=140))
+        rig.step(30.0)
+        rig.snap['blocked'] = True
+        status, sent = rig.step(30.0)                      # 새 틱: 앞·달리기를 떼고 첫 30도
+        self.assertEqual(status, R)
+        self.assertEqual(sent[:3], [('release', 'w'), ('release', 'shift'), ('move', None, 600)])
+        self.assertEqual(tags(rig)[2], ('move', 'detour'))
+        rig.snap['blocked'] = False
+        status, sent = rig.tick()                          # 같은 frame_id: 보내지 않는다
+        self.assertEqual(sent, [])
+        dx = [600]
+        for expect in (600, 200):                          # 70도 = 30 + 30 + 10
+            status, sent = rig.step(30.0)
+            self.assertEqual(dxs(sent), [expect])
+            dx.append(expect)
+        self.assertEqual(sum(dx), look_units(rig.ctx.services['card'], 70.0))
+        self.assertTrue(all(abs(d) <= MAX_MOVE for d in dx))
+        self.assertIn(('hold', 'w'), sent)                 # 다 돈 틱부터 걷는다
+        walk_start = rig.t_ms
+        while rig.t_ms - walk_start < 900:
+            status, sent = rig.step(30.0)
+            self.assertEqual(sent, [('hold', 'w')])        # 걷는 동안 경로 조향(route 이동)이 없다
+        self.assertEqual(kinds(rig, 'route_detour_end'), [])
+        status, sent = rig.step(30.0)                      # walk_ms가 찬 틱
+        self.assertEqual(sent, [('hold', 'w')])
+        self.assertEqual(kinds(rig, 'route_detour_end')[0]['reason'], 'walked')
+        status, sent = rig.step(30.0)                      # 다음 관측부터 경로 조향이 돌아온다
+        self.assertEqual(tags(rig)[0], ('move', 'route'))
+        self.assertEqual(sent[0][0], 'move')
+
+    def test_events_have_the_documented_fields(self):
+        rig = detour_rig(detour_card())
+        rig.step(-30.0)
+        rig.snap['blocked'] = True
+        rig.step(-30.0)
+        rig.snap['blocked'] = False
+        self.assertEqual(kinds(rig, 'route_detour'), [
+            {'kind': 'turn', 'side': -1, 'turn_deg': 40.0, 'step': 1, 'bout': 1, 'flip': False}])
+        for _ in range(12):
+            rig.step(-30.0)
+        end = kinds(rig, 'route_detour_end')
+        self.assertEqual([e['reason'] for e in end], ['walked'])
+        self.assertIsInstance(end[0]['ms'], int)
+        self.assertGreaterEqual(end[0]['ms'], 1000)
+
+    def test_second_block_within_the_bout_turns_the_same_side_by_two_steps(self):
+        rig = detour_rig(detour_card())
+        rig.step(30.0)
+        rig.snap['blocked'] = True
+        rig.step(30.0)
+        rig.snap['blocked'] = False
+        for _ in range(12):
+            rig.step(-30.0)                                # 경로 쪽이 바뀌어도 묶음의 쪽은 그대로다
+        rig.snap['blocked'] = True
+        _, sent = rig.step(-30.0)
+        rig.snap['blocked'] = False
+        self.assertEqual(dxs(sent), [600])                 # 80도의 첫 30도, 같은 오른쪽
+        got = kinds(rig, 'route_detour')
+        self.assertEqual([(e['side'], e['turn_deg'], e['step'], e['bout']) for e in got], [(1, 40.0, 1, 1), (1, 80.0, 2, 1)])
+        total = 600
+        for _ in range(2):
+            total += sum(dxs(rig.step(-30.0)[1]))
+        self.assertEqual(total, 1600)
+
+    def test_blocked_during_the_walk_ends_it_and_starts_the_next_step(self):
+        rig = detour_rig(detour_card())
+        rig.step(30.0)
+        rig.snap['blocked'] = True
+        rig.step(30.0)
+        rig.snap['blocked'] = False
+        rig.step(30.0)
+        rig.snap['blocked'] = True
+        _, sent = rig.step(30.0)
+        rig.snap['blocked'] = False
+        self.assertEqual(sent[:3], [('release', 'w'), ('release', 'shift'), ('move', None, 600)])
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_detour_end')], ['blocked'])
+        self.assertEqual([e['step'] for e in kinds(rig, 'route_detour')], [1, 2])
+
+    def test_jump_first_step_keeps_forward_and_taps_jump(self):
+        rig = detour_rig(detour_card(jump=True))
+        rig.step(30.0)
+        rig.snap['blocked'] = True
+        status, sent = rig.step(-30.0)
+        rig.snap['blocked'] = False
+        self.assertEqual(status, R)
+        self.assertEqual(sent, [('tap', 'space'), ('hold', 'w'), ('release', 'shift')])   # 앞은 쥔 채, 달리기는 뗀다
+        self.assertEqual((rig.sent[0].ms, rig.sent[0].tag), (80, 'jump'))
+        self.assertEqual(kinds(rig, 'route_detour'), [{'kind': 'jump', 'bout': 1, 'step': 0}])
+        start = rig.t_ms
+        while rig.t_ms - start < 900:
+            self.assertEqual(rig.step(30.0)[1], [('hold', 'w')])
+        self.assertEqual(kinds(rig, 'route_detour_end'), [])
+        rig.step(30.0)
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_detour_end')], ['walked'])
+
+    def test_block_after_the_jump_turns_by_step_with_the_side_from_the_bout_start(self):
+        rig = detour_rig(detour_card(jump=True))
+        rig.step(-30.0)                                    # 남은 각도 -15: 왼쪽
+        rig.snap['blocked'] = True
+        rig.step(-30.0)
+        rig.snap['blocked'] = False
+        rig.step(30.0)
+        rig.snap['blocked'] = True                         # 점프로 걷는 중 또 막혔다
+        _, sent = rig.step(30.0)
+        rig.snap['blocked'] = False
+        self.assertEqual(sent[:3], [('release', 'w'), ('release', 'shift'), ('move', None, -600)])
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_detour_end')], ['blocked'])
+        self.assertEqual([(e['kind'], e.get('side'), e.get('turn_deg'), e.get('step')) for e in kinds(rig, 'route_detour')],
+                         [('jump', None, None, 0), ('turn', -1, 40.0, 1)])
+        self.assertEqual({e['bout'] for e in kinds(rig, 'route_detour')}, {1})
+
+    def test_jump_that_does_not_free_walks_out_then_turns_in_the_same_bout(self):
+        # 점프는 시점을 돌리지 않아 막힘 신호가 계속 True로 남는다. 그 신호로 점프 걸음을 바로 끝내지 않고 walk_ms를 다 걷는다.
+        rig = detour_rig(detour_card(jump=True))
+        rig.step(30.0)
+        rig.snap['blocked'] = True
+        rig.step(30.0)
+        start = rig.t_ms
+        while rig.t_ms - start < 900:
+            self.assertEqual(rig.step(30.0)[1], [('hold', 'w')])
+        self.assertEqual(kinds(rig, 'route_detour_end'), [])
+        rig.step(30.0)                                     # walk_ms가 찬 틱
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_detour_end')], ['walked'])
+        _, sent = rig.step(30.0)                           # 아직 막혀 있다: 같은 묶음의 첫 회전
+        self.assertEqual(sent[:3], [('release', 'w'), ('release', 'shift'), ('move', None, 600)])
+        self.assertEqual([(e['kind'], e['bout']) for e in kinds(rig, 'route_detour')], [('jump', 1), ('turn', 1)])
+
+    def test_card_without_jump_starts_with_a_turn(self):
+        rig = detour_rig(detour_card(jump=False))
+        rig.step(30.0)
+        rig.snap['blocked'] = True
+        rig.step(30.0)
+        self.assertEqual(kinds(rig, 'route_detour')[0]['kind'], 'turn')
+        self.assertNotIn(('tap', 'jump'), tags(rig))
+
+    def test_no_route_moves_during_the_detour(self):
+        rig = detour_rig(detour_card())
+        rig.step(30.0)
+        rig.snap['blocked'] = True
+        rig.step(30.0)
+        rig.snap['blocked'] = False
+        seen = []
+        while not kinds(rig, 'route_detour_end'):
+            rig.step(30.0)
+            seen += [t for t in tags(rig) if t[0] == 'move']
+        self.assertTrue(seen)
+        self.assertTrue(all(t == ('move', 'detour') for t in seen))
+
+    def test_route_lost_during_a_detour_fails_and_ends_it(self):
+        rig = detour_rig(detour_card())
+        rig.step(30.0)
+        rig.snap['blocked'] = True
+        rig.step(30.0)
+        rig.snap['blocked'] = False
+        status, _ = rig.step(30.0, visible=False)
+        self.assertEqual(status, F)
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_detour_end')], ['aborted'])
+
+    def test_refused_move_fails_and_ends_it(self):
+        rig = detour_rig(detour_card())
+        rig.step(30.0)
+        rig.snap['blocked'] = True
+        rig.refuse.add('move')
+        status, _ = rig.step(30.0)
+        self.assertEqual(status, F)
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_detour_end')], ['aborted'])
+
+    def test_halt_ends_the_step_releases_keys_and_keeps_the_memory(self):
+        rig = detour_rig(detour_card())
+        rig.step(30.0)
+        rig.snap['blocked'] = True
+        rig.step(30.0)
+        rig.snap['blocked'] = False
+        sent = rig.halt()
+        self.assertEqual(sent, [('release', 'w'), ('release', 'shift')])
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_detour_end')], ['halted'])
+        rig.leaf.start(rig.ctx)                            # 다시 시작해도 묶음 기억이 남는다
+        rig.snap['blocked'] = True
+        rig.step(30.0)
+        self.assertEqual([e['step'] for e in kinds(rig, 'route_detour')], [1, 2])
+
+    def test_card_without_detour_ignores_blocked(self):
+        rig = detour_rig(make_card())
+        rig.snap['blocked'] = True
+        status, sent = rig.step(30.0)
+        self.assertEqual(tags(rig)[0], ('move', 'route'))
+        self.assertNotIn(('release', 'w'), sent)           # 돌아가기 없이 경로 조향이 이어진다
+        self.assertEqual(rig.events, [])
 
 
 if __name__ == '__main__':
