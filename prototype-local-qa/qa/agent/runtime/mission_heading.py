@@ -30,6 +30,12 @@ ack(sent): 내 id의 ack가 applied True면 그 오프셋을 쓴 것으로 기�
 고리 판정: 끝마다 확정 거리(stable_m, 낡았으면 None)를 붙인다. 첫 끝의 값이 start_m이다. 끝은 stable_m이 start_m - step_m
   아래가 아닐 때만(거리를 모르면 포함) 센다. 더 가까워진 끝(진전)은 그 값을 새 start_m으로 삼아 세기를 처음부터 다시 시작한다.
   loop_window_ms 안에 loops개가 모이면 고리다(loops_seen). 성공(done)한 뒤 고리는 처음부터 다시 센다.
+거리 정체: idle·done에서 신선한 확정 거리의 최저(stall_min)가 stall_ms(75초) 넘게 내려가지 않으면 route_end 수와 상관없이
+  에피소드를 시작한다(want, loop_heading_stall. 고리 조건과 둘 중 먼저 오는 쪽). 사람은 선 끝 고리를 세지 않는다: 1분쯤 돌아다녔는데
+  숫자가 안 줄면 마커를 보고 그쪽으로 걷는다(23차 20261205-074714: route_end가 229초 간격으로 2번뿐이라 15분 내내 500 M인데 heading 0번).
+  정체 시간은 이 생산자가 보는 시간(게임 화면·비전투)만 센다. 최저가 내려가면(성공 포함) 시계를 0으로 돌리고, 에피소드가
+  끝날 때(성공·포기·다시 무장)도 0으로 돌린다. 확정 거리를 한 번도 못 봤으면 발동하지 않는다. 시작할 때 start_m은 지금 거리(낡았으면
+  stall_min), ep_min은 stall_min이다(성공은 그보다 step_m 작아질 때). 소진·다시 무장 규칙은 고리 에피소드와 같다.
 낼 때(want): 게임 화면이고 마커가 보이고(marker_seen) obs.t_ns > last_look_ns + settle_ms이고 확정 거리가 신선해야 한다.
   오프셋은 offsets_deg에서 아직 안 쓴 첫 값이다. 다 썼으면 exhausted 사건을 한 번만 낸다.
   오프셋 heading은 marker_edge가 'none'(화면 안 방위)일 때만 낸다. 가장자리에 붙은 마커의 방위(left -90, right +90, behind ±180)는
@@ -66,11 +72,11 @@ ack(sent): 내 id의 ack가 applied True면 그 오프셋을 쓴 것으로 기�
   Placidas dseglae' -> 곧바로 원문)이 239·390초 route_end 바로 뒤마다 고리 세기를 지워 LoopHeading이 한 번도 안 나왔다.
   같은 자리의 진짜 새 목표는 놓치지만 실패 기억은 exhausted_reset_ms로 풀린다.
 사건(src mission): loop_heading_set, loop_heading_result, loop_heading_retry, loop_heading_seek, loop_heading_unseen,
-loop_heading_exhausted, loop_heading_rearm. 키는 contracts.EVENT_DATA 참고.
+loop_heading_exhausted, loop_heading_rearm, loop_heading_stall. 키는 contracts.EVENT_DATA 참고.
 카드 mission.loop_heading(모두 선택): offsets_deg [-20, 20, -60, 60, -100, 100], loops 2, loop_window_ms 180000, heading_ms 25000,
 step_m 25, far_m 75, fail_hold_ms 3000, fresh_ms 5000, settle_ms 100, max_resend 5, min_walk_ms 10000, max_interrupts 5,
 seek_deg 60, seek_behind_deg 150, seek_ms 2000, seek_turn_max_deg 360, seek_max_sends 12,
-exhausted_reset_ms 120000, exhausted_reset_ends 4, objective_reset_m 100.
+exhausted_reset_ms 120000, exhausted_reset_ends 4, objective_reset_m 100, stall_ms 75000.
 perception.marker_dist와 perception.quest_marker가 있어야 켜진다(loop_heading_enabled).
 """
 from __future__ import annotations
@@ -85,11 +91,12 @@ HEADING_DEFAULTS = {'offsets_deg': [-20, 20, -60, 60, -100, 100], 'loops': 2, 'l
                     'heading_ms': 25000, 'step_m': 25, 'far_m': 75, 'fail_hold_ms': 3000, 'fresh_ms': 5000,
                     'settle_ms': 100, 'max_resend': 5, 'resend_ms': 1000, 'min_walk_ms': 10000, 'max_interrupts': 5,
                     'seek_deg': 60, 'seek_behind_deg': 150, 'seek_ms': 2000, 'seek_turn_max_deg': 360, 'seek_max_sends': 12,
-                    'exhausted_reset_ms': 120000, 'exhausted_reset_ends': 4, 'objective_reset_m': 100}
+                    'exhausted_reset_ms': 120000, 'exhausted_reset_ends': 4, 'objective_reset_m': 100,
+                    'stall_ms': 75000}
 """mission.loop_heading에서 적지 않은(또는 쓸 수 없는) 값."""
 _POSITIVE = ('loop_window_ms', 'heading_ms', 'step_m', 'far_m', 'fail_hold_ms', 'fresh_ms', 'settle_ms', 'resend_ms',
              'min_walk_ms', 'seek_deg', 'seek_behind_deg', 'seek_ms', 'seek_turn_max_deg', 'exhausted_reset_ms',
-             'objective_reset_m')
+             'objective_reset_m', 'stall_ms')
 OBJ_JUMP_WINDOW_MS = 60000
 """목표 문구 바뀜과 확정 거리의 큰 변화를 같은 바뀜으로 보는 앞뒤 시간. 새 목표의 거리는 문구보다 늦거나 이르게 확정된다(사람 녹화 801초 바뀜: 큰 거리 변화는 10번 이어져야 해 824초에 확정)."""
 _EDGES = ('left', 'right', 'behind')
@@ -149,6 +156,7 @@ class LoopHeading:
         self._retries = 0
         self._unseen = 0
         self._exhausted = 0                             # 후보가 다 떨어진 횟수(다시 무장해도 남는다)
+        self._stalls = 0                                # 거리 정체로 시작한 에피소드 수
         self._reset()
 
     def _reset(self) -> None:
@@ -174,6 +182,9 @@ class LoopHeading:
         self._seek_t0 = 0                               # 지금 찾기가 받아들여진 시각
         self._exhausted_at_ns = 0                       # exhausted에 들어간 시각
         self._exhausted_ends = 0                        # 그 뒤 늘어난 route_end 수
+        self._stall_min: Optional[int] = None           # 이 목표에서 본 가장 작은 신선한 확정 거리
+        self._stall_ms = 0.0                            # 그 최저가 내려가지 않고(게임 화면·비전투로) 지난 시간
+        self._stall_last_ns: Optional[int] = None
 
     def _see_min(self, m: Optional[int]) -> None:
         if m is not None and (self._ep_min is None or m < self._ep_min):
@@ -184,6 +195,7 @@ class LoopHeading:
         if obs is None:
             self._worse_since = None
             self._walk_last_ns = None                   # 게임 화면이 아닌 동안은 걸은 시간에 넣지 않는다
+            self._stall_last_ns = None                  # 정체 시간에도 넣지 않는다
             return
         oid = self._objective_id(snap, bb)
         end = self._read_end(snap, bb)
@@ -204,6 +216,7 @@ class LoopHeading:
             self._rearm_check(now_ns, new_end_t is not None)
         if new_end_t is not None and self._state in ('idle', 'done'):
             self._count_end(new_end_t, m)
+        self._stall_tick(now_ns, m)
         if self._state in ('want', 'sent', 'seek_sent', 'seeking') or (self._state in ('idle', 'done')
                                                                         and self._start_m is not None):
             self._see_min(m)
@@ -301,6 +314,23 @@ class LoopHeading:
             self._loops_seen += 1
             self._ends = []
             self._state = 'want'
+
+    def _stall_tick(self, now_ns: int, m: Optional[int]) -> None:
+        """정체 시계를 올리고, idle·done에서 stall_ms가 지나면 에피소드를 시작한다(고리 조건과 별개)."""
+        if m is not None and (self._stall_min is None or m < self._stall_min):
+            self._stall_min = m
+            self._stall_ms = 0.0
+        elif self._stall_min is not None and self._stall_last_ns is not None:
+            self._stall_ms += (now_ns - self._stall_last_ns) / 1e6
+        self._stall_last_ns = now_ns
+        if self._state not in ('idle', 'done') or self._stall_min is None or self._stall_ms < self._p['stall_ms']:
+            return
+        self._stalls += 1
+        self._emit(SRC, 'loop_heading_stall', {'stall_ms': round(self._stall_ms), 'min_m': self._stall_min, 'm': m})
+        self._ends = []
+        self._start_m = m if m is not None else self._stall_min
+        self._ep_min = self._stall_min
+        self._state = 'want'
 
     def _rearm_check(self, now_ns: int, new_end: bool) -> None:
         """exhausted에서 exhausted_reset_ms가 지났거나 route_end가 exhausted_reset_ends번 늘면 실패 기억을 비우고 idle로 간다."""
@@ -426,6 +456,7 @@ class LoopHeading:
         self._worse_since = None
         self._seek_turned = 0.0
         self._seek_sends = 0
+        self._stall_ms = 0.0                            # 에피소드가 끝나면 정체 시계를 다시 잰다
 
     def _next_offset(self) -> Optional[float]:
         """아직 안 쓴 첫 오프셋. max_resend번 보내고도 받아들여지지 않은 오프셋은 unacked 실패로 쓴 것으로 치고 건너뛴다."""
@@ -532,5 +563,6 @@ class LoopHeading:
 
     def stats(self) -> dict:
         return {'issued': self._issued, 'ok': self._ok, 'failed': self._failed, 'retries': self._retries,
-                'unseen': self._unseen, 'exhausted': self._exhausted, 'objective_changes': self._obj_changes,
+                'unseen': self._unseen, 'exhausted': self._exhausted, 'stalls': self._stalls,
+                'stall_ms': round(self._stall_ms), 'objective_changes': self._obj_changes,
                 'objective_resets': self._obj_resets, 'state': self._state, 'tried': list(self._tried), 'loops_seen': self._loops_seen, 'ep_min_m': self._ep_min}
