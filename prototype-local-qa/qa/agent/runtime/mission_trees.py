@@ -1,0 +1,58 @@
+"""미션 서브트리. 카드의 mission 절로 만든다(core_library와 같은 방식).
+
+task_mission: 과제 가지(bb.goal.type == 'mission')의 본문. 할 일이 없으면 FAILURE라 루트가 route·기본 진행으로 넘어간다.
+  - 게임 중 상호작용 안내가 쓸 만하면(prompt_usable) 멈춰서 누른다(press_prompt).
+  - 미니맵 경로가 안 보이고 목표 마커가 보이면 마커 쪽으로 걷는다(steer_to_marker). 경로가 보이면 route 가지가 맡는다.
+mission_dialog: dialog 부류의 기본 행동(카드 default_actions.dialog). 강조된 선택지를 고르고, 막힌 안내면 비켜선다.
+
+카드에 mission 절이 없으면 빈 사전을 돌려준다. 그 절의 하위 절이 없으면 그 가지를 넣지 않는다.
+"""
+from __future__ import annotations
+
+from agent.runtime.trees import ROUTE_DETOUR_MS, act, cond, cooldown, guard, seq, subtree, timeout
+
+PROMPT_MS = 5000
+MARKER_MS = 20_000
+DENIED_BACKOFF_MS = 3000
+
+
+def _never() -> dict:
+    """늘 거짓인 조건. 가지가 하나도 없을 때 task_mission이 FAILURE로 route에 넘기게 한다."""
+    return cond('bb_true', path='mission_never')
+
+
+def mission_library(card) -> dict[str, dict]:
+    spec = card.mission() if hasattr(card, 'mission') else None
+    if not spec:
+        return {}
+    branches = []
+    if 'prompt' in spec:
+        branches.append(guard('mission_prompt', cond('prompt_usable'), timeout(PROMPT_MS, act('press_prompt'))))
+    if 'marker' in spec:
+        no_route_marker = seq('no_route_marker',
+                              {'type': 'Inverter', 'child': cond('bb_true', path='obs.signals.route_visible')},
+                              cond('bb_true', path='obs.signals.marker_seen'))
+        # 앞이 막히면(bb.blocked) follow_route처럼 ROUTE_DETOUR_MS 동안 explore_roam으로 돌아가고 다시 마커를 본다.
+        # 마커는 직선 방향이라 벽을 모른다. 막힌 채 마커만 보면 같은 벽으로 되돌아간다
+        steer = {'type': 'ReactiveFallback', 'name': 'steer_marker', 'children': [
+            seq('marker_detour', cond('bb_true', path='blocked'),
+                timeout(ROUTE_DETOUR_MS, {'type': 'Repeat', 'child': subtree('explore_roam')})),
+            act('steer_to_marker'),
+        ]}
+        branches.append(guard('mission_marker', no_route_marker, timeout(MARKER_MS, steer)))
+    library = {
+        'task_mission': {'type': 'ReactiveFallback', 'name': 'task_mission', 'children': branches or [_never()]},
+    }
+    if 'choice' in spec:
+        children = []
+        if 'prompt' in spec:
+            children.append(guard('dialog_denied', cond('dialog_text_denied'), timeout(DENIED_BACKOFF_MS, seq(
+                'dialog_step_away', act('hold_control', name='back', ms=800), act('turn_away', min_deg=60, max_deg=120)))))
+        children += [
+            guard('choice_repeated', cond('choice_repeated'), act('noop')),
+            cooldown(spec['choice']['cooldown_ms'], act('press_choice')),
+            act('noop'),
+        ]
+        library['mission_dialog'] = {'type': 'ReactiveFallback', 'name': 'mission_dialog', 'children': children}
+    return library
+
