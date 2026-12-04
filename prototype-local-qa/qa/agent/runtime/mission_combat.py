@@ -1,7 +1,7 @@
 """전투 중 화면의 적(해골 표시)을 겨눠 쏘는 BT 잎.
 
-  조건  enemy_engageable
-  행동  engage_enemy(지속형)
+  조건  enemy_engageable, pitch_restore_pending
+  행동  engage_enemy(지속형), restore_pitch(즉시형)
 
 지각이 내는 신호(snap['obs'].signals의 combat, enemy_seen, enemy_yaw, enemy_pitch, enemy_count)를 읽는다.
 설정은 카드의 mission.combat 절에서만 읽고, 카드에 mission.combat·perception.enemy_marker·perception.combat 가운데 하나라도
@@ -11,8 +11,12 @@
 bb.forbidden 아님)일 때만 보낸다. 그 밖에는 어떤 경우에도 쏘지 않는다. 이동 키는 누르지 않는다(걷기는 다른 잎이 한다).
 같은 관측에서 돌기와 발사를 함께 하지 않는다.
 
-블랙보드(engage_enemy만 쓴다):
-  bb['combat_engage'] {'last_seen_ns': int|None, 'yield_until_ns': int|None, 'shots': int, 'reason': str}
+블랙보드(engage_enemy와 restore_pitch만 쓴다):
+  bb['combat_engage'] {'last_seen_ns': int|None, 'yield_until_ns': int|None, 'shots': int, 'reason': str,
+                       'pitch_pending_units': int}
+pitch_pending_units: 교전이 끝날 때 되돌리지 못한 세로 회전(게임 화면이 아니거나 프레임이 낡았거나 보내기가 거절됐을 때)의
+  남은 단위. 부호는 교전이 보낸 세로 이동(dy)과 같고(되돌리려면 반대로 보낸다), 0이면 없다. 이 값을 되돌리는 건 restore_pitch(게임 화면, forbidden 아님, 프레임이 신선할 때)이거나,
+  그 전에 새 교전이 시작되면 그 교전이 자기 누적에 합쳐 가져간다.
 사건: engage_start{yaw, pitch, count}, engage_end{ms, shots, reason}(reason: budget|lost|combat_off|refused|halted).
 """
 from __future__ import annotations
@@ -38,6 +42,7 @@ DEFAULT_ENGAGE_MS = 1500
 DEFAULT_YIELD_MS = 2500
 DEFAULT_LOST_MS = 500
 MIN_TAP_MS, MAX_TAP_MS = 20, 6000
+FRAME_FRESH_MS = 200                                  # 루트 blind 가지(trees.py frame_stale ms=200)와 같은 기준
 
 
 # ---------------------------------------------------------------- 도우미
@@ -108,6 +113,17 @@ def _in_gameplay(ctx) -> bool:
     return observed == 'gameplay'
 
 
+def _frame_fresh(ctx) -> bool:
+    """프레임이 신선하다. 루트의 blind 가지(frame_stale)와 같다: 나이를 모르면(None) 낡은 것, FRAME_FRESH_MS 넘어도 낡은 것."""
+    age = ctx.snap.get('frame_age_ms')
+    return _finite(age) and age <= FRAME_FRESH_MS
+
+
+def _can_steer(ctx) -> bool:
+    """시점을 돌려도 되는 상황: 게임 화면이고 프레임이 신선하다."""
+    return _in_gameplay(ctx) and _frame_fresh(ctx)
+
+
 def _can_fire(ctx) -> bool:
     """발사해도 되는 상황: 신호 combat이 True 그 자체이고 게임 화면이다."""
     return _signals(ctx).get('combat') is True and _in_gameplay(ctx)
@@ -120,6 +136,18 @@ def _state(ctx) -> dict:
 
 def _deg(v: Any) -> float:
     return float(v) if _finite(v) else 0.0
+
+
+def _pending(ctx) -> int:
+    """되돌리지 못한 세로 회전의 남은 단위(부호 있음). 없으면 0."""
+    v = _state(ctx).get('pitch_pending_units')
+    return int(v) if _finite(v) else 0
+
+
+def _set_pending(ctx, units: int) -> None:
+    bb = getattr(ctx, 'bb', None)
+    if bb is not None:
+        bb.set('combat_engage', dict(_state(ctx), pitch_pending_units=int(units)))
 
 
 # ---------------------------------------------------------------- 조건
@@ -140,6 +168,27 @@ def enemy_engageable(ctx) -> bool:
     return _finite(seen) and (ctx.now_ns - seen) / 1e6 <= cfg['lost_ms']
 
 
+def pitch_restore_pending(ctx) -> bool:
+    """교전이 못 되돌린 세로 회전이 남았고, 지금 되돌려도 된다(설정이 다 있고, 게임 화면, forbidden 아님, 프레임 신선)."""
+    return _config(ctx) is not None and _pending(ctx) != 0 and _can_steer(ctx)
+
+
+def restore_pitch(ctx) -> Status:
+    """남은 세로 회전의 반대 방향을 MAX_MOVE 크기씩 보내 되돌린다. 발사는 하지 않는다.
+    다 보내면 SUCCESS, 보내기가 거절되면 남은 만큼을 두고 FAILURE. 되돌릴 게 없거나 되돌려도 되는 상황이 아니어도 FAILURE."""
+    left = _pending(ctx)
+    if left == 0 or _config(ctx) is None or not _can_steer(ctx):
+        return FAILURE
+    while left != 0:
+        step = max(-MAX_MOVE, min(MAX_MOVE, -left))
+        if not _send_look(ctx, 0, step):
+            _set_pending(ctx, left)
+            return FAILURE
+        left += step
+    _set_pending(ctx, 0)
+    return SUCCESS
+
+
 # ---------------------------------------------------------------- 지속형 행동
 
 class EngageEnemy:
@@ -151,8 +200,9 @@ class EngageEnemy:
        적이 보이면 last_seen을 갱신하고, |yaw|·|pitch|가 모두 align_deg 이내면 간격이 지났을 때 fire_key를 fire_ms 탭한다
        (간격 전이면 기다린다). 아니면 시점을 한 번 돌린다(세로 누적은 ±max_pitch_deg로 자른다). 한 관측에 하나만 한다.
     4. 적이 lost_ms 넘게 안 보이면 끝(lost, SUCCESS). 입력 보내기가 거절되면 끝(refused, FAILURE).
-    끝·halt 때 쏜 적이 있으면 fire_key를 떼고, 게임 화면이면 누적 세로 회전을 되돌리고, now + yield_ms까지 양보 시간을 두고,
-    engage_end를 낸다. 한 번 끝난 인스턴스는 더 보내지 않는다.
+    끝·halt 때 쏜 적이 있으면 fire_key를 떼고, 게임 화면이고 프레임이 신선하면 누적 세로 회전을 되돌리고(못 되돌린 남은 단위는
+    bb pitch_pending_units에 두어 restore_pitch가 나중에 되돌린다), now + yield_ms까지 양보 시간을 두고, engage_end를 낸다.
+    한 번 끝난 인스턴스는 더 보내지 않는다. 시작할 때 남은 pitch_pending_units가 있으면 자기 누적에 합치고 0으로 지운다.
     """
 
     def __init__(self) -> None:
@@ -179,10 +229,16 @@ class EngageEnemy:
         self._cfg = cfg
         self._active = True
         self._t0 = ctx.now_ns
+        carried = _pending(ctx)                       # 앞 교전이 못 되돌린 세로 회전을 이어받는다(이 교전의 끝 되돌리기가 합쳐 되돌린다)
+        if carried:
+            self._pitch_units = carried
+            per_unit = look_units(ctx.services.get('card'), 1.0) * cfg['pitch_scale']
+            if per_unit:
+                self._pitch_deg = carried / per_unit
         signals = _signals(ctx)
         prior = _state(ctx).get('last_seen_ns')
         self._last_seen = ctx.now_ns if signals.get('enemy_seen') is True else (prior if _finite(prior) else ctx.now_ns)
-        self._publish(ctx, '')
+        self._publish(ctx, '', pending=0)
         count = signals.get('enemy_count')
         ctx.emit('bt', 'engage_start', {'yaw': _deg(signals.get('enemy_yaw')), 'pitch': _deg(signals.get('enemy_pitch')),
                                         'count': int(count) if _finite(count) else 0})
@@ -258,16 +314,17 @@ class EngageEnemy:
         self._pitch_units += dy
         return True
 
-    def _undo_pitch(self, ctx) -> None:
-        """누적한 세로 회전을 되돌린다. 게임 화면이 아니면 보내지 않는다."""
+    def _undo_pitch(self, ctx) -> int:
+        """누적한 세로 회전을 되돌리고 못 되돌린 남은 단위를 돌려준다. 게임 화면이 아니거나 프레임이 낡았으면 보내지 않는다."""
         left = self._pitch_units
-        if left == 0 or not _in_gameplay(ctx):
-            return
+        if left == 0 or not _can_steer(ctx):
+            return left
         while left != 0:
             step = max(-MAX_MOVE, min(MAX_MOVE, -left))
             if not ctx.actuator.send(Intent('move', dx=0, dy=step, tag='look')):
-                return
+                return left
             left += step
+        return 0
 
     def _finish(self, ctx, reason: str, status: Status) -> Status:
         cfg = self._cfg
@@ -276,12 +333,12 @@ class EngageEnemy:
         if self._pressed:
             ctx.actuator.send(Intent('release', key=cfg['fire_key'], tag='fire'))
             self._pressed = False
-        self._undo_pitch(ctx)
-        self._publish(ctx, reason, yield_until_ns=ctx.now_ns + int(cfg['yield_ms'] * 1_000_000))
+        left = self._undo_pitch(ctx)
+        self._publish(ctx, reason, yield_until_ns=ctx.now_ns + int(cfg['yield_ms'] * 1_000_000), pending=left)
         ctx.emit('bt', 'engage_end', {'ms': int((ctx.now_ns - self._t0) / 1e6), 'shots': self._shots, 'reason': reason})
         return status
 
-    def _publish(self, ctx, reason: str, yield_until_ns: Optional[int] = None) -> None:
+    def _publish(self, ctx, reason: str, yield_until_ns: Optional[int] = None, pending: Optional[int] = None) -> None:
         bb = getattr(ctx, 'bb', None)
         if bb is None:
             return
@@ -289,9 +346,12 @@ class EngageEnemy:
             prior = _state(ctx).get('yield_until_ns')
             yield_until_ns = prior if _finite(prior) else None
         bb.set('combat_engage', {'last_seen_ns': self._last_seen, 'yield_until_ns': yield_until_ns,
-                                 'shots': self._shots, 'reason': reason})
+                                 'shots': self._shots, 'reason': reason,
+                                 'pitch_pending_units': _pending(ctx) if pending is None else int(pending)})
 
 
 def register_combat_leaves(registry: Registry) -> None:
     registry.register_condition('enemy_engageable', enemy_engageable)
     registry.register_action('engage_enemy', EngageEnemy)
+    registry.register_condition('pitch_restore_pending', pitch_restore_pending)
+    registry.register_action('restore_pitch', restore_pitch, instant=True)

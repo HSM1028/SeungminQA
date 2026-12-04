@@ -9,7 +9,8 @@ from agent.bt import TickContext
 from agent.bt.registry import Registry
 from agent.contracts import Belief, Blackboard, Observation, Status
 from agent.runtime.leaves import look_units
-from agent.runtime.mission_combat import EngageEnemy, enemy_engageable, register_combat_leaves
+from agent.runtime.mission_combat import (EngageEnemy, enemy_engageable, pitch_restore_pending, register_combat_leaves,
+                                          restore_pitch)
 
 S, F, R = Status.SUCCESS, Status.FAILURE, Status.RUNNING
 MS = 1_000_000
@@ -56,8 +57,11 @@ class Rig:
         self.leaf = EngageEnemy()
         self.bb = Blackboard()
         self.bb.set('belief', Belief('play', 'gameplay', 0, 1, 1.0))
+        self.bb.set('frame_age_ms', 0)             # 프레임이 신선하다(루트 blind 기준 200 ms 이하)
         self.sent, self.all_sent, self.events = [], [], []
         self.refuse = set()
+        self.fail_move_at = None                   # 이 번째(1부터) move를 거절한다. moves_seen을 0으로 두고 센다
+        self.moves_seen = 0
         self.frame, self.t_ms = 0, 0
         self.track_look = track_look
         if track_look:
@@ -79,6 +83,10 @@ class Rig:
                                     self.bb.get('belief').state_class, self.bb.get('forbidden')))
         if self.track_look and intent.kind == 'move':
             self.last_look_ns = int(self.t_ms * MS)
+        if intent.kind == 'move' and self.fail_move_at is not None:
+            self.moves_seen += 1
+            if self.moves_seen == self.fail_move_at:
+                return False
         return intent.kind not in self.refuse
 
     def observe(self, dt_ms=100, state='play', **sig) -> None:
@@ -664,6 +672,298 @@ class PitchTest(unittest.TestCase):
         self.assertEqual(sum(m.dy for m in moves(sent)), -before)
 
 
+class PitchRestoreTest(unittest.TestCase):
+    """교전이 못 되돌린 세로 회전은 bb pitch_pending_units에 남고, restore_pitch가 나중에 되돌린다."""
+
+    def rig(self, **kw):
+        rig = Rig(FakeCard(**kw))
+        rig.ready()
+        return rig
+
+    def tilted(self, **kw):
+        """dy +35만큼 위로 겨눈 교전 하나가 진행 중인 rig."""
+        rig = self.rig(**kw)
+        rig.step(enemy_yaw=10.0, enemy_pitch=5.0)
+        self.assertEqual(sum(m.dy for m in moves(rig.all_sent)), 35)
+        return rig
+
+    def big(self):
+        """dy 합 2900(2000 + 900)을 쌓은 교전. 되돌리면 MAX_MOVE 조각 둘이 된다."""
+        rig = self.rig(units_per_degree=150, max_pitch_deg=20)
+        for _ in range(3):
+            rig.step(enemy_pitch=20.0)
+        self.assertEqual(sum(m.dy for m in moves(rig.all_sent)), 2900)
+        return rig
+
+    @staticmethod
+    def pending(rig):
+        return rig.state()['pitch_pending_units']
+
+    def restore(self, rig):
+        rig.sent.clear()
+        status = restore_pitch(rig.make_ctx())
+        return status, list(rig.sent)
+
+    def make_safe(self, rig):
+        rig.set_class('gameplay')
+        rig.bb.set('forbidden', False)
+        rig.bb.set('frame_age_ms', 0)
+        rig.observe()
+
+    def test_registration(self):
+        registry = Registry()
+        register_combat_leaves(registry)
+        self.assertIsNotNone(registry.get_condition('pitch_restore_pending'))
+        spec = registry.get_action('restore_pitch')
+        self.assertIsNotNone(spec)
+        self.assertTrue(spec.instant)
+        self.assertIs(spec.impl, restore_pitch)
+
+    def test_end_outside_gameplay_stores_pending_and_sends_no_dy(self):
+        def menu(r): r.set_class('menu')
+        def forbidden_belief(r): r.set_class('forbidden')
+        def forbidden_flag(r): r.bb.set('forbidden', True)
+        for i, setup in enumerate((menu, forbidden_belief, forbidden_flag)):
+            with self.subTest(case=i):
+                rig = self.tilted()
+                setup(rig)
+                status, sent = rig.step()
+                self.assertEqual(status, F)
+                self.assertEqual(moves(sent), [])
+                self.assertEqual(self.pending(rig), 35)
+                self.assertEqual(rig.kinds('engage_end')[0][2]['reason'], 'combat_off')
+        rig = self.tilted()                                       # 관측 부류만 gameplay가 아니다
+        status, sent = rig.step(state='dialog')
+        self.assertEqual(moves(sent), [])
+        self.assertEqual(self.pending(rig), 35)
+
+    def test_halt_outside_gameplay_stores_pending(self):
+        rig = self.tilted()
+        rig.set_class('menu')
+        self.assertEqual(moves(rig.halt()), [])
+        self.assertEqual(self.pending(rig), 35)
+
+    def test_end_with_stale_or_unknown_frame_stores_pending_and_sends_no_dy(self):
+        for age in (201, 5000, None, float('nan'), True):
+            with self.subTest(age=age):
+                rig = self.tilted()
+                rig.bb.set('frame_age_ms', age)
+                sent = rig.halt()
+                self.assertEqual(moves(sent), [])
+                self.assertEqual(self.pending(rig), 35)
+
+    def test_fresh_boundary_is_inclusive(self):
+        rig = self.tilted()
+        rig.bb.set('frame_age_ms', 200)
+        self.assertEqual([m.dy for m in moves(rig.halt())], [-35])
+        self.assertEqual(self.pending(rig), 0)
+
+    def test_normal_end_in_gameplay_leaves_pending_zero(self):
+        rig = self.rig(engage_ms=200)
+        rig.step(enemy_yaw=10.0, enemy_pitch=5.0)
+        _, sent = rig.step()
+        self.assertEqual([m.dy for m in moves(sent)], [-35])
+        self.assertEqual(self.pending(rig), 0)
+        rig = self.tilted()
+        rig.halt()
+        self.assertEqual(self.pending(rig), 0)
+        rig = self.rig()                                           # 세로를 안 돌렸다
+        rig.step(enemy_yaw=10.0)
+        rig.halt()
+        self.assertEqual(self.pending(rig), 0)
+
+    def test_pending_is_true_later_in_gameplay_with_fresh_frame_and_restore_sends_opposite(self):
+        rig = self.tilted()
+        rig.set_class('menu')
+        rig.step()
+        self.assertEqual(self.pending(rig), 35)
+        self.make_safe(rig)
+        self.assertTrue(pitch_restore_pending(rig.make_ctx()))
+        status, sent = self.restore(rig)
+        self.assertEqual(status, S)
+        self.assertEqual([(i.kind, i.dx, i.dy, i.tag) for i in sent], [('move', 0, -35, 'look')])
+        self.assertEqual(self.pending(rig), 0)
+        self.assertFalse(pitch_restore_pending(rig.make_ctx()))
+        self.assertEqual(self.restore(rig), (F, []))               # 두 번 되돌리지 않는다
+
+    def test_restore_keeps_other_blackboard_fields(self):
+        rig = self.tilted()
+        rig.set_class('menu')
+        rig.step()
+        before = dict(rig.state())
+        self.make_safe(rig)
+        self.restore(rig)
+        after = dict(rig.state())
+        self.assertEqual(after.pop('pitch_pending_units'), 0)
+        before.pop('pitch_pending_units')
+        self.assertEqual(after, before)
+
+    def test_restore_total_is_exact_and_chunked_for_large_pending(self):
+        rig = self.big()
+        rig.bb.set('frame_age_ms', 900)
+        rig.halt()
+        self.assertEqual(self.pending(rig), 2900)
+        self.make_safe(rig)
+        status, sent = self.restore(rig)
+        self.assertEqual(status, S)
+        self.assertEqual([m.dy for m in moves(sent)], [-2000, -900])
+        self.assertEqual(self.pending(rig), 0)
+
+    def test_negative_pending_restores_upwards_in_reverse(self):
+        rig = self.rig(pitch_scale=-1.0)
+        rig.step(enemy_pitch=5.0)                                  # dy -35
+        rig.set_class('menu')
+        rig.halt()
+        self.assertEqual(self.pending(rig), -35)
+        self.make_safe(rig)
+        self.assertEqual([m.dy for m in moves(self.restore(rig)[1])], [35])
+
+    def test_not_restored_while_forbidden_nongameplay_or_stale(self):
+        def forbidden_flag(r): r.bb.set('forbidden', True)
+        def belief_menu(r): r.set_class('menu')
+        def belief_forbidden(r): r.set_class('forbidden')
+        def obs_dialog(r): r.observe(state='dialog')
+        def stale(r): r.bb.set('frame_age_ms', 250)
+        def unknown_age(r): r.bb.set('frame_age_ms', None)
+        for i, setup in enumerate((forbidden_flag, belief_menu, belief_forbidden, obs_dialog, stale, unknown_age)):
+            with self.subTest(case=i):
+                rig = self.tilted()
+                rig.set_class('menu')
+                rig.step()
+                self.make_safe(rig)
+                setup(rig)
+                self.assertFalse(pitch_restore_pending(rig.make_ctx()))
+                self.assertEqual(self.restore(rig), (F, []))
+                self.assertEqual(self.pending(rig), 35)
+
+    def test_condition_needs_config_and_nonzero_pending(self):
+        rig = self.tilted()
+        rig.halt()                                                 # 되돌렸으니 0
+        self.assertFalse(pitch_restore_pending(rig.make_ctx()))
+        rig = self.tilted()
+        rig.set_class('menu')
+        rig.step()
+        self.make_safe(rig)
+        self.assertTrue(pitch_restore_pending(rig.make_ctx()))
+        for card in (FakeCard(mission=False), FakeCard(enemy_marker=False), FakeCard(combat_hud=False),
+                     FakeCard(fire_key='w')):
+            rig.card = card
+            self.assertFalse(pitch_restore_pending(rig.make_ctx()))
+            self.assertEqual(self.restore(rig), (F, []))
+        self.assertFalse(pitch_restore_pending(TickContext(bb=Blackboard(), snap={}, now_ns=0, actuator=rig,
+                                                           emit=lambda *a: None, services={})))
+
+    def test_refused_first_chunk_keeps_everything_pending_and_retry_works(self):
+        rig = self.big()
+        rig.bb.set('frame_age_ms', 900)
+        rig.halt()
+        self.make_safe(rig)
+        rig.refuse.add('move')
+        status, sent = self.restore(rig)
+        self.assertEqual(status, F)
+        self.assertEqual(self.pending(rig), 2900)
+        rig.refuse.clear()
+        status, sent = self.restore(rig)
+        self.assertEqual(status, S)
+        self.assertEqual(sum(m.dy for m in moves(sent)), -2900)
+        self.assertEqual(self.pending(rig), 0)
+
+    def test_refused_second_chunk_keeps_the_remainder(self):
+        rig = self.big()
+        rig.bb.set('frame_age_ms', 900)
+        rig.halt()
+        self.make_safe(rig)
+        rig.fail_move_at = 2
+        status, sent = self.restore(rig)
+        self.assertEqual(status, F)
+        self.assertEqual(self.pending(rig), 900)                   # 첫 조각(-2000)은 나갔고 나머지가 남는다
+        rig.fail_move_at = None
+        status, sent = self.restore(rig)
+        self.assertEqual((status, [m.dy for m in moves(sent)]), (S, [-900]))
+        self.assertEqual(self.pending(rig), 0)
+
+    def test_in_leaf_undo_refusal_keeps_the_remainder_pending(self):
+        rig = self.big()
+        rig.fail_move_at = 2
+        rig.moves_seen = 0
+        sent = rig.halt()
+        self.assertEqual([m.dy for m in moves(sent)], [-2000, -900])  # 둘째는 거절됐다
+        self.assertEqual(self.pending(rig), 900)
+
+    def test_restore_never_sends_fire_or_release(self):
+        rig = self.big()
+        rig.step()                                                 # 쐈다
+        rig.bb.set('frame_age_ms', 900)
+        rig.halt()
+        self.make_safe(rig)
+        _, sent = self.restore(rig)
+        self.assertTrue(sent)
+        self.assertEqual(fire_intents(sent), [])
+        for i in sent:
+            self.assertEqual((i.kind, i.tag, i.dx), ('move', 'look', 0))
+        self.assertEqual([i for i in sent if i.key], [])
+
+    def test_new_engagement_folds_pending_and_its_final_undo_restores_the_sum(self):
+        rig = self.tilted()
+        rig.set_class('menu')
+        rig.step()
+        self.assertEqual(self.pending(rig), 35)
+        self.make_safe(rig)
+        rig.leaf = EngageEnemy()
+        rig.begin()
+        self.assertEqual(self.pending(rig), 0)                     # 이어받았으니 지운다
+        self.assertFalse(pitch_restore_pending(rig.make_ctx()))
+        _, sent = rig.step(enemy_pitch=5.0)                        # 이어받은 3.5도 위에 3.5도를 더 돈다
+        self.assertEqual([m.dy for m in moves(sent)], [35])
+        sent = rig.halt()
+        self.assertEqual([m.dy for m in moves(sent)], [-70])       # 앞 교전 몫까지 한 번에 되돌린다
+        self.assertEqual(self.pending(rig), 0)
+        self.assertFalse(pitch_restore_pending(rig.make_ctx()))
+
+    def test_new_engagement_without_further_turn_restores_carried_pitch(self):
+        rig = self.tilted()
+        rig.set_class('menu')
+        rig.step()
+        self.make_safe(rig)
+        rig.leaf = EngageEnemy()
+        rig.begin()
+        self.assertEqual([m.dy for m in moves(rig.halt())], [-35])
+        self.assertEqual(self.pending(rig), 0)
+
+    def test_new_engagement_ending_unsafely_again_keeps_the_whole_sum_pending(self):
+        rig = self.tilted()
+        rig.set_class('menu')
+        rig.step()
+        self.make_safe(rig)
+        rig.leaf = EngageEnemy()
+        rig.begin()
+        rig.step(enemy_pitch=5.0)
+        rig.bb.set('frame_age_ms', 900)
+        self.assertEqual(moves(rig.halt()), [])
+        self.assertEqual(self.pending(rig), 70)
+        self.make_safe(rig)
+        self.assertEqual([m.dy for m in moves(self.restore(rig)[1])], [-70])
+
+    def test_pending_survives_publishing_of_a_later_engagement_start_without_card_pitch(self):
+        rig = self.tilted()
+        rig.set_class('menu')
+        rig.step()
+        rig.advance(10)
+        self.assertEqual(self.pending(rig), 35)                    # 시간이 가도, 조건을 불러도 그대로다
+        rig.cond()
+        self.assertEqual(self.pending(rig), 35)
+
+    def test_pitch_clamp_counts_the_carried_tilt(self):
+        rig = self.tilted(max_pitch_deg=5)                         # 3.5도까지 돌았다
+        rig.set_class('menu')
+        rig.step()
+        self.make_safe(rig)
+        rig.leaf = EngageEnemy()
+        rig.begin()
+        _, sent = rig.step(enemy_pitch=10.0)                       # 상한 5도까지만: 1.5도 = 15단위
+        self.assertEqual([m.dy for m in moves(sent)], [15])
+
+
 class HaltTest(unittest.TestCase):
     def rig(self, **kw):
         rig = Rig(FakeCard(**kw))
@@ -754,10 +1054,12 @@ class EventAndBlackboardTest(unittest.TestCase):
         rig.cond()
         self.assertIsNone(rig.state())                            # 조건은 쓰지 않는다
         rig.begin()
-        self.assertEqual(rig.state(), {'last_seen_ns': 0 + 100 * MS, 'yield_until_ns': None, 'shots': 0, 'reason': ''})
+        self.assertEqual(rig.state(), {'last_seen_ns': 0 + 100 * MS, 'yield_until_ns': None, 'shots': 0, 'reason': '',
+                                       'pitch_pending_units': 0})
         rig.step()
-        self.assertEqual(rig.state(), {'last_seen_ns': 200 * MS, 'yield_until_ns': None, 'shots': 1, 'reason': ''})
-        self.assertEqual(set(rig.state()), {'last_seen_ns', 'yield_until_ns', 'shots', 'reason'})
+        self.assertEqual(rig.state(), {'last_seen_ns': 200 * MS, 'yield_until_ns': None, 'shots': 1, 'reason': '',
+                                       'pitch_pending_units': 0})
+        self.assertEqual(set(rig.state()), {'last_seen_ns', 'yield_until_ns', 'shots', 'reason', 'pitch_pending_units'})
 
     def test_new_engagement_keeps_yield_until_prior_value_valid(self):
         rig = Rig(FakeCard(engage_ms=100))
