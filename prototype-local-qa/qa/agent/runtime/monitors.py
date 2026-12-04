@@ -208,6 +208,7 @@ class StuckMonitor:
         self._place = _place_limits(card)         # (max_bits, after_ms) 또는 None
         self._place0: Optional[tuple[int, str]] = None   # place 창의 (시작 시각, 시작 해시)
         self.by_place = False                     # 지금 막힘이 place 뒷받침으로 섰다
+        self.place_count = 0                      # place 뒷받침으로 막힘을 세운 횟수
 
     def give_up(self, now_ns: int, quiet_ms: float = 10_000) -> None:
         """사다리로도 못 빠져나왔다. 잠시 막힘 판정을 쉬고 기본 진행으로 돌아간다."""
@@ -238,6 +239,7 @@ class StuckMonitor:
             self._place0 = (now_ns, place)
         elif not self.stuck and (now_ns - self._place0[0]) / 1e6 >= after_ms:
             self.stuck = self.by_place = True
+            self.place_count += 1
 
     def update(self, snap: Mapping[str, Any], tracker: TrackingActuator, now_ns: int) -> bool:
         belief: Belief = snap.get('belief')
@@ -319,8 +321,9 @@ class RecoveryMonitor:
         self._stuck: Optional[dict] = None
         self.failed: list[str] = []
 
-    def update(self, belief: Belief, stuck: bool, now_ns: int) -> Optional[str]:
-        """예산을 넘긴 부류가 있으면 그 이름을 돌려준다(이번 틱에 처음 넘긴 것만)."""
+    def update(self, belief: Belief, stuck: bool, now_ns: int, by_place: bool = False) -> Optional[str]:
+        """예산을 넘긴 부류가 있으면 그 이름을 돌려준다(이번 틱에 처음 넘긴 것만).
+        by_place: 막힘이 StuckMonitor의 place 뒷받침으로 섰다. 막힘 구간의 recovery_start에 by_place로 함께 적는다."""
         over = None
         if belief.version > 0:                    # 첫 관측 전의 unknown은 세지 않는다
             cls = belief.state_class
@@ -336,7 +339,7 @@ class RecoveryMonitor:
                 over = self._state['cls']
         if stuck and self._stuck is None:
             self._stuck = {'cls': 'stuck', 't0': now_ns, 'failed': False}
-            self._emit('runtime', 'recovery_start', {'class': 'stuck', 'cause': 'no_motion'})
+            self._emit('runtime', 'recovery_start', {'class': 'stuck', 'cause': 'no_motion', 'by_place': bool(by_place)})
         elif not stuck and self._stuck is not None:
             if not self._stuck['failed']:
                 self._end(self._stuck, True, now_ns)

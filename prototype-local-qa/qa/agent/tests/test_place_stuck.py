@@ -3,7 +3,7 @@ self_motion이 문턱을 넘어 564초 동안 막힘이 안 났다. 이동 키�
 import unittest
 
 from agent.contracts import Belief, Observation
-from agent.runtime.monitors import StuckMonitor, _place_bits
+from agent.runtime.monitors import RecoveryMonitor, StuckMonitor, _place_bits
 from agent.tests.simgame import sim_card
 from agent.world.gamecard import GameCard
 
@@ -109,6 +109,25 @@ class PlaceStuckTest(unittest.TestCase):
             out = mon.update(snap(P0), self.tr, t * MS)
         self.assertFalse(out)
         self.assertFalse(mon.by_place)
+
+
+class PlaceStuckReportTest(unittest.TestCase):
+    def test_place_count_and_recovery_start_by_place(self):
+        mon, tr = StuckMonitor(card(SPEC)), Tracker()
+        for t in range(0, 12001, 500):
+            mon.update(snap(P0), tr, t * MS)
+        self.assertEqual(mon.place_count, 1)
+        events = []
+        rec = RecoveryMonitor(card(SPEC), lambda src, kind, data: events.append((kind, data)))
+        belief = snap(P0)['belief']
+        rec.update(belief, True, 0, by_place=mon.by_place)
+        rec.update(belief, False, 1 * MS)
+        rec.update(belief, True, 2 * MS)                                   # 화면 변화로 선 막힘(기본값)
+        starts = [d for k, d in events if k == 'recovery_start']
+        self.assertEqual(starts, [{'class': 'stuck', 'cause': 'no_motion', 'by_place': True},
+                                  {'class': 'stuck', 'cause': 'no_motion', 'by_place': False}])
+        from agent.contracts import EVENT_DATA
+        self.assertIn('by_place', EVENT_DATA['recovery_start'])
 
 
 class PlaceStuckCardTest(unittest.TestCase):

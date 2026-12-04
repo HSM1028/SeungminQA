@@ -101,7 +101,7 @@ EVENT_DATA = {
     'subtree_exit': 'name, status',
     'plan_adopted': 'version, belief_version, subtrees',
     'plan_rejected': 'reason',
-    'recovery_start': 'class, cause',                      # class는 STATE_CLASSES 또는 'stuck'
+    'recovery_start': 'class, cause, by_place',                      # class는 STATE_CLASSES 또는 'stuck'
     'recovery_end': 'class, ok, ms',
     'objective_start': 'id, type, text',
     'objective_done': 'id, ok, ms',
