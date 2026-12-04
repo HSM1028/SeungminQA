@@ -1,8 +1,8 @@
 """MissionMonitor 시험: 퀘스트 문구 변화 -> 목표 사건, 전투 가장자리 -> 전투 사건, 카드 절이 없으면 꺼짐."""
 import unittest
 
-from agent.contracts import Blackboard, Observation
-from agent.runtime.mission_monitor import MissionMonitor, edit_ratio
+from agent.contracts import Belief, Blackboard, Observation
+from agent.runtime.mission_monitor import MissionMonitor, edit_ratio, partial_ratio
 
 MS = 1_000_000
 A = 'Find the terminal in the lab'
@@ -28,11 +28,14 @@ class Rig:
         self.mon = MissionMonitor(card, lambda src, kind, data: self.events.append((src, kind, dict(data))))
         self.t = 0
 
-    def read(self, raw, t_ns=None):
-        """새 글자 기록 하나(t_ns를 주지 않으면 늘 새 기록)를 먹인다."""
+    def read(self, raw, t_ns=None, cls='gameplay', since_ns=0):
+        """새 글자 기록 하나(t_ns를 주지 않으면 늘 새 기록)를 먹인다. cls·since_ns는 그때 믿음(cls None이면 믿음 없음)."""
         self.t += 100 * MS
         t = self.t if t_ns is None else t_ns
-        self.mon.update({'text': {'quest': {'text': raw.lower(), 'raw': raw, 't_ns': t}}}, self.t, self.bb)
+        snap = {'text': {'quest': {'text': raw.lower(), 'raw': raw, 't_ns': t}}}
+        if cls is not None:
+            snap['belief'] = Belief(cls, cls, since_ns, 1, 1.0)
+        self.mon.update(snap, self.t, self.bb)
 
     def combat(self, on, frac=0.5):
         self.t += 100 * MS
@@ -54,6 +57,14 @@ class EditRatioTest(unittest.TestCase):
         self.assertEqual(edit_ratio('abc', 'xyz'), 1.0)
         self.assertAlmostEqual(edit_ratio('abcd', 'abxd'), 0.25)
         self.assertAlmostEqual(edit_ratio('abcd', 'ab'), 0.5)
+
+    def test_partial_values(self):
+        self.assertEqual(partial_ratio('', 'abc'), 0.0)
+        self.assertEqual(partial_ratio('placide s people', 'meet with placide s people'), 0.0)
+        self.assertEqual(partial_ratio('meet with plac', 'meet with placide s people'), 0.0)
+        self.assertAlmostEqual(partial_ratio('placide s peopie', 'meet with placide s people'), 1 / 16)
+        self.assertAlmostEqual(partial_ratio('placide s peoplen', 'meet with placide s people'), 1 / 17)
+        self.assertEqual(partial_ratio('abc', 'xyz'), 1.0)
 
 
 class QuestTest(unittest.TestCase):
@@ -178,6 +189,191 @@ class QuestTest(unittest.TestCase):
         r.read('FIND THE TERMINAL, IN THE LAB!')
         self.assertEqual(r.kinds(), ['objective_start', 'progress'])
 
+    def test_truncated_reads_are_the_same_objective(self):
+        # main-live 16차 20261205-054241 528.6~529.6·675.4~676.9·699.9~701.9초의 실제 읽기(text_read) 순서
+        r = quest_rig()
+        P = 'Meet with Placide’s people.'
+        r.read(P)
+        r.read(P)
+        for raw in ("placide'’s people.", "placide's people.", P, P,
+                    'placide’s people.', 'with placide’s people.', P, P,
+                    'placide’s people.', '| placide’s people.', 'placide’s people.', P, P):
+            r.read(raw)
+        self.assertEqual(r.kinds(), ['objective_start', 'progress'])
+        self.assertEqual(r.bb.get('objective')['text'], P)
+        self.assertGreater(r.mon.stats()['partial_reads'], 0)
+
+    def test_end_cut_reads_are_the_same_objective(self):
+        # main-live 12차 20261205-041231 474초: 'meet with plac'이 목표 바뀜 두 번으로 잡혔다
+        r = quest_rig()
+        P = 'Meet with Placide’s people.'
+        r.read(P)
+        r.read(P)
+        r.read('Meet with Plac')
+        r.read('Meet with Plac')
+        r.read(P)
+        r.read(P)
+        self.assertEqual(r.kinds(), ['objective_start', 'progress'])
+
+    def test_truncated_first_confirm_grows_without_an_event(self):
+        r = quest_rig()
+        r.read('placide’s people.')
+        r.read('placide’s people.')
+        t0 = r.bb.get('objective')['t_ns']
+        r.read('Meet with Placide’s people.')
+        r.read('Meet with Placide’s people.')
+        self.assertEqual(r.kinds(), ['objective_start', 'progress'])
+        self.assertEqual(r.bb.get('objective'), {'id': 'quest:1', 'type': 'quest',
+                                                 'text': 'Meet with Placide’s people.', 't_ns': t0})
+        self.assertEqual(r.mon.stats()['last_objective'], 'Meet with Placide’s people.')
+        r.read('placide’s people.')                     # 다시 잘려도 바뀜이 아니다
+        r.read('placide’s people.')
+        self.assertEqual(r.kinds(), ['objective_start', 'progress'])
+
+    def test_slightly_cut_first_confirm_is_grown_before_the_other_side_is_cut(self):
+        # 재검토 P1: 확정 글자가 온전한 글자와 min_change 안이어도 늘려야 반대쪽이 잘린 읽기가 걸린다
+        P = 'Meet with Placide’s people.'
+        for first, other in (('with Placide’s people.', 'Meet with plac'),
+                             ('Meet with Placide’s peop', 'placide’s people.')):
+            r = quest_rig()
+            for raw in (first, first, P, P, other, other, P, P):
+                r.read(raw)
+            self.assertEqual(r.kinds(), ['objective_start', 'progress'], first)
+            self.assertEqual(r.mon.stats()['last_objective'], P)
+
+    def test_junk_tail_read_keeps_the_objective(self):
+        # 꼬리에 붙은 쓰레기 글자로 확정 글자가 늘어날 수는 있지만(창 안) 목표 id는 그대로이고 잘린 읽기도 계속 걸린다
+        r = quest_rig()
+        P = 'Meet with Placide’s people.'
+        r.read(P)
+        r.read(P)
+        for raw in ('Meet with Placide’s peoplen#', 'Meet with Placide’s peoplen#',
+                    'placide’s people.', 'placide’s people.', 'Meet with plac', 'Meet with plac', P, P):
+            r.read(raw)
+        self.assertEqual(r.kinds(), ['objective_start', 'progress'])
+        self.assertEqual(r.bb.get('objective')['id'], 'quest:1')
+
+    def test_grow_window_counts_gameplay_reads_not_time(self):
+        # 재검토 P2: 확정 직후 dialog가 길어도 버린 읽기로 창이 닳지 않는다
+        r = quest_rig()
+        r.read('placide’s people.')
+        r.read('placide’s people.')
+        for _ in range(30):
+            r.read('Meet with Placide’s people.', cls='dialog')
+        r.read('Meet with Placide’s people.')
+        r.read('Meet with Placide’s people.')
+        self.assertEqual(r.kinds(), ['objective_start', 'progress'])
+        self.assertEqual(r.mon.stats()['last_objective'], 'Meet with Placide’s people.')
+
+    def test_same_tail_after_grow_window_is_a_change(self):
+        r = quest_rig()
+        r.read('placide’s people.')
+        r.read('placide’s people.')
+        for _ in range(10):                             # GROW_READS(10)가 지났다
+            r.read('placide’s people.')
+        r.read('Follow Placide’s people.')
+        r.read('Follow Placide’s people.')
+        self.assertEqual(r.kinds(), ['objective_start', 'progress',
+                                     'objective_done', 'objective_start', 'progress'])
+        self.assertEqual(r.bb.get('objective')['id'], 'quest:2')
+
+    def test_extension_after_grow_window_is_a_change(self):
+        r = quest_rig()
+        for _ in range(12):
+            r.read('Get in the car')
+        r.read('Get in the car with Jackie')
+        r.read('Get in the car with Jackie')
+        self.assertEqual(r.mon.stats()['objectives'], 2)
+
+    def test_new_objective_inside_the_old_one_is_missed(self):
+        # 알려진 대가: 잘린 읽기와 구별할 수 없다
+        r = quest_rig()
+        r.read('Talk to Jackie (Optional)')
+        r.read('Talk to Jackie (Optional)')
+        r.read('Talk to Jackie')
+        r.read('Talk to Jackie')
+        self.assertEqual(r.mon.stats()['objectives'], 1)
+
+    def test_real_change_after_partial_reads_still_counts(self):
+        # 사람 녹화 20261204-000857 801초의 진짜 바뀜
+        r = quest_rig()
+        r.read('Leave Batty’s Hotel')
+        r.read('Leave Batty’s Hotel')
+        r.read('Batty’s Hotel')
+        r.read('Batty’s Hotel')
+        r.read('Meet with Placide’s people.')
+        r.read('Meet with Placide’s people.')
+        self.assertEqual(r.kinds(), ['objective_start', 'progress',
+                                     'objective_done', 'objective_start', 'progress'])
+        self.assertEqual(r.bb.get('objective')['text'], 'Meet with Placide’s people.')
+
+    def test_a_partial_with_jitter_beyond_the_limit_is_a_change(self):
+        r = quest_rig()
+        r.read(A)
+        r.read(A)
+        r.read('Find the xxxxinal')                     # 앞부분과 겹치지만 0.1 넘게 다르다
+        r.read('Find the xxxxinal')
+        self.assertEqual(r.kinds()[-2:], ['objective_start', 'progress'])
+        self.assertEqual(r.mon.stats()['objectives'], 2)
+
+    def test_reads_outside_gameplay_are_dropped(self):
+        # 16차 307·313·419·422초: 분류기가 intro_splash로 믿는 동안 깨진 읽기가 목표 바뀜으로 잡혔다
+        r = quest_rig()
+        P = 'Meet with Placide’s people.'
+        r.read(P)
+        r.read(P)
+        for raw in ('BL Withiblocide’s pEOpIE ay”', 'BL Withiblocide’s pEOpIE ay”',
+                    'SPE Withiplacide’s people', 'SPE Withiplacide’s people'):
+            r.read(raw, cls='menu')
+        r.read(P)
+        r.read(P)
+        self.assertEqual(r.kinds(), ['objective_start', 'progress'])
+        self.assertEqual(r.mon.stats()['not_gameplay_reads'], 4)
+
+    def test_a_non_gameplay_read_breaks_the_run(self):
+        r = quest_rig()
+        r.read(A)
+        r.read(A, cls='loading')
+        r.read(A)
+        self.assertEqual(r.events, [])                  # 사이에 끊겨 연속 두 번이 아니다
+        r.read(A)
+        self.assertEqual(r.kinds(), ['objective_start', 'progress'])
+
+    def test_read_from_before_the_gameplay_belief_is_dropped(self):
+        # 메뉴 동안 찍힌 프레임의 읽기가 믿음이 gameplay로 돌아온 뒤 도착한다
+        r = quest_rig()
+        r.read(A)
+        r.read(A)
+        r.read(B, t_ns=r.t + 50 * MS, since_ns=r.t + 60 * MS)
+        r.read(B, t_ns=r.t + 50 * MS, since_ns=r.t + 60 * MS)
+        self.assertEqual(r.kinds(), ['objective_start', 'progress'])
+        self.assertEqual(r.mon.stats()['not_gameplay_reads'], 2)
+
+    def test_read_at_or_after_belief_start_is_kept(self):
+        r = quest_rig()
+        r.read(A, t_ns=r.t + 100 * MS, since_ns=r.t + 100 * MS)      # since == t_ns
+        r.read(A, t_ns=r.t + 100 * MS, since_ns=50 * MS)               # 0 < since < t_ns
+        self.assertEqual(r.kinds(), ['objective_start', 'progress'])
+        self.assertEqual(r.mon.stats()['not_gameplay_reads'], 0)
+
+    def test_change_during_dialog_is_caught_after_gameplay_returns(self):
+        r = quest_rig()
+        r.read(A)
+        r.read(A)
+        r.read(B, cls='dialog')
+        r.read(B, cls='dialog')
+        self.assertEqual(r.mon.stats()['objectives'], 1)
+        r.read(B)
+        r.read(B)
+        self.assertEqual(r.mon.stats()['objectives'], 2)
+
+    def test_no_belief_counts_as_not_gameplay(self):
+        r = quest_rig()
+        r.read(A, cls=None)
+        r.read(A, cls=None)
+        self.assertEqual(r.events, [])
+        self.assertEqual(r.mon.stats()['not_gameplay_reads'], 2)
+
     def test_missing_or_malformed_text_is_ignored(self):
         r = quest_rig()
         for snap in ({}, {'text': None}, {'text': {}}, {'text': {'quest': 'x'}},
@@ -243,7 +439,8 @@ class DisabledTest(unittest.TestCase):
         self.assertEqual(r.events, [])
         self.assertIsNone(r.bb.get('objective'))
         self.assertEqual(r.mon.stats(), {'objectives': 0, 'last_objective': '', 'combat_episodes': 0,
-                                         'combat_ms': 0.0, 'quest_reads': 0, 'ignored_reads': 0})
+                                         'combat_ms': 0.0, 'quest_reads': 0, 'ignored_reads': 0,
+                                         'not_gameplay_reads': 0, 'partial_reads': 0})
 
     def test_card_without_methods_does_nothing(self):
         r = Rig(object())

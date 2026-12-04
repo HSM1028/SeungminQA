@@ -1037,7 +1037,7 @@ class RouteBiasTest(unittest.TestCase):
         rig.step(TWO[0], branches=list(TWO))
         self.assertEqual([e['reason'] for e in bias_events(rig)][-1], 'ok')
 
-    def test_no_frame_when_no_history_entry_is_within_150ms_or_it_has_one_branch(self):
+    def test_no_frame_when_no_history_entry_is_within_150ms(self):
         rig = self.start()
         rig.bb['route_bias'] = bias_of(t_ms=100 - 151)              # 가장 가까운 관측이 151ms 밖
         rig.step(TWO[0], branches=list(TWO))
@@ -1046,9 +1046,9 @@ class RouteBiasTest(unittest.TestCase):
         self.assertEqual(len(bias_events(rig)), 1)
         rig = detour_rig(make_card())
         rig.step(TWO[0], branches=[TWO[0]])                          # 100ms 관측은 갈래 하나
-        rig.bb['route_bias'] = bias_of(t_ms=40)                      # 가까운 100ms는 갈래 하나, 200ms는 160ms 밖
+        rig.bb['route_bias'] = bias_of(t_ms=40)                      # 가까운 100ms(갈래 하나)가 bias 프레임이다. 58도와 -25는 40도 밖
         rig.step(TWO[0], branches=list(TWO))
-        self.assertEqual([e['reason'] for e in bias_events(rig)], ['no_frame'])
+        self.assertEqual([(e['reason'], e['pick']) for e in bias_events(rig)], [('far', TWO[0])])
         rig = detour_rig(make_card())
         rig.bb['route_bias'] = bias_of(t_ms=150)                     # 100ms 관측이 50ms 안이면 맞는다
         rig.step(TWO[0], branches=list(TWO))
@@ -1063,9 +1063,9 @@ class RouteBiasTest(unittest.TestCase):
         rig.step(TWO[0], branches=list(TWO))
         self.assertEqual(len(bias_events(rig)), 1)
         rig = self.start()
-        rig.step(wrap(TWO[0] + 100), branches=two(100))              # 200ms: 100도 돌았다(MAX_SHIFT_DEG 밖)
+        rig.step(wrap(TWO[0] + 170), branches=two(170))              # 200ms: 170도 돌았다(MAX_SHIFT_DEG 밖, 카운터 없는 기대각 60에서 JUMP_DEG 밖)
         rig.bb['route_bias'] = bias_of(t_ms=100)
-        rig.step(wrap(TWO[0] + 100), branches=two(100))
+        rig.step(wrap(TWO[0] + 170), branches=two(170))
         self.assertEqual([e['reason'] for e in bias_events(rig)], ['lost'])
 
     def test_expired_is_reported_once_at_first_sight(self):
@@ -1137,7 +1137,7 @@ class RouteBiasTest(unittest.TestCase):
         self.assertEqual(len(rig.leaf._hist), 2)
         rig.bb['route_bias'] = bias_of(t_ms=200)
         rig.step(TWO[0], branches=list(TWO), dt_ms=-250)              # -50ms: 시각이 뒤로 갔다
-        self.assertEqual([t for t, _, _ in rig.leaf._hist], [-50 * MS])
+        self.assertEqual([h[0] for h in rig.leaf._hist], [-50 * MS])
         self.assertEqual([(e['applied'], e['reason']) for e in bias_events(rig)], [(False, 'no_frame')])
 
     def test_turn_sign_is_carried_into_the_temporary_steer(self):
@@ -1587,6 +1587,550 @@ class EndHoldTest(unittest.TestCase):
         rig.step(0.0, branches=[0.0, 170.0])
         rig.step(170.0, branches=[170.0])
         self.assertEqual(sorted(rig.stats), sorted(('obs', 'accepted', 'jumps', 'switches', 'alt', 'moves')))
+
+
+class SetBB:
+    """set 메서드로만 쓰이는 bb(dict 항목 대입이 아니라 set을 부르는지 본다)."""
+
+    def __init__(self) -> None:
+        self.data = {}
+        self.sets = []
+
+    def get(self, key, default=None):
+        return self.data.get(key, default)
+
+    def set(self, key, value) -> None:
+        self.sets.append(key)
+        self.data[key] = value
+
+
+class RouteEndBBTest(unittest.TestCase):
+    def start(self, rig=None) -> Rig:
+        rig = rig or detour_rig(make_card())
+        rig.step(0.0, branches=[0.0, 170.0])                               # 100 ms: 앞 갈래를 따른다
+        return rig
+
+    def test_each_route_end_event_writes_the_bb_with_a_rising_count(self):
+        rig = self.start()
+        self.assertNotIn('route_end', rig.bb)
+        for _ in range(3):                                                 # 200 ms에 보류가 시작된다
+            rig.step(170.0, branches=[170.0])
+        self.assertEqual(rig.bb['route_end'], {'t_ns': 200 * MS, 'n': 1})
+        rig.step(2.0, branches=[2.0, 170.0])                               # 500 ms: 앞 갈래 복귀
+        for _ in range(3):                                                 # 600 ms에 두 번째 보류
+            rig.step(170.0, branches=[170.0])
+        self.assertEqual(len(kinds(rig, 'route_end')), 2)
+        self.assertEqual(rig.bb['route_end'], {'t_ns': 600 * MS, 'n': 2})
+
+    def test_a_bb_with_set_gets_set_and_a_missing_bb_is_skipped(self):
+        rig = detour_rig(make_card())
+        rig.ctx.bb = SetBB()
+        self.start(rig)
+        for _ in range(2):
+            rig.step(170.0, branches=[170.0])
+        self.assertEqual(rig.ctx.bb.sets, ['route_end'])
+        self.assertEqual(rig.ctx.bb.data['route_end'], {'t_ns': 200 * MS, 'n': 1})
+        rig = detour_rig(make_card())
+        del rig.ctx.bb
+        self.start(rig)
+        for _ in range(2):
+            rig.step(170.0, branches=[170.0])
+        self.assertEqual(len(kinds(rig, 'route_end')), 1)
+
+
+class BiasAckTest(unittest.TestCase):
+    def ack_matches(self, rig, event_kind, now_ns=None):
+        ev = kinds(rig, event_kind)[-1]
+        self.assertEqual(rig.bb['route_bias_ack'], {'id': ev['id'], 'applied': ev['applied'], 'reason': ev['reason'],
+                                                    't_ns': rig.ctx.now_ns if now_ns is None else now_ns})
+
+    def test_branch_bias_ok_and_far_write_the_ack(self):
+        rig = detour_rig(make_card())
+        rig.step(TWO[0], branches=list(TWO))
+        self.assertNotIn('route_bias_ack', rig.bb)
+        rig.bb['route_bias'] = bias_of(deg=58.0, id=7)
+        rig.step(TWO[0], branches=list(TWO))
+        self.assertEqual(rig.bb['route_bias_ack'], {'id': 7, 'applied': True, 'reason': 'ok', 't_ns': 200 * MS})
+        self.ack_matches(rig, 'route_bias')
+        rig.bb['route_bias'] = bias_of(deg=-170.0, id=8)
+        rig.step(TWO[0], branches=list(TWO))
+        self.assertEqual(rig.bb['route_bias_ack'], {'id': 8, 'applied': False, 'reason': 'far', 't_ns': 300 * MS})
+        self.ack_matches(rig, 'route_bias')
+        rig.step(TWO[0], branches=list(TWO))                               # 같은 id는 다시 쓰지 않는다
+        self.assertEqual(rig.bb['route_bias_ack']['t_ns'], 300 * MS)
+
+    def test_heading_ok_and_no_frame_write_the_ack(self):
+        rig = YawRig(make_card())
+        rig.step(0.0, branches=[0.0, 170.0])
+        rig.bb['route_bias'] = heading_of(deg=30.0, id=5)
+        rig.step(0.0, branches=[0.0, 170.0])
+        self.assertEqual(rig.bb['route_bias_ack'], {'id': 5, 'applied': True, 'reason': 'ok', 't_ns': 200 * MS})
+        self.ack_matches(rig, 'route_heading')
+        rig = YawRig(make_card())
+        rig.step(0.0, dt_ms=1000, branches=[0.0, 170.0])
+        rig.step(0.0, dt_ms=1000, branches=[0.0, 170.0])
+        rig.other_look(10.0)                                               # t_ns(1500 ms) 뒤에 보낸 look
+        rig.bb['route_bias'] = heading_of(deg=30.0, t_ms=1500, id=6)
+        rig.step(0.0, dt_ms=1000, branches=[0.0, 170.0])
+        self.assertEqual(rig.bb['route_bias_ack'], {'id': 6, 'applied': False, 'reason': 'no_frame', 't_ns': 3000 * MS})
+        self.ack_matches(rig, 'route_heading')
+
+
+def heading_of(deg=90.0, t_ms=100, id=1, until_ns=FAR_FUTURE, **extra) -> dict:
+    return dict(bias_of(deg, t_ms, id, until_ns), mode='heading', **extra)
+
+
+class HeadingTest(unittest.TestCase):
+    """bb['route_bias'] mode 'heading': look 누적 카운터 목표로 돈다. 카드 look은 20단위/도, 프레임 간격 100 ms."""
+
+    def start(self, card=None, first=(0.0, [0.0, 170.0])) -> YawRig:
+        rig = YawRig(card or make_card())
+        rig.step(first[0], branches=first[1])                              # 100 ms, 카운터 0
+        return rig
+
+    def running(self, deg=90.0, **extra) -> YawRig:
+        """heading을 시작한 리그(200 ms 관측에서 시작, 목표 카운터는 deg * 20)."""
+        rig = self.start()
+        rig.bb['route_bias'] = heading_of(deg=deg, **extra)
+        rig.step(-120.0, branches=[-120.0])
+        return rig
+
+    def end_reasons(self, rig) -> list:
+        return [e['reason'] for e in kinds(rig, 'route_heading_end')]
+
+    def test_heading_turns_right_then_walks_forward_without_following_the_branches(self):
+        rig = self.start()
+        rig.bb['route_bias'] = heading_of(deg=90.0)
+        _, sent = rig.step(-120.0, branches=[-120.0])                      # 갈래는 왼쪽 뒤인데 오른쪽으로 돈다
+        self.assertEqual(dxs(sent), [600])
+        self.assertEqual(tags(rig)[0], ('move', 'route'))
+        self.assertEqual(kinds(rig, 'route_heading'), [{'id': 1, 'src': 'test', 'deg': 90.0, 'applied': True, 'reason': 'ok'}])
+        self.assertEqual(rig.leaf._hd['target'], 1800)
+        self.assertEqual(sent[1:], [('release', 'w'), ('release', 'shift')])    # 아직 60도 넘게 남아 걷지 않는다
+        for i in range(30):
+            bearing = 150.0 if i % 2 else -150.0
+            _, sent = rig.step(bearing, branches=[bearing])
+            if not dxs(sent):
+                break
+            self.assertGreater(dxs(sent)[0], 0, i)
+        self.assertLessEqual(abs(rig.look_dx_total - 1800), 80)           # 데드존(4도) 안
+        self.assertEqual(sent, [('hold', 'w'), ('hold', 'shift')])        # 목표에 닿으면 돌지 않고 전진
+        self.assertEqual(rig.leaf._steer.seen, 1)                          # RouteSteer.step은 첫 관측뿐이다
+        self.assertEqual((kinds(rig, 'route_end'), kinds(rig, 'route_heading_end')), ([], []))
+        self.assertNotIn('route_end', rig.bb)
+
+    def test_heading_turns_left_for_a_negative_deg(self):
+        rig = self.start()
+        rig.bb['route_bias'] = heading_of(deg=-90.0)
+        _, sent = rig.step(0.0, branches=[0.0, 170.0])
+        self.assertEqual(dxs(sent), [-600])
+
+    def test_the_counter_target_survives_a_detour_turn(self):
+        rig = YawRig(detour_card(step_deg=120, max_deg=120))
+        rig.step(0.0)                                                      # 100 ms
+        rig.bb['route_bias'] = heading_of(deg=-90.0)
+        rig.step(0.0)                                                      # 200 ms: 목표 -1800
+        self.assertEqual(rig.look_dx_total, -600)
+        rig.snap['blocked'] = True
+        rig.step(0.0)                                                      # 300 ms: 막힘 돌아가기 첫 30도(목표 쪽인 왼쪽, 모두 120도)
+        rig.snap['blocked'] = False
+        self.assertEqual(tags(rig)[2:], [('move', 'detour')])
+        self.assertEqual(rig.look_dx_total, -1200)
+        lowest = rig.look_dx_total
+        for _ in range(45):
+            rig.step(0.0)
+            lowest = min(lowest, rig.look_dx_total)
+        self.assertLess(lowest, -1800 - 1000)                              # 돌아가기가 목표를 지나쳐 돌았다(-3000)
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_detour_end')], ['walked'])
+        self.assertLessEqual(abs(rig.look_dx_total + 1800), 80)           # 돌아가기 뒤 다시 목표 쪽으로 돌았다
+        self.assertIsNotNone(rig.leaf._hd)
+
+    def test_the_first_detour_side_follows_the_sign_of_the_remaining_heading_error(self):
+        rig = YawRig(detour_card())
+        rig.step(-30.0)                                                    # 100 ms: 경로 기억은 왼쪽(-15)
+        rig.bb['route_bias'] = heading_of(deg=90.0, t_ms=200)
+        rig.step(-30.0)                                                    # 200 ms: 목표는 오른쪽
+        rig.snap['blocked'] = True
+        _, sent = rig.step(-30.0)
+        self.assertEqual(dxs(sent), [600])                                 # 경로 기억(왼쪽)이 아니라 err(오른쪽)를 따른다
+        self.assertEqual(kinds(rig, 'route_detour')[0]['side'], 1)
+
+    def test_the_first_detour_side_falls_back_to_the_track_when_the_error_is_zero(self):
+        rig = YawRig(detour_card())
+        rig.step(-30.0)                                                    # 100 ms: 따르는 각 -15
+        rig.bb['route_bias'] = heading_of(deg=0.0, t_ms=200)               # 200 ms 관측의 카운터가 목표다: err 0
+        rig.step(-30.0)
+        self.assertEqual(rig.leaf._steer._track, -15.0)
+        rig.snap['blocked'] = True
+        _, sent = rig.step(-30.0)
+        self.assertEqual(dxs(sent), [-600])
+        self.assertEqual(kinds(rig, 'route_detour')[0]['side'], -1)
+
+    def test_starting_a_heading_during_an_end_hold_ends_the_hold_and_stops_the_sprint_flapping(self):
+        rig = self.start()
+        for _ in range(2):                                                 # 200~300 ms: 앞 갈래가 빠져 끝 보류가 시작된다
+            rig.step(170.0, branches=[170.0])
+        self.assertTrue(rig.leaf._steer.end_holding)
+        rig.bb['route_bias'] = heading_of(deg=0.0, t_ms=400)
+        _, sent = rig.step(170.0, branches=[170.0])                        # 400 ms: heading 시작(err 0, 전진·달리기)
+        self.assertFalse(rig.leaf._steer.end_holding)
+        self.assertEqual(rig.leaf._steer._cand, [])
+        self.assertEqual(sent, [('hold', 'w'), ('hold', 'shift')])
+        _, sent = rig.tick()                                               # 같은 프레임의 다음 틱
+        self.assertEqual(sent, [('hold', 'w'), ('hold', 'shift')])
+        self.assertNotIn(('release', 'shift'), sig(rig.sent))
+
+    def test_no_route_end_happens_during_a_heading_that_started_in_an_end_hold(self):
+        rig = self.start()
+        for _ in range(2):
+            rig.step(170.0, branches=[170.0])
+        self.assertEqual(rig.bb['route_end'], {'t_ns': 200 * MS, 'n': 1})
+        rig.bb['route_bias'] = heading_of(deg=0.0, t_ms=400)
+        for _ in range(25):                                                # 보류 한도(1.5초)를 지나도록 뒤쪽 판독만 보낸다
+            _, sent = rig.step(170.0, branches=[170.0])
+            self.assertEqual(dxs(sent), [])
+        self.assertEqual(len(kinds(rig, 'route_end')), 1)
+        self.assertEqual(kinds(rig, 'route_end_switch'), [])
+        self.assertEqual(rig.bb['route_end'], {'t_ns': 200 * MS, 'n': 1})
+        self.assertIsNotNone(rig.leaf._hd)
+
+    def test_a_deg_that_wraps_turns_the_short_way(self):
+        rig = self.start()
+        rig.bb['route_bias'] = heading_of(deg=200.0)                       # 오른쪽 200도 = 왼쪽 160도
+        _, sent = rig.step(0.0, branches=[0.0, 170.0])
+        self.assertEqual(dxs(sent), [-600])
+        self.assertEqual(rig.leaf._hd['target'], 4000)
+
+    def test_an_error_beyond_180_degrees_wraps_to_the_short_way(self):
+        rig = self.running(deg=90.0)                                       # 카운터 600, 목표 1800
+        rig.other_look(-140.0)                                             # 카운터 -2200: 원래 err 200도
+        _, sent = rig.step(-120.0, branches=[-120.0])
+        self.assertEqual(dxs(sent), [-600])                                # 접으면 -160도: 왼쪽
+        rig.other_look(420.0)                                              # 카운터 5600: 원래 err -190도(-180 아래)
+        total = rig.look_dx_total
+        raw = (1800 - total) / 20
+        self.assertLess(raw, -180)
+        _, sent = rig.step(-120.0, branches=[-120.0])
+        self.assertGreater(dxs(sent)[0], 0)                                # 접으면 양수: 오른쪽
+
+    def test_looks_sent_by_others_during_a_heading_leave_no_stale_reanchor_after_it_ends(self):
+        rig = self.start()
+        rig.bb['route_bias'] = heading_of(deg=90.0, until_ns=500 * MS)
+        for _ in range(2):                                                 # 200~300 ms
+            rig.step(-120.0, branches=[-120.0])
+        rig.step(-120.0, branches=[-120.0])                                # 400 ms
+        rig.other_look(20.0)                                               # 끝나는 관측 바로 앞에서 남이 look을 보냈다
+        rig.step(80.0, branches=[80.0, -90.0])                             # 500 ms: until로 끝난다
+        self.assertEqual(self.end_reasons(rig), ['until'])
+        for _ in range(3):
+            rig.step(80.0, branches=[80.0, -90.0])
+        self.assertEqual(kinds(rig, 'route_reanchor'), [])
+
+    def test_until_ends_it_and_the_next_reading_starts_from_the_main_reading(self):
+        rig = self.start()
+        rig.bb['route_bias'] = heading_of(deg=90.0, until_ns=500 * MS)
+        rig.step(-120.0, branches=[-120.0])                                # 200 ms
+        for _ in range(2):
+            rig.step(-120.0, branches=[-120.0])
+        self.assertEqual(kinds(rig, 'route_heading_end'), [])
+        _, sent = rig.step(80.0, branches=[80.0, -90.0])                   # 500 ms == until_ns
+        self.assertEqual(kinds(rig, 'route_heading_end'), [{'id': 1, 'reason': 'until', 'ms': 300}])
+        self.assertIsNone(rig.leaf._hd)
+        self.assertEqual(rig.leaf._steer._prev, 80.0)                      # 주 판독으로 시작
+        self.assertEqual((dxs(sent), tags(rig)[0]), ([600], ('move', 'route')))
+        self.assertEqual(rig.leaf._steer.seen, 2)
+
+    def test_a_new_branch_bias_ends_it_with_new_bias_and_is_handled_as_usual(self):
+        rig = self.start(first=(TWO[0], list(TWO)))
+        rig.bb['route_bias'] = heading_of(deg=90.0)
+        for _ in range(2):                                                 # 200~300 ms
+            rig.step(TWO[0], branches=list(TWO))
+        rig.bb['route_bias'] = bias_of(deg=58.0, t_ms=400, id=2)
+        _, sent = rig.step(TWO[0], branches=list(TWO))                     # 400 ms
+        self.assertEqual([k for k, _ in rig.events if k.startswith('route_')],
+                         ['route_heading', 'route_heading_end', 'route_bias'])
+        self.assertEqual(self.end_reasons(rig), ['new_bias'])
+        self.assertEqual([(e['reason'], e['pick']) for e in kinds(rig, 'route_bias')], [('ok', 60.0)])
+        self.assertEqual(rig.leaf._steer._prev, 60.0)
+        self.assertEqual((dxs(sent), tags(rig)[0]), ([600], ('move', 'route')))
+
+    def test_a_new_heading_bias_replaces_the_running_one(self):
+        rig = self.running(deg=90.0)
+        rig.bb['route_bias'] = heading_of(deg=-90.0, t_ms=300, id=3)
+        rig.step(0.0, branches=[0.0, 170.0])                               # 300 ms
+        self.assertEqual(self.end_reasons(rig), ['new_bias'])
+        self.assertEqual([(e['id'], e['reason']) for e in kinds(rig, 'route_heading')], [(1, 'ok'), (3, 'ok')])
+        self.assertEqual(rig.leaf._hd['id'], 3)
+
+    def test_halt_ends_it_and_start_does_not(self):
+        rig = self.running()
+        rig.leaf.start(rig.ctx)                                            # 20초마다 다시 start되어도 이어진다
+        self.assertEqual(kinds(rig, 'route_heading_end'), [])
+        _, sent = rig.step(-120.0, branches=[-120.0])
+        self.assertEqual(dxs(sent), [600])
+        rig.halt()
+        self.assertEqual(kinds(rig, 'route_heading_end'), [{'id': 1, 'reason': 'halted', 'ms': 100}])
+        self.assertIsNone(rig.leaf._hd)
+        self.assertIsNone(rig.leaf._steer._track)
+        self.assertEqual(self.end_reasons(rig), ['halted'])
+        rig.halt()
+        self.assertEqual(len(kinds(rig, 'route_heading_end')), 1)
+
+    def test_release_forward_branch_ends_when_a_front_branch_appears_after_none(self):
+        rig = self.start()
+        rig.bb['route_bias'] = heading_of(deg=90.0, release='forward_branch')
+        for _ in range(3):                                                 # 200~400 ms: 앞 갈래 없음
+            rig.step(170.0, branches=[170.0])
+        self.assertEqual(kinds(rig, 'route_heading_end'), [])
+        _, sent = rig.step(20.0, branches=[20.0, 170.0])                   # 500 ms: 60도 안 갈래가 생겼다
+        self.assertEqual(kinds(rig, 'route_heading_end'), [{'id': 1, 'reason': 'released', 'ms': 300}])
+        self.assertEqual(rig.leaf._steer._prev, 20.0)
+
+    def test_release_needs_a_no_front_observation_first_and_is_off_without_release(self):
+        rig = self.start()
+        rig.bb['route_bias'] = heading_of(deg=90.0, release='forward_branch')
+        for _ in range(4):                                                 # 앞 갈래가 처음부터 있으면 풀리지 않는다
+            rig.step(0.0, branches=[0.0, 170.0])
+        self.assertEqual(kinds(rig, 'route_heading_end'), [])
+        rig = self.start()
+        rig.bb['route_bias'] = heading_of(deg=90.0)
+        for _ in range(3):
+            rig.step(170.0, branches=[170.0])
+        for _ in range(4):
+            rig.step(20.0, branches=[20.0, 170.0])
+        self.assertEqual(kinds(rig, 'route_heading_end'), [])
+        self.assertIsNotNone(rig.leaf._hd)
+
+    def test_a_counter_that_disappears_ends_it_as_lost(self):
+        rig = self.running()
+        rig.look_dx_total = 90.0                                           # 정수가 아니면 카운터가 없는 것으로 본다
+        rig.step(-120.0, branches=[-120.0])
+        self.assertEqual(self.end_reasons(rig), ['lost'])
+        self.assertEqual(rig.leaf._steer._prev, -120.0)
+
+    def test_no_counter_is_reported_and_nothing_starts(self):
+        rig = detour_rig(make_card())
+        rig.step(0.0, branches=[0.0, 170.0])
+        rig.bb['route_bias'] = heading_of(deg=90.0)
+        _, sent = rig.step(0.0, branches=[0.0, 170.0])
+        self.assertEqual(kinds(rig, 'route_heading'), [{'id': 1, 'src': 'test', 'deg': 90.0, 'applied': False, 'reason': 'no_counter'}])
+        self.assertIsNone(rig.leaf._hd)
+        self.assertEqual(kinds(rig, 'route_bias'), [])
+
+    def test_expired_is_reported_and_nothing_starts(self):
+        rig = self.start()
+        rig.bb['route_bias'] = heading_of(deg=90.0, until_ns=200 * MS)
+        rig.step(0.0, branches=[0.0, 170.0])
+        self.assertEqual([(e['applied'], e['reason']) for e in kinds(rig, 'route_heading')], [(False, 'expired')])
+        self.assertIsNone(rig.leaf._hd)
+
+    def test_a_t_ns_missing_from_the_history_needs_no_look_after_it(self):
+        rig = YawRig(make_card())
+        rig.step(0.0, dt_ms=1000, branches=[0.0, 170.0])                   # 1000 ms
+        rig.other_look(10.0)                                               # 1000 ms에 보낸 look: 카운터 200
+        rig.step(0.0, dt_ms=1000, branches=[0.0, 170.0])                   # 2000 ms
+        rig.bb['route_bias'] = heading_of(deg=90.0, t_ms=1500)             # 두 관측과 500 ms씩 떨어져 있다
+        rig.step(0.0, dt_ms=1000, branches=[0.0, 170.0])                   # 3000 ms
+        self.assertEqual([(e['applied'], e['reason']) for e in kinds(rig, 'route_heading')], [(True, 'ok')])
+        self.assertEqual(rig.leaf._hd['target'], 200 + 1800)               # 지금 카운터가 기준이다
+
+    def test_a_t_ns_missing_from_the_history_with_a_later_look_is_no_frame(self):
+        rig = YawRig(make_card())
+        rig.step(0.0, dt_ms=1000, branches=[0.0, 170.0])
+        rig.step(0.0, dt_ms=1000, branches=[0.0, 170.0])
+        rig.other_look(10.0)                                               # 2000 ms: t_ns(1500 ms) 뒤에 보낸 look
+        rig.bb['route_bias'] = heading_of(deg=90.0, t_ms=1500)
+        rig.step(0.0, dt_ms=1000, branches=[0.0, 170.0])
+        self.assertEqual([(e['applied'], e['reason']) for e in kinds(rig, 'route_heading')], [(False, 'no_frame')])
+        self.assertIsNone(rig.leaf._hd)
+
+    def test_the_history_counter_is_the_reference_when_the_t_ns_frame_is_remembered(self):
+        rig = self.start()                                                 # 100 ms 카운터 0
+        rig.other_look(10.0)                                               # 그 뒤 카운터가 200이 됐다
+        rig.bb['route_bias'] = heading_of(deg=90.0, t_ms=100)
+        rig.step(0.0, branches=[0.0, 170.0])
+        self.assertEqual(rig.leaf._hd['target'], 1800)                     # 기준은 100 ms 관측 때의 0이다
+
+    def test_a_wrong_mode_or_release_is_ignored(self):
+        for extra in ({'mode': 'turn'}, {'mode': 5}, {'release': 'x'}, {'release': 1}):
+            rig = self.start()
+            bias = heading_of(deg=90.0)
+            bias.update(extra)
+            rig.bb['route_bias'] = bias
+            rig.step(0.0, branches=[0.0, 170.0])
+            self.assertEqual([k for k, _ in rig.events if k.startswith('route_')], [], extra)
+            self.assertIsNone(rig.leaf._hd, extra)
+            self.assertNotIn('route_bias_ack', rig.bb, extra)
+
+    def test_an_ignored_bias_does_not_end_a_running_heading(self):
+        rig = self.running()
+        rig.bb['route_bias'] = dict(heading_of(deg=0.0, id=2), release='x')
+        rig.step(-120.0, branches=[-120.0])
+        self.assertEqual(kinds(rig, 'route_heading_end'), [])
+        self.assertEqual(rig.leaf._hd['id'], 1)
+
+    def test_mode_branch_is_the_same_as_no_mode(self):
+        rig = detour_rig(make_card())
+        rig.step(TWO[0], branches=list(TWO))
+        rig.bb['route_bias'] = dict(bias_of(deg=58.0), mode='branch')
+        rig.step(TWO[0], branches=list(TWO))
+        self.assertEqual([(e['applied'], e['reason']) for e in bias_events(rig)], [(True, 'ok')])
+
+
+def own_turn(rig, deg: float) -> None:
+    """잎 자신의 move가 deg도 돌린 것을 흉내 낸다: 카운터와 잎의 기준(_yaw_ref)을 같이 올린다(남의 look이 아니다)."""
+    units = int(deg * 20)
+    rig.look_dx_total += units
+    rig.leaf._yaw_ref += units
+    rig.last_look_ns = int(rig.t_ms * MS)
+
+
+class SingleBranchBiasTest(unittest.TestCase):
+    """실제 17차 실행에서 bt/route_bias 26번 중 25번이 no_frame이었다: 갈래 하나인 관측과 잎이 halt된 동안 낸 bias."""
+
+    def got(self, rig) -> list:
+        return [(e['reason'], e['pick']) for e in bias_events(rig)]
+
+    def test_a_single_branch_frame_adopts_deg_0_and_blocks_the_behind_switch(self):
+        turned = {}
+        for biased in (True, False):
+            rig = detour_rig(make_card())
+            rig.step(0.0, branches=[0.0])                                  # 100 ms: 갈래 하나
+            if biased:
+                rig.bb['route_bias'] = bias_of(deg=0.0, t_ms=100)
+            rig.step(0.0, branches=[0.0])
+            if biased:
+                self.assertEqual(self.got(rig), [('ok', 0.0)])
+                self.assertEqual(rig.leaf._steer.hold_behind_until_ns, FAR_FUTURE)
+            turned[biased] = []
+            while rig.t_ms < 3000:                                         # 1.5초가 지나고도 until_ns 전에는 뒤로 돌지 않는다
+                _, sent = rig.step(175.0, branches=[175.0])
+                turned[biased] += dxs(sent)
+        self.assertEqual(turned[True], [])
+        self.assertTrue(turned[False])                                     # 편향이 없으면 뒤로 돈다
+
+    def test_a_single_branch_frame_is_far_for_deg_180(self):
+        rig = detour_rig(make_card())
+        rig.step(0.0, branches=[0.0])
+        rig.bb['route_bias'] = bias_of(deg=180.0, t_ms=100)
+        rig.step(0.0, branches=[0.0])
+        self.assertEqual(self.got(rig), [('far', 0.0)])
+        self.assertIsNone(rig.leaf._steer.hold_behind_until_ns)
+
+    def halted(self, look_ms=None) -> YawRig:
+        """100 ms에 따르다 halt, 600 ms에 bias(t_ns 600 ms)가 나온 뒤 재개해 1600 ms 새 관측을 소비한다. look_ms에 남이 look을 보낸다."""
+        rig = YawRig(make_card())
+        rig.step(0.0, branches=[0.0])
+        rig.halt()
+        if look_ms is not None:
+            rig.t_ms = look_ms
+            rig.other_look(10.0)
+        rig.t_ms = 600
+        rig.bb['route_bias'] = bias_of(deg=0.0, t_ms=600)
+        rig.leaf.start(rig.ctx)
+        rig.step(0.0, dt_ms=1000, branches=[0.0])
+        return rig
+
+    def test_a_bias_given_while_halted_is_adopted_on_the_first_new_frame_when_no_look_came(self):
+        rig = self.halted()
+        self.assertEqual(self.got(rig), [('ok', 0.0)])
+        self.assertEqual(rig.leaf._steer.hold_behind_until_ns, FAR_FUTURE)
+        rig = self.halted(look_ms=100)                                     # t_ns(600 ms)보다 앞선 look은 상관없다
+        self.assertEqual(self.got(rig), [('ok', 0.0)])
+
+    def test_a_bias_given_while_halted_is_no_frame_when_a_look_came_after_its_t_ns(self):
+        rig = self.halted(look_ms=700)
+        self.assertEqual(self.got(rig), [('no_frame', None)])
+        self.assertIsNone(rig.leaf._steer.hold_behind_until_ns)
+
+    def test_single_branch_frames_are_carried_by_nearness(self):
+        rig = detour_rig(make_card())
+        rig.step(0.0, branches=[0.0])
+        rig.step(5.0, branches=[5.0])
+        rig.bb['route_bias'] = bias_of(deg=0.0, t_ms=100)
+        rig.step(3.0, branches=[3.0])                                      # _match_set은 불가(갈래 하나)
+        self.assertEqual(self.got(rig), [('ok', 0.0)])
+        self.assertTrue(_diff(rig.leaf._steer._prev, 3.0) < 1e-9)
+
+    def test_the_look_counter_corrects_the_carry_across_the_leafs_own_turn(self):
+        rig = YawRig(make_card())                                          # (a) 카운터 +300(15도): 갈래 0이 -16으로 보인다
+        rig.step(0.0, branches=[0.0])
+        own_turn(rig, 15.0)
+        rig.bb['route_bias'] = bias_of(deg=0.0, t_ms=100)
+        rig.step(-16.0, branches=[-16.0])
+        self.assertEqual(self.got(rig), [('ok', 0.0)])
+        rig = YawRig(make_card())                                          # (b) 사이 관측을 거친다(잎이 그 관측에서 또 돌아 카운터가 150 줄었다)
+        rig.step(0.0, branches=[0.0])
+        own_turn(rig, 15.0)
+        rig.step(-15.0, branches=[-15.0])                                  # 200 ms: 카운터 300, 잎이 -7.5도 돈다
+        self.assertEqual(rig.look_dx_total, 150)
+        rig.bb['route_bias'] = bias_of(deg=0.0, t_ms=100)
+        rig.step(-7.5, branches=[-7.5])                                    # 300 ms: 카운터 150
+        self.assertEqual(self.got(rig), [('ok', 0.0)])
+
+    def test_the_correction_is_needed_when_the_turn_exceeds_the_jump(self):
+        rig = YawRig(make_card())                                          # 카운터 +900(45도): 갈래 0이 -47로 보인다
+        rig.step(0.0, branches=[0.0])
+        own_turn(rig, 45.0)
+        rig.bb['route_bias'] = bias_of(deg=0.0, t_ms=100)
+        _, sent = rig.step(-47.0, branches=[-47.0])
+        self.assertEqual(self.got(rig), [('ok', 0.0)])
+        steer = rig.leaf._steer                                            # 채택한 각이 지금 관측(-47)으로 옮겨져 바로 그쪽으로 돈다
+        self.assertTrue(_diff(steer._prev, -47.0) < 1e-9)
+        self.assertEqual((steer._cand, steer.jumps), ([], 0))
+        self.assertTrue(dxs(sent) and dxs(sent)[0] < 0)
+        rig = detour_rig(make_card())                                      # 카운터가 없으면 기대각 0에서 47도라 못 잇는다
+        rig.step(0.0, branches=[0.0])
+        rig.bb['route_bias'] = bias_of(deg=0.0, t_ms=100)
+        rig.step(-47.0, branches=[-47.0])
+        self.assertEqual(self.got(rig), [('lost', 0.0)])
+        rig = YawRig(make_card())                                          # 카운터가 있어도 기대각(-45)에서 45도 밖이면 못 잇는다
+        rig.step(0.0, branches=[0.0])
+        own_turn(rig, 45.0)
+        rig.bb['route_bias'] = bias_of(deg=0.0, t_ms=100)
+        rig.step(-90.0, branches=[-90.0])
+        self.assertEqual(self.got(rig), [('lost', 0.0)])
+
+    def test_a_carry_that_is_not_near_is_lost(self):
+        rig = detour_rig(make_card())
+        rig.step(0.0, branches=[0.0])
+        rig.bb['route_bias'] = bias_of(deg=0.0, t_ms=100)
+        rig.step(90.0, branches=[90.0])
+        self.assertEqual(self.got(rig), [('lost', 0.0)])
+        self.assertIsNone(rig.leaf._steer.hold_behind_until_ns)
+
+
+    def test_a_bias_carried_across_a_reanchor_keeps_the_reanchored_angle(self):
+        rig = YawRig(make_card())                                          # 0을 따르다 halt, 남이 170도 돌리고 재개: 다시 잡기와 bias가 같은 틱
+        rig.step(0.0, branches=[0.0])
+        rig.halt()
+        rig.t_ms = 300
+        rig.other_look(170.0)
+        rig.bb['route_bias'] = bias_of(deg=0.0, t_ms=100)
+        rig.t_ms = 600
+        rig.leaf.start(rig.ctx)
+        _, sent = rig.step(-170.0, branches=[-170.0])
+        self.assertEqual(self.got(rig), [('ok', 0.0)])
+        self.assertTrue(_diff(rig.leaf._steer._prev, -170.0) < 1e-9)
+        self.assertTrue(dxs(sent) and dxs(sent)[0] < 0)                    # 앞을 0으로 되돌려 끝 보류에 걸리지 않고 바로 돈다
+
+    def test_a_long_gap_is_not_carried_by_the_counter(self):
+        rig = detour_rig(make_card())
+        rig.step(0.0, branches=[0.0])                                      # 100 ms
+        rig.step(5.0, branches=[5.0], dt_ms=int(RESYNC_MS) + 200)          # 1300 ms: 1.2초 끊김
+        rig.bb['route_bias'] = bias_of(deg=0.0, t_ms=100)
+        rig.step(5.0, branches=[5.0])
+        self.assertEqual(self.got(rig), [('lost', 0.0)])
+        self.assertIsNone(rig.leaf._steer.hold_behind_until_ns)
+
+    def test_set_matching_and_counter_links_mix(self):
+        rig = detour_rig(make_card())
+        rig.step(0.0, branches=[0.0, 170.0])
+        rig.step(2.0, branches=[2.0, 172.0])                               # 묶음 맞추기로 잇는다
+        rig.bb['route_bias'] = bias_of(deg=0.0, t_ms=100)
+        rig.step(4.0, branches=[4.0])                                      # 갈래 하나: 근접으로 잇는다
+        self.assertEqual(self.got(rig), [('ok', 0.0)])
+        self.assertTrue(_diff(rig.leaf._steer._prev, 4.0) < 1e-9)
 
 
 if __name__ == '__main__':
