@@ -330,6 +330,66 @@ class BranchRingTest(unittest.TestCase):
         self.assertTrue(only.visible)
         self.assertEqual(only.branches, (only.angle_deg,))
 
+    def test_loop_inside_the_ring_keeps_the_forward_branch(self):
+        # 주차장: 경로가 앞에서 작은 닫힌 고리를 그리고 고리가 모두 반지름 40 원 안에 든다. 바깥 원에는 뒤로 가는 선만 닿아
+        # [173]처럼 앞 갈래가 사라졌다(12-05 실행 034856·040056). look_px 원에서 고리의 오른쪽 변(앞)을 갈래로 더한다.
+        img = blank()
+        draw_line(img, [(BX, 130), (BX, 76)])                                     # 아래에서 화살표를 지나 위로
+        draw_line(img, [(BX, 76), (BX - 20, 76), (BX - 20, 50), (BX, 50), (BX, 76)])  # 20x26 닫힌 고리, 오른쪽 변이 선의 연장
+        draw_arrow(img, BX, BY)
+        obs = detect_route(img, ROI, params=BRANCH_PARAMS)
+        self.assertTrue(obs.visible)
+        self.assertEqual(obs.branches[0], obs.angle_deg)
+        self.assertTrue(any(circ(b, 180) < 15 for b in obs.branches), obs.branches)   # 뒤로 가는 선
+        self.assertTrue(any(circ(b, 0) < 15 for b in obs.branches), obs.branches)     # 고리의 오른쪽 변(앞)
+        self.assertEqual(len(obs.branches), 3, obs.branches)                         # 고리의 왼쪽 변(왼쪽 앞)도 갈래다
+
+    def test_loop_behind_the_arrow_adds_no_inner_branch(self):
+        # 위 시험의 거울: 앞(위)으로 선이 뻗고 고리가 뒤에 있다. 바깥 원의 유일한 갈래가 앞을 향하므로 안쪽 호는 더하지 않는다.
+        img = blank()
+        draw_line(img, [(BX, 30), (BX, 86)])
+        draw_line(img, [(BX, 86), (BX - 20, 86), (BX - 20, 112), (BX, 112), (BX, 86)])
+        draw_arrow(img, BX, BY)
+        obs = detect_route(img, ROI, params=BRANCH_PARAMS)
+        self.assertTrue(obs.visible)
+        self.assertLess(circ(obs.angle_deg, 0), 15)
+        self.assertEqual(obs.branches, (obs.angle_deg,))
+
+    def test_box_beside_a_line_through_the_ring_adds_no_inner_branch(self):
+        # 바깥 원이 위아래 두 갈래를 보면 안쪽 원 호(화살표 옆 구역 테두리)는 더하지 않는다.
+        box = [(BX - 8, BY - 4), (BX - 24, BY - 4), (BX - 24, BY - 22), (BX - 8, BY - 22), (BX - 8, BY - 4)]
+        img = blank()
+        draw_line(img, box)
+        draw_line(img, [(BX + 2, 30), (BX + 2, 130)])
+        draw_arrow(img, BX, BY)
+        obs = detect_route(img, ROI, params=BRANCH_PARAMS)
+        self.assertEqual(len(obs.branches), 2, obs.branches)
+        self.assertLess(circ(obs.branches[0], 0), 15)
+        self.assertLess(circ(obs.branches[1], 180), 15)
+
+    def test_box_ahead_with_only_a_line_behind_becomes_a_branch(self):
+        # 받아들인 대가: 바깥 원의 유일한 갈래가 뒤를 향하면 화살표 근처 덩어리를 모두 보므로, 앞에 있는 구역 테두리도
+        # 갈래로 낀다(고리가 화살표에 가려 따로 떨어진 덩어리가 되기 때문). 첫 원소는 그대로 뒤로 가는 주 판독이다.
+        box = [(BX - 8, BY - 4), (BX - 24, BY - 4), (BX - 24, BY - 22), (BX - 8, BY - 22), (BX - 8, BY - 4)]
+        img = blank()
+        draw_line(img, box)
+        draw_line(img, [(BX + 2, BY + 8), (BX + 2, 130)])
+        draw_arrow(img, BX, BY)
+        obs = detect_route(img, ROI, params=BRANCH_PARAMS)
+        self.assertLess(circ(obs.branches[0], 180), 15)
+        self.assertGreater(len(obs.branches), 1, obs.branches)
+        self.assertTrue(all(-90 < b < 0 for b in obs.branches[1:]), obs.branches)   # 왼쪽 앞의 네모
+
+    def test_short_stub_inside_the_look_circle_is_not_a_branch(self):
+        # 길이가 look_px(22)보다 짧아 안쪽 원에 닿지 않는 막다른 토막은 갈래가 아니다.
+        img = blank()
+        draw_line(img, [(BX, 130), (BX, 88)])
+        draw_line(img, [(BX, 92), (BX + 12, 92)])
+        draw_arrow(img, BX, BY)
+        obs = detect_route(img, ROI, params=BRANCH_PARAMS)
+        self.assertTrue(obs.visible)
+        self.assertEqual(obs.branches, (obs.angle_deg,))
+
     def test_no_ring_means_no_branches_and_same_other_fields(self):
         scenes = []
         img = blank(); draw_arrow(img); draw_line(img, [(80, 88), (130, 38)]); scenes.append(img)
