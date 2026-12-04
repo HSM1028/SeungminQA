@@ -22,6 +22,10 @@ from agent.runtime.leaves import register_runtime_leaves
 from agent.runtime.skills import register_skill_leaves
 from agent.runtime.landmark_leaves import register_landmark_leaves
 from agent.runtime.route_leaves import register_route_leaves
+from agent.runtime.mission_leaves import register_mission_leaves
+from agent.runtime.mission_steer import register_marker_leaves
+from agent.runtime.mission_monitor import MissionMonitor
+from agent.runtime.mission_trees import mission_library
 from agent.runtime.monitors import (
     BumpMonitor, LandmarkMonitor, MapMonitor, ProgressMonitor, RecoveryMonitor, SlmBridge, StuckMonitor,
     TrackingActuator,
@@ -119,6 +123,8 @@ class Agent:
         register_skill_leaves(registry)
         register_landmark_leaves(registry)         # 표지를 쓰지 않는 구성에서는 조건이 거짓이라 그 가지가 돌지 않는다
         register_route_leaves(registry)
+        register_mission_leaves(registry)          # 카드에 mission 절이 없으면 조건이 거짓, 행동이 FAILURE다
+        register_marker_leaves(registry)
         library = dict(trees.core_library(card))
         self.director = None
         probe_branch = None
@@ -134,6 +140,7 @@ class Agent:
                 probe_branch = make_probe_branch(card)
         if register is not None:
             register(registry)
+        library.update(mission_library(card))      # 카드에 mission 절이 없으면 빈 사전
         library.update(extra_library or {})
         self.registry = registry
         self.library = library
@@ -146,6 +153,9 @@ class Agent:
         self.bump = BumpMonitor(card)
         self.recovery = RecoveryMonitor(card, emit)
         self.progress = ProgressMonitor(card, emit)
+        # 퀘스트 문구 변화(목표 사건)와 전투 시작·끝. 카드에 mission.quest도 perception.combat도 없으면 만들지 않는다
+        self.mission = MissionMonitor(card, emit) \
+            if (card.mission() or {}).get('quest') is not None or card.combat_hud() is not None else None
         self.slm = SlmBridge(advisor, card, emit, subtree_ok=self.subtrees.ok)
         # 지도(구조형 월드모델의 공간 부분). 게임 카드에 map이 있고 월드모델을 켰을 때만 만든다.
         # 자기 입력으로 자세를 추정하고, 다닌 곳을 노드와 방향 칸으로 남긴다. 틱 스레드만 만진다
@@ -213,6 +223,14 @@ class Agent:
             from agent.perception import minimap_route
             extra_signals = [minimap_route.make_signals(route_spec), *(extra_signals or [])]
             self.route_stats = {}
+        # 미션 단서(목표 마커, 전투 HUD): 카드에 그 절이 있을 때만 신호를 더한다. route처럼 앞에 둔다
+        marker_spec, combat_spec = card.quest_marker(), card.combat_hud()
+        if marker_spec is not None:
+            from agent.perception import quest_marker
+            extra_signals = [quest_marker.make_signals(marker_spec), *(extra_signals or [])]
+        if combat_spec is not None:
+            from agent.perception import combat_hud
+            extra_signals = [combat_hud.make_signals(combat_spec), *(extra_signals or [])]
         self.perception = FastPerception(
             source, classifier or build_classifier(card), self._on_observation,
             clock=clock, emit=emit, hz=hz, extra_signals=extra_signals,
@@ -318,6 +336,8 @@ class Agent:
         self.progress.update(snap, self.actuator, now)
         self.bb.set('last_progress_ns', self.progress.last_progress_ns)
         self.slm.poll(self.bb, now)
+        if self.mission is not None:
+            self.mission.update(snap, now, self.bb)
 
     # ------------------------------------------------------------ 실행
 
@@ -391,4 +411,5 @@ class Agent:
             'bumps': self.bump.count,
             'goal_done': self.bb.get('goal_done'),
             'route': dict(self.route_stats) if self.route_stats is not None else None,
+            'mission': self.mission.stats() if self.mission is not None else None,
         }
