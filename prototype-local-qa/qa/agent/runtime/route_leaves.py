@@ -180,6 +180,7 @@ class FollowMinimapRoute:
     gameplay가 아닌 관측에서 키를 뗄 때 함께 지우고, 지운 뒤에는 새 조향을 받아들일 때까지 hold를 보내지 않는다.
     조향 상태와 마지막 관측 기록은 halt를 거쳐도 남긴다(낡은 조향 상태는 RESYNC_MS가 정리한다).
     보내기가 거절되면 전진·달리기를 떼고 FAILURE.
+    신호 combat이 True(bool)인 관측에서 받아들인 조향이 전진이면 각도와 무관하게 달리기도 누른다(전투 지역을 달려서 지나간다).
     갈래 신호 route_branches가 list나 tuple이면 숫자(bool 아님, 유한)인 원소만 갈래 묶음으로 쓴다. 그 밖의 값은 묶음 없음이고
     갈래 신호 때문에 FAILURE를 내지 않는다.
     통계(services['route_stats']가 dict일 때): obs(소비한 새 관측 수), accepted, jumps, switches,
@@ -226,6 +227,8 @@ class FollowMinimapRoute:
             _bump(stats, 'alt', self._steer.alt - alt)
         if steer is not None:
             _bump(stats, 'accepted')
+            if signals.get('combat') is True and steer.forward:
+                steer = steer._replace(sprint=True)        # 전투 중에는 걷는 동안 달려서 지나간다(각도와 무관)
             self._walk = (steer.forward, steer.sprint)
             ok = self._send(ctx, steer, stats)
         else:

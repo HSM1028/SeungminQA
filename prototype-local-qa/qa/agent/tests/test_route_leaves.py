@@ -295,6 +295,33 @@ class BranchSetSteerTest(unittest.TestCase):
         self.assertAlmostEqual(_diff(rig.leaf._steer._prev, BASE[0] + 17.0), 0.0, places=6)
 
 
+class CombatSprintTest(unittest.TestCase):
+    def combat_step(self, angle, combat):
+        rig = Rig()
+        rig.observe(angle)
+        rig.snap['obs'].signals['combat'] = combat
+        return rig.tick()
+
+    def test_combat_sprints_while_walking_even_at_30_degrees(self):
+        self.assertEqual(self.combat_step(30, True), (R, [('move', None, 300), ('hold', 'w'), ('hold', 'shift')]))
+
+    def test_combat_without_forward_does_not_sprint(self):
+        self.assertEqual(self.combat_step(70, True), (R, [('move', None, 600), ('release', 'w'), ('release', 'shift')]))
+
+    def test_non_bool_or_false_combat_is_ignored(self):
+        for combat in (False, 1, 'yes', None):
+            with self.subTest(combat=combat):
+                self.assertEqual(self.combat_step(30, combat),
+                                 (R, [('move', None, 300), ('hold', 'w'), ('release', 'shift')]))
+
+    def test_renewal_keeps_the_combat_sprint(self):
+        rig = Rig()
+        rig.observe(30)
+        rig.snap['obs'].signals['combat'] = True
+        rig.tick()
+        self.assertEqual(rig.tick(), (R, [('hold', 'w'), ('hold', 'shift')]))
+
+
 class NavTest(unittest.TestCase):
     def test_angle_30_turns_and_holds_forward_without_sprint(self):
         rig = Rig()
