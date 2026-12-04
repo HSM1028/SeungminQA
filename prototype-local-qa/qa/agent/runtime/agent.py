@@ -356,7 +356,7 @@ class Agent:
         self.bb.set('forbidden', forbidden)
         self.expect.observe(belief, now)
         stuck = self.stuck.update(snap, self.actuator, now)
-        over = self.recovery.update(belief, stuck, now)
+        over = self.recovery.update(belief, stuck, now, by_place=self.stuck.by_place)
         if over == 'stuck':
             self.stuck.give_up(now)
             stuck = False
@@ -437,6 +437,7 @@ class Agent:
             'last_error': self.tree.last_error,
             'missing_defaults': self.missing_defaults,
             'recovery_failed': list(self.recovery.failed),
+            'place_stuck': self.stuck.place_count,
             'intents_sent': self.actuator.sent,
             'intents_refused': self.actuator.refused,
             'slm': {'asked': self.slm.asked, 'applied': self.slm.applied, 'discarded': self.slm.discarded},
