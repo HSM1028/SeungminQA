@@ -93,8 +93,8 @@ class DetectorStatsTest(unittest.TestCase):
         pipe.feed(E(100, 'ping'))      # 60초 밖: 다시 낸다
         pipe.feed(E(101, 'session_end', {'reason': 'crash'}))
         st = pipe.stats()['detectors']
-        self.assertEqual(st['FakeDetector'], {'events': 3, 'candidates': 2, 'suppressed': 1, 'errors': 0})
-        self.assertEqual(st['CrashDetector'], {'events': 1, 'candidates': 1, 'suppressed': 0, 'errors': 0})
+        self.assertEqual(st['FakeDetector'], {'events': 3, 'judged': 0, 'candidates': 2, 'suppressed': 1, 'errors': 0})
+        self.assertEqual(st['CrashDetector'], {'events': 1, 'judged': 1, 'candidates': 1, 'suppressed': 0, 'errors': 0})
         self.assertEqual(len(out), 3)
         self.assertEqual(pipe.stats()['candidates'], 3)
 
@@ -104,7 +104,7 @@ class DetectorStatsTest(unittest.TestCase):
             pipe.feed(E(i, 'ping'))
         st = pipe.stats()
         self.assertEqual(st['detectors']['FakeDetector'],
-                         {'events': 5, 'candidates': 2, 'suppressed': 3, 'errors': 0})
+                         {'events': 5, 'judged': 0, 'candidates': 2, 'suppressed': 3, 'errors': 0})
         self.assertEqual((st['candidates'], st['suppressed']), (2, 3))
 
     def test_errors_from_raising_detector(self):
@@ -113,7 +113,8 @@ class DetectorStatsTest(unittest.TestCase):
         pipe.feed(E(2, 'boom'))
         pipe.feed(E(3, 'ping'))
         s = pipe.stats()
-        self.assertEqual(s['detectors']['RaisingDetector'], {'events': 2, 'candidates': 0, 'suppressed': 0, 'errors': 2})
+        self.assertEqual(s['detectors']['RaisingDetector'],
+                         {'events': 2, 'judged': 0, 'candidates': 0, 'suppressed': 0, 'errors': 2})
         self.assertEqual(s['detectors']['FakeDetector']['candidates'], 1)   # 한 탐지기의 예외가 다른 탐지기를 막지 않는다
         self.assertEqual(s['errors'], 2)
         self.assertEqual(len(out), 1)
@@ -147,7 +148,43 @@ class DetectorStatsTest(unittest.TestCase):
         self.assertEqual(s['events'], 800)
         self.assertEqual(s['detectors']['AllEventsDetector']['events'], 800)
         self.assertEqual(s['detectors']['FakeDetector'],
-                         {'events': 800, 'candidates': 800, 'suppressed': 0, 'errors': 0})
+                         {'events': 800, 'judged': 0, 'candidates': 800, 'suppressed': 0, 'errors': 0})
+
+    def test_judged_is_reported_per_detector(self):
+        fake, crash = FakeDetector(), d.CrashDetector()
+        pipe, _ = make([fake, crash])
+        pipe.feed(E(1, 'ping'))
+        pipe.feed(E(2, 'session_end', {'reason': 'ok'}))   # 후보는 없어도 평가했으면 센다
+        st = pipe.stats()['detectors']
+        self.assertEqual(st['FakeDetector']['judged'], 0)
+        self.assertEqual(st['CrashDetector']['judged'], 1)
+        self.assertEqual(st['CrashDetector']['candidates'], 0)
+
+    def test_judged_is_none_for_detector_without_the_attribute(self):
+        class Bare:   # 시험용 외부 탐지기: judged 속성이 없다
+            INPUT_KINDS = ('ping',)
+
+            def feed(self, event):
+                return []
+
+        pipe, _ = make([Bare()])
+        pipe.feed(E(1, 'ping'))
+        st = pipe.stats()['detectors']['Bare']
+        self.assertIsNone(st['judged'])
+        self.assertEqual(st['events'], 1)
+
+    def test_judged_survives_a_raising_detector(self):
+        class Raises(d.Detector):
+            INPUT_KINDS = ('boom',)
+
+            def feed(self, event):
+                self.judged += 1
+                raise RuntimeError('boom')
+
+        pipe, _ = make([Raises()])
+        pipe.feed(E(1, 'boom'))
+        st = pipe.stats()['detectors']['Raises']
+        self.assertEqual((st['judged'], st['errors']), (1, 1))
 
 
 class DetectorKindsTableTest(unittest.TestCase):

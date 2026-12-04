@@ -26,6 +26,9 @@ def _num(x: Any) -> float:
 class Detector:
     INPUT_KINDS: tuple[str, ...] = ()
     CANDIDATE_KINDS: tuple[str, ...] = ()
+    # 사건으로 규칙을 실제로 평가한 횟수. 사건 종류가 맞아도 게이트(화면 상태, 자료 부족, 창 안 참)에서
+    # 건너뛴 것은 세지 않는다. 후보를 냈는지와는 상관없다. 하위 클래스는 평가하는 지점에서 += 1 한다.
+    judged: int = 0
 
     def feed(self, event: dict) -> list[Candidate]:
         raise NotImplementedError
@@ -50,6 +53,7 @@ class TerrainStuckDetector(Detector):
             return []
         if kind != 'recovery_end':
             return []
+        self.judged += 1
         t0 = self._start_ns if self._start_ns is not None else event['t_ns']
         self._start_ns = None
         if data.get('ok') is not False:
@@ -76,6 +80,7 @@ class SoftlockDetector(Detector):
             return []
         if kind != 'expectation_violation':
             return []
+        self.judged += 1
         key = (data.get('state'), data.get('action'))
         run = self._runs.setdefault(key, {'n': 0, 't0': event['t_ns'], 'fired': False})
         run['n'] += 1
@@ -197,6 +202,8 @@ class FreezeDetector(Detector):
         motion = signals.get(signal)
         if motion is None:
             return []
+        if self._belief.state_class == 'gameplay':
+            self.judged += 1   # 게이트(gameplay)를 통과한 움직임 관측만 평가로 센다
         if motion >= _MOTION_STILL or self._belief.state_class != 'gameplay':
             self._reset()
             return []
@@ -245,6 +252,8 @@ class BlackScreenDetector(Detector):
         dark = ((event.get('data') or {}).get('signals') or {}).get('dark')
         if dark is None:
             return []
+        if self._belief.state_class == 'gameplay':
+            self.judged += 1   # 게이트(gameplay)를 통과한 어두움 관측만 평가로 센다
         if dark <= _DARK_LIMIT or self._belief.state_class != 'gameplay':
             self._dark_ns, self._fired = None, False
             return []
@@ -267,6 +276,7 @@ class CrashDetector(Detector):
     def feed(self, event: dict) -> list[Candidate]:
         if event.get('kind') != 'session_end':
             return []
+        self.judged += 1
         reason = (event.get('data') or {}).get('reason')
         if reason not in ('crash', 'hang'):
             return []
@@ -285,6 +295,7 @@ class ForbiddenDetector(Detector):
     def feed(self, event: dict) -> list[Candidate]:
         if event.get('kind') != 'belief_change':
             return []
+        self.judged += 1
         data = event.get('data') or {}
         if data.get('state_class') != 'forbidden':
             self._inside = False
@@ -313,6 +324,7 @@ class ObjectiveBlockedDetector(Detector):
             return []
         if kind != 'objective_blocked':
             return []
+        self.judged += 1
         oid = data.get('id')
         if oid in self._blocked:
             return []

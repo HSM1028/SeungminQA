@@ -38,7 +38,8 @@ class IncidentPipeline:
             seen[name] = seen.get(name, 0) + 1
             key = name if seen[name] == 1 else f'{name}#{seen[name]}'
             self._det_stats.append((key, tuple(getattr(det, 'INPUT_KINDS', ()) or ()),
-                                    {'events': 0, 'candidates': 0, 'suppressed': 0, 'errors': 0}))
+                                    {'events': 0, 'judged': getattr(det, 'judged', None),
+                                     'candidates': 0, 'suppressed': 0, 'errors': 0}))
         self._dedupe_ns = int(dedupe_s * 1e9)
         self._lock = threading.Lock()
         self._seq = 0
@@ -70,7 +71,9 @@ class IncidentPipeline:
                 except Exception:
                     self._errors += 1
                     st['errors'] += 1
+                    st['judged'] = getattr(det, 'judged', None)
                     continue
+                st['judged'] = getattr(det, 'judged', None)
                 for cand in found:
                     data = self._publish(cand)
                     if data is None:

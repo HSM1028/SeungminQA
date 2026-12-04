@@ -493,6 +493,64 @@ class SimpleDetectorsTest(unittest.TestCase):
         det.feed(E(4, 'objective_start', {'id': 'o1', 'type': 't', 'text': ''}))
         self.assertEqual(len(det.feed(E(5, 'objective_blocked', {'id': 'o1', 'reason': 'x'}))), 1)
 
+
+class JudgedTest(unittest.TestCase):
+    """judged: 사건으로 규칙을 실제로 평가한 횟수. 게이트에서 건너뛴 것은 세지 않고, 후보 유무와 상관없다."""
+
+    def test_starts_at_zero(self):
+        for det in d.default_detectors():
+            self.assertEqual(det.judged, 0, type(det).__name__)
+
+    def test_freeze_counts_only_in_gameplay(self):
+        for cls in ('loading', 'menu', None):
+            det = d.FreezeDetector()
+            if cls:
+                det.feed(belief(0, cls))
+            feed_all(det, [obs(t, motion=0.0) for t in range(1, 10)])
+            self.assertEqual(det.judged, 0, cls)
+        det = d.FreezeDetector()
+        feed_all(det, [belief(0, 'gameplay')] + [obs(t, motion=0.0) for t in range(1, 4)])
+        self.assertEqual(det.judged, 3)                                   # 후보는 없어도 평가했다
+        det.feed(obs(4))                                                  # motion 값이 없는 관측은 평가하지 못한다
+        self.assertEqual(det.judged, 3)
+
+    def test_freeze_input_events_are_not_judged(self):
+        det = d.FreezeDetector()
+        feed_all(det, [belief(0, 'gameplay'), key_down(1), look(2), pframe(3)])
+        self.assertEqual(det.judged, 0)
+
+    def test_black_screen_counts_only_in_gameplay(self):
+        det = d.BlackScreenDetector()
+        feed_all(det, [belief(0, 'loading')] + [obs(t, dark=0.99) for t in range(1, 5)])
+        self.assertEqual(det.judged, 0)
+        feed_all(det, [belief(5, 'gameplay')] + [obs(t, dark=0.1) for t in range(6, 9)])
+        self.assertEqual(det.judged, 3)
+
+    def test_softlock_counts_violations_not_transitions(self):
+        det = d.SoftlockDetector()
+        det.feed(E(1, 'transition', {'from': 's', 'action': 'a', 'expected': True}))
+        self.assertEqual(det.judged, 0)
+        feed_all(det, [violation(2), violation(3)])
+        self.assertEqual(det.judged, 2)
+
+    def test_terrain_stuck_counts_recovery_end_of_stuck_class(self):
+        det = d.TerrainStuckDetector()
+        feed_all(det, [E(1, 'recovery_start', {'class': 'stuck'}), E(2, 'recovery_end', {'class': 'other', 'ok': False})])
+        self.assertEqual(det.judged, 0)
+        det.feed(E(3, 'recovery_end', {'class': 'stuck', 'ok': True}))
+        self.assertEqual(det.judged, 1)
+
+    def test_simple_detectors_count_their_trigger_event(self):
+        crash = d.CrashDetector()
+        crash.feed(E(1, 'session_end', {'reason': 'done'}))
+        self.assertEqual(crash.judged, 1)
+        forbidden = d.ForbiddenDetector()
+        feed_all(forbidden, [belief(1, 'menu'), belief(2, 'forbidden')])
+        self.assertEqual(forbidden.judged, 2)
+        blocked = d.ObjectiveBlockedDetector()
+        feed_all(blocked, [E(1, 'objective_start', {'id': 'o1'}), E(2, 'objective_blocked', {'id': 'o1'})])
+        self.assertEqual(blocked.judged, 1)
+
     def test_ignores_unrelated_events(self):
         for det in d.default_detectors():
             self.assertEqual(det.feed(E(1, 'tick_stats', {'dt_ms': 1})), [])

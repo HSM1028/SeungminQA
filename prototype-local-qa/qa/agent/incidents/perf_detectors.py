@@ -101,6 +101,7 @@ class FrameHitchDetector(Detector):
         p50 = _num(data.get('ft_p50'))
         if ft_max is None:
             return []
+        self.judged += 1
         baseline = statistics.median(self._p50s) if len(self._p50s) >= 10 else None
         limit = self._min_ms if baseline is None else max(self._min_ms, self._ratio * baseline)
         if p50 is not None:
@@ -175,6 +176,7 @@ class StutterDetector(Detector):
         buf, self._buf = self._buf, []
         if len(buf) < self._min_windows:
             return []
+        self.judged += 1
         median = statistics.median(b[1] for b in buf)
         spiky = sum(1 for b in buf if not b[3] and b[2] > self._ratio * median)
         frames = sum(b[4] for b in buf)
@@ -242,6 +244,7 @@ class MemoryGrowthDetector(Detector):
             self._pts.popleft()
         if len(self._pts) < self._min_samples or t - self._pts[0][0] < self._min_span_ns:
             return []
+        self.judged += 1
         pts = list(self._pts)
         slope = _slope_per_min(pts)
         if slope <= self._slope:
@@ -283,6 +286,7 @@ class LongLoadingDetector(Detector):
         if self._start_ns is None:
             return []
         t0, self._start_ns = self._start_ns, None
+        self.judged += 1
         ms = (t - t0) / 1e6
         if ms <= self._limit_ms:
             return []

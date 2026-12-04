@@ -98,6 +98,13 @@ class ReplayMatchesLiveRunTest(unittest.TestCase):
     def test_replay_stats_match_live_stats(self):
         self.assertEqual(rp.replay(self.timeline)['stats'], self.live.stats())
 
+    def test_replay_stats_carry_judged(self):
+        dets = rp.replay(self.timeline)['stats']['detectors']
+        live = self.live.stats()['detectors']
+        self.assertEqual(dets['CrashDetector']['judged'], 1)
+        self.assertGreater(dets['FreezeDetector']['judged'], 0)
+        self.assertEqual({k: v['judged'] for k, v in dets.items()}, {k: v['judged'] for k, v in live.items()})
+
     def test_replay_ignores_recorded_candidates(self):
         fake = E(12, 'incident_candidate', cand(kind='softlock', t0=5 * NS, t1=6 * NS, ident='inc-9999'))
         with_fake = list(self.timeline)

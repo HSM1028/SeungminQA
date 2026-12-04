@@ -368,12 +368,13 @@ class MappedSessionTest(RenderCase):
         for name, label, group, ins, outs in render.DETECTORS:
             cells = table_row(md, label)
             self.assertEqual(cells[2], str(sum(kinds[k] for k in ins)), label)
-            self.assertEqual(cells[3], str(sum(cands[k] for k in outs)), label)
-            self.assertEqual(cells[4], '판정 불가', label)
-            self.assertEqual(cells[5], '타임라인', label)
-        self.assertEqual(table_row(md, '정지')[3], '1')
-        self.assertEqual(table_row(md, '프레임 정지')[3], '1')
-        self.assertEqual(table_row(md, '크래시·멈춤')[3], '0')                  # 타임라인에 없는 묶음은 세지 않는다
+            self.assertEqual(cells[3], '모름', label)                       # 타임라인으로는 판정 수를 모른다
+            self.assertEqual(cells[4], str(sum(cands[k] for k in outs)), label)
+            self.assertEqual(cells[5], '판정 불가', label)
+            self.assertEqual(cells[6], '타임라인', label)
+        self.assertEqual(table_row(md, '정지')[4], '1')
+        self.assertEqual(table_row(md, '프레임 정지')[4], '1')
+        self.assertEqual(table_row(md, '크래시·멈춤')[4], '0')                  # 타임라인에 없는 묶음은 세지 않는다
         self.assertEqual(table_row(md, '메모리 증가')[1:3], ['가동', '3'])
         self.assertEqual(table_row(md, '소프트락')[1:3], ['입력 없음', '0'])
         self.assertNotIn('출처: ', md)                                           # 출처는 표의 열이다
@@ -386,8 +387,32 @@ class MappedSessionTest(RenderCase):
         write_json(self.root / 'summary.json', self.summary)
         self.render()
         md = self.report('session.md')
-        self.assertEqual(table_row(md, '정지')[1:], ['가동', '777', '5', '4', '파이프라인'])
-        self.assertEqual(table_row(md, '끼임')[4:], ['판정 불가', '타임라인'])    # 집계에 없는 탐지기는 타임라인으로
+        self.assertEqual(table_row(md, '정지')[1:], ['가동', '777', '모름', '5', '4', '파이프라인'])   # 옛 집계: judged 없음
+        self.assertEqual(table_row(md, '끼임')[5:], ['판정 불가', '타임라인'])    # 집계에 없는 탐지기는 타임라인으로
+
+    def judged_rows(self, stats):
+        self.summary['incident_stats'] = {'detectors': stats}
+        write_json(self.root / 'summary.json', self.summary)
+        self.render()
+        return self.report('session.md')
+
+    def test_detector_state_follows_judged(self):
+        md = self.judged_rows({
+            'FreezeDetector': {'events': 5477, 'judged': 0, 'candidates': 0, 'suppressed': 0, 'errors': 0},
+            'SoftlockDetector': {'events': 0, 'judged': 0, 'candidates': 0, 'suppressed': 0, 'errors': 0},
+            'CrashDetector': {'events': 2, 'judged': 2, 'candidates': 1, 'suppressed': 0, 'errors': 0},
+            'ForbiddenDetector': {'events': 3, 'candidates': 0, 'suppressed': 0, 'errors': 0}})   # 옛 summary
+        self.assertEqual(table_row(md, '정지')[1:4], ['판정 없음', '5477', '0'])
+        self.assertEqual(table_row(md, '소프트락')[1:4], ['입력 없음', '0', '0'])
+        self.assertEqual(table_row(md, '크래시·멈춤')[1:4], ['가동', '2', '2'])
+        row = [r for r in render.DETECTORS if r[0] == 'ForbiddenDetector'][0]
+        self.assertEqual(table_row(md, row[1])[1:4], ['가동', '3', '모름'])   # judged 없음: 사건 수로만 가른다
+
+    def test_detector_state_header_has_judged_column_after_events(self):
+        md = self.judged_rows({})
+        header = [c.strip() for c in next(l for l in md.splitlines() if l.startswith('| 탐지기 ')).strip().strip('|').split('|')]
+        self.assertEqual(header[:5], ['탐지기', '상태', '받은 사건 수', '판정', '후보 수'])
+        self.assertRegex(self.report('session.html'), r'<th[^>]*>판정</th>')
 
     def test_candidate_list_from_timeline_and_bundles(self):
         md = self.report('session.md')
@@ -519,7 +544,7 @@ class NoMapSessionTest(RenderCase):
                             '| 라벨 | (없음) |', '| 정지 비율(stall_ratio) | 판정 불가 |',
                             '2026-12-02 04:00:00.000 UTC', fmt(12.5)])
         for label in ('프레임 정지', '스터터', '메모리 증가', '긴 로딩'):
-            self.assertEqual(table_row(md, label)[1:], ['꺼짐(NOT_RUN)', 'NOT_RUN', 'NOT_RUN', 'NOT_RUN', '—'])
+            self.assertEqual(table_row(md, label)[1:], ['꺼짐(NOT_RUN)'] + ['NOT_RUN'] * 4 + ['—'])
         self.assertEqual(table_row(md, '정지')[1], '가동')
 
     def test_perf_report_is_not_run(self):
@@ -542,7 +567,7 @@ class ErrorSessionTest(RenderCase):
         self.assertAll(md, ['실행이 오류로 끝났다', '| 에이전트 | NOT_RUN |', '| 캡처 | NOT_RUN |',
                             '탐침 꺼짐 — NOT_RUN', '지도 없음(배회 탐색) — NOT_RUN', '성능 수집 NOT_RUN',
                             fmt(summary['metrics']['m1']['longest_s']), '| 입력 모드 | 판정 불가 |'])
-        self.assertEqual(table_row(md, '프레임 정지')[1:], ['NOT_RUN', 'NOT_RUN', 'NOT_RUN', 'NOT_RUN', '—'])
+        self.assertEqual(table_row(md, '프레임 정지')[1:], ['NOT_RUN'] * 5 + ['—'])
         self.assertEqual(table_row(md, '크래시·멈춤')[1:3], ['가동', '1'])
         self.assertIn('<div class="note">', self.report('session.html'))
 

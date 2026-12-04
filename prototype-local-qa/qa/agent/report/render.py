@@ -345,8 +345,23 @@ def _perf_reason(ctx: _Ctx):
     return None
 
 
+_JUDGED_UNKNOWN = '모름'   # 판정 칸: 판정 수를 모른다(옛 summary, 타임라인으로 센 행). '판정 불가'로 적으면 판정하지 못했다로 읽힌다
+
+
+def _detector_state(events_n, judged) -> str:
+    """상태 글자. 받은 사건이 없으면 '입력 없음', 받고도 한 번도 판정하지 못했으면 '판정 없음'.
+
+    judged가 None(옛 summary, 타임라인으로 센 행)이면 판정 여부를 모르므로 받은 사건만으로 가른다.
+    """
+    if not events_n:
+        return '입력 없음'
+    if judged is not None and not judged:
+        return '판정 없음'
+    return '가동'
+
+
 def _detector_rows(ctx: _Ctx) -> list:
-    """표 행 [탐지기, 상태, 받은 사건, 후보, 억제, 출처]. 파이프라인 집계가 있으면 그 값, 없으면 타임라인으로 센다."""
+    """표 행 [탐지기, 상태, 받은 사건, 판정, 후보, 억제, 출처]. 파이프라인 집계가 있으면 그 값, 없으면 타임라인으로 센다."""
     kinds = Counter(e.get('kind') for e in ctx.events)
     cand_kinds = Counter(_data(e).get('kind') for e in ctx.events if e.get('kind') == 'incident_candidate')
     stats = _get(ctx.summary, 'incident_stats', 'detectors')
@@ -358,16 +373,18 @@ def _detector_rows(ctx: _Ctx) -> list:
     for name, label, group, ins, outs in DETECTORS:
         st = stats.get(name) if isinstance(stats.get(name), dict) else None
         if group == 'perf' and cfg_off:
-            rows.append([label, '꺼짐(NOT_RUN)', _NOT_RUN, _NOT_RUN, _NOT_RUN, '—'])
+            rows.append([label, '꺼짐(NOT_RUN)', _NOT_RUN, _NOT_RUN, _NOT_RUN, _NOT_RUN, '—'])
         elif group == 'perf' and perf_not_run:
-            rows.append([label, _NOT_RUN, _NOT_RUN, _NOT_RUN, _NOT_RUN, '—'])
+            rows.append([label, _NOT_RUN, _NOT_RUN, _NOT_RUN, _NOT_RUN, _NOT_RUN, '—'])
         elif st is not None:
             events_n = st.get('events')
-            rows.append([label, '가동' if events_n else '입력 없음', events_n, st.get('candidates'),
+            judged = st.get('judged')
+            rows.append([label, _detector_state(events_n, judged), events_n,
+                         _JUDGED_UNKNOWN if judged is None else judged, st.get('candidates'),
                          st.get('suppressed'), '파이프라인'])
         else:
             events_n = sum(kinds[k] for k in ins)
-            rows.append([label, '가동' if events_n else '입력 없음', events_n,
+            rows.append([label, _detector_state(events_n, None), events_n, _JUDGED_UNKNOWN,
                          sum(cand_kinds[k] for k in outs), None, '타임라인'])
     return rows
 
@@ -523,8 +540,10 @@ def _session_doc(ctx: _Ctx, ext: str) -> Doc:
 
     doc.h(2, '탐지기 가동 표')
     doc.p('받은 사건 = 탐지기가 반응하는 종류의 사건 수(파이프라인은 모든 사건을 모든 탐지기에 먹인다).')
-    doc.table(['탐지기', '상태', '받은 사건 수', '후보 수', '억제 수', '출처'], _detector_rows(ctx),
-              ['l', 'l', 'r', 'r', 'r', 'l'])
+    doc.p('판정 = 받은 사건으로 탐지기의 규칙을 실제로 평가한 횟수. 화면 상태·워밍업·자료 부족·덜 찬 창 때문에 건너뛴 사건은 세지 않는다. '
+          '받고도 판정이 0이면 상태가 "판정 없음"이다. "모름"은 판정 수가 기록되지 않은 행이다.')
+    doc.table(['탐지기', '상태', '받은 사건 수', '판정', '후보 수', '억제 수', '출처'], _detector_rows(ctx),
+              ['l', 'l', 'r', 'r', 'r', 'r', 'l'])
     doc.p('정지·검은 화면·프레임 정지·스터터는 믿음 부류가 gameplay일 때만 판정한다.')
 
     doc.h(2, '후보 목록')

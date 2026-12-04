@@ -304,6 +304,69 @@ class WindowTimeAndWarmupTest(unittest.TestCase):
         self.assertEqual((c['t0_ns'], c['t1_ns']), (round(0.5 * NS), round(30.5 * NS)))
 
 
+class JudgedTest(unittest.TestCase):
+    """judged: 사건으로 규칙을 실제로 평가한 횟수. 게이트·워밍업·창이 안 찬 사건은 세지 않는다."""
+
+    def test_starts_at_zero(self):
+        for det in pd.default_perf_detectors():
+            self.assertEqual(det.judged, 0, type(det).__name__)
+
+    def test_frame_hitch_counts_only_in_gameplay(self):
+        for cls in ('loading', 'menu', 'cutscene', 'unknown', None):
+            det = pd.FrameHitchDetector(warmup_ms=0)
+            if cls:
+                det.feed(belief(0, cls))
+            feed_all(det, [pf(i, mx=300) for i in range(1, 5)])
+            self.assertEqual(det.judged, 0, cls)
+        det = pd.FrameHitchDetector(warmup_ms=0)
+        feed_all(det, [belief(0, 'gameplay'), pf(1, mx=20), pf(2, mx=20)])
+        self.assertEqual(det.judged, 2)                                  # 후보는 없어도 평가했다
+
+    def test_frame_hitch_warmup_and_missing_values_are_not_judged(self):
+        det = pd.FrameHitchDetector()                                    # warmup 5초
+        feed_all(det, [session_start(100), belief(100, 'gameplay'), pf(101, mx=300)])
+        self.assertEqual(det.judged, 0)
+        det.feed(pf(110, mx=300))
+        self.assertEqual(det.judged, 1)
+        det.feed(E(111, 'perf_frame', {'n': 0, 'ft_max': None}))
+        self.assertEqual(det.judged, 1)
+
+    def test_stutter_counts_only_when_the_window_fills(self):
+        det = pd.StutterDetector(warmup_ms=0)
+        feed_all(det, [belief(0, 'gameplay')] + stutter_windows(0, 40))      # 19.5초: 창이 안 찼다
+        self.assertEqual(det.judged, 0)
+        feed_all(det, stutter_windows(20, 21))                               # 30초를 넘겨 창이 찼다
+        self.assertEqual(det.judged, 1)
+
+    def test_stutter_too_few_windows_and_non_gameplay_are_not_judged(self):
+        det = pd.StutterDetector(warmup_ms=0)
+        feed_all(det, [belief(0, 'gameplay'), pf(0, p99=60.0), pf(15, p99=60.0), pf(30, p99=60.0)])
+        self.assertEqual(det.judged, 0)
+        det = pd.StutterDetector(warmup_ms=0)
+        feed_all(det, [belief(0, 'loading')] + stutter_windows(0, 61))
+        self.assertEqual(det.judged, 0)
+
+    def test_memory_growth_counts_only_with_enough_samples_and_span(self):
+        det = pd.MemoryGrowthDetector()
+        feed_all(det, mem_series(0, 100, 1000.0, 0.0))                       # 101개, 폭 100초: 표본 부족
+        self.assertEqual(det.judged, 0)
+        det = pd.MemoryGrowthDetector()
+        feed_all(det, mem_series(0, 700, 1000.0, 0.0))                       # 평평해 후보는 없어도 평가했다
+        self.assertGreater(det.judged, 0)
+        det = pd.MemoryGrowthDetector()
+        feed_all(det, [ps(i) for i in range(700)])                           # 값이 없는 표본은 평가하지 못한다
+        self.assertEqual(det.judged, 0)
+
+    def test_long_loading_counts_when_the_interval_ends(self):
+        det = pd.LongLoadingDetector(budget_ms=10000)
+        feed_all(det, [belief(0, 'loading'), E(1, 'perf_frame', {})])
+        self.assertEqual(det.judged, 0)
+        det.feed(belief(2, 'gameplay'))                                      # 짧아서 후보는 없어도 평가했다
+        self.assertEqual(det.judged, 1)
+        det.feed(belief(3, 'menu'))                                          # 로딩이 아니었던 변화
+        self.assertEqual(det.judged, 1)
+
+
 class DefaultsTest(unittest.TestCase):
     def test_default_perf_detectors(self):
         dets = pd.default_perf_detectors()
