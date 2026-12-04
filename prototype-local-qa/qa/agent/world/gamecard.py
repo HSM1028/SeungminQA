@@ -506,8 +506,9 @@ DEFAULT_MISSION = {
     'dist_bias': {'step_m': 25, 'worse_hold_ms': 3000, 'turn_until_ms': 8000, 'keep_until_ms': 20000,
                   'turn_cooldown_ms': 15000, 'fresh_ms': 5000},
     'loop_heading': {'offsets_deg': [-20, 20, -60, 60, -100, 100], 'loops': 2, 'loop_window_ms': 180000,
-                     'heading_ms': 25000, 'step_m': 25, 'fail_hold_ms': 3000, 'fresh_ms': 5000, 'settle_ms': 100,
-                     'max_resend': 5},
+                     'heading_ms': 25000, 'step_m': 25, 'far_m': 75, 'fail_hold_ms': 3000, 'fresh_ms': 5000,
+                     'settle_ms': 100, 'max_resend': 5, 'min_walk_ms': 10000, 'max_interrupts': 5, 'seek_deg': 60,
+                     'seek_behind_deg': 150, 'seek_ms': 2000, 'seek_turn_max_deg': 360, 'seek_max_sends': 12},
 }
 """mission 절에서 적지 않은 값. 절이 카드에 있을 때만 채운다."""
 
@@ -723,10 +724,18 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
             if 'offsets_deg' in sec and (not isinstance(offsets, list) or not offsets
                                          or not all(_num(o) and -180 <= o <= 180 for o in offsets)):
                 out.append(f'{w}.loop_heading.offsets_deg: -180..180 숫자의 비어 있지 않은 목록이어야 함')
-            for k in ('loops', 'max_resend'):
+            for k in ('loops', 'max_resend', 'max_interrupts', 'seek_max_sends'):
                 pos(name, sec, k, True)
-            for k in ('loop_window_ms', 'heading_ms', 'step_m', 'fail_hold_ms', 'fresh_ms', 'settle_ms'):
+            for k in ('loop_window_ms', 'heading_ms', 'step_m', 'far_m', 'fail_hold_ms', 'fresh_ms', 'settle_ms',
+                      'min_walk_ms', 'seek_deg', 'seek_behind_deg', 'seek_ms', 'seek_turn_max_deg'):
                 pos(name, sec, k, False)
+            for k in ('seek_deg', 'seek_behind_deg'):
+                if _num(sec.get(k)) and sec[k] > 180:
+                    out.append(f'{w}.loop_heading.{k}: 180 이하여야 함')
+            walk = sec.get('min_walk_ms', DEFAULT_MISSION['loop_heading']['min_walk_ms'])
+            head = sec.get('heading_ms', DEFAULT_MISSION['loop_heading']['heading_ms'])
+            if _num(walk) and _num(head) and walk > 0 and head > 0 and walk >= head * 0.5:
+                out.append(f'{w}.loop_heading.min_walk_ms: heading_ms의 절반보다 작아야 함(늦은 ack도 절반은 남기고 받는다)')
     if spec.get('marker') is not None:
         if not isinstance(perception, dict) or perception.get('quest_marker') is None:
             out.append(f'{w}.marker: perception.quest_marker가 필요함')
