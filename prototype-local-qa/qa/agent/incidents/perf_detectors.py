@@ -196,48 +196,74 @@ class StutterDetector(Detector):
                       frames=int(frames) if by_frame else None)]
 
 
-def _slope_per_min(points: list) -> float:
-    """(t_ns, 값) 목록의 최소제곱 기울기(값/분). 점이 2개 미만이거나 시간이 같으면 0."""
+def _theil_sen_per_min(points: list, max_points: int = 100) -> float:
+    """(t_ns, 값) 목록의 Theil–Sen 기울기(값/분): 모든 점 쌍 기울기의 중앙값. 계단 하나에 끌려가지 않는다.
+
+    점이 max_points개보다 많으면 시간 순으로 max_points 덩어리로 나눠 덩어리마다 (시각 중앙값, 값 중앙값)
+    한 점으로 솎는다(쌍 수를 n²/2에서 약 5000개로 줄인다. 600점에서 평가 한 번 약 1 ms).
+    쌍이 없으면(점 2개 미만, 시각이 모두 같음) 0.
+    """
     n = len(points)
-    if n < 2:
-        return 0.0
-    xs = [(t - points[0][0]) / _NS / 60.0 for t, _ in points]
-    ys = [v for _, v in points]
-    mx, my = sum(xs) / n, sum(ys) / n
-    sxx = sum((x - mx) ** 2 for x in xs)
-    if sxx <= 0:
-        return 0.0
-    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx
+    if n > max_points:
+        points = [(statistics.median(t for t, _ in c), statistics.median(v for _, v in c))
+                  for c in (points[k * n // max_points:(k + 1) * n // max_points] for k in range(max_points))]
+    slopes = [(b[1] - a[1]) * 60.0 * _NS / (b[0] - a[0])
+              for i, a in enumerate(points) for b in points[i + 1:] if b[0] > a[0]]
+    return statistics.median(slopes) if slopes else 0.0
 
 
 class MemoryGrowthDetector(Detector):
     """메모리 증가. perf_sys의 private_mb(없으면 rss_mb)가 window_s 동안 분당 slope_mb_per_min을 넘게 계속 는다.
 
+    기울기는 Theil–Sen(쌍별 기울기의 중앙값, _theil_sen_per_min)이다. 최소제곱은 게임 진입 로딩 같은 큰 계단
+    하나에 끌려가 평탄한 뒤쪽까지 누수로 읽었다(실측: 사이버펑크 7차 20261205-031031).
+    게임 진입 직후의 스트리밍 증가를 누수로 보지 않게, 처음 gameplay 믿음(belief_change) 뒤 warmup_s 동안의
+    표본은 쓰지 않는다(실측: 7차는 로딩 뒤 약 7분 동안 분당 14~17 MB로 오르다 멈췄다). belief_change가 오기 전의
+    perf_sys는 첫 표본을 임시 기준으로 삼고, 처음 gameplay 믿음이 오면 그 시각으로 다시 잡고 앞 표본을 버린다.
     창 안에 표본이 min_samples개 이상이고 시간 폭이 min_span_s(기본 window_s의 0.9배) 이상일 때만 판정한다
     (짧은 구간의 기울기는 로딩 같은 일시 상승에 속는다). 0.9배는 계획 문서 70 §4의 "10분 창"에 맞춘 값이다.
     창을 정확히 window_s로 두면 표본이 popleft 뒤 늘 window_s보다 짧아(1 Hz 표본 간격이 1초보다 조금 길다)
-    한 번도 판정하지 못한다.
+    한 번도 판정하지 못한다. 그래서 기본값으로는 처음 gameplay 뒤 약 11분(warmup_s + 0.9 x window_s)부터 판정하고,
+    10분 실행에서는 판정 없음이다.
     후보는 창 전체의 기울기와 창의 앞 절반·뒤 절반의 기울기가 모두 문턱을 넘을 때만 낸다
     (절반은 창의 첫 표본 시각과 지금 시각의 가운데로 나눈다). 한 번 오르고 멈춘 계단(게임 진입 로딩·스트리밍)은
     한쪽 절반에만 기울기가 있어 내지 않고, 계속 느는 누수는 두 절반 모두 는다.
     계획 70 §4의 "같은 장소로 돌아와도 내려가지 않는다"의 근사다.
-    한 번 내고 창 전체 기울기가 문턱 아래로 내려가면 다시 낼 수 있다. 절반 조건만 못 넘은 경우에는
-    후보를 내지 않되 풀지도 않는다(문턱 근처 잡음 누수에서 같은 누수를 두 번 내지 않는다).
+    한 번 내고 창 전체 기울기가 문턱의 절반 아래로 내려가야 다시 낼 수 있다. 문턱과 그 절반 사이, 또는 절반 조건만
+    못 넘은 경우에는 후보를 내지 않되 풀지도 않는다. Theil–Sen은 잡음에 최소제곱보다 흔들려, 문턱에서 바로 풀면
+    분당 11 MB ± 40 MB 잡음 누수 하나를 30분에 최대 16번 냈다(절반에서 풀면 시드 8개 모두 1번).
     """
 
-    INPUT_KINDS: tuple[str, ...] = ('perf_sys',)
+    INPUT_KINDS: tuple[str, ...] = ('belief_change', 'perf_sys')
     CANDIDATE_KINDS: tuple[str, ...] = ('memory_growth',)
 
     def __init__(self, window_s: float = 600, slope_mb_per_min: float = 10, min_samples: int = 120,
-                 min_span_s: Optional[float] = None) -> None:
+                 min_span_s: Optional[float] = None, warmup_s: float = 120) -> None:
         self._window_ns = int(window_s * _NS)
         self._slope = slope_mb_per_min
         self._min_samples = min_samples
         self._min_span_ns = int((window_s * 0.9 if min_span_s is None else min_span_s) * _NS)
+        self._warmup_ns = int(warmup_s * _NS)
+        self._anchor: Optional[int] = None   # 이 시각 + warmup_s부터 표본을 쓴다
+        self._anchored_on_gameplay = False
+        self._seen_belief = False
         self._pts: deque = deque()
         self._active = False
 
+    def _note_belief(self, event: dict) -> None:
+        self._seen_belief = True
+        if self._anchored_on_gameplay or _data(event).get('state_class') != 'gameplay':
+            return
+        self._anchor, self._anchored_on_gameplay = event['t_ns'], True
+        self._active = False                     # 임시 기준으로 낸 후보는 새 기준의 창과 상관없다
+        start = self._anchor + self._warmup_ns
+        while self._pts and self._pts[0][0] < start:
+            self._pts.popleft()
+
     def feed(self, event: dict) -> list[dict]:
+        if event.get('kind') == 'belief_change':
+            self._note_belief(event)
+            return []
         if event.get('kind') != 'perf_sys':
             return []
         data = _data(event)
@@ -247,6 +273,10 @@ class MemoryGrowthDetector(Detector):
         if mb is None:
             return []
         t = event['t_ns']
+        if self._anchor is None and not self._seen_belief:
+            self._anchor = t                     # 믿음이 아직 없다: 첫 표본을 임시 기준으로
+        if self._anchor is None or t < self._anchor + self._warmup_ns:
+            return []
         self._pts.append((t, mb))
         while self._pts and t - self._pts[0][0] > self._window_ns:
             self._pts.popleft()
@@ -254,15 +284,15 @@ class MemoryGrowthDetector(Detector):
             return []
         self.judged += 1
         pts = list(self._pts)
-        slope = _slope_per_min(pts)
-        if slope <= self._slope:
+        slope = _theil_sen_per_min(pts)
+        if slope <= self._slope / 2:
             self._active = False
             return []
-        if self._active:
+        if slope <= self._slope or self._active:
             return []
         mid = (pts[0][0] + t) / 2
-        first = _slope_per_min([p for p in pts if p[0] <= mid])
-        second = _slope_per_min([p for p in pts if p[0] > mid])
+        first = _theil_sen_per_min([p for p in pts if p[0] <= mid])
+        second = _theil_sen_per_min([p for p in pts if p[0] > mid])
         if first <= self._slope or second <= self._slope:
             return []
         self._active = True
