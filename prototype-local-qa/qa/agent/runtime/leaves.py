@@ -263,12 +263,15 @@ class FollowPath:
     """월드모델의 전이 경로를 따라 cls 부류의 상태로 간다.
 
     한 전이의 매크로를 실행하고, 기대한 상태가 될 때까지 기다린다. 기한(expect_ms)이 지나면 FAILURE.
+    매크로는 전이를 잡은 상태에서만 이어 간다. 믿음이 출발도 도착도 아닌 상태로 바뀌면 남은 단계를 버리고
+    그 상태에서 경로를 다시 잡는다.
     기대 추적기에 알려서, 전이가 일어나지 않으면 expectation_violation이 남는다.
     """
 
     def __init__(self, cls: str) -> None:
         self.cls = cls
         self._tr: Optional[dict] = None
+        self._from: Optional[str] = None         # 전이를 잡을 때의 상태
         self._steps: list[dict] = []
         self._i = 0
         self._next_ns = 0
@@ -292,6 +295,7 @@ class FollowPath:
             if not path:
                 return FAILURE
             self._tr = path[0]
+            self._from = belief.state
             self._steps = list(self._tr.get('macro') or [])
             self._i = 0
             self._next_ns = ctx.now_ns
@@ -301,6 +305,10 @@ class FollowPath:
                 tracker.arm(belief.state, self._tr['action'], ctx.now_ns)
         if belief.state == self._tr['to']:
             self._tr = None                      # 한 칸 왔다. 다음 틱에 다음 전이를 잡는다
+            return RUNNING
+        if belief.state != self._from:
+            self._release(ctx)                   # 출발 상태도 도착 상태도 아니다. 남은 단계를 보내지 않는다
+            self._tr = None                      # (다른 화면에 클릭·키가 들어간다) 다음 틱에 지금 상태에서 다시 잡는다
             return RUNNING
         if (ctx.now_ns - self._armed_ns) / 1e6 > self._tr['expect_ms']:
             self._release(ctx)
@@ -331,6 +339,10 @@ class FollowPath:
         elif 'point' in step:
             x, y = step['point']
             ok = ctx.actuator.send(Intent('point', x=float(x), y=float(y), tag='macro'))
+            wait_ms = 50
+        elif 'move' in step:
+            dx, dy = step['move']
+            ok = ctx.actuator.send(Intent('move', dx=int(dx), dy=int(dy), tag='macro'))
             wait_ms = 50
         self._next_ns = ctx.now_ns + int(wait_ms * 1e6)
         return ok

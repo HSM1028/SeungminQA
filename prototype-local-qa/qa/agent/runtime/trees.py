@@ -12,6 +12,7 @@ from agent.runtime.leaves import look_units
 
 RECOVER_CLASSES = ('loading', 'cutscene', 'dialog', 'menu', 'dead', 'unknown')
 PLAN_TIMEOUT_MS = 60_000
+MENU_BACK_SETTLE_MS = 1500
 
 
 # ---------------------------------------------------------------- 스펙 조각
@@ -113,7 +114,10 @@ def core_library(card) -> dict[str, dict]:
         'recover_menu': fallback(
             'menu',
             timeout(menu_budget, act('follow_path', cls='gameplay')),
-            cooldown(2000, act('control', name='menu_back')),
+            # menu_back 뒤에는 화면이 바뀐 것을 읽을 때까지 기다린다. 바로 follow_path로 돌아가면 같은 키(Esc)를
+            # 0.1초 간격으로 두 번 눌러, 닫은 메뉴를 다시 연다
+            cooldown(2000, timeout(MENU_BACK_SETTLE_MS + 1000, seq(
+                'menu_back_settle', act('control', name='menu_back'), act('wait', ms=MENU_BACK_SETTLE_MS)))),
             act('noop')),
         'recover_dead': fallback(
             'dead', timeout(dead_budget, act('follow_path', cls='gameplay')), act('noop')),

@@ -254,7 +254,8 @@ CARD_KEYS = {
         '포함·제외한다. 앞 프레임이 없으면 0(motion과 같다), 남는 칸이 없으면 self_motion을 내지 않는다',
     'perception.knn':
         '{"path": 라벨 프레임 폴더(<path>/<상태 이름>/*.png|jpg) 또는 ThumbnailKnn.save가 쓴 .npz, '
-        '"k"?: 이웃 수(기본 3), "min_confidence"?: 체인에서 규칙 답을 그대로 쓸 문턱(기본 0.6)} '
+        '"k"?: 이웃 수(기본 3), "min_confidence"?: 체인에서 규칙 답을 그대로 쓸 문턱(기본 0.6), '
+        '"rules_only"?: [상태 이름] 규칙으로만 판정하는 상태(kNN이 그 상태를 답하면 버린다, 기본 없음)} '
         '있으면 분류기가 규칙 → kNN 체인이 된다 (knn())',
     'perception.minimap_route':
         '{"arrow": {"hsv_lo": [h, s, v], "hsv_hi": [h, s, v], "area_px": [최소, 최대]} 미니맵 속 플레이어 화살표의 색과 넓이, '

@@ -159,6 +159,21 @@ class BigTurnTest(unittest.TestCase):
         self.assertEqual(look(ctx, 3 * MAX_MOVE), Status.FAILURE)
 
 
+class MacroPointerStepTest(unittest.TestCase):
+    """macro의 point·move 단계. 마우스 이동 사건이 와야 커서 위치를 읽는 게임은 point 뒤에 move로 흔든다."""
+
+    def test_point_then_move_steps_send_valid_intents_in_order(self):
+        from agent.runtime.leaves import FollowPath
+        ctx, node = Ctx(GameCard.from_dict(sim_card())), FollowPath('gameplay')
+        for step in ({'point': [0.125, 0.401]}, {'move': [1, 0]}, {'move': [-1, 0]}):
+            self.assertTrue(node._run_step(ctx, step))
+        self.assertEqual([(i.kind, i.x, i.y, i.dx, i.dy, i.tag) for i in ctx.sent],
+                         [('point', 0.125, 0.401, 0, 0, 'macro'), ('move', None, None, 1, 0, 'macro'),
+                          ('move', None, None, -1, 0, 'macro')])
+        self.assertTrue(all(i.problem() is None for i in ctx.sent))
+        self.assertEqual(node._next_ns, 50 * MS)
+
+
 class RoamRig:
     def __init__(self, x) -> None:
         card = sim_card()

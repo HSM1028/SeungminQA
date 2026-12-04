@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-from agent.contracts import MAX_HOLD_MS, STATE_CLASSES, UNKNOWN_STATE
+from agent.contracts import MAX_HOLD_MS, MAX_MOVE, STATE_CLASSES, UNKNOWN_STATE
 
 REQUIRED_FIELDS = ('game', 'build', 'controls', 'states', 'transitions', 'default_actions', 'rules')
 """없으면 카드가 아니다. title, capabilities, objective_types는 없어도 된다."""
@@ -30,7 +30,7 @@ DEFAULT_BUDGETS_MS = {
 DEFAULT_PROBE = {'allowed': [], 'session_ratio': 0.2, 'max_ms': 20_000, 'cooldown_ms': 120_000}
 """rules.probe가 없을 때의 값. 허용 탐침이 없으니 탐침을 하지 않는다."""
 
-_STEP_KEYS = ('tap', 'hold', 'wait', 'point')
+_STEP_KEYS = ('tap', 'hold', 'wait', 'point', 'move')
 
 
 class CardError(ValueError):
@@ -56,13 +56,15 @@ def _text(v: Any) -> bool:
 
 
 def _check_step(where: str, step: Any, out: list[str]) -> None:
-    """macro 단계 하나: tap/hold/wait/point 중 정확히 하나."""
+    """macro 단계 하나: tap/hold/wait/point/move 중 정확히 하나.
+
+    move는 마우스 상대 이동이다. 마우스 이동 사건이 와야 커서 위치를 읽는 게임에서 point 뒤에 쓴다."""
     if not isinstance(step, dict):
         out.append(f'{where}: 단계가 객체가 아님')
         return
     kinds = [k for k in _STEP_KEYS if k in step]
     if len(kinds) != 1:
-        out.append(f'{where}: tap/hold/wait/point 중 하나만 있어야 함')
+        out.append(f'{where}: tap/hold/wait/point/move 중 하나만 있어야 함')
         return
     kind = kinds[0]
     if kind in ('tap', 'hold'):
@@ -75,6 +77,11 @@ def _check_step(where: str, step: Any, out: list[str]) -> None:
     elif kind == 'wait':
         if not _num(step['wait']) or step['wait'] < 0:
             out.append(f'{where}: wait는 0 이상 숫자여야 함')
+    elif kind == 'move':
+        p = step['move']
+        if (not isinstance(p, (list, tuple)) or len(p) != 2
+                or not all(_int(c) and abs(c) <= MAX_MOVE for c in p)):
+            out.append(f'{where}: move는 -{MAX_MOVE}..{MAX_MOVE} 정수의 [dx, dy]여야 함')
     else:
         p = step['point']
         if (not isinstance(p, (list, tuple)) or len(p) != 2
@@ -251,8 +258,9 @@ def _check_camera(cam: Any, out: list[str]) -> None:
             out.append(f'map.camera.{k}: 양수여야 함')
 
 
-def _check_perception(spec: Any, out: list[str], screen: Any = None) -> None:
-    """perception 섹션(선택). 있는 항목만 검사하고, 모르는 키는 무시한다. screen은 카드의 screen 섹션(minimap_route의 roi 대체값 검사용)."""
+def _check_perception(spec: Any, out: list[str], screen: Any = None, states: Any = None) -> None:
+    """perception 섹션(선택). 있는 항목만 검사하고, 모르는 키는 무시한다. screen은 카드의 screen 섹션(minimap_route의 roi 대체값 검사용),
+    states는 카드의 states 섹션(knn.rules_only의 상태 이름 검사용)."""
     if not isinstance(spec, dict):
         out.append('perception: 객체가 아님')
         return
@@ -305,7 +313,7 @@ def _check_perception(spec: Any, out: list[str], screen: Any = None) -> None:
     if spec.get('motion_roi') is not None:        # null은 없는 것과 같다
         _check_motion_roi(spec['motion_roi'], out)
     if spec.get('knn') is not None:
-        _check_knn(spec['knn'], out)
+        _check_knn(spec['knn'], out, states)
     if spec.get('minimap_route') is not None:
         _check_minimap_route(spec['minimap_route'], out, screen)
 
@@ -371,7 +379,7 @@ def _check_motion_roi(spec: Any, out: list[str]) -> None:
         out.append(f'{w}: low가 ok보다 클 수 없음')
 
 
-def _check_knn(spec: Any, out: list[str]) -> None:
+def _check_knn(spec: Any, out: list[str], states: Any = None) -> None:
     w = 'perception.knn'
     if not isinstance(spec, dict):
         out.append(f'{w}: 객체가 아님')
@@ -382,6 +390,14 @@ def _check_knn(spec: Any, out: list[str]) -> None:
         out.append(f'{w}.k: 1 이상 정수여야 함')
     if 'min_confidence' in spec and (not _num(spec['min_confidence']) or not 0 <= spec['min_confidence'] <= 1):
         out.append(f'{w}.min_confidence: 0..1이어야 함')
+    if 'rules_only' in spec:
+        ro = spec['rules_only']
+        if not isinstance(ro, list) or not all(_text(s) for s in ro):
+            out.append(f'{w}.rules_only: 상태 이름(비어 있지 않은 문자열)의 목록이어야 함')
+        elif isinstance(states, dict):
+            for s in ro:
+                if s not in states:
+                    out.append(f'{w}.rules_only: {s!r}은 states에 없음')
 
 
 def _check_minimap_route(spec: Any, out: list[str], screen: Any = None) -> None:
@@ -559,7 +575,7 @@ def validate_card(data: Any) -> list[str]:
     if 'map' in data:
         _check_map(data['map'], data.get('controls'), out)
     if 'perception' in data:
-        _check_perception(data['perception'], out, data.get('screen'))
+        _check_perception(data['perception'], out, data.get('screen'), data.get('states'))
     if 'states' in data:
         _check_states(data['states'], out)
     if 'transitions' in data:
@@ -636,12 +652,14 @@ class GameCard:
                 'ok': float(spec.get('ok', DEFAULT_MOTION_OK))}
 
     def knn(self) -> Optional[dict]:
-        """kNN 설정 {'path': 푼 경로(Path), 'k', 'min_confidence'}. perception.knn이 없으면 None(규칙만 쓴다)."""
+        """kNN 설정 {'path': 푼 경로(Path), 'k', 'min_confidence', 'rules_only': 상태 이름 튜플(없으면 빈 튜플)}.
+        rules_only 상태는 규칙으로만 판정한다(체인에서 kNN이 그 상태를 답하면 버린다). perception.knn이 없으면 None(규칙만 쓴다)."""
         spec = (self.data.get('perception') or {}).get('knn')
         if spec is None:
             return None
         out = copy.deepcopy(DEFAULT_KNN)
         out.update({k: copy.deepcopy(v) for k, v in spec.items() if k in ('k', 'min_confidence')})
+        out['rules_only'] = tuple(spec.get('rules_only') or ())
         out['path'] = self.resolve_path(spec['path'])
         return out
 

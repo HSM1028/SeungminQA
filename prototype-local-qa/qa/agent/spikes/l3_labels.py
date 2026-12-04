@@ -300,7 +300,8 @@ def make_classifier(data: dict, card_dir: Path, knn_path: Path):
         if 'k' in spec:
             knn.k = int(spec['k'])
     rules = C.RuleClassifier(data['states'], base_dir=card_dir)         # 템플릿 경로는 카드 폴더 기준(런타임과 같다)
-    return C.ChainClassifier([rules, knn], min_confidence=spec.get('min_confidence', DEFAULT_MIN_CONFIDENCE))
+    return C.ChainClassifier([rules, knn], min_confidence=spec.get('min_confidence', DEFAULT_MIN_CONFIDENCE),
+                             rules_only=spec.get('rules_only') or ())
 
 
 def frame_signals(image) -> dict:

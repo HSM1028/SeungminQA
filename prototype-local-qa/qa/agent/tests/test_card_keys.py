@@ -108,9 +108,29 @@ class ThreeGameKeysTest(unittest.TestCase):
             path = Path(tmp) / 'gamecard.json'
             path.write_text(json.dumps(self.with_perception(knn={'path': 'frames'})), encoding='utf-8')
             self.assertEqual(GameCard.load(path).knn(),
-                             {'path': Path(tmp).resolve() / 'frames', 'k': 3, 'min_confidence': 0.6})
+                             {'path': Path(tmp).resolve() / 'frames', 'k': 3, 'min_confidence': 0.6,
+                              'rules_only': ()})
         card = GameCard.from_dict(self.with_perception(knn={'path': 'k.npz', 'k': 5, 'min_confidence': 0.7}))
-        self.assertEqual(card.knn(), {'path': Path('k.npz'), 'k': 5, 'min_confidence': 0.7})
+        self.assertEqual(card.knn(), {'path': Path('k.npz'), 'k': 5, 'min_confidence': 0.7, 'rules_only': ()})
+
+    def test_knn_rules_only(self):
+        card = GameCard.from_dict(self.with_perception(knn={'path': 'k.npz', 'rules_only': ['paused']}))
+        self.assertEqual(card.knn()['rules_only'], ('paused',))
+        self.assertEqual(validate_card(self.with_perception(knn={'path': 'k.npz', 'rules_only': ['paused']})), [])
+        self.assertEqual(validate_card(self.with_perception(knn={'path': 'k.npz', 'rules_only': []})), [])
+        self.assertEqual(GameCard.from_dict(self.with_perception(knn={'path': 'k.npz'})).knn()['rules_only'], ())
+
+    def test_bad_knn_rules_only_is_reported(self):
+        cases = (
+            ('perception.knn.rules_only: 상태 이름', 'paused'),
+            ('perception.knn.rules_only: 상태 이름', [1]),
+            ('perception.knn.rules_only: 상태 이름', ['']),
+            ('perception.knn.rules_only: 상태 이름', None),
+            ('perception.knn.rules_only: \'nowhere\'은 states에 없음', ['paused', 'nowhere']),
+        )
+        for text, value in cases:
+            with self.subTest(text=text, value=value):
+                self.assertProblem(self.with_perception(knn={'path': 'x', 'rules_only': value}), text)
 
     def test_bad_knn_is_reported(self):
         cases = (

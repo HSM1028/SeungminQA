@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 import zipfile
 from pathlib import Path
-from typing import Any, Mapping, Optional, Protocol, Sequence
+from typing import Any, Collection, Mapping, Optional, Protocol, Sequence
 
 import cv2
 import numpy as np
@@ -341,19 +341,27 @@ class RuleClassifier:
 # ---------------------------------------------------------------- 체인
 
 class ChainClassifier:
-    """앞에서부터 물어 min_confidence 이상인 첫 답을 쓴다. 없으면 신뢰도가 가장 높은 답(동률은 앞쪽)."""
+    """앞에서부터 물어 min_confidence 이상인 첫 답을 쓴다. 없으면 신뢰도가 가장 높은 답(동률은 앞쪽).
 
-    def __init__(self, classifiers: Sequence[Classifier], min_confidence: float = 0.6) -> None:
+    rules_only: 첫 번째(규칙) 분류기만 답할 수 있는 상태들. 첫 번째가 아닌 분류기(kNN)가 이 상태를 답하면
+    신뢰도와 상관없이 그 답은 없는 것으로 친다(채택에도, 가장 높은 답 후보에도 넣지 않는다). 첫 번째 분류기의 답은 그대로다.
+    """
+
+    def __init__(self, classifiers: Sequence[Classifier], min_confidence: float = 0.6,
+                 *, rules_only: Collection[str] = ()) -> None:
         self._classifiers = list(classifiers)
         self.min_confidence = float(min_confidence)
+        self._rules_only = frozenset(rules_only)
 
     def describe(self) -> str:
         return '+'.join(c.describe() if hasattr(c, 'describe') else type(c).__name__ for c in self._classifiers)
 
     def predict(self, image: np.ndarray, signals: Optional[Mapping[str, Any]] = None) -> tuple[str, float]:
         best: Optional[tuple[str, float]] = None
-        for c in self._classifiers:
+        for i, c in enumerate(self._classifiers):
             state, conf = c.predict(image, signals if signals is not None else {})
+            if i > 0 and state in self._rules_only:
+                continue
             if conf >= self.min_confidence:
                 return state, conf
             if best is None or conf > best[1]:
@@ -391,7 +399,8 @@ def build_classifier(card: Any) -> Classifier:
 
     perception.knn이 없으면 RuleClassifier(states, base_dir=card.base_dir) 하나다.
     있으면 ChainClassifier([규칙, kNN], min_confidence=카드 값)이다: 규칙이 min_confidence 이상으로 답하면(default만
-    맞은 0.5는 못 미친다) 규칙의 답을, 아니면 kNN의 답을 쓴다.
+    맞은 0.5는 못 미친다) 규칙의 답을, 아니면 kNN의 답을 쓴다. 카드의 perception.knn.rules_only에 적은 상태는 규칙으로만
+    판정한다: kNN이 그 상태를 답하면 그 답을 버리고(신뢰도가 높아도) 규칙의 답이 남는다.
     kNN 자료: 폴더면 <path>/<상태 이름>/*.png|jpg를 읽고 카드의 k를 쓴다. .npz면 ThumbnailKnn.save가 쓴
     k를 쓰되, 카드에 k를 적었으면 그 값으로 바꾼다. 라벨이 카드의 상태 이름이 아니거나 자료가 비면 ValueError다.
     classifier.describe()가 "rules+knn(120 frames, labels=[...])" 같은 한 줄을 준다.
@@ -400,4 +409,5 @@ def build_classifier(card: Any) -> Classifier:
     spec = card.knn()
     if spec is None:
         return rules
-    return ChainClassifier([rules, _load_knn(card, spec)], min_confidence=spec['min_confidence'])
+    return ChainClassifier([rules, _load_knn(card, spec)], min_confidence=spec['min_confidence'],
+                           rules_only=spec['rules_only'])

@@ -165,6 +165,10 @@ class ValidateCardTest(unittest.TestCase):
             {'point': [0.5]},
             {'point': [0.5, 1.5]},
             {'point': 'ab'},
+            {'move': [1]},
+            {'move': [1.5, 0]},                 # 정수가 아님
+            {'move': [0, 2001]},                # 한 번에 보낼 수 있는 크기를 넘음
+            {'move': 'ab'},
             {'tap': 'e', 'ms': 80, 'wait': 5},  # 둘 이상
             {'jump': 1},                        # 알 수 없는 단계
             'tap',
@@ -176,6 +180,12 @@ class ValidateCardTest(unittest.TestCase):
         d = copy.deepcopy(VIRTUAL_CARD)
         d['transitions'][0]['macro'] = 'escape'
         self.assertProblem(d, 'transitions[0].macro')
+
+    def test_macro_move_step_is_accepted(self):
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['transitions'][0]['macro'] = [{'point': [0.5, 0.4]}, {'move': [1, 0]}, {'move': [-1, 0]},
+                                        {'tap': 'mouse_left', 'ms': 60}]
+        self.assertEqual(validate_card(d), [])
 
     def test_macro_may_be_omitted_or_empty(self):
         d = copy.deepcopy(VIRTUAL_CARD)

@@ -225,6 +225,32 @@ class ChainClassifierTest(unittest.TestCase):
         chain = ChainClassifier([Fixed('a', 0.3), Fixed('b', 0.9)], min_confidence=0.2)
         self.assertEqual(chain.predict(None, {})[0], 'a')
 
+    def test_rules_only_state_from_later_classifier_is_dropped(self):
+        knn = Fixed('main_menu', 0.63)
+        chain = ChainClassifier([Fixed('gameplay', 0.5), knn], rules_only=['main_menu'])
+        self.assertEqual(chain.predict(None, {}), ('gameplay', 0.5))
+        self.assertEqual(knn.calls, 1)
+
+    def test_rules_only_does_not_touch_first_classifier(self):
+        chain = ChainClassifier([Fixed('main_menu', 0.9), Fixed('gameplay', 0.3)], rules_only=['main_menu'])
+        self.assertEqual(chain.predict(None, {}), ('main_menu', 0.9))
+        low = ChainClassifier([Fixed('main_menu', 0.4), Fixed('gameplay', 0.3)], rules_only={'main_menu'})
+        self.assertEqual(low.predict(None, {}), ('main_menu', 0.4))
+
+    def test_empty_rules_only_is_unchanged(self):
+        for kw in ({}, {'rules_only': ()}, {'rules_only': []}):
+            with self.subTest(kw=kw):
+                chain = ChainClassifier([Fixed('gameplay', 0.5), Fixed('main_menu', 0.63)], **kw)
+                self.assertEqual(chain.predict(None, {}), ('main_menu', 0.63))
+
+    def test_rules_only_other_states_from_later_classifier_still_count(self):
+        chain = ChainClassifier([Fixed('gameplay', 0.5), Fixed('loading', 0.8)], rules_only=['main_menu'])
+        self.assertEqual(chain.predict(None, {}), ('loading', 0.8))
+
+    def test_rules_only_all_dropped_with_unknown_first_is_unknown(self):
+        chain = ChainClassifier([Fixed(UNKNOWN_STATE, 0.0), Fixed('main_menu', 0.9)], rules_only=['main_menu'])
+        self.assertEqual(chain.predict(None, {}), (UNKNOWN_STATE, 0.0))
+
     def test_real_chain_rules_then_knn(self):
         knn = ThumbnailKnn()
         knn.add('menu', bars(True))

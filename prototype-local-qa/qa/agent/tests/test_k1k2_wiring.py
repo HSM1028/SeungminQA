@@ -44,6 +44,23 @@ class DefaultClassifierTest(unittest.TestCase):
         self.assertEqual(chain.min_confidence, 0.7)
         self.assertIn('knn(6 frames', chain.describe())
 
+    def test_card_rules_only_reaches_the_chain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rng = np.random.default_rng(0)
+            for label in ('gameplay', 'paused'):
+                folder = Path(tmp) / 'frames' / label
+                folder.mkdir(parents=True)
+                for i in range(3):
+                    Image.fromarray(rng.integers(0, 255, (36, 64, 3), dtype=np.uint8)).save(folder / f'{i}.png')
+            data = sim_card()
+            data['perception'] = {'knn': {'path': 'frames', 'rules_only': ['paused']}}
+            agent, _, _ = make_agent(data, base_dir=tmp, ocr=NO_TEXT)
+            plain = sim_card()
+            plain['perception'] = {'knn': {'path': 'frames'}}
+            other, _, _ = make_agent(plain, base_dir=tmp, ocr=NO_TEXT)
+        self.assertEqual(agent.perception._classifier._rules_only, frozenset({'paused'}))
+        self.assertEqual(other.perception._classifier._rules_only, frozenset())
+
     def test_explicit_classifier_still_wins(self):
         mine = RuleClassifier({'gameplay': {'detect': [{'default': True}]}})
         agent, _, _ = make_agent(sim_card(), ocr=NO_TEXT, classifier=mine)
