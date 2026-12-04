@@ -301,6 +301,67 @@ class RouteDetour:
         self.last_end = now_ns
 
 
+_HEX = {c: i for i, c in enumerate('0123456789abcdef')}
+_HEX.update({c.upper(): i for c, i in list(_HEX.items())})
+
+
+def thumb_diff(a, b) -> Optional[float]:
+    """route_thumb 문자열 두 개의 칸당 평균 |자릿수 차|(자릿수 0..15). 문자열이 아니거나 길이가 다르거나 비었거나 16진이 아니면 None."""
+    if not isinstance(a, str) or not isinstance(b, str) or len(a) != len(b) or not a:
+        return None
+    try:
+        return sum(abs(_HEX[x] - _HEX[y]) for x, y in zip(a, b)) / len(a)
+    except KeyError:
+        return None
+
+
+class StallWatch:
+    """전진하는데 미니맵 축소 그림이 안 변하는 시간을 센다(입력을 보내지 않고 시계도 읽지 않는다. 시각은 호출자가 준다).
+
+    update(t_ns, thumb, walking): 걷는 중이고 thumb이 문자열인 관측만 (t_ns, thumb)으로 쌓는다. 걷지 않거나 thumb이 문자열이 아니거나
+    t_ns가 뒤로 가면 기억을 지우고 None. 기준 그림은 lag_ms 이상 전 관측 가운데 가장 새것이다(아직 없으면 None). 지금 그림과 기준의
+    thumb_diff가 still_max 이하면 '멈춰 있다'이고 처음 멈춘 때(그때 기준의 시각)부터 stall_ms 이상 이어지면 {'ms', 'diff'}를 내고 기억을 지운다.
+    diff가 still_max를 넘거나 잴 수 없으면 멈춘 때를 놓는다.
+    """
+
+    def __init__(self, lag_ms: float = 1000, still_max: float = 0.5, stall_ms: float = 4000) -> None:
+        self.configure(lag_ms, still_max, stall_ms)
+        self._q: deque = deque()
+        self._since: Optional[int] = None
+
+    def configure(self, lag_ms: float, still_max: float, stall_ms: float) -> None:
+        self.lag_ms = float(lag_ms)
+        self.still_max = float(still_max)
+        self.stall_ms = float(stall_ms)
+
+    def reset(self) -> None:
+        self._q.clear()
+        self._since = None
+
+    def update(self, t_ns: int, thumb, walking: bool) -> Optional[dict]:
+        if not walking or not isinstance(thumb, str) or (self._q and t_ns < self._q[-1][0]):
+            self.reset()
+            return None
+        self._q.append((t_ns, thumb))
+        cut = t_ns - self.lag_ms * 1e6
+        while len(self._q) >= 2 and self._q[1][0] <= cut:    # 기준보다 오래된 것은 더 쓰지 않는다
+            self._q.popleft()
+        ref_t, ref = self._q[0]
+        if ref_t > cut:
+            return None
+        diff = thumb_diff(ref, thumb)
+        if diff is None or diff > self.still_max:
+            self._since = None
+            return None
+        if self._since is None:
+            self._since = ref_t
+        if (t_ns - self._since) / 1e6 >= self.stall_ms:
+            ms = round((t_ns - self._since) / 1e6)
+            self.reset()
+            return {'ms': ms, 'diff': round(diff, 3)}
+        return None
+
+
 STAT_KEYS = ('obs', 'accepted', 'jumps', 'switches', 'alt', 'moves')
 
 
@@ -368,6 +429,11 @@ class FollowMinimapRoute:
     돌아가는 동안에도 RouteSteer는 관측마다 돌려 경로를 놓치지 않지만 그 조향은 쓰지 않는다. 사건 bt/route_detour
     (kind jump|turn, bout, step, turn이면 side·turn_deg·flip), bt/route_detour_end(reason walked|blocked|aborted|halted, ms).
     돌아가는 걸음이 끝나기 전에는 ms가 지나도 SUCCESS로 끝내지 않는다. 기억(RouteDetour)은 halt를 거쳐도 남긴다.
+    갇힘(카드 perception.minimap_route.stall과 detour가 둘 다 있을 때만. 없으면 동작이 그대로다): 벽 모서리에 전진을 누른 채 걸려도 화면 움직임은
+    커서 blocked가 안 서므로, 신호 route_thumb(미니맵 축소 그림. 걸으면 흐르고 막히면 가만하다)을 StallWatch(lag_ms, still_max, stall_ms)로 본다.
+    걷는 중(마지막으로 받아들인 조향이 전진이고 돌아가는 걸음이 없다)인 새 관측마다 update하고, 그림이 stall_ms 동안 안 변했으면
+    사건 bt/route_stall(ms, diff)을 내고 그 틱을 blocked가 선 것으로 보아 돌아가기를 시작한다(돌아가는 걸음 중에는 보지 않는다).
+    기억은 halt·_stop·돌아가기 시작에서 지운다.
     편향(bb['route_bias'], 읽기만 한다. 없거나 모양이 틀리면 무시하고 동작은 달라지지 않는다): 다른 곳이 낸 '이 출구 쪽' 각도
     {deg, t_ns, until_ns, src, id}를 새 id마다 한 번 다룬다. 잎은 소비한 관측(t_ns, 주 판독, 갈래 묶음)을 약 HISTORY_MS 기억해 두고,
     t_ns에서 BIAS_MATCH_MS 안인 관측(갈래 하나 이상)의 갈래 중 deg에 가장 가까운 것(BIAS_PICK_DEG 이내)을 고른 뒤, 그 뒤 관측들을
@@ -422,6 +488,9 @@ class FollowMinimapRoute:
         self._dt_t0 = 0                               # 걸음 시작 시각
         self._dt_walk_t0 = 0                          # 걷기 시작 시각
         self._dt_clear = False                        # 걷기 시작 뒤 막힘 신호가 한 번이라도 False였다
+        self._sw = StallWatch()
+        self._sw_on = False                           # 카드에 stall이 있고 detour도 켜져 있다(갇힘의 대응이 돌아가기다)
+        self._stall = False                           # 이번 틱에 갇힘이 감지됐다(_detour_tick이 읽고 지운다)
         self._jump: Optional[str] = None
         self._jump_ms = DEFAULT_TAP_MS
         self._last_frame_id: Optional[int] = None
@@ -452,6 +521,12 @@ class FollowMinimapRoute:
             self._jump = _key(ctx, 'jump')
             jump_spec = ctx.services['card'].control('jump') or {}
             self._jump_ms = int(jump_spec.get('ms', DEFAULT_TAP_MS))
+        stall = spec.get('stall')
+        self._sw_on = bool(stall) and self._dt_on
+        self._sw.reset()
+        self._stall = False
+        if self._sw_on:
+            self._sw.configure(*(stall[k] for k in ('lag_ms', 'still_max', 'stall_ms')))
         look = ctx.services['card'].control('look') or {}
         self._upd = look.get('units_per_degree') or DEFAULT_LOOK / 45
         self._resumed = True
@@ -501,6 +576,12 @@ class FollowMinimapRoute:
             self._hist.append((obs.t_ns, float(bearing), branches, yaw_total))
             while (obs.t_ns - self._hist[0][0]) / 1e6 > HISTORY_MS:
                 self._hist.popleft()
+            if self._sw_on:
+                walking = self._walk is not None and self._walk[0] and self._dt_phase is None
+                hit = self._sw.update(obs.t_ns, signals.get('route_thumb'), walking)
+                if hit is not None:
+                    ctx.emit('bt', 'route_stall', {'ms': hit['ms'], 'diff': hit['diff']})
+                    self._stall = True
             deferred = False
             if self._hd is not None:                             # heading 중에는 다시 잡지 않는다(그동안 남이 돌린 look은 기준에 흡수한다)
                 self._yaw_ext = True
@@ -545,6 +626,7 @@ class FollowMinimapRoute:
         return self._running(ctx)
 
     def halt(self, ctx) -> None:
+        self._sw.reset()
         self._detour_end(ctx, 'halted')
         self._heading_end(ctx, 'halted')
         self._release(ctx)
@@ -737,8 +819,9 @@ class FollowMinimapRoute:
     def _detour_tick(self, ctx, new_frame: bool) -> Optional[bool]:
         """돌아가는 걸음이 이번 틱을 맡으면 보내기 성공 여부를, 아니면(막히지 않았고 걸음도 없다) None을 돌려준다."""
         blocked = ctx.snap.get('blocked') is True
+        stalled, self._stall = self._stall, False
         if self._dt_phase is None:
-            return self._detour_begin(ctx, new_frame) if blocked else None
+            return self._detour_begin(ctx, new_frame) if (blocked or stalled) else None
         if self._dt_phase == 'walk':
             if not blocked:
                 self._dt_clear = True
@@ -762,6 +845,7 @@ class FollowMinimapRoute:
         return self._steer._track
 
     def _detour_begin(self, ctx, new_frame: bool) -> bool:
+        self._sw.reset()
         side, turn = self._dt.begin(ctx.now_ns, self._detour_track(ctx), self._jump is not None)
         self._dt_t0 = ctx.now_ns
         bout = self._dt.bouts
@@ -843,6 +927,7 @@ class FollowMinimapRoute:
 
     def _stop(self, ctx) -> None:
         """누르고 있던 키가 있으면 떼고 걷기 상태 기억을 지운다. 돌아가는 걸음이 있으면 끝낸다."""
+        self._sw.reset()
         self._detour_end(ctx, 'aborted')
         if self._pressed:
             self._release(ctx)

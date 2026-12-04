@@ -462,6 +462,23 @@ def _check_minimap_route(spec: Any, out: list[str], screen: Any = None) -> None:
                 out.append(f'{wd}.flip_deg: 30 이상, max_deg 이상, 1080 이하 숫자여야 함(필수)')
             if not _int(walk) or not 100 <= walk <= 10000:
                 out.append(f'{wd}.walk_ms: 100..10000 정수여야 함(필수)')
+    if spec.get('stall') is not None:
+        wt = f'{w}.stall'
+        st = spec['stall']
+        if not isinstance(st, dict):
+            out.append(f'{wt}: 객체여야 함')
+        else:
+            top, rpx, lag, still, stall = (st.get(k) for k in ('top_band', 'arrow_r_px', 'lag_ms', 'still_max', 'stall_ms'))
+            if not _num(top) or not 0 <= top < 1:
+                out.append(f'{wt}.top_band: 0 이상 1 미만 숫자여야 함(필수)')
+            if not _int(rpx) or not 0 <= rpx <= 100:
+                out.append(f'{wt}.arrow_r_px: 0..100 정수여야 함(필수)')
+            if not _int(lag) or not 200 <= lag <= 5000:
+                out.append(f'{wt}.lag_ms: 200..5000 정수여야 함(필수)')
+            if not _num(still) or not 0 <= still <= 15:
+                out.append(f'{wt}.still_max: 0..15 숫자여야 함(필수)')
+            if not _int(stall) or not 500 <= stall <= 60000:
+                out.append(f'{wt}.stall_ms: 500..60000 정수여야 함(필수)')
     arrow = spec.get('arrow')
     if isinstance(arrow, dict):
         a = arrow.get('area_px')

@@ -2,12 +2,14 @@
 import copy
 import dataclasses
 import math
+import re
 import unittest
 
 import cv2
 import numpy as np
 
-from agent.perception.minimap_route import RouteParams, detect_route, make_signals
+from agent.perception.minimap_route import THUMB_N, RouteParams, detect_route, make_signals, route_thumb
+from agent.runtime.route_leaves import thumb_diff
 from agent.tests.test_gamecard import VIRTUAL_CARD
 from agent.world.gamecard import validate_card
 
@@ -508,6 +510,138 @@ class BranchRingTest(unittest.TestCase):
         d = copy.deepcopy(VIRTUAL_CARD)
         d['perception'] = {'minimap_route': dict(copy.deepcopy(SPEC), detour=[1])}
         self.assertEqual(len([p for p in validate_card(d) if 'detour' in p]), 1)
+
+
+STALL = {'top_band': 0.1, 'arrow_r_px': 20, 'lag_ms': 1000, 'still_max': 0.5, 'stall_ms': 4000}
+SPEC_STALL = dict(SPEC, stall=STALL)
+CW, CH = int(ROI[2] * W) - OX, int(ROI[3] * H) - OY   # ROI 크기(픽셀)
+
+
+def textured():
+    """ROI에 24칸 크기 무작위 밝기 블록을 깐 프레임(걸을 때 흐르는 미니맵 바닥 대신)."""
+    img = blank()
+    blocks = np.random.RandomState(1).randint(30, 200, (CH // 24 + 1, CW // 24 + 1)).astype(np.uint8)
+    gray = cv2.resize(blocks, (CW, CH), interpolation=cv2.INTER_NEAREST)
+    img[OY:OY + CH, OX:OX + CW] = gray[..., None]
+    return img
+
+
+def thumb_of(img, arrow=ARROW_XY, top=0.1, r=20):
+    return route_thumb(img, ROI, arrow, top_band=top, bottom_band=PARAMS.bottom_band, arrow_r_px=r)
+
+
+def brighten(img, x0, y0, x1, y1):
+    """ROI 좌표 사각형을 밝게 만든 복사본."""
+    out = img.copy()
+    out[OY + y0:OY + y1, OX + x0:OX + x1] = 255
+    return out
+
+
+class RouteThumbTest(unittest.TestCase):
+    def test_is_256_lowercase_hex_digits(self):
+        t = thumb_of(textured())
+        self.assertEqual(THUMB_N, 16)
+        self.assertEqual(len(t), THUMB_N * THUMB_N)
+        self.assertIsNotNone(re.fullmatch(r'[0-9a-f]{256}', t))
+        self.assertNotEqual(set(t), {'0'})                                 # 블록 그림이 실제로 담긴다
+        self.assertEqual(thumb_of(blank()), '0' * 256)
+
+    def test_identical_frames_have_zero_diff(self):
+        a, b = thumb_of(textured()), thumb_of(textured())
+        self.assertEqual(a, b)
+        self.assertEqual(thumb_diff(a, b), 0.0)
+
+    def test_shifted_content_differs(self):
+        img = textured()
+        moved = img.copy()
+        moved[OY:OY + CH, OX:OX + CW] = np.roll(img[OY:OY + CH, OX:OX + CW], 5, axis=1)
+        a, b = thumb_of(img), thumb_of(moved)
+        self.assertNotEqual(a, b)
+        self.assertGreater(thumb_diff(a, b), 0.0)
+
+    def test_change_in_the_open_area_differs(self):
+        img = textured()
+        self.assertNotEqual(thumb_of(img), thumb_of(brighten(img, 10, 40, 50, 80)))
+
+    def test_change_inside_the_top_band_is_ignored(self):
+        img = textured()
+        self.assertEqual(thumb_of(img), thumb_of(brighten(img, 0, 0, CW, 13)))     # 위 10% = 16행, 흐림 한 칸 여유
+        self.assertNotEqual(thumb_of(img), thumb_of(brighten(img, 0, 0, CW, 40)))
+        self.assertNotEqual(thumb_of(img, top=0.0), thumb_of(brighten(img, 0, 0, CW, 13), top=0.0))
+
+    def test_change_inside_the_bottom_band_is_ignored(self):
+        img = textured()
+        self.assertEqual(thumb_of(img), thumb_of(brighten(img, 0, CH - 25, CW, CH)))   # 아래 20% = 33행
+
+    def test_change_inside_the_arrow_disk_is_ignored(self):
+        img = textured()
+        ax, ay = ARROW_XY
+        self.assertEqual(thumb_of(img), thumb_of(brighten(img, ax - 12, ay - 12, ax + 12, ay + 12)))
+        self.assertNotEqual(thumb_of(img), thumb_of(brighten(img, ax - 12, ay - 12, ax + 12, ay + 12), r=0))
+        self.assertNotEqual(thumb_of(img), thumb_of(brighten(img, ax - 40, ay - 40, ax + 40, ay + 40)))
+
+    def test_without_an_arrow_the_disk_is_at_the_roi_center(self):
+        img = textured()
+        cx, cy = CW // 2, CH // 2
+        inner = brighten(img, cx - 12, cy - 12, cx + 12, cy + 12)
+        self.assertEqual(thumb_of(img, arrow=None), thumb_of(inner, arrow=None))
+        self.assertNotEqual(thumb_of(img), thumb_of(inner))
+
+    def test_make_signals_adds_route_thumb_only_with_the_stall_key(self):
+        img = textured()
+        draw_arrow(img)
+        draw_line(img, [(80, 88), (130, 38)])
+        self.assertEqual(set(make_signals(SPEC)(img)), {'route_visible', 'route_bearing'})
+        self.assertEqual(set(make_signals(dict(SPEC, stall=None))(img)), {'route_visible', 'route_bearing'})
+        out = make_signals(SPEC_STALL)(img)
+        self.assertEqual(set(out), {'route_visible', 'route_bearing', 'route_thumb'})
+        self.assertTrue(out['route_visible'])
+        self.assertIs(type(out['route_thumb']), str)
+        self.assertEqual(len(out['route_thumb']), 256)
+        self.assertEqual(out['route_thumb'], thumb_of(img, arrow=detect_route(img, ROI, params=PARAMS).arrow))
+        self.assertEqual(set(make_signals(dict(SPEC_RING, stall=STALL))(img)),
+                         {'route_visible', 'route_bearing', 'route_branches', 'route_thumb'})
+
+    def test_make_signals_gives_route_thumb_when_the_route_is_hidden(self):
+        no_route = textured()
+        draw_arrow(no_route)
+        out = make_signals(SPEC_STALL)(no_route)
+        self.assertEqual((out['route_visible'], out['route_bearing']), (False, 0.0))
+        self.assertEqual(len(out['route_thumb']), 256)
+        self.assertEqual(out['route_thumb'], thumb_of(no_route, arrow=detect_route(no_route, ROI, params=PARAMS).arrow))
+        no_arrow = textured()
+        out = make_signals(SPEC_STALL)(no_arrow)
+        self.assertFalse(out['route_visible'])
+        self.assertEqual(out['route_thumb'], thumb_of(no_arrow, arrow=None))
+
+    def test_card_check_for_stall(self):
+        good = dict(STALL, still_max=0.5)
+
+        def problems(**over):
+            d = copy.deepcopy(VIRTUAL_CARD)
+            stall = dict(good, **over)
+            d['perception'] = {'minimap_route': dict(copy.deepcopy(SPEC), stall={k: v for k, v in stall.items()
+                                                                                 if v is not None})}
+            return [p for p in validate_card(d) if 'perception.minimap_route.stall' in p]
+
+        self.assertEqual(problems(), [])
+        self.assertEqual(problems(top_band=0, arrow_r_px=0, lag_ms=200, still_max=0, stall_ms=500), [])
+        self.assertEqual(problems(top_band=0.99, arrow_r_px=100, lag_ms=5000, still_max=15, stall_ms=60000), [])
+        for key in good:                                           # 키가 하나 없으면 오류 하나
+            with self.subTest(missing=key):
+                self.assertEqual(len(problems(**{key: None})), 1)
+        for bad in (dict(top_band=1), dict(top_band=-0.1), dict(top_band=True), dict(top_band='0.1'),
+                    dict(arrow_r_px=-1), dict(arrow_r_px=101), dict(arrow_r_px=2.5), dict(arrow_r_px=True),
+                    dict(lag_ms=199), dict(lag_ms=5001), dict(lag_ms=1000.5), dict(lag_ms=True),
+                    dict(still_max=-0.1), dict(still_max=15.1), dict(still_max=True), dict(still_max=float('nan')),
+                    dict(stall_ms=499), dict(stall_ms=60001), dict(stall_ms=4000.5), dict(stall_ms=True)):
+            with self.subTest(bad=bad):
+                self.assertEqual(len(problems(**bad)), 1, bad)
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['perception'] = {'minimap_route': dict(copy.deepcopy(SPEC), stall=[1])}
+        self.assertEqual(len([p for p in validate_card(d) if 'stall' in p]), 1)
+        d['perception'] = {'minimap_route': dict(copy.deepcopy(SPEC), stall=None)}
+        self.assertEqual([p for p in validate_card(d) if 'stall' in p], [])
 
 
 if __name__ == '__main__':
