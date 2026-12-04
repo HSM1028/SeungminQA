@@ -7,9 +7,15 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from agent.perception.prompt_cue import cue_score, load_template, make_signals
+from agent.perception.prompt_cue import color_frac, cue_score, load_template, make_signals
 
 RECT = [0.4, 0.77, 0.5, 0.87]
+RED = [[[0, 90, 90], [10, 255, 255]], [[170, 90, 90], [179, 255, 255]]]        # 사이버펑크 카드 deny_ranges
+# 실제 녹화에서 맞춘 키 상자의 획·배경 화소 중앙값(RGB). 빨강: 사람 녹화 20261204-000857 329초 'Break in'.
+# 청록: 같은 녹화 425초 'Take', 24차 20261205-080558 424초 'Continue conversation'
+BREAK_IN = ((105, 57, 49), (61, 38, 28))
+TAKE = ((87, 166, 165), (1, 30, 26))
+CONVERSATION = ((92, 171, 170), (11, 38, 38))
 
 
 def key_box() -> np.ndarray:
@@ -30,6 +36,16 @@ def frame(w=1280, h=720, at=(552, 579)) -> np.ndarray:
         box = cv2.resize(key_box(), None, fx=s, fy=s)
         x, y = int(at[0] * s), int(at[1] * s)
         img[y:y + box.shape[0], x:x + box.shape[1]] = box[..., None]
+    return img
+
+
+def colored_frame(stroke, bg, at=(552, 579)) -> np.ndarray:
+    """bg 색 1280x720 RGB 프레임의 at 자리에 키 상자 획을 stroke 색으로 그린다."""
+    img = np.empty((720, 1280, 3), np.uint8)
+    img[:] = bg
+    box = key_box() > 100
+    x, y = at
+    img[y:y + box.shape[0], x:x + box.shape[1]][box] = stroke
     return img
 
 
@@ -71,11 +87,39 @@ class PromptCueTest(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 make_signals(dict(self.spec, template=name), self.base)
 
+    def test_red_key_box_is_denied_by_color(self):
+        # Head 조건(12-05): 빨간 안내(불법 'Break in', 막힌 '(Disabled)')는 누르지 않는다. 모양은 같아 점수는 넘는다
+        f = make_signals(dict(self.spec, deny_ranges=RED, deny_gt=0.1), self.base)
+        out = f(colored_frame(*BREAK_IN))
+        self.assertGreater(out['prompt_cue_score'], 0.9)
+        self.assertGreater(out['prompt_cue_deny'], 0.1)
+        self.assertFalse(out['prompt_cue'])
+        for name, colors in (('take', TAKE), ('conversation', CONVERSATION)):
+            with self.subTest(name=name):
+                out = f(colored_frame(*colors))
+                self.assertEqual((out['prompt_cue'], out['prompt_cue_deny']), (True, 0.0))
+
+    def test_without_deny_ranges_color_is_ignored(self):
+        out = make_signals(self.spec, self.base)(colored_frame(*BREAK_IN))
+        self.assertEqual((out['prompt_cue'], out['prompt_cue_deny']), (True, 0.0))
+
+    def test_deny_gt_is_strict(self):
+        f = make_signals(dict(self.spec, deny_ranges=RED, deny_gt=1.0), self.base)
+        self.assertTrue(f(colored_frame(*BREAK_IN))['prompt_cue'])           # 상자 전체가 빨강이어도 1.0을 넘지 않는다
+
+    def test_color_frac(self):
+        self.assertEqual(color_frac(np.full((19, 21, 3), BREAK_IN[0], np.uint8), RED), 1.0)
+        self.assertEqual(color_frac(np.full((19, 21, 3), TAKE[0], np.uint8), RED), 0.0)
+        self.assertEqual(color_frac(None, RED), 0.0)
+        self.assertEqual(color_frac(np.zeros((4, 4), np.uint8), RED), 0.0)    # 회색조
+        self.assertEqual(color_frac(np.full((4, 4, 3), BREAK_IN[0], np.uint8), []), 0.0)
+
     def test_cyberpunk_card_spec_loads(self):
         from agent.world.gamecard import GameCard
         card = GameCard.load(Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json')
         spec = card.prompt_cue()
         self.assertEqual((spec['rect'], spec['gt'], spec['ref_width']), ([0.4, 0.77, 0.5, 0.87], 0.7, 1280))
+        self.assertEqual((spec['deny_ranges'], spec['deny_gt']), (RED, 0.1))
         self.assertFalse(make_signals(spec, card.base_dir)(frame(at=None))['prompt_cue'])
 
 

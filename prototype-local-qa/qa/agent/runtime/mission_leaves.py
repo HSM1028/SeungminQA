@@ -12,7 +12,7 @@
 읽는다(25차 20261205-082910: 안내 두 번, 살아 있는 prompt 읽기 281번 가운데 허용 단어 0번). 그래서 prompt.cue_m이 있으면 신호가 참이고
 확정 목표 거리(objective_dist.stable_m, 낡아도 쓴다: 바로 옆이면 마커가 가려 거리를 못 읽는다)가 cue_m 이하일 때 글자 없이 누른다
 (prompt_cue_near -> press_prompt_cue). 목표 가까이에서 뜬 안내는 그 목표의 대화일 가능성이 크고, 줍기 같은 다른 안내를 눌러도
-금지 화면으로 가지 않는다. 차단 키는 '(cue)'다.
+금지 화면으로 가지 않는다(빨간 안내 'Break in'·'(Disabled)'는 지각이 deny_ranges로 걸러 prompt_cue가 거짓이다). 차단 키는 '(cue)'다.
 Enter 키(enter·return이 이름에 든 키)는 어떤 경우에도 누르지 않는다.
 """
 from __future__ import annotations

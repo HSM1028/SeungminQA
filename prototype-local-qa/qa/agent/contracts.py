@@ -367,8 +367,10 @@ CARD_KEYS = {
         '"on_frames"?: 기본 3, "off_frames"?: 기본 10} '
         '있으면 지각이 신호 combat(히스테리시스)·combat_frac(첫 check의 비율)를 낸다 (combat_hud())',
     'perception.prompt_cue':
-        '{"template": 상호작용 안내 키 상자 그림, "rect": 찾을 영역, "gt"?: 0..1 기본 0.7, "ref_width"?: 기본 1280} '
+        '{"template": 상호작용 안내 키 상자 그림, "rect": 찾을 영역, "gt"?: 0..1 기본 0.7, "ref_width"?: 기본 1280, '
+        '"deny_ranges"?: HSV 범위 목록, "deny_gt"?: 0..1 기본 0.1} '
         '회색조 TM_CCOEFF_NORMED 최댓값이 gt보다 크면 신호 prompt_cue가 참, prompt_cue_score는 그 값이다 (prompt_cue()). '
+        '맞춘 자리 상자 화소 가운데 deny_ranges 색 비율(prompt_cue_deny)이 deny_gt보다 크면 prompt_cue는 거짓이다. '
         '글자를 읽지 않으니 어떤 안내인지는 모른다. 누를지는 mission.prompt.cue_m이 정한다',
     'perception.enemy_marker':
         '{"ranges": [[[h, s, v], [h, s, v]], ...] 색 범위 목록(합집합, 1개 이상), "w_px": [최소, 최대] 해골 성분 너비, "h_px": [최소, 최대] 높이'
@@ -402,7 +404,8 @@ class Observation:
                combat_frac(0..1, 첫 check의 색 비율),
                enemy_seen(bool)·enemy_count(int)·enemy_x·enemy_y(0..1 해골 중심, 없으면 -1.0)·enemy_yaw·enemy_pitch(도, 오른쪽·아래 양수,
                없으면 0.0)  카드에 perception.enemy_marker가 있을 때만. 조준점이 화면 중심에 가장 가까운 해골이 대상이다,
-               prompt_cue(bool)·prompt_cue_score(0..1)  카드에 perception.prompt_cue가 있을 때만. 상호작용 안내 키 상자가 보인다,
+               prompt_cue(bool)·prompt_cue_score(0..1)·prompt_cue_deny(0..1, 키 상자의 거를 색 비율)  카드에 perception.prompt_cue가
+               있을 때만. 거를 색이 아닌 상호작용 안내 키 상자가 보인다,
                self_motion(0..1, 카드에 perception.motion_roi가 있을 때만. 미니맵·HUD 같은 가림 영역을 뺀
                화면 변화다. 막힘·부딪힘·진행 판정은 이 값이 있으면 motion보다 먼저 쓴다).
     landmarks  {kind: {'u','v','area','width'}}. 화면에서 찾은 색 단서. u는 오른쪽이 +, v는 아래가 +(-1..1),

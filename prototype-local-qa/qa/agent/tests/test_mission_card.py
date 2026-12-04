@@ -453,7 +453,9 @@ class MarkerDistCardTest(unittest.TestCase):
     def test_prompt_cue_passes_and_fills_defaults(self):
         d = card({'prompt': {'roi': 'prompt', 'control': 'interact', 'cue_m': 50}}, prompt_cue=self.CUE)
         self.assertEqual(validate_card(d), [])
-        self.assertEqual(GameCard.from_dict(d).prompt_cue(), dict(self.CUE, gt=0.7, ref_width=1280))
+        self.assertEqual(GameCard.from_dict(d).prompt_cue(), dict(self.CUE, gt=0.7, ref_width=1280, deny_gt=0.1))
+        red = dict(self.CUE, deny_ranges=[[[0, 90, 90], [10, 255, 255]]], deny_gt=0.2)
+        self.assertEqual(validate_card(card(None, prompt_cue=red)), [])
         self.assertIsNone(GameCard.from_dict(card(None)).prompt_cue())
         self.assertIn('perception.prompt_cue', CARD_KEYS)
 
@@ -468,6 +470,11 @@ class MarkerDistCardTest(unittest.TestCase):
             ('perception.prompt_cue.gt', dict(self.CUE, gt='x')),
             ('perception.prompt_cue.ref_width', dict(self.CUE, ref_width=0)),
             ('perception.prompt_cue.ref_width', dict(self.CUE, ref_width=1280.5)),
+            ('perception.prompt_cue.deny_ranges', dict(self.CUE, deny_ranges=[])),
+            ('perception.prompt_cue.deny_ranges[0]', dict(self.CUE, deny_ranges=[[[0, 90, 90]]])),
+            ('perception.prompt_cue.deny_ranges[0]', dict(self.CUE, deny_ranges=[[[0, 90, 90], [180, 255, 255]]])),
+            ('perception.prompt_cue.deny_ranges[0]: lo가 hi보다', dict(self.CUE, deny_ranges=[[[170, 90, 90], [10, 255, 255]]])),
+            ('perception.prompt_cue.deny_gt', dict(self.CUE, deny_gt=-0.1)),
         ):
             with self.subTest(text=text, spec=spec):
                 self.assertProblem(card(None, prompt_cue=spec), text)

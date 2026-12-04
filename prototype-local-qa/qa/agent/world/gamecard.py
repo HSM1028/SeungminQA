@@ -515,7 +515,7 @@ DEFAULT_COMBAT = {'on_frames': 3, 'off_frames': 10}
 DEFAULT_ENEMY_MARKER = {'ref_width': 1280, 'aspect': [0.5, 1.5], 'fill': [0.6, 1.0], 'aim_dy': 0.0, 'exclude': []}
 """perception.enemy_marker에서 적지 않은 값."""
 
-DEFAULT_PROMPT_CUE = {'gt': 0.7, 'ref_width': 1280}
+DEFAULT_PROMPT_CUE = {'gt': 0.7, 'ref_width': 1280, 'deny_gt': 0.1}
 """perception.prompt_cue에서 적지 않은 값."""
 
 DEFAULT_MISSION = {
@@ -655,6 +655,18 @@ def _check_prompt_cue(spec: Any, out: list[str]) -> None:
         out.append(f'{w}.gt: 0..1이어야 함')
     if 'ref_width' in spec and (not _int(spec['ref_width']) or spec['ref_width'] < 1):
         out.append(f'{w}.ref_width: 1 이상 정수여야 함')
+    if 'deny_ranges' in spec:
+        ranges = spec['deny_ranges']
+        if not isinstance(ranges, list) or not ranges:
+            out.append(f'{w}.deny_ranges: 색 범위 [[h, s, v], [h, s, v]]의 목록(1개 이상)이어야 함')
+        else:
+            for j, r in enumerate(ranges):
+                if not isinstance(r, (list, tuple)) or len(r) != 2 or not _hsv(r[0]) or not _hsv(r[1]):
+                    out.append(f'{w}.deny_ranges[{j}]: [[H, S, V], [H, S, V]] 두 점이어야 함(H 0..179, S·V 0..255)')
+                elif any(lo > hi for lo, hi in zip(r[0], r[1])):
+                    out.append(f'{w}.deny_ranges[{j}]: lo가 hi보다 큰 채널이 있음(색상은 돌아 넘지 않는다. 빨강은 범위 둘로)')
+    if 'deny_gt' in spec and (not _num(spec['deny_gt']) or not 0 <= spec['deny_gt'] <= 1):
+        out.append(f'{w}.deny_gt: 0..1이어야 함')
 
 
 def _check_enemy_marker(spec: Any, out: list[str]) -> None:
