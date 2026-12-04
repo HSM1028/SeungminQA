@@ -61,6 +61,8 @@ EVENT_KINDS = frozenset({
     'view', 'scan', 'explore_stop', 'door_seen',
     # 미니맵 경로 구동기(route_slm)
     'route', 'route_stuck', 'route_action', 'action_blocked',
+    # 미니맵 경로 잎(follow_minimap_route)
+    'route_detour', 'route_detour_end', 'route_bias', 'route_reanchor', 'route_end', 'route_end_switch',
     # 미션 행동(안내 누르기, 전투 감시, 전투 대응)
     'prompt_pressed', 'prompt_blocked', 'combat_start', 'combat_end', 'engage_start', 'engage_end',
     # 거리 변화로 낸 route 편향(DistBias)
@@ -105,6 +107,12 @@ EVENT_DATA = {
     'route_stuck': 'count, still_ms, angle',
     'route_action': 'action, ms',                          # route_slm이 실행한 SLM 행동
     'action_blocked': 'action, ms, repeats',
+    'route_detour': 'kind, bout, step, side, turn_deg, flip',  # 경로 잎의 막힘 돌아가기 걸음(src bt). kind jump|turn. side·turn_deg·flip은 turn일 때만
+    'route_detour_end': 'reason, ms',                      # reason: walked|blocked|aborted|halted
+    'route_bias': 'id, src, applied, reason, deg, pick',   # bb route_bias를 다뤘다. reason: ok|no_frame|far|lost|expired
+    'route_reanchor': 'rot_deg, expected, pick, ok, age_ms',   # 재개 때 보낸 look 누적값으로 따르던 갈래를 다시 잡았다(pick None이면 못 잡음)
+    'route_end': 'track, angle, branches, hold_ms, blocked_by_bias',   # 앞 갈래가 사라지고 뒤 판독만 남아 전환을 보류하기 시작했다
+    'route_end_switch': 'angle, held_ms',                  # 보류 뒤 뒤쪽으로 전환했다
     'prompt_pressed': 'text, tries',                       # press_prompt가 안내를 눌렀다(src bt). tries는 같은 글자를 누른 횟수
     'prompt_blocked': 'text, tries, block_ms',             # 눌러도 안내가 남아 block_ms 동안 그 글자를 누르지 않는다(src bt)
     'combat_start': 'frac',                                # MissionMonitor(src mission). frac는 첫 check의 비율

@@ -4,16 +4,24 @@ import unittest
 from types import SimpleNamespace
 
 from agent.bt import default_registry, load_tree, validate_tree
-from agent.contracts import MAX_MOVE, Observation, Status
+from agent.contracts import EVENT_DATA, EVENT_KINDS, MAX_MOVE, Observation, Status
 from agent.runtime.leaves import look_units
-from agent.runtime.route_leaves import (MATCH_DEG, MAX_SHIFT_DEG, RESYNC_MS, SWITCH_N, FollowMinimapRoute, RouteDetour,
-                                        RouteSteer, _diff, register_route_leaves)
+from agent.runtime.route_leaves import (END_HOLD_MS, LOOK_SETTLE_MS, MATCH_DEG, MAX_SHIFT_DEG, REANCHOR_DEG,
+                                        RESYNC_MS, SWITCH_N, YAW_MEMORY_MS, FollowMinimapRoute, RouteDetour, RouteSteer, _diff,
+                                        register_route_leaves)
 from agent.tests.simgame import sim_card
 from agent.world.gamecard import GameCard
 
 S, F, R = Status.SUCCESS, Status.FAILURE, Status.RUNNING
 MS = 1_000_000
 BASE = (-22.0, 21.0, 159.0)                  # 지하에서 세 갈래로 보이는 경로(도, 0 정면, + 오른쪽)
+
+
+def check_event(kind: str, data) -> None:
+    """잎이 낸 사건이 타임라인 계약(EVENT_KINDS, EVENT_DATA)에 맞는지 본다. 안 맞으면 타임라인이 버린다(15차 실행에서 겪었다)."""
+    assert kind in EVENT_KINDS, f'EVENT_KINDS에 없는 사건: {kind}'
+    keys = {k.strip() for k in EVENT_DATA[kind].split(',') if k.strip()}
+    assert set(data) <= keys, f'{kind}: EVENT_DATA에 없는 키 {set(data) - keys}'
 
 
 def wrap(a: float) -> float:
@@ -68,7 +76,7 @@ class Rig:
             services['route_stats'] = self.stats
         self.bb = {}
         self.ctx = SimpleNamespace(now_ns=0, snap=self.snap, services=services, actuator=self, bb=self.bb,
-                                   emit=lambda src, kind, data: None)
+                                   emit=lambda src, kind, data: check_event(kind, data))
         self.leaf.start(self.ctx)
 
     def send(self, intent) -> bool:
@@ -746,7 +754,7 @@ def detour_card(jump=False, **over) -> GameCard:
 def detour_rig(card) -> Rig:
     rig = Rig(card)
     rig.events = []
-    rig.ctx.emit = lambda src, kind, data: rig.events.append((kind, data))
+    rig.ctx.emit = lambda src, kind, data: (check_event(kind, data), rig.events.append((kind, data)))
     return rig
 
 
@@ -1162,6 +1170,423 @@ class RouteBiasTest(unittest.TestCase):
             rig.bb['route_bias'] = bias_of(**kw)
             rig.step(TWO[0], branches=list(TWO))
             self.assertEqual([e['reason'] for e in bias_events(rig)], [reason], kw)
+
+
+class YawRig(Rig):
+    """Rig에 look_dx_total·last_look_ns를 단다: 받아들인 move의 dx를 세고 시각을 적는다. other_look이 남이 보낸 look을 흉내 낸다."""
+
+    def __init__(self, card=None, **kw) -> None:
+        self.look_dx_total = 0
+        self.last_look_ns = -10**18
+        super().__init__(card, **kw)
+        self.events = []
+        self.ctx.emit = lambda src, kind, data: (check_event(kind, data), self.events.append((kind, data)))
+
+    def send(self, intent) -> bool:
+        ok = super().send(intent)
+        if ok and intent.kind == 'move':
+            self.look_dx_total += intent.dx
+            self.last_look_ns = int(self.t_ms * MS)
+        return ok
+
+    def other_look(self, deg: float) -> None:
+        self.look_dx_total += int(deg * 20)
+        self.last_look_ns = int(self.t_ms * MS)
+
+
+def resume_after(rig, deg=0.0, dt_ms=2000, bearing=80.0, branches=(80.0, -90.0)):
+    """0도 갈래를 따르다 halt, 남이 deg도 돌리고 dt_ms 뒤 재개해 첫 관측의 (status, sent)를 준다."""
+    rig.step(0.0, branches=[0.0, 170.0])
+    rig.halt()
+    if deg:
+        rig.other_look(deg)
+    rig.leaf.start(rig.ctx)
+    return rig.step(bearing, branches=list(branches), dt_ms=dt_ms)
+
+
+class ReanchorTest(unittest.TestCase):
+    def test_steer_reanchor_without_memory_or_with_old_memory_does_nothing(self):
+        steer = RouteSteer()
+        self.assertIsNone(steer.reanchor(-90.0, 0, (80.0, -90.0)))
+        steer.step(0.0, 0, (0.0, 170.0))
+        before = (steer._track, steer._prev, steer._set, steer._track_ns)
+        self.assertIsNone(steer.reanchor(-90.0, int((YAW_MEMORY_MS + 1) * MS), (-90.0, 80.0)))
+        self.assertEqual((steer._track, steer._prev, steer._set, steer._track_ns), before)
+
+    def test_steer_reanchor_picks_the_branch_nearest_the_expected_angle(self):
+        steer = RouteSteer()
+        steer.step(20.0, 0, (20.0, 170.0))                       # 20도 따르는 중: 10도 돌고 남은 10도
+        seen, sign = steer.seen, steer._turn_sign
+        self.assertEqual(steer.reanchor(60.0, 500 * MS, (170.0, 70.0, -100.0)), 70.0)   # 기대 70
+        self.assertEqual((steer._prev, steer._track, steer._track_ns), (70.0, 70.0, 500 * MS))
+        self.assertEqual((steer._set, steer._cand), ((170.0, 70.0, -100.0), []))
+        self.assertEqual((steer.seen, steer._turn_sign), (seen, sign))
+
+    def test_steer_reanchor_miss_drops_the_memory_and_the_next_step_uses_the_main_reading(self):
+        for branches in ((), (80.0, 170.0)):
+            steer = RouteSteer()
+            steer.step(0.0, 0, (0.0, 170.0))
+            self.assertIsNone(steer.reanchor(-90.0, 100 * MS, branches))
+            self.assertEqual((steer._track, steer._prev, steer._set, steer._cand), (None, None, (), []))
+            steer.step(80.0, 200 * MS, (80.0, 170.0))
+            self.assertEqual(steer._prev, 80.0)
+
+    def test_steer_reanchor_tolerance_is_reanchor_deg(self):
+        steer = RouteSteer()
+        steer.step(0.0, 0, (0.0, 170.0))
+        self.assertEqual(steer.reanchor(0.0, 100 * MS, (REANCHOR_DEG, 170.0)), REANCHOR_DEG)
+        steer = RouteSteer()
+        steer.step(0.0, 0, (0.0, 170.0))
+        self.assertIsNone(steer.reanchor(0.0, 100 * MS, (REANCHOR_DEG + 0.5, 170.0)))
+
+    def test_a_missing_counter_leaves_halt_and_resume_as_before(self):
+        rig = detour_rig(make_card())
+        _, sent = resume_after(rig)
+        self.assertEqual(dxs(sent), [600])                       # RESYNC_MS가 지나 주 판독 80으로 떨어진다
+        self.assertEqual(kinds(rig, 'route_reanchor'), [])
+
+    def test_a_malformed_counter_is_ignored_like_a_missing_one(self):
+        for bad in (None, True, 90.0, '1800'):
+            rig = detour_rig(make_card())
+            rig.look_dx_total = bad
+            _, sent = resume_after(rig)
+            self.assertEqual(dxs(sent), [600], bad)
+            self.assertEqual(kinds(rig, 'route_reanchor'), [], bad)
+
+    def test_other_rotation_while_halted_rotates_the_followed_branch(self):
+        rig = YawRig()
+        _, sent = resume_after(rig, deg=90.0)                    # 카메라가 오른쪽으로 90도: 0 갈래는 -90에 보인다
+        self.assertEqual(kinds(rig, 'route_reanchor'), [
+            {'rot_deg': -90.0, 'expected': -90.0, 'pick': -90.0, 'ok': True, 'age_ms': 2000}])
+        self.assertEqual(dxs(sent), [-600])                      # -90 쪽(주 판독 80이 아니다)
+        self.assertAlmostEqual(_diff(rig.leaf._steer._prev, -90.0), 0.0, places=6)
+
+    def test_left_rotation_by_another_goes_the_other_way(self):
+        rig = YawRig()
+        _, sent = resume_after(rig, deg=-60.0, bearing=-100.0, branches=(-100.0, 60.0))
+        self.assertEqual(kinds(rig, 'route_reanchor')[0]['expected'], 60.0)
+        self.assertEqual(dxs(sent), [600])
+
+    def test_no_branch_near_the_expected_angle_falls_back_to_the_main_reading(self):
+        rig = YawRig()
+        _, sent = resume_after(rig, deg=90.0, branches=(80.0, 170.0))   # 기대 -90에서 100도 이상 떨어졌다
+        self.assertEqual(kinds(rig, 'route_reanchor'), [
+            {'rot_deg': -90.0, 'expected': -90.0, 'pick': None, 'ok': False, 'age_ms': 2000}])
+        self.assertEqual(dxs(sent), [600])
+
+    def test_old_memory_is_not_reanchored_and_makes_no_event(self):
+        rig = YawRig()
+        _, sent = resume_after(rig, deg=90.0, dt_ms=YAW_MEMORY_MS + 500)
+        self.assertEqual(kinds(rig, 'route_reanchor'), [])
+        self.assertEqual(dxs(sent), [600])
+        rig = YawRig()                                           # 정확히 YAW_MEMORY_MS는 아직 안이다
+        resume_after(rig, deg=90.0, dt_ms=YAW_MEMORY_MS)
+        self.assertEqual([e['ok'] for e in kinds(rig, 'route_reanchor')], [True])
+
+    def test_own_moves_are_not_taken_for_external_rotation(self):
+        rig = YawRig()
+        for _ in range(8):
+            rig.step(30.0, branches=[30.0, -150.0])
+        self.assertTrue(rig.look_dx_total > 0)
+        self.assertEqual(kinds(rig, 'route_reanchor'), [])
+
+    def test_own_detour_turns_are_absorbed_too(self):
+        rig = YawRig(detour_card())
+        rig.step(30.0, branches=[30.0, -150.0])
+        rig.snap['blocked'] = True
+        for _ in range(6):
+            rig.step(30.0, branches=[30.0, -150.0])
+        self.assertTrue(kinds(rig, 'route_detour'))
+        self.assertTrue(rig.look_dx_total > 600)                 # 돌아가기 회전이 센 값에 들어 있다
+        self.assertEqual(kinds(rig, 'route_reanchor'), [])
+
+    def test_resume_without_rotation_beyond_resync_still_keeps_the_followed_branch(self):
+        rig = YawRig()
+        rig.step(0.0, branches=[0.0, 170.0])
+        rig.halt()
+        rig.leaf.start(rig.ctx)
+        _, sent = rig.step(170.0, branches=[170.0, 10.0], dt_ms=1500)   # 주 판독은 뒤쪽 170
+        self.assertEqual(kinds(rig, 'route_reanchor'), [
+            {'rot_deg': 0.0, 'expected': 0.0, 'pick': 10.0, 'ok': True, 'age_ms': 1500}])
+        self.assertEqual(dxs(sent), [100])                       # 10도 갈래의 절반
+        self.assertAlmostEqual(_diff(rig.leaf._steer._prev, 10.0), 0.0, places=6)
+
+    def test_quick_resume_without_rotation_behaves_the_same_with_or_without_the_counter(self):
+        def run(rig, branches):
+            rig.step(0.0, branches=[0.0, 170.0])
+            rig.halt()
+            rig.leaf.start(rig.ctx)
+            out = [rig.step(120.0, branches=branches, dt_ms=300) for _ in range(2)]    # RESYNC_MS 안에서 120도로 튄다
+            steer = rig.leaf._steer
+            return out, dict(rig.stats), steer._track, steer._prev, steer._cand
+
+        for branches in ([], [120.0]):
+            plain = run(Rig(stats=True), branches)
+            counted_rig = YawRig(stats=True)
+            counted = run(counted_rig, branches)
+            self.assertEqual(counted, plain, branches)
+            self.assertEqual(plain[1]['jumps'], 2, branches)             # 튀는 판독은 SWITCH_N 보호를 받는다
+            self.assertEqual(kinds(counted_rig, 'route_reanchor'), [])
+
+    def test_a_look_just_before_the_frame_defers_the_reanchor_to_the_next_frame(self):
+        rig = YawRig()
+        rig.step(0.0, branches=[0.0, 170.0])
+        rig.halt()
+        rig.other_look(90.0)
+        rig.leaf.start(rig.ctx)
+        status, sent = rig.step(0.0, branches=[0.0, 170.0], dt_ms=50)     # 아직 돌기 전 화면
+        self.assertEqual((status, dxs(sent)), (R, []))
+        self.assertEqual(kinds(rig, 'route_reanchor'), [])
+        self.assertEqual(rig.leaf._steer._track, 0.0)                     # 이 화면으로 조향 상태를 바꾸지 않았다
+        _, sent = rig.step(80.0, branches=[-90.0, 80.0], dt_ms=200)
+        self.assertEqual(kinds(rig, 'route_reanchor'), [
+            {'rot_deg': -90.0, 'expected': -90.0, 'pick': -90.0, 'ok': True, 'age_ms': 250}])
+        self.assertEqual(dxs(sent), [-600])
+
+    def test_look_exactly_settle_ms_before_the_frame_is_not_deferred(self):
+        rig = YawRig()
+        rig.step(0.0, branches=[0.0, 170.0])
+        rig.halt()
+        rig.other_look(90.0)
+        rig.leaf.start(rig.ctx)
+        rig.step(-90.0, branches=[-90.0, 80.0], dt_ms=LOOK_SETTLE_MS)
+        self.assertEqual([e['ok'] for e in kinds(rig, 'route_reanchor')], [True])
+
+    def test_missing_or_malformed_last_look_skips_the_settle_check(self):
+        for bad in ('absent', None, True, 5.5):
+            rig = YawRig()
+            rig.step(0.0, branches=[0.0, 170.0])
+            rig.halt()
+            rig.other_look(90.0)
+            if bad == 'absent':
+                del rig.last_look_ns
+            else:
+                rig.last_look_ns = bad
+            rig.leaf.start(rig.ctx)
+            rig.step(-90.0, branches=[-90.0, 80.0], dt_ms=10)
+            self.assertEqual([e['ok'] for e in kinds(rig, 'route_reanchor')], [True], bad)
+
+    def test_restart_on_the_same_frame_does_not_absorb_the_outside_look(self):
+        rig = YawRig()
+        rig.step(0.0, branches=[0.0, 170.0])
+        rig.halt()
+        rig.other_look(90.0)
+        rig.leaf.start(rig.ctx)
+        status, sent = rig.tick()                                         # 새 관측 없이 다시 시작한 틱
+        self.assertEqual(kinds(rig, 'route_reanchor'), [])
+        rig.step(-90.0, branches=[-90.0, 80.0], dt_ms=2000)
+        self.assertEqual([(e['rot_deg'], e['ok']) for e in kinds(rig, 'route_reanchor')], [(-90.0, True)])
+
+    def test_outside_look_while_the_leaf_keeps_running_is_reanchored(self):
+        rig = YawRig()
+        rig.step(0.0, branches=[0.0, 170.0])
+        rig.other_look(90.0)                                              # halt 없이 남이 시점을 돌렸다
+        _, sent = rig.step(80.0, branches=[80.0, -90.0], dt_ms=200)
+        self.assertEqual(kinds(rig, 'route_reanchor'), [
+            {'rot_deg': -90.0, 'expected': -90.0, 'pick': -90.0, 'ok': True, 'age_ms': 200}])
+        self.assertEqual(dxs(sent), [-600])
+
+    def test_rotation_by_another_is_used_once(self):
+        rig = YawRig()
+        resume_after(rig, deg=90.0)
+        rig.step(80.0, branches=[80.0, -90.0])
+        rig.step(80.0, branches=[80.0, -90.0])
+        self.assertEqual(len(kinds(rig, 'route_reanchor')), 1)
+
+
+class EndHoldTest(unittest.TestCase):
+    """앞쪽 갈래를 따르다 뒤쪽 판독만 남으면(끝 전환) END_HOLD_MS 동안 기다린다. 프레임 간격은 100 ms."""
+
+    def start(self, first=0.0, branches=(0.0, 170.0)) -> Rig:
+        rig = detour_rig(make_card())
+        rig.step(first, branches=list(branches) if branches is not None else None)          # 100 ms: 앞 갈래를 따른다
+        return rig
+
+    def hold_then_switch(self, rig, bearing, branches):
+        """200 ms부터 뒤쪽 판독만 보낸다. 1.5초 전까지는 돌지 않고 1700 ms(후보 열 시작 + 1500 ms)에 돈다."""
+        for i in range(1, 16):
+            status, sent = rig.step(bearing, branches=branches)
+            self.assertEqual((status, dxs(sent)), (R, []), i)
+            self.assertEqual(len(kinds(rig, 'route_end')), 1, i)
+            self.assertEqual(kinds(rig, 'route_end_switch'), [], i)
+        self.assertEqual(rig.leaf._steer.ends, 1)
+        _, sent = rig.step(bearing, branches=branches)
+        self.assertGreater(dxs(sent)[0], 0)
+        self.assertEqual(kinds(rig, 'route_end_switch'), [{'angle': round(bearing, 1), 'held_ms': 1500}])
+        self.assertEqual((rig.leaf._steer.ends, rig.leaf._steer.end_switches, rig.leaf._steer.switches), (1, 1, 1))
+
+    def test_the_front_branch_vanishing_waits_for_the_hold_before_turning_behind(self):
+        rig = self.start()
+        for i in range(SWITCH_N):                                          # 0.4초(SWITCH_N 프레임)
+            _, sent = rig.step(170.0, branches=[170.0])
+            self.assertEqual(dxs(sent), [], i)
+        self.assertEqual(kinds(rig, 'route_end'), [
+            {'track': 0.0, 'angle': 170.0, 'branches': [170.0], 'hold_ms': END_HOLD_MS, 'blocked_by_bias': False}])
+        rig = self.start()
+        self.hold_then_switch(rig, 170.0, [170.0])
+
+    def test_a_main_reading_behind_with_no_front_branch_also_waits(self):
+        rig = self.start()
+        self.hold_then_switch(rig, 175.0, [175.0, -130.0, -140.0])
+
+    def test_the_hold_is_not_cut_short_by_resync_while_observations_continue(self):
+        rig = self.start()
+        for _ in range(12):                                                # 1.2초: 마지막 받아들임에서 RESYNC_MS를 넘었다
+            _, sent = rig.step(170.0, branches=[170.0])
+            self.assertEqual(dxs(sent), [])
+        self.assertEqual((rig.leaf._steer.ends, rig.leaf._steer.end_switches, rig.leaf._steer.switches), (1, 0, 0))
+
+    def test_a_long_observation_gap_still_resyncs_to_the_main_reading(self):
+        steer = RouteSteer()
+        steer.step(0.0, 0, (0.0, 170.0))
+        self.assertIsNone(steer.step(170.0, 100 * MS, (170.0,)))
+        got = steer.step(170.0, int((100 + RESYNC_MS + 1) * MS), (170.0,))   # 후보 열이 끊긴 지 RESYNC_MS를 넘었다
+        self.assertIsNotNone(got)
+        self.assertEqual((steer.ends, steer.end_switches), (1, 0))
+
+    def test_a_memory_that_is_behind_or_sideways_switches_after_switch_n_without_a_hold(self):
+        for follow, reading in ((100.0, 170.0), (-100.0, -170.0), (140.0, -170.0)):     # 기억 70, -70, 110(모두 앞쪽이 아니다)
+            rig = self.start(follow, branches=None)
+            for i in range(SWITCH_N - 1):
+                _, sent = rig.step(reading)
+                self.assertEqual(dxs(sent), [], (follow, i))
+            _, sent = rig.step(reading)
+            self.assertEqual(len(dxs(sent)), 1, follow)
+            self.assertEqual(kinds(rig, 'route_end'), [], follow)
+            self.assertEqual(kinds(rig, 'route_end_switch'), [], follow)
+            self.assertEqual((rig.leaf._steer.ends, rig.leaf._steer.end_switches, rig.leaf._steer.switches), (0, 0, 1), follow)
+
+    def test_a_reading_that_is_not_behind_switches_after_switch_n(self):
+        rig = self.start()
+        for i in range(SWITCH_N - 1):
+            _, sent = rig.step(90.0, branches=[90.0])
+            self.assertEqual(dxs(sent), [], i)
+        _, sent = rig.step(90.0, branches=[90.0])
+        self.assertEqual(len(dxs(sent)), 1)
+        self.assertEqual((kinds(rig, 'route_end'), kinds(rig, 'route_end_switch')), ([], []))
+        self.assertEqual((rig.leaf._steer.ends, rig.leaf._steer.end_switches), (0, 0))
+
+    def test_an_adopted_bias_blocks_the_end_switch_until_its_until_ns(self):
+        rig = self.start()
+        rig.bb['route_bias'] = bias_of(deg=0.0, t_ms=100, until_ns=rig.ctx.now_ns + 20_000 * MS)
+        rig.step(0.0, branches=[0.0, 170.0])                               # 200 ms: 편향을 채택한다
+        self.assertEqual([e['reason'] for e in bias_events(rig)], ['ok'])
+        self.assertEqual(rig.leaf._steer.hold_behind_until_ns, rig.ctx.now_ns + 19_900 * MS)
+        while rig.t_ms < 3000:                                             # 1.5초가 지나고도 3초까지 돌지 않는다
+            _, sent = rig.step(170.0, branches=[170.0])
+            self.assertEqual(dxs(sent), [], rig.t_ms)
+        self.assertEqual([e['blocked_by_bias'] for e in kinds(rig, 'route_end')], [True])
+        self.assertEqual((kinds(rig, 'route_end_switch'), rig.leaf._steer.end_switches), ([], 0))
+
+    def test_the_end_switch_happens_once_the_bias_until_ns_passes(self):
+        rig = self.start()
+        rig.bb['route_bias'] = bias_of(deg=0.0, t_ms=100, until_ns=2700 * MS)
+        rig.step(0.0, branches=[0.0, 170.0])                               # 200 ms
+        while rig.t_ms < 2600:
+            _, sent = rig.step(170.0, branches=[170.0])
+            self.assertEqual(dxs(sent), [], rig.t_ms)
+        _, sent = rig.step(170.0, branches=[170.0])                        # 2700 ms == until_ns
+        self.assertEqual(len(dxs(sent)), 1)
+        self.assertEqual(kinds(rig, 'route_end_switch'), [{'angle': 170.0, 'held_ms': 2400}])
+
+    def test_a_bias_that_is_not_adopted_leaves_the_hold_alone(self):
+        rig = self.start()
+        rig.bb['route_bias'] = bias_of(deg=-90.0, t_ms=100)                # far
+        rig.step(0.0, branches=[0.0, 170.0])
+        self.assertEqual([e['reason'] for e in bias_events(rig)], ['far'])
+        self.assertIsNone(rig.leaf._steer.hold_behind_until_ns)
+
+    def test_the_front_branch_returning_during_the_hold_keeps_walking_forward(self):
+        rig = self.start()
+        for _ in range(5):                                                 # 200~600 ms
+            rig.step(170.0, branches=[170.0])
+        _, sent = rig.step(2.0, branches=[2.0, 170.0])                     # 700 ms: 앞 갈래가 돌아왔다
+        self.assertEqual(dxs(sent), [])
+        self.assertEqual(rig.leaf._steer._cand, [])
+        self.assertFalse(rig.leaf._steer.end_holding)
+        self.assertAlmostEqual(rig.leaf._steer._track, 2.0)
+        self.assertIn(('hold', 'w'), sig(rig.sent))
+        for _ in range(20):                                                # 1.5초가 훨씬 지나도 그대로 앞 갈래다
+            _, sent = rig.step(2.0, branches=[2.0, 170.0])
+            self.assertEqual(dxs(sent), [])
+        self.assertEqual((len(kinds(rig, 'route_end')), kinds(rig, 'route_end_switch')), (1, []))
+        self.assertEqual(rig.leaf._steer.end_switches, 0)
+
+    def test_a_new_hold_is_counted_again_after_the_candidate_row_is_cleared(self):
+        rig = self.start()
+        for _ in range(3):
+            rig.step(170.0, branches=[170.0])
+        rig.step(2.0, branches=[2.0, 170.0])
+        for _ in range(3):
+            rig.step(170.0, branches=[170.0])
+        self.assertEqual(len(kinds(rig, 'route_end')), 2)
+        self.assertEqual(rig.leaf._steer.ends, 2)
+
+    def behind(self, rig, bearings):
+        """뒤쪽(또는 그 근처) 판독을 100 ms 간격으로 보내고 (시각, 이번 틱에 돌았는가)를 모은다."""
+        out = []
+        for b in bearings:
+            _, sent = rig.step(b, branches=[b])
+            out.append((rig.t_ms, bool(dxs(sent))))
+        return out
+
+    def test_a_reading_inside_150_degrees_does_not_end_the_hold(self):
+        rig = self.start()
+        got = self.behind(rig, [170.0] * 3 + [140.0] + [170.0] * 12)            # 200~1700 ms
+        self.assertEqual([t for t, turned in got if turned], [1700])
+        self.assertEqual(kinds(rig, 'route_end_switch'), [{'angle': 170.0, 'held_ms': 1500}])
+        self.assertEqual(rig.leaf._steer.ends, 1)
+
+    def test_a_reading_inside_150_degrees_does_not_end_the_hold_under_a_bias(self):
+        rig = self.start()
+        rig.bb['route_bias'] = bias_of(deg=0.0, t_ms=100, until_ns=rig.ctx.now_ns + 20_000 * MS)
+        rig.step(0.0, branches=[0.0, 170.0])
+        got = self.behind(rig, [170.0] * 3 + [145.0] + [170.0] * 25)            # 300~3300 ms
+        self.assertEqual([t for t, turned in got if turned], [])
+        self.assertEqual((rig.leaf._steer.ends, rig.leaf._steer.end_switches), (1, 0))
+
+    def test_a_reading_that_is_not_behind_in_the_hold_does_not_resync_the_leaf_to_behind(self):
+        rig = self.start()
+        got = self.behind(rig, [170.0] * 11 + [90.0] + [170.0] * 3)             # 200~1200 ms 뒤, 1300 ms 90, 1400~1600 ms 뒤
+        self.assertEqual([t for t, turned in got if turned], [])
+        self.assertEqual((rig.leaf._steer.ends, rig.leaf._steer.end_switches), (1, 0))
+        self.assertTrue(rig.leaf._steer.end_holding)
+        rig = self.start()
+        rig.bb['route_bias'] = bias_of(deg=0.0, t_ms=100, until_ns=rig.ctx.now_ns + 20_000 * MS)
+        rig.step(0.0, branches=[0.0, 170.0])
+        got = self.behind(rig, ([170.0] * 11 + [90.0]) * 2 + [170.0] * 8)       # 90이 끼어도 until_ns 전에는 돌지 않는다
+        self.assertEqual([t for t, turned in got if turned], [])
+
+    def test_a_single_odd_reading_after_the_hold_has_passed_does_not_switch_to_it(self):
+        rig = self.start()
+        got = self.behind(rig, [170.0] * 14 + [90.0] + [170.0] * 4)             # 200~1500 ms 뒤, 1600 ms 90, 1700~2000 ms 뒤
+        self.assertEqual([t for t, turned in got if turned], [2000])             # 90은 따르지 않고 뒤쪽 열이 SWITCH_N 차면 돈다
+
+    def test_the_hold_walks_forward_without_sprinting(self):
+        rig = self.start()
+        self.assertIn(('hold', 'shift'), sig(rig.sent))                      # 앞 갈래를 따를 때는 달린다
+        rig.step(170.0, branches=[170.0])
+        self.assertEqual(sig(rig.sent), [('hold', 'w'), ('release', 'shift')])
+        rig.step(170.0, branches=[170.0])
+        self.assertEqual(sig(rig.sent), [('hold', 'w')])
+        rig.tick()
+        self.assertEqual(sig(rig.sent), [('hold', 'w')])                      # 같은 관측으로 다시 돌린 틱도 전진만
+
+    def test_time_going_backwards_drops_the_bias_hold_but_start_keeps_it(self):
+        rig = self.start()
+        rig.bb['route_bias'] = bias_of(deg=0.0, t_ms=100, until_ns=rig.ctx.now_ns + 20_000 * MS)
+        rig.step(0.0, branches=[0.0, 170.0])
+        self.assertIsNotNone(rig.leaf._steer.hold_behind_until_ns)
+        rig.leaf.start(rig.ctx)
+        self.assertIsNotNone(rig.leaf._steer.hold_behind_until_ns)
+        rig.step(0.0, branches=[0.0, 170.0], dt_ms=-500)
+        self.assertIsNone(rig.leaf._steer.hold_behind_until_ns)
+
+    def test_stat_keys_are_unchanged(self):
+        rig = Rig(stats=True)
+        rig.step(0.0, branches=[0.0, 170.0])
+        rig.step(170.0, branches=[170.0])
+        self.assertEqual(sorted(rig.stats), sorted(('obs', 'accepted', 'jumps', 'switches', 'alt', 'moves')))
 
 
 if __name__ == '__main__':
