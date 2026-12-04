@@ -395,7 +395,8 @@ class FollowMinimapRoute:
     끝 알림(bb['route_end']): 잎이 bt/route_end를 내는 순간 {'t_ns': 그 관측의 t_ns, 'n': 이 잎 객체의 누적 횟수(1부터)}를 쓴다
     (ctx.bb에 set이 있으면 set, dict면 항목 대입, bb가 없으면 쓰지 않는다).
     편향 확인(bb['route_bias_ack']): bt/route_bias 또는 bt/route_heading 사건을 내는 순간 {'id', 'applied', 'reason'(사건과 같은 값),
-    't_ns': ctx.now_ns}를 같은 방식으로 쓴다.
+    't_ns': ctx.now_ns}를 같은 방식으로 쓴다. heading 끝(bb['route_heading_end']): bt/route_heading_end를 내는 순간(halt 포함)
+    {'id', 'reason', 'ms'(사건과 같은 값), 't_ns': ctx.now_ns}를 같은 방식으로 쓴다.
     방향 편향(bb['route_bias'].mode == 'heading', {mode, deg, t_ns, until_ns, src, id, release?}. mode가 없거나 'branch'면 위의 갈래 고르기.
     그 밖의 mode·release(없음 또는 'forward_branch'가 아닌 값)는 모양이 틀린 것이라 무시한다): deg는 t_ns 관측 화면 기준 각도(오른쪽 +)다.
     카운터(actuator.look_dx_total)가 정수여야 하고, t_ns 시점 카운터 값은 _hist에 적어 둔 값(t_ns에서 BIAS_MATCH_MS 안 관측)이나, 없으면
@@ -679,7 +680,9 @@ class FollowMinimapRoute:
         steer._set = ()
         steer._cand = []
         steer._end_episode()
-        ctx.emit('bt', 'route_heading_end', {'id': hd['id'], 'reason': reason, 'ms': round((ctx.now_ns - hd['t0_ns']) / 1e6)})
+        ms = round((ctx.now_ns - hd['t0_ns']) / 1e6)
+        ctx.emit('bt', 'route_heading_end', {'id': hd['id'], 'reason': reason, 'ms': ms})
+        self._write_bb(ctx, 'route_heading_end', {'id': hd['id'], 'reason': reason, 'ms': ms, 't_ns': ctx.now_ns})
 
     def _carry_bias(self, deg: float, t_ns, last_look_ns=None) -> tuple[Optional[float], str]:
         """편향 각도 deg를 bias 프레임(t_ns 근처의 갈래가 있는 관측)의 갈래에 대고, 지금 관측까지 옮겨 RouteSteer에 넘긴다. (고른 갈래, 이유).
