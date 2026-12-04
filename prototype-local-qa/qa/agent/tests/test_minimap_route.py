@@ -210,8 +210,9 @@ class MinimapRouteTest(unittest.TestCase):
         draw_arrow(img)
         draw_line(img, [(80, 88), (130, 38)])
         out = make_signals(SPEC)(img)
-        self.assertEqual(set(out), {'route_visible', 'route_bearing'})
+        self.assertEqual(set(out), {'route_visible', 'route_bearing', 'route_arrow'})
         self.assertIs(type(out['route_visible']), bool)
+        self.assertIs(out['route_arrow'], True)
         self.assertIs(type(out['route_bearing']), float)
         self.assertTrue(out['route_visible'])
         self.assertEqual(out['route_bearing'], detect_route(img, ROI, params=PARAMS).angle_deg)
@@ -223,7 +224,9 @@ class MinimapRouteTest(unittest.TestCase):
         self.assertIs(out['route_visible'], False)
         self.assertEqual(out['route_bearing'], 0.0)
         self.assertIs(type(out['route_bearing']), float)
-        self.assertEqual(make_signals(SPEC)(blank()), {'route_visible': False, 'route_bearing': 0.0})  # 화살표도 없음
+        self.assertIs(out['route_arrow'], True)                 # 경로가 없어도 화살표는 보인다(HUD가 그려진다)
+        self.assertEqual(make_signals(SPEC)(blank()),           # 화살표도 없음
+                         {'route_visible': False, 'route_bearing': 0.0, 'route_arrow': False})
 
     def test_params_is_required(self):
         with self.assertRaises(TypeError):
@@ -435,13 +438,13 @@ class BranchRingTest(unittest.TestCase):
 
     def test_make_signals_keys_without_ring_are_unchanged(self):
         img = three_branch_scene()
-        self.assertEqual(set(make_signals(SPEC)(img)), {'route_visible', 'route_bearing'})
-        self.assertEqual(set(make_signals(dict(SPEC, branch_ring_px=0))(img)), {'route_visible', 'route_bearing'})
+        self.assertEqual(set(make_signals(SPEC)(img)), {'route_visible', 'route_bearing', 'route_arrow'})
+        self.assertEqual(set(make_signals(dict(SPEC, branch_ring_px=0))(img)), {'route_visible', 'route_bearing', 'route_arrow'})
 
     def test_make_signals_route_branches(self):
         img = three_branch_scene()
         out = make_signals(SPEC_RING)(img)
-        self.assertEqual(set(out), {'route_visible', 'route_bearing', 'route_branches'})
+        self.assertEqual(set(out), {'route_visible', 'route_bearing', 'route_arrow', 'route_branches'})
         self.assertIs(type(out['route_branches']), list)
         self.assertTrue(out['route_visible'])
         self.assertGreaterEqual(len(out['route_branches']), 1)
@@ -450,9 +453,9 @@ class BranchRingTest(unittest.TestCase):
         hidden = blank()
         draw_arrow(hidden)                                      # 경로 없음
         self.assertEqual(make_signals(SPEC_RING)(hidden),
-                         {'route_visible': False, 'route_bearing': 0.0, 'route_branches': []})
+                         {'route_visible': False, 'route_bearing': 0.0, 'route_arrow': True, 'route_branches': []})
         self.assertEqual(make_signals(SPEC_RING)(blank()),      # 화살표도 없음
-                         {'route_visible': False, 'route_bearing': 0.0, 'route_branches': []})
+                         {'route_visible': False, 'route_bearing': 0.0, 'route_arrow': False, 'route_branches': []})
 
     def test_card_check_for_branch_ring_px(self):
         def problems(**extra):
@@ -591,16 +594,16 @@ class RouteThumbTest(unittest.TestCase):
         img = textured()
         draw_arrow(img)
         draw_line(img, [(80, 88), (130, 38)])
-        self.assertEqual(set(make_signals(SPEC)(img)), {'route_visible', 'route_bearing'})
-        self.assertEqual(set(make_signals(dict(SPEC, stall=None))(img)), {'route_visible', 'route_bearing'})
+        self.assertEqual(set(make_signals(SPEC)(img)), {'route_visible', 'route_bearing', 'route_arrow'})
+        self.assertEqual(set(make_signals(dict(SPEC, stall=None))(img)), {'route_visible', 'route_bearing', 'route_arrow'})
         out = make_signals(SPEC_STALL)(img)
-        self.assertEqual(set(out), {'route_visible', 'route_bearing', 'route_thumb'})
+        self.assertEqual(set(out), {'route_visible', 'route_bearing', 'route_arrow', 'route_thumb'})
         self.assertTrue(out['route_visible'])
         self.assertIs(type(out['route_thumb']), str)
         self.assertEqual(len(out['route_thumb']), 256)
         self.assertEqual(out['route_thumb'], thumb_of(img, arrow=detect_route(img, ROI, params=PARAMS).arrow))
         self.assertEqual(set(make_signals(dict(SPEC_RING, stall=STALL))(img)),
-                         {'route_visible', 'route_bearing', 'route_branches', 'route_thumb'})
+                         {'route_visible', 'route_bearing', 'route_arrow', 'route_branches', 'route_thumb'})
 
     def test_make_signals_gives_route_thumb_when_the_route_is_hidden(self):
         no_route = textured()
