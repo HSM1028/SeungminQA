@@ -705,6 +705,9 @@
       "class": "gameplay",
       "detect": [
         {
+          "route_visible": true
+        },
+        {
           "default": true
         }
       ],
@@ -714,7 +717,8 @@
           "roi": "health_bar",
           "note": "왼쪽 아래 체력 막대와 왼쪽 위 미니맵이 있으면 게임플레이(추정)"
         }
-      ]
+      ],
+      "note": "route_visible 규칙(12-05): 미니맵에 플레이어 화살표와 경로가 보이면 게임플레이(0.9)다. 상태 목록의 맨 끝이라 앞 상태의 규칙(템플릿·letterbox)이 먼저 맞고, 규칙이 기본값만 줄 때 kNN의 낮은 확신 답(intro_splash·cutscene)을 이긴다. 16차 20261205-054241 258~487초에 고가 밑 밝은 광고판 화면을 kNN이 intro_splash 0.50~0.52로 읽어(이웃은 000857의 PRESS SPACE 화면 3장, 유사도 0.57 이하) 메뉴 복귀가 escape를 14번 눌렀다"
     }
   },
   "transitions": [

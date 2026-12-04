@@ -304,10 +304,23 @@ def make_classifier(data: dict, card_dir: Path, knn_path: Path):
                              rules_only=spec.get('rules_only') or ())
 
 
-def frame_signals(image) -> dict:
-    """규칙이 쓰는 한 장짜리 신호. motion·self_motion은 앞 프레임이 필요해 넣지 않는다."""
+def frame_signals(image, extra=()) -> dict:
+    """규칙이 쓰는 한 장짜리 신호. motion·self_motion은 앞 프레임이 필요해 넣지 않는다.
+    extra는 런타임 지각이 더하는 한 장짜리 신호 함수들(route_signals: 미니맵 경로의 route_visible 등)이다."""
     from agent.perception import signals as sg
-    return {'dark': sg.darkness(sg.thumbnail(image)), 'letterbox': sg.letterbox(image)}
+    out = {'dark': sg.darkness(sg.thumbnail(image)), 'letterbox': sg.letterbox(image)}
+    for fn in extra:
+        out.update(fn(image))
+    return out
+
+
+def route_signals(data: dict, card_dir: Path) -> tuple:
+    """카드에 perception.minimap_route가 있으면 런타임과 같은 route_visible·route_bearing 함수 하나, 없으면 빈 튜플."""
+    from agent.perception import minimap_route
+    from agent.world.gamecard import GameCard
+    if (data.get('perception') or {}).get('minimap_route') is None:
+        return ()
+    return (minimap_route.make_signals(GameCard.from_dict(data, card_dir).minimap_route()),)
 
 
 def resolve_knn(args, p: dict, data: dict) -> Path:
@@ -327,6 +340,7 @@ def cmd_eval(args) -> int:
     data = load_card_data(args.game)
     knn_path = resolve_knn(args, p, data)
     clf = make_classifier(data, p['card_dir'], knn_path)
+    extra = route_signals(data, p['card_dir'])
     moving = motion_rule_states(data['states'])
     if moving:
         print(f'주의: motion 규칙을 쓰는 상태 {moving}는 eval에서 그 규칙이 거짓이다(런타임과 다를 수 있다)')
@@ -338,7 +352,7 @@ def cmd_eval(args) -> int:
                 continue
             with Image.open(f) as im:
                 image = np.asarray(im.convert('RGB'))
-            pred, conf = clf.predict(image, frame_signals(image))
+            pred, conf = clf.predict(image, frame_signals(image, extra))
             pairs.append((state_dir.name, pred))
             if pred != state_dir.name:
                 misses.append({'frame': str(f), 'truth': state_dir.name, 'pred': pred, 'conf': round(conf, 3)})
