@@ -6,6 +6,7 @@ task_mission: 과제 가지(bb.goal.type == 'mission')의 본문. 할 일이 없
     끝나면 yield_ms 동안 조건이 거짓이라 이동(prompt·마커·route)이 돈다. 발사는 이 가지에서만 나온다.
   - 게임 중 상호작용 안내가 쓸 만하면(prompt_usable) 멈춰서 누른다(press_prompt).
   - 미니맵 경로가 안 보이고 목표 마커가 보이면 마커 쪽으로 걷는다(steer_to_marker). 경로가 보이면 route 가지가 맡는다.
+    카드 mission.marker.near_m이 있으면 목표가 가까울 때(marker_near)만 걷는다(멀면 마커 방향이 건물을 뚫고 가리킨다).
 mission_dialog: dialog 부류의 기본 행동(카드 default_actions.dialog). 강조된 선택지를 고르고, 막힌 안내면 비켜선다.
 
 카드에 mission 절이 없으면 빈 사전을 돌려준다. 그 절의 하위 절이 없으면 그 가지를 넣지 않는다.
@@ -38,9 +39,11 @@ def mission_library(card) -> dict[str, dict]:
     if 'prompt' in spec:
         branches.append(guard('mission_prompt', cond('prompt_usable'), timeout(PROMPT_MS, act('press_prompt'))))
     if 'marker' in spec:
-        no_route_marker = seq('no_route_marker',
-                              {'type': 'Inverter', 'child': cond('bb_true', path='obs.signals.route_visible')},
-                              cond('bb_true', path='obs.signals.marker_seen'))
+        guards = [{'type': 'Inverter', 'child': cond('bb_true', path='obs.signals.route_visible')},
+                  cond('bb_true', path='obs.signals.marker_seen')]
+        if 'near_m' in spec['marker']:
+            guards.append(cond('marker_near'))
+        no_route_marker = seq('no_route_marker', *guards)
         # 앞이 막히면(bb.blocked) follow_route처럼 ROUTE_DETOUR_MS 동안 explore_roam으로 돌아가고 다시 마커를 본다.
         # 마커는 직선 방향이라 벽을 모른다. 막힌 채 마커만 보면 같은 벽으로 되돌아간다
         steer = {'type': 'ReactiveFallback', 'name': 'steer_marker', 'children': [

@@ -318,6 +318,10 @@ def _check_perception(spec: Any, out: list[str], screen: Any = None, states: Any
         _check_minimap_route(spec['minimap_route'], out, screen)
     if spec.get('quest_marker') is not None:
         _check_quest_marker(spec['quest_marker'], out)
+    if spec.get('marker_dist') is not None:
+        _check_marker_dist(spec['marker_dist'], out)
+        if spec.get('quest_marker') is None:
+            out.append('perception.marker_dist: perception.quest_marker가 필요함')
     if spec.get('combat') is not None:
         _check_combat(spec['combat'], out)
     if spec.get('enemy_marker') is not None:
@@ -482,6 +486,10 @@ DEFAULT_QUEST_MARKER = {'ref_width': 1280, 'aspect': [0.75, 1.33], 'min_fill': 0
                         'edge_margin': 0.035, 'behind_y': 0.9}
 """perception.quest_marker에서 적지 않은 값."""
 
+DEFAULT_MARKER_DIST = {'box_px': [-24, 10, 24, 27], 'ref_width': 1280, 'scale': 5, 'level': 0.75,
+                       'chars': '0123456789M', 'pattern': r'^(\d{1,4})M$', 'hz': 2.0}
+"""perception.marker_dist에서 적지 않은 값."""
+
 DEFAULT_COMBAT = {'on_frames': 3, 'off_frames': 10}
 """perception.combat에서 적지 않은 값."""
 
@@ -495,6 +503,8 @@ DEFAULT_MISSION = {
     'marker': {'align_deg': 30, 'turn_gain': 0.8, 'forward_ms': 700},
     'combat': {'fire_ms': 80, 'fire_interval_ms': 250, 'align_deg': 2.0, 'turn_gain': 0.7, 'pitch_scale': 1.0,
                'max_pitch_deg': 20, 'engage_ms': 1500, 'yield_ms': 2500, 'lost_ms': 500},
+    'dist_bias': {'step_m': 25, 'worse_hold_ms': 3000, 'turn_until_ms': 8000, 'keep_until_ms': 20000,
+                  'turn_cooldown_ms': 15000, 'fresh_ms': 5000},
 }
 """mission 절에서 적지 않은 값. 절이 카드에 있을 때만 채운다."""
 
@@ -535,6 +545,35 @@ def _check_quest_marker(spec: Any, out: list[str]) -> None:
         out.append(f'{w}.edge_margin: 0 이상 0.5 미만이어야 함')
     if 'behind_y' in spec and (not _num(spec['behind_y']) or not 0 < spec['behind_y'] <= 1):
         out.append(f'{w}.behind_y: 0 초과 1 이하여야 함')
+
+
+def _check_marker_dist(spec: Any, out: list[str]) -> None:
+    """perception.marker_dist: 목표 마커 아래 거리 글자(예: 500M)를 읽는 영역과 이진화·해석 값. 모두 선택."""
+    w = 'perception.marker_dist'
+    if not isinstance(spec, dict):
+        out.append(f'{w}: 객체가 아님')
+        return
+    box = spec.get('box_px', DEFAULT_MARKER_DIST['box_px'])
+    if (not isinstance(box, (list, tuple)) or len(box) != 4 or not all(_num(c) for c in box)
+            or not box[0] < box[2] or not box[1] < box[3]):
+        out.append(f'{w}.box_px: 마커 중심 기준 [x0, y0, x1, y1] 숫자 네 개여야 함(x0 < x1, y0 < y1)')
+    if 'ref_width' in spec and (not _int(spec['ref_width']) or spec['ref_width'] < 1):
+        out.append(f'{w}.ref_width: 1 이상 정수여야 함')
+    if 'scale' in spec and (not _int(spec['scale']) or not 1 <= spec['scale'] <= 10):
+        out.append(f'{w}.scale: 1..10 정수여야 함')
+    if 'level' in spec and (not _num(spec['level']) or not 0 < spec['level'] < 1):
+        out.append(f'{w}.level: 0 초과 1 미만이어야 함')
+    if 'chars' in spec and not _text(spec['chars']):
+        out.append(f'{w}.chars: 비어 있지 않은 문자열이어야 함')
+    if 'pattern' in spec:
+        try:
+            groups = re.compile(spec['pattern']).groups if isinstance(spec['pattern'], str) else None
+        except re.error:
+            groups = None
+        if groups != 1:
+            out.append(f'{w}.pattern: 올바른 정규식이고 묶음(group)이 정확히 하나여야 함')
+    if 'hz' in spec and (not _num(spec['hz']) or spec['hz'] <= 0):
+        out.append(f'{w}.hz: 양수여야 함')
 
 
 def _check_combat(spec: Any, out: list[str]) -> None:
@@ -616,14 +655,14 @@ def _check_enemy_marker(spec: Any, out: list[str]) -> None:
 
 
 def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: list[str]) -> None:
-    """mission 섹션(선택). prompt·quest·choice·marker·combat 중 하나 이상. roi는 screen.text_rois에, control은 controls의 null 아닌 조작에 있어야 한다."""
+    """mission 섹션(선택). prompt·quest·choice·marker·combat·dist_bias 중 하나 이상. roi는 screen.text_rois에, control은 controls의 null 아닌 조작에 있어야 한다."""
     w = 'mission'
     if not isinstance(spec, dict):
         out.append(f'{w}: 객체가 아님')
         return
     sections = [k for k in DEFAULT_MISSION if spec.get(k) is not None]
     if not sections:
-        out.append(f'{w}: prompt·quest·choice·marker·combat 중 하나 이상 있어야 함')
+        out.append(f'{w}: prompt·quest·choice·marker·combat·dist_bias 중 하나 이상 있어야 함')
         return
     rois = screen.get('text_rois') if isinstance(screen, dict) else None
     ctl = controls if isinstance(controls, dict) else {}
@@ -662,7 +701,7 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
             pos(name, sec, 'repeat_max', True)
             pos(name, sec, 'cooldown_ms', False)
         elif name == 'marker':
-            for k in ('align_deg', 'turn_gain', 'forward_ms'):
+            for k in ('align_deg', 'turn_gain', 'forward_ms', 'near_m'):
                 pos(name, sec, k, False)
         elif name == 'combat':
             if sec.get('fire_key') not in MOUSE_KEYS:
@@ -673,9 +712,18 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                 pos(name, sec, k, False)
             if 'pitch_scale' in sec and (not _num(sec['pitch_scale']) or sec['pitch_scale'] == 0):
                 out.append(f'{w}.combat.pitch_scale: 0이 아닌 숫자여야 함(음수면 세로가 뒤집힘)')
+        elif name == 'dist_bias':
+            for k in DEFAULT_MISSION['dist_bias']:
+                pos(name, sec, k, False)
     if spec.get('marker') is not None:
         if not isinstance(perception, dict) or perception.get('quest_marker') is None:
             out.append(f'{w}.marker: perception.quest_marker가 필요함')
+        if isinstance(spec['marker'], dict) and 'near_m' in spec['marker']:
+            if not isinstance(perception, dict) or perception.get('marker_dist') is None:
+                out.append(f'{w}.marker.near_m: perception.marker_dist가 필요함')
+    if spec.get('dist_bias') is not None:
+        if not isinstance(perception, dict) or perception.get('marker_dist') is None:
+            out.append(f'{w}.dist_bias: perception.marker_dist가 필요함')
     if spec.get('combat') is not None:
         for k in ('enemy_marker', 'combat'):
             if not isinstance(perception, dict) or perception.get(k) is None:
@@ -933,7 +981,7 @@ class GameCard:
         return out
 
     def mission(self) -> Optional[dict]:
-        """미션 행동 설정. 카드의 mission 깊은 사본에서 있는 절(prompt·quest·choice·marker·combat)만 남기고
+        """미션 행동 설정. 카드의 mission 깊은 사본에서 있는 절(prompt·quest·choice·marker·combat·dist_bias)만 남기고
         적지 않은 값을 DEFAULT_MISSION으로 채운다(prompt의 deny·allow는 기본값이 없어 적었을 때만 있다: allow가 없으면 제한 없음).
         없거나 null이면 None(미션 행동을 끈다)."""
         spec = self.data.get('mission')
@@ -954,6 +1002,16 @@ class GameCard:
         if spec is None:
             return None
         out = copy.deepcopy(DEFAULT_QUEST_MARKER)
+        out.update(copy.deepcopy(spec))
+        return out
+
+    def marker_dist(self) -> Optional[dict]:
+        """목표 마커 거리 글자 지각 설정. 카드의 perception.marker_dist 깊은 사본에 적지 않은 값을 DEFAULT_MARKER_DIST로 채운다.
+        없거나 null이면 None(objective_dist를 내지 않는다)."""
+        spec = (self.data.get('perception') or {}).get('marker_dist')
+        if spec is None:
+            return None
+        out = copy.deepcopy(DEFAULT_MARKER_DIST)
         out.update(copy.deepcopy(spec))
         return out
 

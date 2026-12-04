@@ -13,6 +13,7 @@ from agent.runtime import trees
 from agent.runtime.agent import Agent
 from agent.runtime.leaves import register_runtime_leaves
 from agent.runtime.mission_combat import register_combat_leaves
+from agent.runtime.mission_dist import register_dist_leaves
 from agent.runtime.mission_leaves import register_mission_leaves
 from agent.runtime.mission_steer import register_marker_leaves
 from agent.runtime.mission_trees import mission_library
@@ -42,7 +43,7 @@ def build_agent(name: str, **kw) -> Agent:
     card, game_trees = game_files(name)
     clock = FakeClock()
     game = SimGame(clock)
-    return Agent(card, game, game, clock=clock, inline_perception=True, probe=False, ocr=NoText(),
+    return Agent(card, game, game, clock=clock, inline_perception=True, probe=False, ocr=NoText(), marker_ocr=NoText(),
                  depth=False, place=False, extra_library=game_trees.get('library'),
                  task_subtrees=game_trees.get('tasks'), goal=game_trees.get('default_goal'), **kw)
 
@@ -117,6 +118,15 @@ class CyberpunkWiringTest(unittest.TestCase):
         self.assertIsNotNone(self.agent.mission)
         self.assertIsInstance(self.agent.report()['mission'], dict)
 
+    def test_marker_dist_reader_uses_the_injected_ocr(self):
+        self.assertIsNotNone(self.agent.marker_dist)               # 시험 대역을 쓰니 Tesseract 유무와 상관없다
+        self.assertIsInstance(self.agent.report()['marker_dist'], dict)
+
+    def test_dist_bias_producer_and_report(self):
+        self.assertIsNotNone(self.agent.dist_bias)
+        self.assertEqual(self.agent.report()['dist_bias'], self.agent.dist_bias.stats())
+        self.assertEqual(self.agent.report()['dist_bias']['issued'], 0)
+
 
 class OtherCardsTest(unittest.TestCase):
     def check(self, name: str) -> None:
@@ -130,6 +140,8 @@ class OtherCardsTest(unittest.TestCase):
         self.assertEqual(mission_names(spec), set())
         self.assertIsNone(agent.mission)
         self.assertIsNone(agent.report()['mission'])
+        self.assertIsNone(agent.dist_bias)
+        self.assertIsNone(agent.report()['dist_bias'])
         self.assertEqual(mission_library(card), {})
 
     def test_arena(self):
@@ -149,7 +161,8 @@ class MissionLibraryTest(unittest.TestCase):
         cls.cyber = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
         cls.registry = default_registry()
         for register in (register_runtime_leaves, register_skill_leaves, register_route_leaves,
-                         register_mission_leaves, register_marker_leaves, register_combat_leaves):
+                         register_mission_leaves, register_marker_leaves, register_combat_leaves,
+                         register_dist_leaves):
             register(cls.registry)
 
     def library(self, **spec) -> dict:
@@ -199,6 +212,21 @@ class MissionLibraryTest(unittest.TestCase):
         only = self.library(combat={'fire_key': 'mouse_left'})
         self.assertEqual(names(only['task_mission']['children']), ['mission_pitch', 'mission_combat'])
         self.assert_valid(only)
+
+    def test_marker_guard_has_marker_near_only_when_near_m_is_set(self):
+        def has_near(lib) -> bool:
+            seq_node = lib['task_mission']['children'][0]['children'][0]
+            self.assertEqual(seq_node['name'], 'no_route_marker')
+            return trees.cond('marker_near') in seq_node['children']
+
+        plain = self.library(marker=self.MARKER)
+        self.assertFalse(has_near(plain))
+        self.assertEqual(len(plain['task_mission']['children'][0]['children'][0]['children']), 2)    # 예전 트리 그대로
+        gated = self.library(marker=dict(self.MARKER, near_m=50))
+        self.assertTrue(has_near(gated))
+        self.assertEqual(gated['task_mission']['children'][0]['children'][0]['children'][2], trees.cond('marker_near'))
+        self.assert_valid(plain)
+        self.assert_valid(gated)
 
     def test_quest_only_has_no_branch_and_task_mission_fails_so_route_takes_over(self):
         lib = self.library(quest={'roi': 'quest'})
