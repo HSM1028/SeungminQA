@@ -16,6 +16,13 @@ MENU_BACK_SETTLE_MS = 1500
 # menu_back(Esc)은 믿음 신뢰도가 이 값 이상일 때만 누른다(규칙 0.9, 확신 있는 kNN). 낮은 확신 메뉴 판정에서 Esc는
 # 게임 화면이면 진짜 일시정지 메뉴를 연다(16차 20261205-054241: kNN 0.52 오분류 → Esc 14번 고리)
 MENU_BACK_MIN_CONFIDENCE = 0.6
+# 컷신 건너뛰기 안전망: skip을 CUTSCENE_SKIP_TRIES번(CUTSCENE_SKIP_EVERY_MS 간격, 약 30초) 눌러도 믿음이 cutscene이면
+# 효과 없음으로 보고 cutscene_skip_ineffective를 내고 CUTSCENE_HANDOVER_MS 동안 시간 기반 탐색(explore_forward → unstuck)을 돈 뒤
+# 다시 건너뛰기부터 한다.
+# 컷신을 게임 화면으로 잘못 읽은 경우(19차 20261205-063440: 809초 동안 Space 266번)를 버틴다. 진짜 긴 컷신에서 이동 입력은 해가 없다
+CUTSCENE_SKIP_TRIES = 10
+CUTSCENE_SKIP_EVERY_MS = 3000
+CUTSCENE_HANDOVER_MS = 60_000
 ROUTE_DETOUR_MS = 4000
 
 
@@ -127,7 +134,14 @@ def core_library(card) -> dict[str, dict]:
     dead_budget = card.budget_ms('dead') or 60_000
     return {
         'recover_loading': act('noop'),
-        'recover_cutscene': fallback('cutscene', cooldown(3000, act('control', name='skip')), act('noop')),
+        'recover_cutscene': fallback('cutscene', cooldown(CUTSCENE_SKIP_EVERY_MS, act('control', name='skip')), act('noop')),
+        # build_root가 카드에 skip 조작이 있으면 recover_cutscene 대신 쓴다: 정해진 횟수만 누르고 끝난다
+        # 틱 반올림으로 기다림마다 한 틱쯤 늦을 수 있어 5초 여유를 둔다
+        'cutscene_skip_tries': timeout(CUTSCENE_SKIP_TRIES * CUTSCENE_SKIP_EVERY_MS + 5000, seq(
+            'cutscene_skip_tries',
+            *(seq(f'skip_{i + 1}', {'type': 'Succeeder', 'child': act('control', name='skip')},
+                  act('wait', ms=CUTSCENE_SKIP_EVERY_MS))
+              for i in range(CUTSCENE_SKIP_TRIES)))),
         'recover_dialog': fallback(
             'dialog',
             cooldown(1200, act('control', name='advance')),
@@ -203,7 +217,7 @@ def build_root(card, library: Mapping[str, dict], probe_branch: Optional[dict] =
     ]
     for cls in RECOVER_CLASSES:
         children.append(guard(f'recover_{cls}_branch', cond('state_class_is', cls=cls),
-                              subtree(default_subtree(card, cls, library))))
+                              _recover_body(card, cls, library)))
     children.append(guard('stuck', cond('bb_true', path='stuck'), subtree('unstuck')))
     if probe_branch is not None:
         children.append(probe_branch)
@@ -216,3 +230,22 @@ def build_root(card, library: Mapping[str, dict], probe_branch: Optional[dict] =
         children.append(guard('route', cond('bb_true', path='obs.signals.route_visible'), subtree('follow_route')))
     children.append(subtree(default_subtree(card, 'gameplay', library)))
     return {'type': 'ReactiveFallback', 'name': 'root', 'children': children}
+
+
+def _recover_body(card, cls: str, library: Mapping[str, dict]) -> dict:
+    """부류의 복귀 가지 몸통. cutscene이고 기본 행동이 recover_cutscene이며 카드에 skip 조작(키가 있는)이 있으면 안전망을 둔다:
+    skip을 CUTSCENE_SKIP_TRIES번 눌러도 믿음이 cutscene이면(가지가 halt되지 않았으면) cutscene_skip_ineffective를 내고
+    CUTSCENE_HANDOVER_MS 동안 explore_forward(시간마다 ±35° 시점 돌리기)와 unstuck(뒤로·60°·점프·옆걸음·180°)을 번갈아 돈다.
+    루트의 gameplay 가지는 쓰지 않는다: 끼임·막힘·안내·전투 판정은 gameplay 믿음일 때만 돌고, 경로 가지는 cutscene이면
+    route_visible이 거짓이라(카드 cutscene 규칙) 넘김 동안 앞으로만 걸어 벽을 밀었다. 시간이 다 되면 가지가 실패하고
+    다음 틱에 건너뛰기부터 다시 한다. 믿음이 바뀌면 가지가 halt되어 처음부터다. 다른 부류(메뉴·금지 포함)는 그대로다."""
+    name = default_subtree(card, cls, library)
+    skip = card.control('skip')
+    if cls != 'cutscene' or name != 'recover_cutscene' or not (skip and skip.get('key')):
+        return subtree(name)
+    return seq('cutscene_skip_then_play',
+               subtree('cutscene_skip_tries'),
+               act('emit', kind='cutscene_skip_ineffective',
+                   data={'skips': CUTSCENE_SKIP_TRIES, 'handover_ms': CUTSCENE_HANDOVER_MS}),
+               timeout(CUTSCENE_HANDOVER_MS, {'type': 'Repeat', 'child': seq(
+                   'cutscene_handover_walk', subtree('explore_forward'), subtree('unstuck'))}))

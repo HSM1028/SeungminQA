@@ -361,6 +361,16 @@ class MappedSessionTest(RenderCase):
         self.assertIn('B3 복귀율 Wilson 구간 | [0.1, 0.9]', md)
         self.assertIn('시간 초과로 끝난 목표는 objective 기록에 남지 않는다.', md)
 
+    def test_cutscene_skip_ineffective_is_counted_as_suspected_misclassification(self):
+        self.assertIn('분류 의심(컷신 건너뛰기 효과 없음, cutscene_skip_ineffective): 0번', self.report('session.md'))
+        with open(self.root / 'timeline.jsonl', 'a', encoding='utf-8') as f:
+            for sec in (3.0, 7.0):
+                f.write(json.dumps(E(sec, 'cutscene_skip_ineffective', {'skips': 10, 'handover_ms': 60000}, src='bt'),
+                                   ensure_ascii=False) + '\n')
+        self.render()
+        for ext in ('md', 'html'):
+            self.assertIn('cutscene_skip_ineffective): 2번', self.report(f'session.{ext}'))
+
     def test_detector_table_counts_from_timeline(self):
         md = self.report('session.md')
         kinds = Counter(e['kind'] for e in self.events)

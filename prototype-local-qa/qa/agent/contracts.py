@@ -69,6 +69,8 @@ EVENT_KINDS = frozenset({
     # 거리 변화로 낸 route 편향(DistBias), 경로 끝 고리에서 낸 heading 편향(LoopHeading)
     'route_bias_set', 'loop_heading_set', 'loop_heading_result', 'loop_heading_retry', 'loop_heading_seek', 'loop_heading_unseen',
     'loop_heading_exhausted',
+    # 컷신 건너뛰기 효과 없음: 분류 의심(gameplay 행동 트리에 제어를 넘긴다)
+    'cutscene_skip_ineffective',
     # 타임라인 자체
     'drop',
 })
@@ -130,6 +132,7 @@ EVENT_DATA = {
     'loop_heading_seek': 'id, deg, edge, marker_bearing, turned_deg',  # 마커가 가장자리(edge left|right|behind)라 그쪽으로 짧게 도는 찾기 heading을 냈다. turned_deg는 이번 찾기 단계에서 받아들여진 각도의 합(이번 것 전)
     'loop_heading_unseen': 'edge, turned_deg, sends, start_m',  # 한 바퀴 돌아도(또는 찾기를 seek_max_sends번 보내도) 마커가 화면 안에 안 들어와 이 고리 에피소드를 포기했다
     'loop_heading_exhausted': 'tried, loops, start_m',     # 쓸 오프셋이 다 떨어졌다(목표가 바뀔 때까지 더 내지 않는다)
+    'cutscene_skip_ineffective': 'skips, handover_ms',     # 건너뛰기를 skips번 눌러도 믿음이 cutscene이다(src bt). 분류 의심. handover_ms 동안 gameplay 가지를 돈다
     'slm_request': 'id, kind, belief_version',
     'slm_response': 'id, kind, ms, ok',
     'slm_timeout': 'id, kind, ms',

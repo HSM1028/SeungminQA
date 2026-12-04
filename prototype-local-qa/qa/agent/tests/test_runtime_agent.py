@@ -198,6 +198,156 @@ class MenuBackConfidenceTest(unittest.TestCase):
         self.assertGreater(macro, 0)                    # 전이 매크로는 그대로
 
 
+def cutscene_card():
+    """가상 게임 카드에 cutscene 상태(규칙 없음, 분류기가 정한다)와 skip 조작(k)을 더한다."""
+    card = sim_card()
+    gameplay = card['states'].pop('gameplay')
+    card['states']['cutscene'] = {'class': 'cutscene', 'detect': []}
+    card['states']['gameplay'] = gameplay
+    card['controls']['skip'] = {'key': 'k'}
+    card['default_actions']['cutscene'] = 'recover_cutscene'
+    return card
+
+
+class CutsceneWhile:
+    """when()이 참인 동안 화면을 cutscene(0.9)으로 읽는 분류기. 아니면 카드 규칙대로."""
+
+    def __init__(self, states, when) -> None:
+        self._rules, self.when = RuleClassifier(states), when
+
+    def predict(self, image, signals=None):
+        return ('cutscene', 0.9) if self.when() else self._rules.predict(image, signals)
+
+
+class CutsceneSkipSafetyNetTest(unittest.TestCase):
+    """skip을 10번(3초 간격) 눌러도 믿음이 cutscene이면 사건 하나를 내고 60초 동안 gameplay 가지를 돈 뒤 다시 건너뛴다."""
+
+    def test_cutscene_that_skip_does_not_end_hands_control_to_gameplay(self):
+        # 19차 20261205-063440: 게임 화면을 809초 동안 cutscene으로 읽어 Space를 266번 눌렀다
+        card = cutscene_card()
+        forced = {'on': False}
+        rig = Rig(card, classifier=CutsceneWhile(card['states'], lambda: forced['on']))
+        rig.run(10)
+        forced['on'] = True
+        start = rig.clock()
+        rig.run(1000)                                   # 100초
+        self.assertEqual(rig.agent.tree.error_count, 0)
+        sec = lambda e: (e['t_ns'] - start) / 1e9
+        skips = [sec(e) for e in rig.kinds('intent') if e['data'].get('tag') == 'skip']
+        gave_up = rig.kinds('cutscene_skip_ineffective')
+        self.assertEqual(len(gave_up), 1)
+        self.assertEqual(gave_up[0]['src'], 'bt')
+        self.assertEqual(gave_up[0]['data'], {'skips': 10, 'handover_ms': 60_000})
+        t_give = sec(gave_up[0])
+        self.assertTrue(30 <= t_give <= 33, t_give)
+        self.assertEqual(len([t for t in skips if t < t_give]), 10)
+        handover = [e for e in rig.kinds('intent') if t_give < sec(e) < t_give + 60]
+        self.assertFalse([e for e in handover if e['data'].get('tag') == 'skip'])
+        self.assertIn('w', {e['data'].get('key') for e in handover})   # 앞으로 걷는다
+        # 시간 기반 회전: explore_forward의 시점 돌리기와 unstuck의 뒤로·회전(벽 앞에서 앞만 밀지 않는다)
+        self.assertGreaterEqual(sum(1 for e in handover if e['data'].get('kind') == 'move' and e['data'].get('dx')), 4)
+        self.assertIn('s', {e['data'].get('key') for e in handover})
+        self.assertTrue([t for t in skips if t > t_give + 60], '넘긴 시간이 끝나면 다시 건너뛴다')
+        self.assertEqual(rig.agent.beliefs.current().state, 'cutscene')
+
+    def test_cutscene_that_skip_ends_is_skipped_as_before(self):
+        card = cutscene_card()
+        skipped = lambda: any(i.key == 'k' for i in rig.game.intents)
+        rig = Rig(card, classifier=CutsceneWhile(card['states'], lambda: not skipped()))
+        rig.run(60)
+        self.assertEqual(rig.agent.tree.error_count, 0)
+        self.assertEqual(sum(1 for i in rig.game.intents if i.key == 'k'), 1)
+        self.assertEqual(rig.kinds('cutscene_skip_ineffective'), [])
+        self.assertEqual(rig.agent.beliefs.current().state, 'gameplay')
+
+    def test_card_without_skip_keeps_the_plain_cutscene_branch(self):
+        from agent.runtime.trees import build_root, core_library
+        for skip, body in ((None, 'Subtree'), ({'note': '키 없음'}, 'Subtree'), ({'key': 'k'}, 'Sequence')):
+            card = cutscene_card()
+            if skip is None:
+                del card['controls']['skip']
+            else:
+                card['controls']['skip'] = skip
+            gc = GameCard.from_dict(card)
+            root = build_root(gc, core_library(gc))
+            branch = next(c for c in root['children'] if c.get('name') == 'recover_cutscene_branch')
+            self.assertEqual(branch['children'][1]['type'], body)
+            others = [c['children'][1] for c in root['children'] if str(c.get('name', '')).startswith('recover_')
+                      and c['name'] != 'recover_cutscene_branch']
+            self.assertTrue(all(b['type'] == 'Subtree' for b in others))   # 메뉴·금지·다른 부류는 그대로
+
+
+class CutsceneHandoverEdgesTest(unittest.TestCase):
+    def forced_rig(self, card):
+        forced = {'on': False}
+        rig = Rig(card, classifier=CutsceneWhile(card['states'], lambda: forced['on']))
+        rig.run(10)
+        return rig, forced
+
+    def test_menu_or_forbidden_belief_preempts_the_handover_and_releases_keys(self):
+        for forbidden in (False, True):
+            with self.subTest(forbidden=forbidden):
+                card = cutscene_card()
+                if forbidden:
+                    card['rules']['forbidden_states'] = ['paused']
+                rig, forced = self.forced_rig(card)
+                forced['on'] = True
+                rig.run(450)                                # 넘김(31~91초) 안
+                self.assertEqual(len(rig.kinds('cutscene_skip_ineffective')), 1)
+                t_give = rig.kinds('cutscene_skip_ineffective')[0]['t_ns']
+                holds = [e for e in rig.kinds('intent') if e['t_ns'] > t_give and e['data'].get('kind') == 'hold']
+                self.assertTrue(holds, '넘김 동안 걷는다')
+                forced['on'] = False
+                rig.game.state = 'paused'
+                rig.game.accept_escape = False
+                rig.run(5)                                  # 믿음이 바뀌는 데 3프레임
+                self.assertEqual(rig.agent.beliefs.current().state, 'paused')
+                self.assertFalse(rig.game.held() & {'w', 's', 'a', 'd'}, '선점되어 이동 키가 떼어졌다')
+                switched = rig.clock()
+                rig.run(100)
+                later = [e for e in rig.kinds('intent') if e['t_ns'] > switched]
+                self.assertFalse([e for e in later if e['data'].get('kind') == 'hold'], '메뉴·금지에서 걷지 않는다')
+                self.assertFalse([e for e in later if e['data'].get('tag') == 'skip'])
+                self.assertEqual(rig.agent.tree.error_count, 0)
+                if forbidden:
+                    self.assertTrue(rig.agent.forbidden_entered)
+                else:
+                    self.assertIn('menu', [e['data']['class'] for e in rig.kinds('recovery_start')])
+
+    def test_skip_count_restarts_after_a_gameplay_belief(self):
+        rig, forced = self.forced_rig(cutscene_card())
+        forced['on'] = True
+        rig.run(150)                                        # 15초: skip 5번
+        forced['on'] = False
+        rig.run(30)                                         # gameplay 믿음
+        self.assertEqual(rig.agent.beliefs.current().state, 'gameplay')
+        forced['on'] = True
+        second = rig.clock()
+        rig.run(400)
+        gave_up = rig.kinds('cutscene_skip_ineffective')
+        self.assertEqual(len(gave_up), 1)
+        t_give = gave_up[0]['t_ns']
+        self.assertTrue(30 <= (t_give - second) / 1e9 <= 33, (t_give - second) / 1e9)
+        skips = [e['t_ns'] for e in rig.kinds('intent') if e['data'].get('tag') == 'skip']
+        self.assertEqual(len([t for t in skips if t < second]), 5)
+        self.assertEqual(len([t for t in skips if second <= t < t_give]), 10)   # 처음부터 다시 센다
+
+    def test_root_children_order_is_unchanged(self):
+        from agent.runtime.trees import build_root, core_library
+        guard_probe = {'type': 'Action', 'action': 'noop', 'args': {}, 'name': 'probe'}
+        expected = ['safety_stop', 'blind', 'forbidden', 'recover_loading_branch', 'recover_cutscene_branch',
+                    'recover_dialog_branch', 'recover_menu_branch', 'recover_dead_branch', 'recover_unknown_branch',
+                    'stuck', 'probe', 'plan', 'task_reach_end', 'explore_forward']
+        for skip in (None, {'key': 'k'}):
+            card = cutscene_card()
+            if skip is None:
+                del card['controls']['skip']
+            gc = GameCard.from_dict(card)
+            root = build_root(gc, core_library(gc), probe_branch=guard_probe, task_subtrees={'reach_end': 'explore_roam'})
+            names = [c.get('name') or c.get('ref') for c in root['children']]
+            self.assertEqual(names, expected, skip)
+
+
 class StuckTest(unittest.TestCase):
     def test_wall_is_detected_as_stuck_and_the_ladder_gets_out(self):
         rig = Rig(x=96.0)

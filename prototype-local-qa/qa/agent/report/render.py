@@ -518,6 +518,9 @@ def _session_doc(ctx: _Ctx, ext: str) -> Doc:
             rows.append(['합계', total.get('n'), total.get('ok'), total.get('rate'), total.get('ms_p50')])
         doc.table(['부류', 'n', '성공', '성공률', 'ms p50'], rows, ['l', 'r', 'r', 'r', 'r'])
         doc.p(f"닫히지 않은 복귀: {fmt(rec.get('unclosed'))}")
+    skips = sum(1 for e in ctx.events if e.get('kind') == 'cutscene_skip_ineffective')
+    doc.p(f'분류 의심(컷신 건너뛰기 효과 없음, cutscene_skip_ineffective): {skips}번. 건너뛰기를 여러 번 눌러도 '
+          '믿음이 cutscene이라 gameplay 행동에 제어를 넘긴 횟수다. 게임 화면을 컷신으로 잘못 읽었을 가능성이 크다.')
 
     doc.h(2, '범위')
     doc.h(3, '지도')
