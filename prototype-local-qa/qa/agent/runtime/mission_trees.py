@@ -5,6 +5,8 @@ task_mission: 과제 가지(bb.goal.type == 'mission')의 본문. 할 일이 없
   - 전투 신호가 켜져 있고 적 해골 표시가 보이면(enemy_engageable) 잠깐 서서 겨누고 쏜다(engage_enemy, 최대 engage_ms).
     끝나면 yield_ms 동안 조건이 거짓이라 이동(prompt·마커·route)이 돈다. 발사는 이 가지에서만 나온다.
   - 게임 중 상호작용 안내가 쓸 만하면(prompt_usable) 멈춰서 누른다(press_prompt).
+  - 카드 mission.prompt.cue_m이 있으면 안내 키 상자가 보이고 목표가 cue_m 안일 때(prompt_cue_near) 글자 없이 누른다(press_prompt_cue).
+    이 가지가 이기면 이동·시점 회전이 멎어 마주 볼 때만 뜨는 안내가 화면에 남는다.
   - 미니맵 경로가 안 보이고 목표 마커가 보이면 마커 쪽으로 걷는다(steer_to_marker). 경로가 보이면 route 가지가 맡는다.
     카드 mission.marker.near_m이 있으면 목표가 가까울 때(marker_near)만 걷는다(멀면 마커 방향이 건물을 뚫고 가리킨다).
 mission_dialog: dialog 부류의 기본 행동(카드 default_actions.dialog). 강조된 선택지를 고르고, 막힌 안내면 비켜선다.
@@ -38,6 +40,9 @@ def mission_library(card) -> dict[str, dict]:
                               timeout(engage_ms + 500, act('engage_enemy'))))
     if 'prompt' in spec:
         branches.append(guard('mission_prompt', cond('prompt_usable'), timeout(PROMPT_MS, act('press_prompt'))))
+        if spec['prompt'].get('cue_m') is not None:
+            branches.append(guard('mission_prompt_cue', cond('prompt_cue_near'),
+                                  timeout(PROMPT_MS, act('press_prompt_cue'))))
     if 'marker' in spec:
         guards = [{'type': 'Inverter', 'child': cond('bb_true', path='obs.signals.route_visible')},
                   cond('bb_true', path='obs.signals.marker_seen')]

@@ -243,6 +243,10 @@ class Agent:
         if enemy_spec is not None:
             from agent.perception import enemy_marker
             extra_signals = [enemy_marker.make_signals(enemy_spec), *(extra_signals or [])]
+        cue_spec = card.prompt_cue() if hasattr(card, 'prompt_cue') else None
+        if cue_spec is not None:
+            from agent.perception import prompt_cue
+            extra_signals = [prompt_cue.make_signals(cue_spec, card.base_dir), *(extra_signals or [])]
         self.perception = FastPerception(
             source, classifier or build_classifier(card), self._on_observation,
             clock=clock, emit=emit, hz=hz, extra_signals=extra_signals,

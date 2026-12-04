@@ -200,6 +200,14 @@ class MissionLibraryTest(unittest.TestCase):
         self.assert_valid(only_prompt)
         self.assert_valid(only_marker)
 
+    def test_cue_m_adds_the_key_box_branch_after_mission_prompt(self):
+        lib = self.library(prompt=dict(self.PROMPT, cue_m=50), marker=self.MARKER)
+        children = lib['task_mission']['children']
+        self.assertEqual(names(children), ['mission_prompt', 'mission_prompt_cue', 'mission_marker'])
+        self.assertEqual(children[1], trees.guard('mission_prompt_cue', trees.cond('prompt_cue_near'),
+                                                  trees.timeout(5000, trees.act('press_prompt_cue'))))
+        self.assert_valid(lib)
+
     def test_choice_adds_mission_dialog_and_denied_branch_needs_prompt(self):
         with_prompt = self.library(prompt=self.PROMPT, choice=self.CHOICE)
         self.assertEqual(names(with_prompt['mission_dialog']['children'])[:2], ['dialog_denied', 'choice_repeated'])

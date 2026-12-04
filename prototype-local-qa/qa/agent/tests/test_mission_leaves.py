@@ -448,5 +448,100 @@ class TestPressPrompt(unittest.TestCase):
             self.assertEqual(h.act.intents, [], key)
 
 
+CUE_MISSION = {'prompt': {**MISSION['prompt'], 'cue_m': 50}}
+
+
+class TestPromptCue(unittest.TestCase):
+    """안내 키 상자 신호로 누르기(25차 20261205-082910: 2 Hz OCR이 0.3~0.5초 안내를 놓쳤다)."""
+
+    def setUp(self):
+        self.h = Harness(FakeCard(mission=CUE_MISSION))
+        self.dist(10)
+
+    def dist(self, m, t_ms=0):
+        self.h.bb.set('objective_dist', {'m': None, 'raw': '', 'valid': False, 't_ns': ns(t_ms),
+                                         'stable_m': m, 'stable_t_ns': ns(t_ms), 'reads': 1})
+
+    def obs(self, t_ms, cue=True, combat=False):
+        self.h.bb.set('obs', Observation(ns(t_ms), 1, 'play', 1.0, {'prompt_cue': cue, 'combat': combat}))
+
+    def test_near_needs_cue_distance_and_cue_m(self):
+        self.obs(1000)
+        self.assertTrue(cond(self.h, 'prompt_cue_near', 1000))
+        self.obs(1000, cue=False)
+        self.assertFalse(cond(self.h, 'prompt_cue_near', 1000))
+        self.obs(1000)
+        self.dist(60)
+        self.assertFalse(cond(self.h, 'prompt_cue_near', 1000))
+        self.dist(50, t_ms=-600_000)                                # 낡아도 쓴다(바로 옆이면 마커가 가려 못 읽는다)
+        self.assertTrue(cond(self.h, 'prompt_cue_near', 1000))
+        self.dist(None)
+        self.assertFalse(cond(self.h, 'prompt_cue_near', 1000))
+        h = Harness()                                               # cue_m이 없다
+        h.bb.set('obs', Observation(ns(1000), 1, 'play', 1.0, {'prompt_cue': True}))
+        self.assertFalse(cond(h, 'prompt_cue_near', 1000))
+
+    def test_near_needs_gameplay_out_of_combat(self):
+        self.obs(1000, combat=True)
+        self.assertFalse(cond(self.h, 'prompt_cue_near', 1000))
+        self.obs(1000)
+        self.h.set_class('dialog')
+        self.assertFalse(cond(self.h, 'prompt_cue_near', 1000))
+
+    def press(self, now_ms):
+        leaf = REG.get_action('press_prompt_cue').impl()
+        leaf.start(self.h.ctx(now_ms))
+        return leaf
+
+    def test_taps_on_a_frame_after_start_then_success_when_gone(self):
+        self.obs(1000)
+        leaf = self.press(1000)
+        self.assertEqual(tick(leaf, self.h, 1050), R)               # 시작보다 뒤 프레임을 기다린다
+        self.obs(1100)
+        self.assertEqual(tick(leaf, self.h, 1100), R)
+        self.assertEqual(self.h.act.kinds(), [('tap', 'f')])
+        self.assertEqual(self.h.kinds('prompt_pressed')[-1][2], {'text': '(cue)', 'tries': 1})
+        self.obs(2700, cue=False)                                   # 대화가 열려 안내가 사라졌다
+        self.assertEqual(tick(leaf, self.h, 2700), S)
+
+    def test_waits_for_a_frame_after_the_last_look(self):
+        self.h.act.last_look_ns = ns(1200)
+        self.obs(1100)
+        leaf = self.press(1000)
+        self.assertEqual(tick(leaf, self.h, 1150), R)
+        self.assertEqual(self.h.act.kinds(), [])
+        self.obs(1300)
+        tick(leaf, self.h, 1300)
+        self.assertEqual(self.h.act.kinds(), [('tap', 'f')])
+
+    def test_fails_without_a_cue_frame_within_fresh_ms(self):
+        leaf = self.press(1000)
+        self.obs(1100, cue=False)
+        self.assertEqual(tick(leaf, self.h, 2400), R)
+        self.assertEqual(tick(leaf, self.h, 2500), F)
+        self.assertEqual(self.h.act.kinds(), [])
+
+    def test_cue_that_stays_is_blocked_after_tries(self):
+        self.obs(1100)
+        leaf = self.press(1000)
+        tick(leaf, self.h, 1100)
+        self.obs(2700)
+        self.assertEqual(tick(leaf, self.h, 2700), R)               # 아직 있다: 두 번째 탭
+        self.obs(4300)
+        self.assertEqual(tick(leaf, self.h, 4300), F)
+        self.assertEqual(len(self.h.act.taps()), 2)
+        self.assertEqual(self.h.kinds('prompt_blocked')[-1][2], {'text': '(cue)', 'tries': 2, 'block_ms': 60000})
+        self.obs(4400)
+        self.assertFalse(cond(self.h, 'prompt_cue_near', 4400))     # 60초 차단
+        self.obs(64_400)
+        self.assertTrue(cond(self.h, 'prompt_cue_near', 64_400))
+
+    def test_without_cue_m_or_control_the_action_fails(self):
+        h = Harness(FakeCard(mission={'choice': {'control': 'advance'}}))
+        leaf = REG.get_action('press_prompt_cue').impl()
+        leaf.start(h.ctx(0))
+        self.assertEqual(leaf.tick(h.ctx(0)), F)
+
+
 if __name__ == '__main__':
     unittest.main()
