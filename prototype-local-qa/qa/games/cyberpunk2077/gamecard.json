@@ -666,7 +666,8 @@
       "class": "cutscene",
       "detect": [
         {
-          "letterbox": true
+          "letterbox": true,
+          "route_visible": false
         }
       ],
       "detect_plan": [
@@ -674,7 +675,8 @@
           "kind": "note",
           "note": "위아래 검은 띠. 컷신, 브레인댄스, 일부 대화 장면이 여기에 걸린다(추정). 건너뛰기 키는 추정이라 예산 동안 기다리면서 시도만 한다"
         }
-      ]
+      ],
+      "note": "route_visible false 조건(12-05): 고가 밑처럼 위 천장·아래 바닥이 어두운 게임 화면이 letterbox로 잡혀 cutscene 0.9가 됐다(18차 20261205-061625 72~234초·794초~끝, 건너뛰기 Space를 3초마다 눌렀다). 미니맵 경로가 보이면 컷신이 아니다. 라벨의 cutscene 44장은 letterbox가 하나도 참이 아니었다(kNN이 맞힌다). route_visible 신호가 없는 호출(research/offline.py의 규칙 분류)에서는 이 규칙이 맞지 않는다"
     },
     "intro_splash": {
       "class": "menu",
