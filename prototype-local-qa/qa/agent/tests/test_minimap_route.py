@@ -290,6 +290,17 @@ class BranchRingTest(unittest.TestCase):
         self.assertTrue(obs.visible)
         self.assertEqual(obs.branches, (obs.angle_deg,))
 
+    def test_fork_after_look_px_inside_the_ring_is_one_branch(self):
+        # look_px(22)까지 같은 길이고 그 뒤 원(40) 안에서 갈라지는 두 팔은 겨눌 점이 같아 하나로 낸다(지금 조향이 같다)
+        img = blank()
+        draw_line(img, [(BX, BY - 8), (BX, BY - 32), (BX - 36, BY - 72)])
+        draw_line(img, [(BX, BY - 32), (BX + 36, BY - 72)])
+        draw_arrow(img, BX, BY)
+        obs = detect_route(img, ROI, params=BRANCH_PARAMS)
+        self.assertTrue(obs.visible)
+        self.assertEqual(obs.branches, (obs.angle_deg,))
+        self.assertLess(abs(obs.angle_deg), 10)
+
     def test_thick_slanted_line_is_one_branch(self):
         # 굵은 비스듬한 선에서 주 갈래의 길과 호까지의 길이 굵기 안에서 갈라져 몇 도 차이의 같은 갈래가 둘 나왔다.
         # 주 갈래의 길이 지나는 호는 주 갈래 자신으로 본다.
@@ -395,6 +406,20 @@ class BranchRingTest(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertTrue(any('perception.minimap_route.branch_ring_px' in p
                                     for p in problems(branch_ring_px=bad)), bad)
+
+    def test_card_check_for_turn_deadzone_deg(self):
+        def problems(**extra):
+            d = copy.deepcopy(VIRTUAL_CARD)
+            d['perception'] = {'minimap_route': dict(copy.deepcopy(SPEC), **extra)}
+            return validate_card(d)
+
+        for ok in (8, 0, 45, 7.5, None):
+            with self.subTest(ok=ok):
+                self.assertEqual(problems(turn_deadzone_deg=ok), [])
+        for bad in (-1, 46, True, '8', float('nan')):
+            with self.subTest(bad=bad):
+                self.assertTrue(any('perception.minimap_route.turn_deadzone_deg' in p
+                                    for p in problems(turn_deadzone_deg=bad)), bad)
 
 
 if __name__ == '__main__':

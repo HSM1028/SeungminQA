@@ -433,6 +433,9 @@ def _check_minimap_route(spec: Any, out: list[str], screen: Any = None) -> None:
     if spec.get('branch_ring_px') is not None:
         if not _int(spec['branch_ring_px']) or not 0 <= spec['branch_ring_px'] <= 200:
             out.append(f'{w}.branch_ring_px: 0..200 정수여야 함')
+    if spec.get('turn_deadzone_deg') is not None:
+        if not _num(spec['turn_deadzone_deg']) or not 0 <= spec['turn_deadzone_deg'] <= 45:
+            out.append(f'{w}.turn_deadzone_deg: 0..45 숫자여야 함')
     arrow = spec.get('arrow')
     if isinstance(arrow, dict):
         a = arrow.get('area_px')

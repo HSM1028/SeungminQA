@@ -19,9 +19,9 @@ from agent.runtime.leaves import _key, look_units
 
 SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
 
-TURN_DEADZONE_DEG = 8.0
-"""이보다 작은 각도는 돌지 않는다. 같은 갈래의 겨눌 각도가 관측마다 7°쯤 흔들려(지도 회전에 겨눌 점이 따라 돌지 않는다,
-12-05 실측) 4로는 그 흔들림을 쫓아 좌우로 돌았다. 갈래 추적과 함께 쓴 녹화 재생에서 뒤집힘 151534 127 → 79, 154749 194 → 146."""
+TURN_DEADZONE_DEG = 4.0
+"""이보다 작은 각도는 돌지 않는다. 카드 perception.minimap_route.turn_deadzone_deg가 있으면 그 값을 쓴다(게임마다 겨눌 각도의
+흔들림이 다르다. 사이버펑크는 8)."""
 TURN_GAIN = 0.5
 """남은 각도의 몇 할을 한 틱에 돌리는가. 캡처 지연 동안 같은 보정을 겹쳐 보내 지나치는 것을 줄인다."""
 MAX_TURN_DEG = 30.0
@@ -66,7 +66,8 @@ class RouteSteer:
     받아들이지 못하면(막힘 돌아가기·배회 뒤) 놓는다. 틀린 갈래에 묶였을 때 빠져나오는 길은 BT의 막힘 돌아가기다.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, deadzone_deg: float = TURN_DEADZONE_DEG) -> None:
+        self.deadzone_deg = float(deadzone_deg)  # 이보다 작은 각도는 돌지 않는다
         self._turn_sign = 0                       # 직전 회전 방향(+1 오른쪽, -1 왼쪽)
         self._track: Optional[float] = None       # 따르는 가지의 각도(이번에 돌린 만큼 뺀 예상값)
         self._prev: Optional[float] = None        # 직전에 받아들인 판독(캡처 지연으로 돌린 것이 아직 안 보일 때)
@@ -126,7 +127,7 @@ class RouteSteer:
         """받아들인 각도를 한 걸음의 조향으로 바꾸고 따르는 각도(_track)를 갱신한다."""
         if abs(angle) > BEHIND_DEG and self._turn_sign:
             angle = self._turn_sign * abs(angle)
-        if abs(angle) > TURN_DEADZONE_DEG:
+        if abs(angle) > self.deadzone_deg:
             turn = max(-MAX_TURN_DEG, min(MAX_TURN_DEG, angle * TURN_GAIN))
             self._turn_sign = 1 if turn > 0 else -1
             self._track = angle - turn
@@ -198,6 +199,9 @@ class FollowMinimapRoute:
         self._t0 = 0
 
     def start(self, ctx) -> None:
+        spec = ctx.services['card'].minimap_route() or {}
+        dz = spec.get('turn_deadzone_deg')
+        self._steer.deadzone_deg = TURN_DEADZONE_DEG if dz is None else float(dz)
         self._forward = _key(ctx, 'forward')
         self._sprint = _key(ctx, 'sprint')
         self._t0 = ctx.now_ns

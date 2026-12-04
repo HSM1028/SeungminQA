@@ -269,6 +269,7 @@ CARD_KEYS = {
         '끊긴 경로를 잇는 닫기 연산의 지름, 없거나 0이면 잇지 않는다)} 경로선의 색과 최소 길이·넓이, '
         '"look_px": 정수 >= 1, "seed_slack_px": 숫자 >= 0, "bottom_band"?: 0 이상 1 미만(기본 0.0, 미니맵 아래에서 뺄 비율), '
         '"branch_ring_px"?: 정수 0..200(화살표 둘레 이 반지름의 원과 만나는 갈래를 신호 route_branches로 낸다, 없거나 0이면 내지 않는다), '
+        '"turn_deadzone_deg"?: 숫자 0..45(경로 잎이 이보다 작은 각도는 돌지 않는다, 기본 4), '
         '"roi"?: 사각형(기본 screen.hud_rois.minimap, 둘 다 없으면 오류)} '
         '있으면 지각이 신호 route_visible·route_bearing을 내고 BT 가지 follow_route가 켜진다 (minimap_route()). '
         '픽셀 값은 모두 ROI 안의 픽셀이다. 코어에 기본값이 없어(기본값이 곧 한 게임의 상수가 된다) '

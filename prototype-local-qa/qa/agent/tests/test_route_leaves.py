@@ -32,8 +32,14 @@ def swing(k: int) -> float:
     return 17.0 if k % 2 else 0.0
 
 
-def make_card(units_per_degree=20, forward=True, sprint=True) -> GameCard:
+def make_card(units_per_degree=20, forward=True, sprint=True, deadzone=None) -> GameCard:
     card = sim_card()
+    if deadzone is not None:
+        card['screen'] = {'hud_rois': {'minimap': [0.85, 0.035, 0.969, 0.27]}}
+        card['perception'] = {'minimap_route': {
+            'arrow': {'hsv_lo': [50, 100, 100], 'hsv_hi': [70, 255, 255], 'area_px': [10, 200]},
+            'route': {'hsv_lo': [5, 100, 100], 'hsv_hi': [25, 255, 255], 'min_extent_px': 10, 'min_area_px': 20},
+            'look_px': 5, 'seed_slack_px': 12, 'turn_deadzone_deg': deadzone}}
     card['controls']['look'] = {'units_per_degree': units_per_degree}
     if sprint:
         card['controls']['sprint'] = {'key': 'shift'}
@@ -114,7 +120,7 @@ class RouteSteerTest(unittest.TestCase):
         self.assertEqual(RouteSteer().step(-70.0, 0).turn_deg, -30.0)
 
     def test_deadzone_does_not_turn(self):
-        for angle in (-3.0, 4.0, 0.0, 8.0, -7.5):
+        for angle in (-3.0, 4.0, 0.0):
             got = RouteSteer().step(angle, 0)
             self.assertEqual((got.turn_deg, got.forward, got.sprint), (0.0, True, True), angle)
 
@@ -293,6 +299,22 @@ class BranchSetSteerTest(unittest.TestCase):
         br = rotated_set(17.0, 1)
         rig.step(br[0], branches=list(br), dt_ms=300)
         self.assertAlmostEqual(_diff(rig.leaf._steer._prev, BASE[0] + 17.0), 0.0, places=6)
+
+
+class CardDeadzoneTest(unittest.TestCase):
+    def test_default_deadzone_is_4(self):
+        self.assertEqual(dxs(Rig().step(6)[1]), [60])
+
+    def test_card_deadzone_is_used(self):
+        rig = Rig(card=make_card(deadzone=8))
+        self.assertEqual(rig.leaf._steer.deadzone_deg, 8.0)
+        self.assertEqual(dxs(rig.step(6)[1]), [])
+        self.assertEqual(dxs(rig.step(-7.5)[1]), [])
+        self.assertEqual(dxs(rig.step(10)[1]), [100])
+
+    def test_steer_constructor_takes_the_deadzone(self):
+        self.assertEqual(RouteSteer(8.0).step(6.0, 0).turn_deg, 0.0)
+        self.assertEqual(RouteSteer().step(6.0, 0).turn_deg, 3.0)
 
 
 class CombatSprintTest(unittest.TestCase):
