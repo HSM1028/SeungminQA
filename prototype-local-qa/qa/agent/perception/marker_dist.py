@@ -9,7 +9,11 @@ bb['objective_dist'] = {'m': 이번 읽기(int|None), 'raw': OCR 원문, 'valid'
                         'stable_m': 확정값(int|None), 'stable_t_ns': 확정한 읽기의 프레임 시각, 'reads': OCR을 돌린 횟수}
 (통째로 바꿔 쓴다). stable_m은 형식에 맞는 같은 값이 연달아 두 번 읽힐 때 생긴다. 지금 stable_m과 jump_m(100 M)보다
 크게 다른 값은 jump_reads(4)번 연달아 읽혀야 한다: 14차(20261205-050046) 1000번 읽기에서 마커가 화면 오른쪽 끝에 붙은 '500M'을
-'300M'·'200M'으로 2~3번 연달아 잘못 읽어 두 번 규칙으로는 가짜 확정이 3번 났다. 걸어서는 1~2초에 100 M를 못 간다(목표가 바뀌면 2초 늦게 확정된다). 사이에 틀리거나 다른 값이 끼면 짝만 끊기고
+'300M'·'200M'으로 2~3번 연달아 잘못 읽어 두 번 규칙으로는 가짜 확정이 3번 났다. 걸어서는 1~2초에 100 M를 못 간다(목표가 바뀌면 2초 늦게 확정된다).
+그 큰 변화가 의심스러운 읽기(마커가 화면 가장자리에 붙어 있다(edge가 'none'이 아님), 또는 읽은 숫자가 지금 stable_m 숫자의 일부라
+자리가 빠진 꼴이다: 500 -> '00'·'0'·'50')이면 suspect_reads(10, 2 Hz로 5초)번이 필요하다: 21차(20261205-070830) 382~385초에 오른쪽 끝에
+붙은 마커의 '500M'을 상자가 프레임 안인데도 '0M'·'00M'으로 4번 넘게 연달아 읽어 0 M가 확정됐다(앞의 '50'이 베이지 벽 위 이진화에서 사라진다).
+막지 않고 늦추기만 하므로 진짜로 그 값이면(목표가 바뀌어 50 M) 5초 뒤 확정된다. 사이에 틀리거나 다른 값이 끼면 짝만 끊기고
 지난 stable_m은 그대로 둔다(낡았는지는 읽는 쪽이 stable_t_ns로 본다). 마커가 안 보인 프레임은 OCR을 돌리지 않고 짝도 건드리지 않는다.
 stable_m이 바뀔 때 사건 perception/objective_dist{m, raw, t_ns}를 낸다.
 
@@ -49,8 +53,9 @@ class DistParams:
     chars: str = '0123456789M'
     pattern: str = r'^(\d{1,4})M$'
     hz: float = 2.0
-    jump_m: int = 100           # 아래 넷은 카드에서 읽지 않는다(실측으로 정한 판정 규칙)
+    jump_m: int = 100           # 아래 다섯은 카드에서 읽지 않는다(실측으로 정한 판정 규칙)
     jump_reads: int = 4
+    suspect_reads: int = 10
     near_band_m: int = 100
     near_tol_m: int = 5
 
@@ -100,6 +105,14 @@ def binarize(crop: np.ndarray, params: DistParams) -> np.ndarray:
     return cv2.copyMakeBorder(b, _BORDER, _BORDER, _BORDER, _BORDER, cv2.BORDER_CONSTANT, value=255)
 
 
+def dropped_digits(raw: str, stable_m: Optional[int]) -> bool:
+    """읽은 숫자가 stable_m 숫자보다 짧고 그 안에 들어 있다(자리가 빠진 꼴: 500 -> '00', '0', '50')."""
+    if stable_m is None:
+        return False
+    digits, ref = re.sub(r'\D', '', str(raw)), str(stable_m)
+    return 0 < len(digits) < len(ref) and digits in ref
+
+
 def parse_dist(text: str, params: DistParams) -> Optional[int]:
     """공백을 뺀 글자 전체가 pattern과 맞으면 첫 묶음의 정수, 아니면 None."""
     s = ''.join(str(text).split())
@@ -143,6 +156,7 @@ class MarkerDistReader:
         self._reads = 0
         self._run_m: Optional[int] = None        # 연달아 형식에 맞게 읽힌 같은 값
         self._run_len = 0                         # 그 값이 연달아 읽힌 횟수
+        self._suspect = 0                         # 큰 변화이면서 의심스러운 읽기 수(가장자리·빠진 자리)
         self._stable_m: Optional[int] = None
         self._stable_t_ns: Optional[int] = None
         self._stop = threading.Event()
@@ -183,7 +197,8 @@ class MarkerDistReader:
             self._last_frame_id = frame.frame_id
             try:
                 image = np.asarray(frame.image)
-                crop = label_crop(image, detect_marker(image, self._marker), self._params)
+                obs = detect_marker(image, self._marker)
+                crop = label_crop(image, obs, self._params)
                 binary = binarize(crop, self._params) if crop is not None else None
             except Exception as ex:
                 self._fail(ex)
@@ -213,8 +228,11 @@ class MarkerDistReader:
                 else:
                     self._run_len = self._run_len + 1 if self._agrees(m, self._run_m) else 1
                     self._run_m = m
-                    far = self._stable_m is not None and abs(m - self._stable_m) > self._params.jump_m
-                    if self._run_len >= (self._params.jump_reads if far else 2):
+                    p = self._params
+                    far = self._stable_m is not None and abs(m - self._stable_m) > p.jump_m
+                    suspect = far and (obs.edge != 'none' or dropped_digits(raw, self._stable_m))
+                    self._suspect += suspect
+                    if self._run_len >= (p.suspect_reads if suspect else p.jump_reads if far else 2):
                         changed = m != self._stable_m
                         self._stable_m = m
                         self._stable_t_ns = frame.t_ns
@@ -266,5 +284,5 @@ class MarkerDistReader:
             p50, p95 = (np.percentile(times, [50, 95]) if times else (0.0, 0.0))
             return {'processed': self._processed, 'errors': self._errors,
                     'last_error': self._last_error, 'available': self._available,
-                    'reads': self._reads, 'stable_m': self._stable_m,
+                    'reads': self._reads, 'stable_m': self._stable_m, 'suspect_reads': self._suspect,
                     'ocr_p50_ms': float(p50), 'ocr_p95_ms': float(p95)}

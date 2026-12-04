@@ -21,7 +21,7 @@
   받으므로(last_look_ns < t_ns) 낼 때 obs.t_ns > last_look_ns + settle_ms를 요구한다. 유효한 다른 편향(dist 포함)을 덮어쓴다.
 
 상태(state): idle(끝을 센다) -> want(후보를 낼 차례) -> sent(낸 heading의 ack를 기다림) -> trying(받아들여져 판정 중)
-  -> done(성공) | want(실패, 다음 후보) | exhausted(후보가 다 떨어짐. 목표가 바뀔 때까지 더 내지 않는다).
+  -> done(성공) | want(실패, 다음 후보) | exhausted(후보가 다 떨어짐. 아래 '다시 무장'까지 더 내지 않는다).
   want에서 마커가 가장자리에 붙어 있으면 seek_sent(찾기 heading의 ack를 기다림) -> seeking(돌고 있음) -> want.
 ack(sent): 내 id의 ack가 applied True면 그 오프셋을 쓴 것으로 기록하고 trying으로 간다(until_ns는 낼 때 그대로). 남은 시간이 heading_ms의 절반 미만일 때 온 applied True는 판정할 시간이 없어
   받아들여지지 않은 것으로 친다. applied False(이유 무관)이면 같은 오프셋으로 want로 돌아가 resend_ms(1초) 뒤 새 id로 다시 낸다.
@@ -55,12 +55,17 @@ ack(sent): 내 id의 ack가 applied True면 그 오프셋을 쓴 것으로 기�
   (오래 걷다 끊겨도 다시 낸다: 지시 그대로. 나쁜 방향이면 max_interrupts까지 되풀이할 수 있다)(18차: 13번 가운데 9번이 halted였다.
   대부분 gameplay를 cutscene으로 잘못 읽은 구간과 막힘 복구였는데 timeout으로 세어 -20도가 네 번 '실패'했다).
   실패한 오프셋은 기억하고 다음 후보로 간다. 성공하면 기억을 비운다.
+다시 무장(exhausted 뒤): 소진된 지 exhausted_reset_ms(120초, 게임 화면이 아니던 시간 포함)가 지났거나 그 뒤 route_end가
+  exhausted_reset_ends(4)번 늘면 실패 기억(쓴 오프셋·보낸 수·중단 수)을 비우고 idle에서 새 에피소드로 끝을 센다(loop_heading_rearm).
+  시작 자리나 시점이 달라지면 같은 오프셋도 다른 길이다(20차 20261205-065130: 157초에 여섯 오프셋이 모두 timeout으로 소진된 뒤
+  남은 740초 동안 heading이 한 번도 안 나왔다). 다시 무장하게 한 끝은 새 에피소드의 첫 끝으로 센다. 소진 횟수는 stats exhausted로 남는다.
 목표(bb.objective.id)가 바뀌면 센 끝, 쓴 오프셋, 상태를 모두 새로 잡는다(누적 통계 issued·ok·failed·loops_seen은 남는다).
 사건(src mission): loop_heading_set, loop_heading_result, loop_heading_retry, loop_heading_seek, loop_heading_unseen,
-loop_heading_exhausted. 키는 contracts.EVENT_DATA 참고.
+loop_heading_exhausted, loop_heading_rearm. 키는 contracts.EVENT_DATA 참고.
 카드 mission.loop_heading(모두 선택): offsets_deg [-20, 20, -60, 60, -100, 100], loops 2, loop_window_ms 180000, heading_ms 25000,
 step_m 25, far_m 75, fail_hold_ms 3000, fresh_ms 5000, settle_ms 100, max_resend 5, min_walk_ms 10000, max_interrupts 5,
-seek_deg 60, seek_behind_deg 150, seek_ms 2000, seek_turn_max_deg 360, seek_max_sends 12.
+seek_deg 60, seek_behind_deg 150, seek_ms 2000, seek_turn_max_deg 360, seek_max_sends 12,
+exhausted_reset_ms 120000, exhausted_reset_ends 4.
 perception.marker_dist와 perception.quest_marker가 있어야 켜진다(loop_heading_enabled).
 """
 from __future__ import annotations
@@ -74,10 +79,11 @@ SRC = 'mission'
 HEADING_DEFAULTS = {'offsets_deg': [-20, 20, -60, 60, -100, 100], 'loops': 2, 'loop_window_ms': 180000,
                     'heading_ms': 25000, 'step_m': 25, 'far_m': 75, 'fail_hold_ms': 3000, 'fresh_ms': 5000,
                     'settle_ms': 100, 'max_resend': 5, 'resend_ms': 1000, 'min_walk_ms': 10000, 'max_interrupts': 5,
-                    'seek_deg': 60, 'seek_behind_deg': 150, 'seek_ms': 2000, 'seek_turn_max_deg': 360, 'seek_max_sends': 12}
+                    'seek_deg': 60, 'seek_behind_deg': 150, 'seek_ms': 2000, 'seek_turn_max_deg': 360, 'seek_max_sends': 12,
+                    'exhausted_reset_ms': 120000, 'exhausted_reset_ends': 4}
 """mission.loop_heading에서 적지 않은(또는 쓸 수 없는) 값."""
 _POSITIVE = ('loop_window_ms', 'heading_ms', 'step_m', 'far_m', 'fail_hold_ms', 'fresh_ms', 'settle_ms', 'resend_ms',
-             'min_walk_ms', 'seek_deg', 'seek_behind_deg', 'seek_ms', 'seek_turn_max_deg')
+             'min_walk_ms', 'seek_deg', 'seek_behind_deg', 'seek_ms', 'seek_turn_max_deg', 'exhausted_reset_ms')
 _EDGES = ('left', 'right', 'behind')
 """찾기를 낼 marker_edge 값. 'none'은 화면 안이고, 그 밖의 값은 무시한다."""
 _NORMAL_ENDS = ('until', 'released')
@@ -108,7 +114,7 @@ class LoopHeading:
         section = section if isinstance(section, dict) else {}
         p: dict[str, Any] = {k: float(section[k]) if _finite(section.get(k)) and section[k] > 0
                              else float(HEADING_DEFAULTS[k]) for k in _POSITIVE}
-        for k in ('loops', 'max_resend', 'max_interrupts', 'seek_max_sends'):
+        for k in ('loops', 'max_resend', 'max_interrupts', 'seek_max_sends', 'exhausted_reset_ends'):
             v = section.get(k)
             p[k] = v if _is_int(v) and v >= 1 else HEADING_DEFAULTS[k]
         offsets = section.get('offsets_deg')
@@ -128,6 +134,7 @@ class LoopHeading:
         self._loops_seen = 0
         self._retries = 0
         self._unseen = 0
+        self._exhausted = 0                             # 후보가 다 떨어진 횟수(다시 무장해도 남는다)
         self._reset()
 
     def _reset(self) -> None:
@@ -151,6 +158,8 @@ class LoopHeading:
         self._seek_sends = 0                            # 이번 찾기 단계에서 보낸 찾기 heading 수
         self._seek_deg_now = 0.0
         self._seek_t0 = 0                               # 지금 찾기가 받아들여진 시각
+        self._exhausted_at_ns = 0                       # exhausted에 들어간 시각
+        self._exhausted_ends = 0                        # 그 뒤 늘어난 route_end 수
 
     def _see_min(self, m: Optional[int]) -> None:
         if m is not None and (self._ep_min is None or m < self._ep_min):
@@ -176,6 +185,8 @@ class LoopHeading:
             if n > self._last_n:
                 new_end_t = t if t is not None else now_ns
             self._last_n = n
+        if self._state == 'exhausted':
+            self._rearm_check(now_ns, new_end_t is not None)
         if new_end_t is not None and self._state in ('idle', 'done'):
             self._count_end(new_end_t, m)
         if self._state in ('want', 'sent', 'seek_sent', 'seeking') or (self._state in ('idle', 'done')
@@ -255,6 +266,24 @@ class LoopHeading:
             self._ends = []
             self._state = 'want'
 
+    def _rearm_check(self, now_ns: int, new_end: bool) -> None:
+        """exhausted에서 exhausted_reset_ms가 지났거나 route_end가 exhausted_reset_ends번 늘면 실패 기억을 비우고 idle로 간다."""
+        if new_end:
+            self._exhausted_ends += 1
+        after_ms = (now_ns - self._exhausted_at_ns) / 1e6
+        if after_ms >= self._p['exhausted_reset_ms']:
+            cause = 'time'
+        elif self._exhausted_ends >= self._p['exhausted_reset_ends']:
+            cause = 'ends'
+        else:
+            return
+        self._emit(SRC, 'loop_heading_rearm', {'cause': cause, 'after_ms': round(after_ms), 'ends': self._exhausted_ends,
+                                               'tried': list(self._tried), 'exhausted': self._exhausted})
+        self._tried = []
+        self._sends = {}
+        self._interrupts = {}
+        self._end_episode('idle')
+
     # ---------------------------------------------------------- 내기
 
     def _issue(self, bb, obs, now_ns: int, m: Optional[int], last_look_ns: Optional[int]) -> None:
@@ -263,6 +292,9 @@ class LoopHeading:
         offset = self._next_offset()
         if offset is None:
             self._state = 'exhausted'
+            self._exhausted += 1
+            self._exhausted_at_ns = now_ns
+            self._exhausted_ends = 0
             self._emit(SRC, 'loop_heading_exhausted', {'tried': list(self._tried), 'loops': self._loops_seen,
                                                        'start_m': self._start_m})
             return
@@ -464,4 +496,4 @@ class LoopHeading:
 
     def stats(self) -> dict:
         return {'issued': self._issued, 'ok': self._ok, 'failed': self._failed, 'retries': self._retries,
-                'unseen': self._unseen, 'state': self._state, 'tried': list(self._tried), 'loops_seen': self._loops_seen, 'ep_min_m': self._ep_min}
+                'unseen': self._unseen, 'exhausted': self._exhausted, 'state': self._state, 'tried': list(self._tried), 'loops_seen': self._loops_seen, 'ep_min_m': self._ep_min}

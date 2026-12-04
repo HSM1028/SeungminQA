@@ -388,6 +388,59 @@ class HeadingTest(unittest.TestCase):
         self.assertEqual(len([e for e in self.events if e[1] == 'loop_heading_exhausted']), 1)
         self.assertEqual(self.h.stats()['issued'], 1)
 
+    # ---------------------------------------------------------- 다시 무장 (20차 20261205-065130)
+
+    def exhaust(self, section=None):
+        """후보 하나(-20)를 timeout 실패로 써서 exhausted로 간다."""
+        self.make(dict({'offsets_deg': [-20]}, **(section or {})))
+        self.trying(500)
+        while self.state() != 'exhausted' and self.t < 60_000:
+            self.tick(500)                                 # timeout 실패 틱에 다음 후보가 없어 소진된다
+        self.assertEqual((self.state(), self.h.stats()['exhausted']), ('exhausted', 1))
+
+    def rearms(self):
+        return [e[2] for e in self.events if e[1] == 'loop_heading_rearm']
+
+    def test_exhausted_rearms_after_the_reset_time(self):
+        self.exhaust()
+        self.hold(500, 119_900)
+        self.assertEqual((self.state(), self.rearms()), ('exhausted', []))
+        self.tick(500)
+        self.assertEqual(self.rearms(), [{'cause': 'time', 'after_ms': 120000, 'ends': 0, 'tried': [-20.0], 'exhausted': 1}])
+        self.assertEqual((self.state(), self.h.stats()['tried'], self.h.stats()['exhausted']), ('idle', [], 1))
+        self.ends(2)                                       # 새 에피소드: 고리를 다시 세어 같은 오프셋을 다시 낸다
+        sets = [e[2] for e in self.events if e[1] == 'loop_heading_set']
+        self.assertEqual([s['offset'] for s in sets], [-20.0, -20.0])
+
+    def test_exhausted_rearms_after_enough_route_ends_and_counts_the_last_one(self):
+        self.exhaust()
+        self.ends(3)
+        self.assertEqual(self.state(), 'exhausted')
+        self.ends(1)                                       # 넷째 끝: 다시 무장하고 새 에피소드의 첫 끝으로 센다
+        self.assertEqual([(r['cause'], r['ends']) for r in self.rearms()], [('ends', 4)])
+        self.assertEqual((self.state(), len(self.h._ends)), ('idle', 1))
+        self.ends(1)
+        self.assertEqual(self.state(), 'sent')
+
+    def test_rearm_values_from_card_and_the_count_survives(self):
+        self.exhaust({'exhausted_reset_ms': 5000, 'exhausted_reset_ends': 2})
+        self.hold(500, 5_000)
+        self.assertEqual([r['cause'] for r in self.rearms()], ['time'])
+        self.ends(2)
+        self.ack(True)
+        self.tick(500)
+        self.hold(500, 25_000)                             # 다시 소진
+        self.assertEqual((self.state(), self.h.stats()['exhausted']), ('exhausted', 2))
+        self.ends(2)
+        self.assertEqual([(r['cause'], r['exhausted']) for r in self.rearms()], [('time', 1), ('ends', 2)])
+
+    def test_rearm_time_runs_while_not_in_gameplay(self):
+        self.exhaust()
+        self.hold(500, 120_000, state='menu', belief_class='menu')   # 게이트가 닫혀 있는 동안은 보지 않는다
+        self.assertEqual(self.rearms(), [])
+        self.tick(500)                                     # 게임 화면으로 돌아온 첫 틱
+        self.assertEqual([r['cause'] for r in self.rearms()], ['time'])
+
     # ---------------------------------------------------------- 중단·걸은 시간 (18차 20261205-061625)
 
     def end_heading(self, reason, t_ms=None, bias_id=None) -> None:
