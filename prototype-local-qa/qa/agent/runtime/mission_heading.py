@@ -30,6 +30,8 @@ ack(sent): 내 id의 ack가 applied True면 그 오프셋을 쓴 것으로 기�
 고리 판정: 끝마다 확정 거리(stable_m, 낡았으면 None)를 붙인다. 첫 끝의 값이 start_m이다. 끝은 stable_m이 start_m - step_m
   아래가 아닐 때만(거리를 모르면 포함) 센다. 더 가까워진 끝(진전)은 그 값을 새 start_m으로 삼아 세기를 처음부터 다시 시작한다.
   loop_window_ms 안에 loops개가 모이면 고리다(loops_seen). 성공(done)한 뒤 고리는 처음부터 다시 센다.
+  마지막으로 본 신선한 확정 거리가 stall_near_m(100) 이하면 끝을 세지 않는다(아래 거리 정체의 가까움 가드와 같다): 목표 근처에서는
+  경로가 끝나는 게 정상이라 같은 거리로 두 번 끝나기 쉽고, 그때 heading이 NPC에게서 떼어 놓는다(24차 20261205-080558 10~45 M).
 거리 정체: idle·done에서 신선한 확정 거리의 최저(stall_min)가 stall_ms(75초) 넘게 내려가지 않으면 route_end 수와 상관없이
   에피소드를 시작한다(want, loop_heading_stall. 고리 조건과 둘 중 먼저 오는 쪽). 사람은 선 끝 고리를 세지 않는다: 1분쯤 돌아다녔는데
   숫자가 안 줄면 마커를 보고 그쪽으로 걷는다(23차 20261205-074714: route_end가 229초 간격으로 2번뿐이라 15분 내내 500 M인데 heading 0번).
@@ -219,7 +221,8 @@ class LoopHeading:
             self._last_n = n
         if self._state == 'exhausted':
             self._rearm_check(now_ns, new_end_t is not None)
-        if new_end_t is not None and self._state in ('idle', 'done'):
+        near = self._near(m)
+        if new_end_t is not None and self._state in ('idle', 'done') and not near:
             self._count_end(new_end_t, m)
         self._stall_tick(now_ns, m)
         if self._state in ('want', 'sent', 'seek_sent', 'seeking') or (self._state in ('idle', 'done')
@@ -319,6 +322,11 @@ class LoopHeading:
             self._loops_seen += 1
             self._ends = []
             self._state = 'want'
+
+    def _near(self, m: Optional[int]) -> bool:
+        """지금(낡았으면 마지막으로 본) 확정 거리가 stall_near_m 이하다. 목표 근처라 고리·정체로 heading을 시작하지 않는다."""
+        last = m if m is not None else self._stall_last_m
+        return last is not None and last <= self._p['stall_near_m']
 
     def _stall_tick(self, now_ns: int, m: Optional[int]) -> None:
         """정체 시계를 올리고, idle·done에서 stall_ms가 지나면 에피소드를 시작한다(고리 조건과 별개)."""
