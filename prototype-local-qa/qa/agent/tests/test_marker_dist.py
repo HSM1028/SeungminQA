@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 from agent.contracts import Blackboard, Frame
-from agent.perception.marker_dist import DistParams, MarkerDistReader, binarize, label_crop, parse_dist
+from agent.perception.marker_dist import DistParams, MarkerDistReader, binarize, dropped_digits, label_crop, parse_dist
 from agent.perception.ocr import OcrUnavailable, TesseractOcr
 from agent.perception.quest_marker import MarkerObs, MarkerParams
 from agent.tests.test_ocr import FakeRun
@@ -55,7 +55,7 @@ class DistParamsTest(unittest.TestCase):
         p = DistParams.from_spec({})
         self.assertEqual((p.box_px, p.ref_width, p.scale, p.level, p.chars, p.pattern, p.hz),
                          ((-24.0, 10.0, 24.0, 27.0), 1280, 5, 0.75, '0123456789M', r'^(\d{1,4})M$', 2.0))
-        self.assertEqual((p.jump_m, p.jump_reads), (100, 4))
+        self.assertEqual((p.jump_m, p.jump_reads, p.suspect_reads), (100, 4, 10))
 
     def test_overrides(self):
         p = DistParams.from_spec({'box_px': [-10, 5, 10, 20], 'scale': 3, 'level': 0.5, 'hz': 4})
@@ -252,6 +252,41 @@ class ReaderTest(unittest.TestCase):
         outs = [rig.step()['stable_m'] for _ in range(4)]
         self.assertEqual(outs, [15, 15, 15, 500])
         self.assertEqual([e[2]['m'] for e in rig.events], [15, 500])
+
+    def test_edge_marker_far_jump_needs_ten_reads(self):
+        # 21차(20261205-070830) 382~385초: 오른쪽 끝에 붙은 마커의 '500M'을 '0M'·'00M'으로 4번 넘게 읽어 0 M가 확정됐다
+        rig = Rig(['500M', '500M'] + ['0M', '00M'] * 5)
+        rig.step(); rig.step()
+        rig.seen_img = marker_frame(cx=1262)                     # x 0.986 >= 1 - edge_margin: right
+        outs = [rig.step()['stable_m'] for _ in range(10)]
+        self.assertEqual(outs, [500] * 9 + [0])                  # 막지 않고 늦춘다(5초)
+        self.assertEqual(rig.reader.stats()['suspect_reads'], 10)
+
+    def test_edge_marker_near_change_is_unaffected(self):
+        rig = Rig(['500M', '500M', '550M', '550M'])
+        rig.step(); rig.step()
+        rig.seen_img = marker_frame(cx=1262)
+        self.assertEqual([rig.step()['stable_m'] for _ in range(2)], [500, 550])
+        self.assertEqual(rig.reader.stats()['suspect_reads'], 0)
+
+    def test_dropped_digit_far_jump_needs_ten_reads_on_screen_too(self):
+        rig = Rig(['500M', '500M'] + ['00M'] * 4 + ['500M'])
+        rig.step(); rig.step()
+        outs = [rig.step()['stable_m'] for _ in range(5)]
+        self.assertEqual(outs, [500] * 5)
+        self.assertEqual([e[2]['m'] for e in rig.events], [500])
+
+    def test_on_screen_far_jump_still_needs_four(self):
+        rig = Rig(['500M', '500M'] + ['1200M'] * 4)              # 목표가 바뀌어 더 멀어졌다: 빠진 자리가 아니다
+        rig.step(); rig.step()
+        self.assertEqual([rig.step()['stable_m'] for _ in range(4)], [500, 500, 500, 1200])
+
+    def test_dropped_digits(self):
+        for raw, stable, want in (('00M', 500, True), ('0M', 500, True), ('50M', 500, True), ('300M', 500, False),
+                                  ('1200M', 500, False), ('5M', 15, True), ('00M', None, False), ('M', 500, False),
+                                  ('60M', 500, False)):
+            with self.subTest(raw=raw, stable=stable):
+                self.assertEqual(dropped_digits(raw, stable), want)
 
     def test_near_range_reads_within_tolerance_agree(self):
         # 걸으면서 가까운 거리를 읽으면 매번 몇 M씩 바뀐다(42, 39, 36). 100 M 아래에서는 5 M 차이까지 같은 값으로 본다
