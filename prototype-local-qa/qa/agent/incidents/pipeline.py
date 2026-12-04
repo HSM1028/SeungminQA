@@ -66,6 +66,7 @@ class IncidentPipeline:
             for det, (_, input_kinds, st) in zip(self._detectors, self._det_stats):
                 if not input_kinds or kind in input_kinds:
                     st['events'] += 1
+                own = getattr(det, 'suppressed', 0) or 0
                 try:
                     found = det.feed(event)
                 except Exception:
@@ -74,6 +75,8 @@ class IncidentPipeline:
                     st['judged'] = getattr(det, 'judged', None)
                     continue
                 st['judged'] = getattr(det, 'judged', None)
+                # 탐지기가 스스로 걸러 낸 후보(Detector.suppressed)도 그 탐지기의 억제로 센다
+                st['suppressed'] += (getattr(det, 'suppressed', 0) or 0) - own
                 for cand in found:
                     data = self._publish(cand)
                     if data is None:

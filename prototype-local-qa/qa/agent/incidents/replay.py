@@ -135,6 +135,13 @@ def _format(session_dir: str, result: dict) -> str:
         n = cmp['by_kind'][kind]
         lines.append(f"  {kind}: 기록 {n['recorded']} / 재생 {n['replayed']}")
     lines.append(f"같음: {'예' if cmp['same'] else '아니오'}")
+    # R0 "탐지기 가동 표"(report/render.py의 _detector_state)와 같은 상태 글자를 쓴다
+    lines.append('탐지기별(받은 사건 / 판정 / 후보 / 억제 / 오류):')
+    for name, st in result['stats']['detectors'].items():
+        state = ('입력 없음' if not st['events'] else
+                 '판정 없음' if st['judged'] is not None and not st['judged'] else '가동')
+        lines.append(f"  {name}: {st['events']} / {st['judged']} / {st['candidates']} / "
+                     f"{st['suppressed']} / {st['errors']} {state}")
     for cand in cmp['missing']:
         lines.append(f'  빠짐(기록에만 있음): {_brief(cand)}')
     for cand in cmp['extra']:

@@ -2,6 +2,8 @@
 
 지각이 내는 신호(snap['obs'].signals의 route_visible, route_bearing)를 읽어 시점을 돌리고 앞으로 걷는다.
 조향 규칙은 RouteSteer에 있고(입력을 보내지 않는다), 잎은 그 결과를 입력으로 바꾼다.
+갈래 신호 route_branches(후보 각도 목록)가 오면 두 관측 사이 지도 회전을 갈래 묶음 전체로 추정해 따르던 갈래를 계속 따른다
+(미니맵은 시점과 함께 돌아 탐지기의 주 갈래가 회전마다 바뀌어도 좌우로 떨지 않는다. 자기 회전량은 쓰지 않는다).
 관측 한 장에 한 번만 움직인다(같은 frame_id로는 다시 돌지 않는다). 막힘은 이 잎이 다루지 않고 BT의 stuck 가지가 맡는다.
 서비스(ctx.services): card, route_stats(dict, 없으면 통계를 적지 않는다).
 """
@@ -17,7 +19,9 @@ from agent.runtime.leaves import _key, look_units
 
 SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
 
-TURN_DEADZONE_DEG = 4.0
+TURN_DEADZONE_DEG = 8.0
+"""이보다 작은 각도는 돌지 않는다. 같은 갈래의 겨눌 각도가 관측마다 7°쯤 흔들려(지도 회전에 겨눌 점이 따라 돌지 않는다,
+12-05 실측) 4로는 그 흔들림을 쫓아 좌우로 돌았다. 갈래 추적과 함께 쓴 녹화 재생에서 뒤집힘 151534 127 → 79, 154749 194 → 146."""
 TURN_GAIN = 0.5
 """남은 각도의 몇 할을 한 틱에 돌리는가. 캡처 지연 동안 같은 보정을 겹쳐 보내 지나치는 것을 줄인다."""
 MAX_TURN_DEG = 30.0
@@ -31,6 +35,10 @@ SWITCH_N = 4
 """다른 가지가 이만큼 연달아 서로 맞게 나오면 그쪽으로 바꾼다(경로가 정말 바뀐 경우)."""
 RESYNC_MS = 1000.0
 """따르던 각도를 이보다 오래 받아들이지 못했으면 다음 판독을 그대로 받는다."""
+MATCH_DEG = 12.0
+"""지도 회전을 맞춘 뒤 두 갈래를 같은 갈래로 보는 각도 차."""
+MAX_SHIFT_DEG = 45.0
+"""두 관측 사이 지도 회전으로 볼 최대 각도. 이보다 크게 돈 것으로 맞추는 가설은 세우지 않는다."""
 FORWARD_MAX_DEG = 60.0
 SPRINT_MAX_DEG = 20.0
 
@@ -50,6 +58,12 @@ class RouteSteer:
     """경로 각도 판독을 한 걸음의 조향(Steer)으로 바꾼다. 입력을 보내지 않고 시계도 읽지 않는다(시각은 호출자가 준다).
 
     튀는 판독은 None이다(이번 관측은 돌지도 걷기를 바꾸지도 않는다). 예상 각도는 돌린 각도(도)를 빼서 센다.
+    갈래 묶음(branches)이 두 관측 모두 2개 이상이면 묶음끼리 맞춰 지도 회전을 추정하고, 직전에 따르던 갈래가 그 회전 뒤
+    어디 있는지로 이번 갈래를 고른다(주 판독과 달라도 된다). 회전 가설은 직전 묶음의 갈래 두 개 이상이 MATCH_DEG 안에서
+    맞아야 세운다. 맞추지 못하면 위의 판독 규칙으로 넘어간다.
+    맞추는 동안에는 주 판독이 오래 다른 갈래를 가리켜도 바꾸지 않는다(주 판독이 지도 회전마다 갈래를 바꾸던 것이 떨림의
+    원인이었다). 따르던 갈래는 묶음에서 사라지거나(경로가 다시 그려짐), 묶음이 하나 이하가 되거나, RESYNC_MS 동안
+    받아들이지 못하면(막힘 돌아가기·배회 뒤) 놓는다. 틀린 갈래에 묶였을 때 빠져나오는 길은 BT의 막힘 돌아가기다.
     """
 
     def __init__(self) -> None:
@@ -58,17 +72,58 @@ class RouteSteer:
         self._prev: Optional[float] = None        # 직전에 받아들인 판독(캡처 지연으로 돌린 것이 아직 안 보일 때)
         self._track_ns: Optional[int] = None      # 따르는 가지를 마지막으로 받아들인 시각
         self._cand: list[float] = []              # 따르는 가지와 다른 판독이 연달아 나온 것
+        self._set: tuple[float, ...] = ()         # 마지막으로 받아들인 관측의 갈래 묶음
         self.seen = 0
         self.accepted = 0
         self.jumps = 0
         self.switches = 0
+        self.alt = 0                              # 받아들인 조향 가운데 주 판독과 다른 갈래를 따른 수
 
-    def step(self, bearing_deg: float, t_ns: int) -> Optional[Steer]:
+    def step(self, bearing_deg: float, t_ns: int, branches: tuple[float, ...] = ()) -> Optional[Steer]:
         self.seen += 1
         angle = float(bearing_deg)
+        picked = self._match_set(t_ns, branches)
+        if picked is not None:
+            self.accepted += 1
+            if _diff(picked, angle) > 1e-6:
+                self.alt += 1
+            self._cand = []
+            self._prev = picked
+            self._track_ns = t_ns
+            self._set = tuple(branches)
+            return self._steer_to(picked)
         if not self._accept(angle, t_ns):
             return None
         self.accepted += 1
+        self._set = tuple(branches)
+        return self._steer_to(angle)
+
+    def _match_set(self, t_ns: int, branches: tuple[float, ...]) -> Optional[float]:
+        """직전 묶음과 이번 묶음을 맞춰 지도 회전을 추정하고, 따르던 갈래가 이번 묶음 어디 있는지 돌려준다. 못 맞추면 None."""
+        fresh = self._track is None or (t_ns - self._track_ns) / 1e6 > RESYNC_MS
+        if fresh or len(self._set) < 2 or len(branches) < 2 or self._prev is None:
+            return None
+        best = None
+        for p in self._set:
+            for c in branches:
+                shift = (c - p + 180.0) % 360.0 - 180.0
+                if abs(shift) > MAX_SHIFT_DEG:
+                    continue
+                miss = [min(_diff(q + shift, x) for x in branches) for q in self._set]
+                if sum(m <= MATCH_DEG for m in miss) < 2:    # 갈래 한 쌍이 우연히 맞는 가설은 회전으로 보지 않는다
+                    continue
+                cost = sum(min(m, MATCH_DEG) for m in miss)
+                key = (cost, abs(shift))
+                if best is None or key < best[0]:
+                    best = (key, shift)
+        if best is None:
+            return None
+        expected = self._prev + best[1]
+        picked = min(branches, key=lambda x: _diff(x, expected))
+        return picked if _diff(picked, expected) <= MATCH_DEG else None
+
+    def _steer_to(self, angle: float) -> Steer:
+        """받아들인 각도를 한 걸음의 조향으로 바꾸고 따르는 각도(_track)를 갱신한다."""
         if abs(angle) > BEHIND_DEG and self._turn_sign:
             angle = self._turn_sign * abs(angle)
         if abs(angle) > TURN_DEADZONE_DEG:
@@ -98,12 +153,19 @@ class RouteSteer:
         return True
 
 
-STAT_KEYS = ('obs', 'accepted', 'jumps', 'switches', 'moves')
+STAT_KEYS = ('obs', 'accepted', 'jumps', 'switches', 'alt', 'moves')
 
 
 def _bump(stats, name: str, n: int = 1) -> None:
     if isinstance(stats, dict):
         stats[name] = stats.get(name, 0) + n
+
+
+def _branches(raw) -> tuple[float, ...]:
+    """route_branches 신호를 갈래 각도 튜플로 거른다. list·tuple이 아니면 빈 튜플, 원소는 bool이 아닌 유한한 숫자만 남긴다."""
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    return tuple(float(x) for x in raw if not isinstance(x, bool) and isinstance(x, Real) and math.isfinite(x))
 
 
 class FollowMinimapRoute:
@@ -118,7 +180,11 @@ class FollowMinimapRoute:
     gameplay가 아닌 관측에서 키를 뗄 때 함께 지우고, 지운 뒤에는 새 조향을 받아들일 때까지 hold를 보내지 않는다.
     조향 상태와 마지막 관측 기록은 halt를 거쳐도 남긴다(낡은 조향 상태는 RESYNC_MS가 정리한다).
     보내기가 거절되면 전진·달리기를 떼고 FAILURE.
-    통계(services['route_stats']가 dict일 때): obs(소비한 새 관측 수), accepted, jumps, switches, moves.
+    신호 combat이 True(bool)인 관측에서 받아들인 조향이 전진이면 각도와 무관하게 달리기도 누른다(전투 지역을 달려서 지나간다).
+    갈래 신호 route_branches가 list나 tuple이면 숫자(bool 아님, 유한)인 원소만 갈래 묶음으로 쓴다. 그 밖의 값은 묶음 없음이고
+    갈래 신호 때문에 FAILURE를 내지 않는다.
+    통계(services['route_stats']가 dict일 때): obs(소비한 새 관측 수), accepted, jumps, switches,
+    alt(받아들인 조향 가운데 주 판독과 다른 갈래를 따른 수), moves.
     """
 
     def __init__(self, ms: float = 20_000) -> None:
@@ -154,12 +220,15 @@ class FollowMinimapRoute:
             if ctx.services['card'].state_class(obs.state) != 'gameplay':
                 self._stop(ctx)
                 return self._running(ctx)
-            jumps, switches = self._steer.jumps, self._steer.switches
-            steer = self._steer.step(bearing, obs.t_ns)
+            jumps, switches, alt = self._steer.jumps, self._steer.switches, self._steer.alt
+            steer = self._steer.step(bearing, obs.t_ns, _branches(signals.get('route_branches')))
             _bump(stats, 'jumps', self._steer.jumps - jumps)
             _bump(stats, 'switches', self._steer.switches - switches)
+            _bump(stats, 'alt', self._steer.alt - alt)
         if steer is not None:
             _bump(stats, 'accepted')
+            if signals.get('combat') is True and steer.forward:
+                steer = steer._replace(sprint=True)        # 전투 중에는 걷는 동안 달려서 지나간다(각도와 무관)
             self._walk = (steer.forward, steer.sprint)
             ok = self._send(ctx, steer, stats)
         else:

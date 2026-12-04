@@ -1,11 +1,15 @@
 """perception.minimap_route 단위 시험. 1280x720 검은 프레임에 화살표와 경로를 그려 방향을 검증한다."""
+import copy
 import dataclasses
+import math
 import unittest
 
 import cv2
 import numpy as np
 
 from agent.perception.minimap_route import RouteParams, detect_route, make_signals
+from agent.tests.test_gamecard import VIRTUAL_CARD
+from agent.world.gamecard import validate_card
 
 H, W = 720, 1280
 ROI = (0.85, 0.035, 0.969, 0.27)
@@ -222,6 +226,175 @@ class MinimapRouteTest(unittest.TestCase):
     def test_params_is_required(self):
         with self.assertRaises(TypeError):
             detect_route(blank(), ROI)
+
+
+BRANCH_PARAMS = dataclasses.replace(PARAMS, route_close_px=9, branch_ring_px=40)
+SPEC_RING = dict(SPEC, branch_ring_px=40)
+BX, BY = 76, 80                              # 갈래 시험의 화살표 자리(위아래로 반지름 40 원이 ROI 안에 든다)
+TURN = [(74, 72), (74, 64), (36, 64)]        # ㄴ자 팔: 끝이 화살표 바로 위에서 닿고, 위로 조금 가다 왼쪽으로 꺾는다
+PASSING = [(84, 30), (84, 130)]              # 화살표 옆 8 px를 지나 위아래로 뻗는 직선
+
+
+def rotated(points, deg):
+    """화살표 중심(삼각형 넓이 중심 y+1.33) 둘레로 deg도 돌린 점들. +는 시계 방향(방향각이 +deg만큼 는다)."""
+    t = math.radians(deg)
+    cy = BY + 1.33
+    return [(round(BX + (x - BX) * math.cos(t) - (y - cy) * math.sin(t)),
+             round(cy + (y - cy) * math.cos(t) + (x - BX) * math.sin(t))) for x, y in points]
+
+
+def three_branch_scene(deg=0):
+    """지하 갈림길: 화살표 옆을 지나는 직선과 ㄴ자 팔. 지도가 deg도 돌았다(화살표는 늘 위를 본다)."""
+    img = blank()
+    draw_line(img, rotated(TURN, deg))
+    draw_line(img, rotated(PASSING, deg))
+    draw_arrow(img, BX, BY)
+    return img
+
+
+def circ(a, b):
+    return abs((a - b + 180) % 360 - 180)
+
+
+class BranchRingTest(unittest.TestCase):
+    def test_three_branches_around_the_arrow(self):
+        obs = detect_route(three_branch_scene(), ROI, params=BRANCH_PARAMS)
+        self.assertTrue(obs.visible)
+        self.assertEqual(len(obs.branches), 3)
+        self.assertEqual(obs.branches[0], obs.angle_deg)
+        self.assertEqual(len(set(round(b) for b in obs.branches)), 3)
+
+    def test_branches_follow_the_map_rotation(self):
+        # 같은 그림을 화살표 둘레로 돌려도 갈래 개수가 같고 갈래마다 원래 방향 + 회전각 근처에 있다(실측 최대 8도).
+        # 주 갈래(angle_deg)는 직선거리로 가장 먼 끝을 고르는 기존 규칙이라 이 그림에서는 같은 갈래를 따라 돌지만,
+        # 실제 프레임에서는 지도가 돌 때 다른 갈래로 바뀌었다(12-05). 갈래 목록은 그때 쓸 수 있는 묶음이다.
+        base = detect_route(three_branch_scene(0), ROI, params=BRANCH_PARAMS)
+        self.assertEqual(len(base.branches), 3)
+        for deg in (-20, 20):
+            with self.subTest(deg=deg):
+                obs = detect_route(three_branch_scene(deg), ROI, params=BRANCH_PARAMS)
+                self.assertEqual(len(obs.branches), 3)
+                self.assertEqual(obs.branches[0], obs.angle_deg)
+                matched = set()
+                for b in base.branches:
+                    near = min(range(3), key=lambda i: circ(obs.branches[i], b + deg))
+                    self.assertLessEqual(circ(obs.branches[near], b + deg), 10)
+                    matched.add(near)
+                self.assertEqual(len(matched), 3, '원래 갈래마다 다른 갈래에 짝지어져야 한다')
+
+    def test_single_line_is_one_branch(self):
+        img = blank()
+        draw_arrow(img)
+        draw_line(img, [(76, 88), (76, 30)])
+        obs = detect_route(img, ROI, params=BRANCH_PARAMS)
+        self.assertTrue(obs.visible)
+        self.assertEqual(obs.branches, (obs.angle_deg,))
+
+    def test_thick_slanted_line_is_one_branch(self):
+        # 굵은 비스듬한 선에서 주 갈래의 길과 호까지의 길이 굵기 안에서 갈라져 몇 도 차이의 같은 갈래가 둘 나왔다.
+        # 주 갈래의 길이 지나는 호는 주 갈래 자신으로 본다.
+        for end in [(130, 34), (110, 28), (120, 54), (30, 40)]:
+            with self.subTest(end=end):
+                img = blank()
+                draw_arrow(img)
+                draw_line(img, [(78, 86), end])
+                obs = detect_route(img, ROI, params=BRANCH_PARAMS)
+                self.assertTrue(obs.visible)
+                self.assertEqual(obs.branches, (obs.angle_deg,))
+
+    def test_small_box_inside_the_ring_is_not_a_branch(self):
+        # 화살표에 붙은 작은 구역 테두리(가장 먼 모서리가 화살표에서 약 34 px)는 반지름 40 원에 닿지 않는다.
+        box = [(68, 96), (52, 96), (52, 78), (68, 78), (68, 96)]
+        img = blank()
+        draw_line(img, box)
+        draw_line(img, [(78, 88), (78, 30)])
+        draw_arrow(img)
+        obs = detect_route(img, ROI, params=BRANCH_PARAMS)
+        self.assertEqual(obs.branches, (obs.angle_deg,))
+        self.assertGreater(obs.angle_deg, -10)                  # 네모(왼쪽 앞)가 아니라 직선
+        alone = blank()                                         # 네모만 있으면 경로는 보이지만 원과 만나는 갈래가 없다
+        draw_line(alone, box)
+        draw_arrow(alone)
+        only = detect_route(alone, ROI, params=BRANCH_PARAMS)
+        self.assertTrue(only.visible)
+        self.assertEqual(only.branches, (only.angle_deg,))
+
+    def test_no_ring_means_no_branches_and_same_other_fields(self):
+        scenes = []
+        img = blank(); draw_arrow(img); draw_line(img, [(80, 88), (130, 38)]); scenes.append(img)
+        img = blank(); draw_arrow(img); draw_line(img, [(76, 88), (76, 60), (20, 60)]); scenes.append(img)
+        img = blank()
+        draw_line(img, [(68, 96), (48, 96), (48, 76), (68, 76), (68, 96)])
+        draw_line(img, [(78, 114), (118, 134)])
+        draw_arrow(img)
+        scenes.append(img)
+        img = blank(); draw_arrow(img); draw_line(img, [(110, 40), (140, 40)]); scenes.append(img)   # 먼 경로
+        img = blank(); draw_arrow(img); scenes.append(img)                                            # 경로 없음
+        img = blank(); draw_line(img, [(80, 88), (130, 38)]); scenes.append(img)                      # 화살표 없음
+        scenes.append(three_branch_scene(20))
+        for close in (0, 9):
+            for i, img in enumerate(scenes):
+                with self.subTest(scene=i, close=close):
+                    off = detect_route(img, ROI, params=dataclasses.replace(PARAMS, route_close_px=close))
+                    on = detect_route(img, ROI, params=dataclasses.replace(PARAMS, route_close_px=close,
+                                                                           branch_ring_px=40))
+                    self.assertEqual(off.branches, ())
+                    self.assertEqual(dataclasses.replace(on, branches=()), off)
+                    if on.visible:
+                        self.assertEqual(on.branches[0], on.angle_deg)
+                    else:
+                        self.assertEqual(on.branches, ())
+
+    def test_ring_outside_the_roi_or_band_does_not_crash(self):
+        img = blank()
+        draw_arrow(img)
+        draw_line(img, [(80, 88), (130, 38)])
+        for ring in (1, 120, 200):
+            with self.subTest(ring=ring):
+                obs = detect_route(img, ROI, params=dataclasses.replace(PARAMS, branch_ring_px=ring))
+                self.assertTrue(obs.visible)
+                self.assertEqual(obs.branches[0], obs.angle_deg)
+
+    def test_from_spec_branch_ring(self):
+        self.assertEqual(RouteParams.from_spec(SPEC).branch_ring_px, 0)
+        self.assertEqual(RouteParams.from_spec(dict(SPEC, branch_ring_px=40)).branch_ring_px, 40)
+        self.assertEqual(RouteParams.from_spec(dict(SPEC, branch_ring_px=None)).branch_ring_px, 0)
+
+    def test_make_signals_keys_without_ring_are_unchanged(self):
+        img = three_branch_scene()
+        self.assertEqual(set(make_signals(SPEC)(img)), {'route_visible', 'route_bearing'})
+        self.assertEqual(set(make_signals(dict(SPEC, branch_ring_px=0))(img)), {'route_visible', 'route_bearing'})
+
+    def test_make_signals_route_branches(self):
+        img = three_branch_scene()
+        out = make_signals(SPEC_RING)(img)
+        self.assertEqual(set(out), {'route_visible', 'route_bearing', 'route_branches'})
+        self.assertIs(type(out['route_branches']), list)
+        self.assertTrue(out['route_visible'])
+        self.assertGreaterEqual(len(out['route_branches']), 1)
+        self.assertEqual(out['route_branches'][0], out['route_bearing'])
+        self.assertTrue(all(type(b) is float for b in out['route_branches']))
+        hidden = blank()
+        draw_arrow(hidden)                                      # 경로 없음
+        self.assertEqual(make_signals(SPEC_RING)(hidden),
+                         {'route_visible': False, 'route_bearing': 0.0, 'route_branches': []})
+        self.assertEqual(make_signals(SPEC_RING)(blank()),      # 화살표도 없음
+                         {'route_visible': False, 'route_bearing': 0.0, 'route_branches': []})
+
+    def test_card_check_for_branch_ring_px(self):
+        def problems(**extra):
+            d = copy.deepcopy(VIRTUAL_CARD)
+            d['perception'] = {'minimap_route': dict(copy.deepcopy(SPEC), **extra)}
+            return validate_card(d)
+
+        self.assertEqual(problems(), [])
+        for ok in (40, 0, 200, None):
+            with self.subTest(ok=ok):
+                self.assertEqual(problems(branch_ring_px=ok), [])
+        for bad in (-1, 201, 1.5, True, '40'):
+            with self.subTest(bad=bad):
+                self.assertTrue(any('perception.minimap_route.branch_ring_px' in p
+                                    for p in problems(branch_ring_px=bad)), bad)
 
 
 if __name__ == '__main__':

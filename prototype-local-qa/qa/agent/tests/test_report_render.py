@@ -380,6 +380,7 @@ class MappedSessionTest(RenderCase):
         self.assertNotIn('출처: ', md)                                           # 출처는 표의 열이다
         self.assertIn('정지·검은 화면·프레임 정지·스터터는 믿음 부류가 gameplay일 때만 판정한다.', md)
         self.assertIn('받은 사건 = 탐지기가 반응하는 종류의 사건 수', md)
+        self.assertIn('HUD는 보이는데 월드만 검게 그려지는 결함은 후보로 나오지 않고 이 억제 수로만 보인다.', md)
 
     def test_incident_stats_override(self):
         self.summary['incident_stats'] = {'detectors': {

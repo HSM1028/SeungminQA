@@ -185,6 +185,11 @@ def mem_series(start, seconds, mb0, mb_per_s, key='private_mb'):
     return out
 
 
+def _noise(i, amp):
+    """주기 7의 결정적 잡음(합 0, 진폭 amp)."""
+    return ((i * 5) % 7 - 3) * amp / 3
+
+
 class MemoryGrowthTest(unittest.TestCase):
     def test_growth_fires_once(self):
         out = feed_all(pd.MemoryGrowthDetector(), mem_series(0, 600, 1000.0, 0.5))
@@ -219,6 +224,52 @@ class MemoryGrowthTest(unittest.TestCase):
         evs += mem_series(601, 650, 1300.0, 0.0)
         evs += [ps(1252 + i, private=1300.0 + 0.5 * (i + 1)) for i in range(600)]
         self.assertEqual(len(feed_all(pd.MemoryGrowthDetector(), evs)), 2)
+
+    def test_steady_leak_with_noise_fires_once_when_window_fills(self):
+        evs = [ps(i, private=1000.0 + 0.2 * i + _noise(i, 20)) for i in range(1801)]     # 분당 12 MB
+        out = feed_all(pd.MemoryGrowthDetector(), evs)
+        self.assertEqual(len(out), 1)
+        self.assertGreaterEqual(out[0]['t1_ns'], 540 * NS)                           # 창 폭 0.9배에서 처음 판정한다
+        self.assertLess(out[0]['t1_ns'], 600 * NS)
+        self.assertGreater(out[0]['detail']['slope_first_half'], 10)
+        self.assertGreater(out[0]['detail']['slope_second_half'], 10)
+
+    def test_leak_after_loading_step_fires(self):
+        evs = [ps(i, private=1000.0 if i < 30 else 1300.0 + 0.25 * (i - 30)) for i in range(1201)]   # 계단 뒤 분당 15 MB
+        self.assertEqual(len(feed_all(pd.MemoryGrowthDetector(), evs)), 1)
+
+    def test_one_step_then_flat_does_not_fire(self):
+        evs = [ps(i, private=1000.0 + min(i, 30) * 3.0 + _noise(i, 10)) for i in range(631)]     # 30초에 90 MB 뒤 평탄
+        det = pd.MemoryGrowthDetector()
+        self.assertEqual(feed_all(det, evs), [])
+        self.assertGreater(det.judged, 0)
+
+    def test_steps_then_slow_decline_does_not_fire(self):
+        def mb(i):
+            if i <= 150:
+                return 1000.0 + 160.0 * (i // 50) / 3                               # 50초마다 계단, 150초에 160 MB
+            return 1160.0 - 60.0 * (i - 150) / 450
+        evs = [ps(i, private=mb(i) + _noise(i, 10)) for i in range(601)]
+        self.assertEqual(feed_all(pd.MemoryGrowthDetector(), evs), [])
+
+    def test_noisy_leak_near_threshold_fires_only_once(self):
+        evs = [ps(i, private=1000.0 + (11.0 / 60.0) * i + _noise(i, 40)) for i in range(1801)]   # 분당 11 MB
+        self.assertEqual(len(feed_all(pd.MemoryGrowthDetector(), evs)), 1)
+
+    def test_step_with_window_slope_over_threshold_is_blocked_by_halves(self):
+        evs = [ps(i, private=1000.0 + (200.0 if i >= 270 else 0.0)) for i in range(701)]   # 270초에 200 MB 뒤 평탄
+        window = [(i * NS, 1000.0 + (200.0 if i >= 270 else 0.0)) for i in range(541)]
+        self.assertGreater(pd._slope_per_min(window), 10)                  # 창 전체 기울기만으로는 낸다(전제)
+        det = pd.MemoryGrowthDetector()
+        self.assertEqual(feed_all(det, evs), [])
+        self.assertGreater(det.judged, 0)
+
+    def test_halves_failing_after_fire_does_not_rearm(self):
+        # 누수(분당 30 MB) → 200초 평탄 → 다시 누수. 평탄 동안 창 전체 기울기는 문턱 위(최소 15.6)이고
+        # 뒤 절반만 문턱 아래로 내려간다. 이때 풀어 버리면 같은 누수를 다시 낸다(풀면 3건).
+        def mb(i):
+            return 1000.0 + 0.5 * i if i <= 600 else 1300.0 if i <= 800 else 1300.0 + 0.5 * (i - 800)
+        self.assertEqual(len(feed_all(pd.MemoryGrowthDetector(), [ps(i, private=mb(i)) for i in range(1401)])), 1)
 
 
 class LongLoadingTest(unittest.TestCase):
@@ -349,6 +400,9 @@ class JudgedTest(unittest.TestCase):
     def test_memory_growth_counts_only_with_enough_samples_and_span(self):
         det = pd.MemoryGrowthDetector()
         feed_all(det, mem_series(0, 100, 1000.0, 0.0))                       # 101개, 폭 100초: 표본 부족
+        self.assertEqual(det.judged, 0)
+        det = pd.MemoryGrowthDetector()
+        feed_all(det, mem_series(0, 500, 1000.0, 0.0))                       # 표본은 충분하나 폭 500초 < 540초: 평가 안 함
         self.assertEqual(det.judged, 0)
         det = pd.MemoryGrowthDetector()
         feed_all(det, mem_series(0, 700, 1000.0, 0.0))                       # 평평해 후보는 없어도 평가했다
