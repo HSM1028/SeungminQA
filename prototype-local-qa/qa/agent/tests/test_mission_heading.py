@@ -549,6 +549,14 @@ class HeadingTest(unittest.TestCase):
         self.tick(300)
         self.assertEqual(self.stalls(), [{'stall_ms': 75000, 'min_m': 60, 'm': 300}])
 
+    def test_route_end_loops_near_the_target_start_nothing(self):
+        # 목표 근처에서는 경로가 끝나는 게 정상이다(24차 20261205-080558 10~45 M): 같은 거리로 두 번 끝나도 heading을 내지 않는다
+        self.ends(4, 80)
+        self.ends(2, 80, age_ms=6000)                      # 거리가 낡아도 마지막 값이 가깝다
+        self.assertEqual((self.state(), self.h.stats()['loops_seen'], self.bias()), ('idle', 0, None))
+        self.ends(2, 150)                                  # 멀어지면 다시 센다
+        self.assertEqual((self.state(), self.h.stats()['loops_seen']), ('sent', 1))
+
     def test_stall_near_m_from_card(self):
         self.make({'stall_near_m': 40})
         self.hold(50, 75_000)
