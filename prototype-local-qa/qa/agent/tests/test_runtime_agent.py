@@ -243,7 +243,10 @@ class CutsceneSkipSafetyNetTest(unittest.TestCase):
         self.assertEqual(len([t for t in skips if t < t_give]), 10)
         handover = [e for e in rig.kinds('intent') if t_give < sec(e) < t_give + 60]
         self.assertFalse([e for e in handover if e['data'].get('tag') == 'skip'])
-        self.assertIn('w', {e['data'].get('key') for e in handover})   # gameplay 가지(앞으로 걷기)가 돈다
+        self.assertIn('w', {e['data'].get('key') for e in handover})   # 앞으로 걷는다
+        # 시간 기반 회전: explore_forward의 시점 돌리기와 unstuck의 뒤로·회전(벽 앞에서 앞만 밀지 않는다)
+        self.assertGreaterEqual(sum(1 for e in handover if e['data'].get('kind') == 'move' and e['data'].get('dx')), 4)
+        self.assertIn('s', {e['data'].get('key') for e in handover})
         self.assertTrue([t for t in skips if t > t_give + 60], '넘긴 시간이 끝나면 다시 건너뛴다')
         self.assertEqual(rig.agent.beliefs.current().state, 'cutscene')
 
@@ -259,10 +262,12 @@ class CutsceneSkipSafetyNetTest(unittest.TestCase):
 
     def test_card_without_skip_keeps_the_plain_cutscene_branch(self):
         from agent.runtime.trees import build_root, core_library
-        for with_skip, body in ((False, 'Subtree'), (True, 'Sequence')):
+        for skip, body in ((None, 'Subtree'), ({'note': '키 없음'}, 'Subtree'), ({'key': 'k'}, 'Sequence')):
             card = cutscene_card()
-            if not with_skip:
+            if skip is None:
                 del card['controls']['skip']
+            else:
+                card['controls']['skip'] = skip
             gc = GameCard.from_dict(card)
             root = build_root(gc, core_library(gc))
             branch = next(c for c in root['children'] if c.get('name') == 'recover_cutscene_branch')
@@ -270,6 +275,77 @@ class CutsceneSkipSafetyNetTest(unittest.TestCase):
             others = [c['children'][1] for c in root['children'] if str(c.get('name', '')).startswith('recover_')
                       and c['name'] != 'recover_cutscene_branch']
             self.assertTrue(all(b['type'] == 'Subtree' for b in others))   # 메뉴·금지·다른 부류는 그대로
+
+
+class CutsceneHandoverEdgesTest(unittest.TestCase):
+    def forced_rig(self, card):
+        forced = {'on': False}
+        rig = Rig(card, classifier=CutsceneWhile(card['states'], lambda: forced['on']))
+        rig.run(10)
+        return rig, forced
+
+    def test_menu_or_forbidden_belief_preempts_the_handover_and_releases_keys(self):
+        for forbidden in (False, True):
+            with self.subTest(forbidden=forbidden):
+                card = cutscene_card()
+                if forbidden:
+                    card['rules']['forbidden_states'] = ['paused']
+                rig, forced = self.forced_rig(card)
+                forced['on'] = True
+                rig.run(450)                                # 넘김(31~91초) 안
+                self.assertEqual(len(rig.kinds('cutscene_skip_ineffective')), 1)
+                t_give = rig.kinds('cutscene_skip_ineffective')[0]['t_ns']
+                holds = [e for e in rig.kinds('intent') if e['t_ns'] > t_give and e['data'].get('kind') == 'hold']
+                self.assertTrue(holds, '넘김 동안 걷는다')
+                forced['on'] = False
+                rig.game.state = 'paused'
+                rig.game.accept_escape = False
+                rig.run(5)                                  # 믿음이 바뀌는 데 3프레임
+                self.assertEqual(rig.agent.beliefs.current().state, 'paused')
+                self.assertFalse(rig.game.held() & {'w', 's', 'a', 'd'}, '선점되어 이동 키가 떼어졌다')
+                switched = rig.clock()
+                rig.run(100)
+                later = [e for e in rig.kinds('intent') if e['t_ns'] > switched]
+                self.assertFalse([e for e in later if e['data'].get('kind') == 'hold'], '메뉴·금지에서 걷지 않는다')
+                self.assertFalse([e for e in later if e['data'].get('tag') == 'skip'])
+                self.assertEqual(rig.agent.tree.error_count, 0)
+                if forbidden:
+                    self.assertTrue(rig.agent.forbidden_entered)
+                else:
+                    self.assertIn('menu', [e['data']['class'] for e in rig.kinds('recovery_start')])
+
+    def test_skip_count_restarts_after_a_gameplay_belief(self):
+        rig, forced = self.forced_rig(cutscene_card())
+        forced['on'] = True
+        rig.run(150)                                        # 15초: skip 5번
+        forced['on'] = False
+        rig.run(30)                                         # gameplay 믿음
+        self.assertEqual(rig.agent.beliefs.current().state, 'gameplay')
+        forced['on'] = True
+        second = rig.clock()
+        rig.run(400)
+        gave_up = rig.kinds('cutscene_skip_ineffective')
+        self.assertEqual(len(gave_up), 1)
+        t_give = gave_up[0]['t_ns']
+        self.assertTrue(30 <= (t_give - second) / 1e9 <= 33, (t_give - second) / 1e9)
+        skips = [e['t_ns'] for e in rig.kinds('intent') if e['data'].get('tag') == 'skip']
+        self.assertEqual(len([t for t in skips if t < second]), 5)
+        self.assertEqual(len([t for t in skips if second <= t < t_give]), 10)   # 처음부터 다시 센다
+
+    def test_root_children_order_is_unchanged(self):
+        from agent.runtime.trees import build_root, core_library
+        guard_probe = {'type': 'Action', 'action': 'noop', 'args': {}, 'name': 'probe'}
+        expected = ['safety_stop', 'blind', 'forbidden', 'recover_loading_branch', 'recover_cutscene_branch',
+                    'recover_dialog_branch', 'recover_menu_branch', 'recover_dead_branch', 'recover_unknown_branch',
+                    'stuck', 'probe', 'plan', 'task_reach_end', 'explore_forward']
+        for skip in (None, {'key': 'k'}):
+            card = cutscene_card()
+            if skip is None:
+                del card['controls']['skip']
+            gc = GameCard.from_dict(card)
+            root = build_root(gc, core_library(gc), probe_branch=guard_probe, task_subtrees={'reach_end': 'explore_roam'})
+            names = [c.get('name') or c.get('ref') for c in root['children']]
+            self.assertEqual(names, expected, skip)
 
 
 class StuckTest(unittest.TestCase):
