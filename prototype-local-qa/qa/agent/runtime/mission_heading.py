@@ -12,6 +12,8 @@
   bb['objective_dist'] (mission_dist 참고)  stable_m이 fresh_ms 안일 때만 쓴다.
   bb['route_bias_ack'] {'id', 'applied': bool, 'reason': str, 't_ns'}  route 잎이 편향을 다룰 때마다 쓴다(갈래·heading 모두).
                                            잎이 멈춰 있으면 다루지 않으니 ack가 오지 않는다(다시 켜지면 다루고, until이 지났으면 expired).
+  bb['route_heading_end'] {'id', 'reason', 'ms', 't_ns'}  route 잎이 heading을 끝낼 때마다 쓴다(사건 bt/route_heading_end와 같은 값).
+                                           reason until|released는 정상 종료, halted|lost|new_bias는 중단이다. 없으면 아직 안 끝난 것으로 본다.
 쓰는 키:
   bb['route_bias'] {'mode': 'heading', 'deg': 마커 방위+오프셋(-180 초과 180 이하), 't_ns': 그 방위를 잰 관측 시각,
                     'until_ns': now+heading_ms, 'src': 'loop_heading', 'id': 'heading:<n>'}
@@ -20,8 +22,8 @@
 
 상태(state): idle(끝을 센다) -> want(후보를 낼 차례) -> sent(낸 heading의 ack를 기다림) -> trying(받아들여져 판정 중)
   -> done(성공) | want(실패, 다음 후보) | exhausted(후보가 다 떨어짐. 목표가 바뀔 때까지 더 내지 않는다).
-ack(sent): 내 id의 ack가 applied True면 그 오프셋을 쓴 것으로 기록하고 그 시점의 신선한 확정 거리(없으면 낼 때 값)를 base_m으로 삼아
-  trying으로 간다(until_ns는 낼 때 그대로). 남은 시간이 heading_ms의 절반 미만일 때 온 applied True는 판정할 시간이 없어
+  want에서 마커가 가장자리에 붙어 있으면 seek_sent(찾기 heading의 ack를 기다림) -> seeking(돌고 있음) -> want.
+ack(sent): 내 id의 ack가 applied True면 그 오프셋을 쓴 것으로 기록하고 trying으로 간다(until_ns는 낼 때 그대로). 남은 시간이 heading_ms의 절반 미만일 때 온 applied True는 판정할 시간이 없어
   받아들여지지 않은 것으로 친다. applied False(이유 무관)이면 같은 오프셋으로 want로 돌아가 resend_ms(1초) 뒤 새 id로 다시 낸다.
   ack가 없이 now >= until_ns여도 같은 오프셋으로 want로 돌아간다(역시 resend_ms 뒤). 한 오프셋을 max_resend번 보냈는데도 받아들여지지 않았으면
   그 오프셋을 쓴 것으로 치고 loop_heading_result{ok False, reason 'unacked'}를 내고 다음 후보로 간다.
@@ -30,13 +32,36 @@ ack(sent): 내 id의 ack가 applied True면 그 오프셋을 쓴 것으로 기�
   loop_window_ms 안에 loops개가 모이면 고리다(loops_seen). 성공(done)한 뒤 고리는 처음부터 다시 센다.
 낼 때(want): 게임 화면이고 마커가 보이고(marker_seen) obs.t_ns > last_look_ns + settle_ms이고 확정 거리가 신선해야 한다.
   오프셋은 offsets_deg에서 아직 안 쓴 첫 값이다. 다 썼으면 exhausted 사건을 한 번만 낸다.
-판정은 trying에서만 한다(sent에서는 하지 않는다), 앞선 것이 이긴다: 성공 stable_m <= base_m - step_m(closer) / 실패 새 끝(end) / 실패 stable_m >= base_m + step_m이
-  fail_hold_ms 넘게 이어짐(farther) / 실패 now >= until_ns(timeout). 실패한 오프셋은 기억하고 다음 후보로 간다. 성공하면 기억을 비운다.
+  오프셋 heading은 marker_edge가 'none'(화면 안 방위)일 때만 낸다. 가장자리에 붙은 마커의 방위(left -90, right +90, behind ±180)는
+  방향이 아니다(18차: behind -180에 -20을 더한 160도로 돌아 벽에 붙었다). 붙어 있으면 찾기: 그쪽으로 seek_deg(60, behind는 마커 쪽으로
+  seek_behind_deg 150)만큼 seek_ms(2초) 동안 도는 heading을 같은 모양(mode heading, src loop_heading)으로 내고 loop_heading_seek을 낸다.
+  도는 동안 가라앉은 프레임(받아들여진 뒤와 마지막 시점 회전 뒤 settle_ms)마다 마커를 다시 보고, 화면 안이면 그 프레임에서 오프셋을,
+  아직 가장자리면 다음 찾기를 바로 낸다(until이 지나면 route 잎이 선 쪽으로 시점을 되돌려 찾기가 쌓이지 않는다). 잎이 끝냈거나
+  until이 지나면 want로 돌아가 다시 본다. 찾기는 오프셋 시도로 세지 않고 거리도 쓰지 않는다. 모르는 marker_edge 값에는 아무것도 내지 않는다.
+  받아들여진 찾기 각도의 합이 seek_turn_max_deg(360, 한 바퀴)에 닿거나 찾기를 seek_max_sends(12)번 보냈는데도 화면 안에 없으면
+  loop_heading_unseen을 내고 이 고리 에피소드를 포기한다(idle로 돌아가 끝을 처음부터 센다. 오프셋 기억은 남는다).
+  화면 안에서 찾으면 찾기 합계를 비운다.
+에피소드 최저(ep_min): 고리 에피소드(첫 끝부터 성공·진전·목표 바뀜까지)에서 본 가장 작은 신선한 확정 거리. 거리가 띠 경계에서
+  500 <-> 550처럼 깜빡여도(18차 20261205-061625: 550 -> 500 돌아옴이 성공으로, 500 -> 550이 farther 실패로 잡혔다) 판정이 흔들리지 않게
+  직전 값이 아니라 이 값에 댄다. 시도마다 받아들여질 때의 ep_min을 기준 ref_m으로 고정한다(시도 중 500 -> 490 -> 480 -> 475처럼
+  천천히 줄어도 475에서 성공한다). ep_min은 시도 중에도 계속 갱신돼 다음 시도의 기준이 된다.
+판정은 trying에서만 한다(sent에서는 하지 않는다), 앞선 것이 이긴다:
+  중단 bb.route_heading_end가 내 id를 until_ns 전에 halted|lost|new_bias로 끝냈다 / 성공 stable_m <= ref_m - step_m(closer, 새 최저) /
+  실패 새 끝(end) / 실패 stable_m >= ref_m + far_m이 fail_hold_ms 넘게 이어짐(farther. far_m 75: 깜빡임 값 550은 500 + 50이라 안 걸린다) /
+  실패 now >= until_ns(timeout). end·timeout인데 걸은 시간(heading이 살아 있고 게임 화면이던 시간, walk_ms)이 min_walk_ms 아래면 중단으로 본다.
+  중단은 그 오프셋을 쓴 것으로 치지 않고 loop_heading_retry를 낸 뒤 resend_ms 뒤에 같은 오프셋을 새 id로 다시 낸다. 한 오프셋이
+  max_interrupts번 넘게 중단되면 retry 없이 loop_heading_result{ok False, reason 'interrupted'}로 쓴 것으로 친다. 성공은 중단보다 먼저
+  본다. min_walk_ms는 heading_ms의 절반을 넘지 않게 쓴다(늦은 ack도 절반은 남기고 받는다). halted 등은 걸은 시간과 상관없이 중단이다
+  (오래 걷다 끊겨도 다시 낸다: 지시 그대로. 나쁜 방향이면 max_interrupts까지 되풀이할 수 있다)(18차: 13번 가운데 9번이 halted였다.
+  대부분 gameplay를 cutscene으로 잘못 읽은 구간과 막힘 복구였는데 timeout으로 세어 -20도가 네 번 '실패'했다).
+  실패한 오프셋은 기억하고 다음 후보로 간다. 성공하면 기억을 비운다.
 목표(bb.objective.id)가 바뀌면 센 끝, 쓴 오프셋, 상태를 모두 새로 잡는다(누적 통계 issued·ok·failed·loops_seen은 남는다).
-사건(src mission): loop_heading_set, loop_heading_result, loop_heading_exhausted. 키는 contracts.EVENT_DATA 참고.
+사건(src mission): loop_heading_set, loop_heading_result, loop_heading_retry, loop_heading_seek, loop_heading_unseen,
+loop_heading_exhausted. 키는 contracts.EVENT_DATA 참고.
 카드 mission.loop_heading(모두 선택): offsets_deg [-20, 20, -60, 60, -100, 100], loops 2, loop_window_ms 180000, heading_ms 25000,
-step_m 25, fail_hold_ms 3000, fresh_ms 5000, settle_ms 100, max_resend 5. perception.marker_dist와 perception.quest_marker가 있어야 켜진다
-(loop_heading_enabled). 실게임에서 재지 않았다.
+step_m 25, far_m 75, fail_hold_ms 3000, fresh_ms 5000, settle_ms 100, max_resend 5, min_walk_ms 10000, max_interrupts 5,
+seek_deg 60, seek_behind_deg 150, seek_ms 2000, seek_turn_max_deg 360, seek_max_sends 12.
+perception.marker_dist와 perception.quest_marker가 있어야 켜진다(loop_heading_enabled).
 """
 from __future__ import annotations
 
@@ -47,10 +72,16 @@ from agent.runtime.mission_dist import _card_section, _finite, _in_gameplay, _is
 
 SRC = 'mission'
 HEADING_DEFAULTS = {'offsets_deg': [-20, 20, -60, 60, -100, 100], 'loops': 2, 'loop_window_ms': 180000,
-                    'heading_ms': 25000, 'step_m': 25, 'fail_hold_ms': 3000, 'fresh_ms': 5000, 'settle_ms': 100,
-                    'max_resend': 5, 'resend_ms': 1000}
+                    'heading_ms': 25000, 'step_m': 25, 'far_m': 75, 'fail_hold_ms': 3000, 'fresh_ms': 5000,
+                    'settle_ms': 100, 'max_resend': 5, 'resend_ms': 1000, 'min_walk_ms': 10000, 'max_interrupts': 5,
+                    'seek_deg': 60, 'seek_behind_deg': 150, 'seek_ms': 2000, 'seek_turn_max_deg': 360, 'seek_max_sends': 12}
 """mission.loop_heading에서 적지 않은(또는 쓸 수 없는) 값."""
-_POSITIVE = ('loop_window_ms', 'heading_ms', 'step_m', 'fail_hold_ms', 'fresh_ms', 'settle_ms', 'resend_ms')
+_POSITIVE = ('loop_window_ms', 'heading_ms', 'step_m', 'far_m', 'fail_hold_ms', 'fresh_ms', 'settle_ms', 'resend_ms',
+             'min_walk_ms', 'seek_deg', 'seek_behind_deg', 'seek_ms', 'seek_turn_max_deg')
+_EDGES = ('left', 'right', 'behind')
+"""찾기를 낼 marker_edge 값. 'none'은 화면 안이고, 그 밖의 값은 무시한다."""
+_NORMAL_ENDS = ('until', 'released')
+"""route 잎의 heading 종료 사유 가운데 시도를 끊지 않은 것. 나머지(halted, lost, new_bias)는 중단이다."""
 
 
 def loop_heading_enabled(card) -> bool:
@@ -77,7 +108,7 @@ class LoopHeading:
         section = section if isinstance(section, dict) else {}
         p: dict[str, Any] = {k: float(section[k]) if _finite(section.get(k)) and section[k] > 0
                              else float(HEADING_DEFAULTS[k]) for k in _POSITIVE}
-        for k in ('loops', 'max_resend'):
+        for k in ('loops', 'max_resend', 'max_interrupts', 'seek_max_sends'):
             v = section.get(k)
             p[k] = v if _is_int(v) and v >= 1 else HEADING_DEFAULTS[k]
         offsets = section.get('offsets_deg')
@@ -85,32 +116,51 @@ class LoopHeading:
             offsets = HEADING_DEFAULTS['offsets_deg']
         self._offsets = [float(o) for o in offsets]
         self._p = p
+        p['seek_deg'] = min(p['seek_deg'], 180.0)        # (-180, 180]을 넘으면 잎이 반대쪽으로 접는다
+        p['seek_behind_deg'] = min(p['seek_behind_deg'], 180.0)
+        # 늦은 ack도 heading_ms의 절반은 남기고 받는다. 걸은 시간 문턱이 그보다 크면 모든 timeout이 '짧은 걸음'이 된다
+        self._min_walk_ms = min(p['min_walk_ms'], p['heading_ms'] * 0.5)
         self._objective: Any = None
         self._last_n = 0                                # 마지막으로 본 route_end.n
         self._issued = 0
         self._ok = 0
         self._failed = 0
         self._loops_seen = 0
+        self._retries = 0
+        self._unseen = 0
         self._reset()
 
     def _reset(self) -> None:
         self._state = 'idle'
         self._tried: list[float] = []
-        self._sends: dict[float, int] = {}              # 오프셋마다 보낸 횟수(받아들여지지 않은 것 포함)
+        self._sends: dict[float, int] = {}              # 오프셋마다 잇달아 받아들여지지 않고 보낸 횟수
+        self._interrupts: dict[float, int] = {}         # 오프셋마다 중단된 시도 수
         self._offset: Optional[float] = None            # 지금 보냈거나 판정 중인 오프셋
         self._issue_m: Optional[int] = None
         self._ends: list[int] = []                      # 센 끝들의 시각(ns)
         self._start_m: Optional[int] = None
-        self._base_m: Optional[int] = None
+        self._ep_min: Optional[int] = None              # 이 고리 에피소드에서 본 가장 작은 확정 거리
+        self._ref_m: Optional[int] = None               # 판정 중인 시도의 기준(받아들여질 때의 ep_min)
         self._until_ns = 0
         self._resend_after_ns = 0                       # 받아들여지지 않은 뒤 이 시각 전에는 다시 내지 않는다
         self._bias_id: Optional[str] = None
         self._worse_since: Optional[int] = None
+        self._walk_ms = 0.0                             # 이번 시도에서 heading이 살아 있고 게임 화면이던 시간
+        self._walk_last_ns: Optional[int] = None
+        self._seek_turned = 0.0                         # 이번 찾기 단계에서 받아들여진 찾기 heading 각도의 합
+        self._seek_sends = 0                            # 이번 찾기 단계에서 보낸 찾기 heading 수
+        self._seek_deg_now = 0.0
+        self._seek_t0 = 0                               # 지금 찾기가 받아들여진 시각
+
+    def _see_min(self, m: Optional[int]) -> None:
+        if m is not None and (self._ep_min is None or m < self._ep_min):
+            self._ep_min = m
 
     def update(self, snap: Mapping[str, Any], now_ns: int, bb, last_look_ns: Optional[int] = None) -> None:
         obs = self._gate(snap, now_ns, bb)
         if obs is None:
             self._worse_since = None
+            self._walk_last_ns = None                   # 게임 화면이 아닌 동안은 걸은 시간에 넣지 않는다
             return
         oid = self._objective_id(snap, bb)
         end = self._read_end(snap, bb)
@@ -128,11 +178,19 @@ class LoopHeading:
             self._last_n = n
         if new_end_t is not None and self._state in ('idle', 'done'):
             self._count_end(new_end_t, m)
+        if self._state in ('want', 'sent', 'seek_sent', 'seeking') or (self._state in ('idle', 'done')
+                                                                        and self._start_m is not None):
+            self._see_min(m)
+        if self._state == 'seek_sent':
+            self._await_seek(bb, now_ns)
+            return
+        if self._state == 'seeking':
+            self._seeking(bb, obs, now_ns, last_look_ns)    # 돈 뒤 가라앉은 프레임이면 want로 바꿔 같은 틱에 낸다
         if self._state == 'sent':
             self._await_ack(bb, now_ns, m)                  # 받아들여진 틱에는 판정하지 않고, 거절은 다음 틱에 다시 낸다
             return
         if self._state == 'trying':
-            self._judge(now_ns, m, new_end_t is not None)
+            self._judge(bb, now_ns, m, new_end_t is not None)
         if self._state == 'want':
             self._issue(bb, obs, now_ns, m, last_look_ns)
 
@@ -188,6 +246,8 @@ class LoopHeading:
             elif m < self._start_m - self._p['step_m']:
                 self._start_m = m
                 self._ends = []
+                self._ep_min = None                     # 진전했으니 새 에피소드다
+            self._see_min(m)
         window_ns = int(self._p['loop_window_ms'] * 1e6)
         self._ends = [e for e in self._ends if t_ns - e <= window_ns] + [t_ns]
         if len(self._ends) >= self._p['loops']:
@@ -208,10 +268,17 @@ class LoopHeading:
             return
         signals = obs.signals
         bearing = signals.get('marker_bearing')
-        if signals.get('marker_seen') is not True or not _finite(bearing) or m is None:
+        if signals.get('marker_seen') is not True or not _finite(bearing):
             return
         if _finite(last_look_ns) and not obs.t_ns > last_look_ns + int(self._p['settle_ms'] * 1e6):
             return
+        edge = signals.get('marker_edge', 'none')
+        if edge in _EDGES:
+            return self._seek(bb, obs, now_ns, float(bearing), edge)   # 찾기는 거리를 쓰지 않는다
+        if edge != 'none' or m is None:
+            return                                      # 모르는 edge 값은 방향이 아니다
+        self._seek_turned = 0.0                         # 화면 안에서 찾았다. 다음 찾기는 다시 한 바퀴까지
+        self._seek_sends = 0
         self._issued += 1
         self._sends[offset] = self._sends.get(offset, 0) + 1
         deg = _normalize(float(bearing) + offset)
@@ -225,6 +292,72 @@ class LoopHeading:
         self._issue_m = m
         self._worse_since = None
         self._state = 'sent'
+
+    def _seek(self, bb, obs, now_ns: int, bearing: float, edge: str) -> None:
+        """마커가 화면 가장자리(left|right|behind)에 붙어 있다: 그쪽으로 짧게 도는 heading을 낸다(오프셋 시도로 세지 않는다).
+        돈 각도의 합이 seek_turn_max_deg에 닿았거나 찾기를 seek_max_sends번 보냈는데도 화면 안에 없으면 이 고리 에피소드를 포기한다."""
+        if self._seek_turned >= self._p['seek_turn_max_deg'] or self._seek_sends >= self._p['seek_max_sends']:
+            self._emit(SRC, 'loop_heading_unseen', {'edge': edge, 'turned_deg': self._seek_turned,
+                                                    'sends': self._seek_sends, 'start_m': self._start_m})
+            self._unseen += 1
+            self._end_episode('idle')
+            return
+        if edge == 'left':
+            deg = -self._p['seek_deg']
+        elif edge == 'right':
+            deg = self._p['seek_deg']
+        else:                                           # behind: 마커가 있는 쪽(bearing 부호)으로 크게
+            deg = self._p['seek_behind_deg'] * (-1.0 if bearing < 0 else 1.0)
+        self._issued += 1
+        self._seek_sends += 1
+        self._bias_id = f'heading:{self._issued}'
+        self._until_ns = now_ns + int(self._p['seek_ms'] * 1e6)
+        bb.set('route_bias', {'mode': 'heading', 'deg': deg, 't_ns': obs.t_ns, 'until_ns': self._until_ns,
+                              'src': 'loop_heading', 'id': self._bias_id})
+        self._emit(SRC, 'loop_heading_seek', {'id': self._bias_id, 'deg': deg, 'edge': edge,
+                                              'marker_bearing': bearing, 'turned_deg': self._seek_turned})
+        self._seek_deg_now = abs(deg)
+        self._state = 'seek_sent'
+
+    def _await_seek(self, bb, now_ns: int) -> None:
+        """찾기 heading: 받아들여지면 seeking, 거절·무응답이면 resend_ms 뒤 want(다시 본다)."""
+        ack = bb.get('route_bias_ack') if bb is not None else None
+        if isinstance(ack, dict) and ack.get('id') == self._bias_id:
+            if ack.get('applied') is True:
+                self._seek_turned += self._seek_deg_now
+                self._seek_t0 = now_ns
+                self._state = 'seeking'
+            else:
+                self._state = 'want'
+                self._resend_after_ns = now_ns + int(self._p['resend_ms'] * 1e6)
+        elif now_ns >= self._until_ns:
+            self._state = 'want'
+            self._resend_after_ns = now_ns + int(self._p['resend_ms'] * 1e6)
+
+    def _seeking(self, bb, obs, now_ns: int, last_look_ns: Optional[int]) -> None:
+        """도는 동안 가라앉은 프레임(찾기가 받아들여진 뒤와 마지막 시점 회전 뒤 settle_ms가 지났다)에서 마커를 다시 본다.
+        보이면(화면 안이든 가장자리든) want로 돌아가 같은 틱에 오프셋이나 다음 찾기를 낸다. until이 지나 route 잎이 선 쪽으로
+        시점을 되돌리기 전에 내야 찾기 각도가 실제로 쌓인다. 잎이 끝냈거나 until이 지나도 want로 돌아간다."""
+        reason, _ = self._ended(bb, now_ns)
+        if reason is not None or now_ns >= self._until_ns:
+            self._state = 'want'
+            return
+        since = max(self._seek_t0, int(last_look_ns) if _finite(last_look_ns) else 0)
+        if obs.t_ns <= since + int(self._p['settle_ms'] * 1e6):
+            return
+        signals = obs.signals
+        if signals.get('marker_seen') is True and signals.get('marker_edge', 'none') in _EDGES + ('none',):
+            self._state = 'want'
+
+    def _end_episode(self, state: str) -> None:
+        """고리 에피소드를 닫는다(성공·포기). 오프셋 기억(_tried)은 성공일 때만 호출한 쪽이 비운다."""
+        self._state = state
+        self._ends = []
+        self._start_m = None
+        self._ep_min = None
+        self._worse_since = None
+        self._seek_turned = 0.0
+        self._seek_sends = 0
 
     def _next_offset(self) -> Optional[float]:
         """아직 안 쓴 첫 오프셋. max_resend번 보내고도 받아들여지지 않은 오프셋은 unacked 실패로 쓴 것으로 치고 건너뛴다."""
@@ -247,8 +380,12 @@ class LoopHeading:
             late = (self._until_ns - now_ns) < self._p['heading_ms'] * 0.5 * 1e6
             if ack.get('applied') is True and not late:
                 self._tried.append(self._offset)
-                self._base_m = m if m is not None else self._issue_m
+                self._sends[self._offset] = 0               # 받아들여졌으니 '잇달아 안 받아들여짐'을 새로 센다
+                self._see_min(m if m is not None else self._issue_m)
+                self._ref_m = self._ep_min                  # 이 시도의 기준: 시작 때의 에피소드 최저(시도 중에는 고정)
                 self._worse_since = None
+                self._walk_ms = 0.0
+                self._walk_last_ns = now_ns
                 self._state = 'trying'
             else:
                 self._state = 'want'
@@ -259,21 +396,37 @@ class LoopHeading:
 
     # ---------------------------------------------------------- 판정
 
-    def _judge(self, now_ns: int, m: Optional[int], new_end: bool) -> None:
-        step = self._p['step_m']
-        if m is not None and m <= self._base_m - step:
+    def _ended(self, bb, now_ns: int) -> tuple[Optional[str], int]:
+        """route 잎이 내 heading을 끝낸 (사유, 시각)(bb.route_heading_end의 id가 내 것일 때. 시각이 없으면 now). 안 끝났으면 (None, now)."""
+        end = bb.get('route_heading_end') if bb is not None else None
+        if isinstance(end, dict) and end.get('id') == self._bias_id and isinstance(end.get('reason'), str):
+            t = end.get('t_ns')
+            return end['reason'], (int(t) if _finite(t) else now_ns)
+        return None, now_ns
+
+    def _judge(self, bb, now_ns: int, m: Optional[int], new_end: bool) -> None:
+        step, ref = self._p['step_m'], self._ref_m
+        if m is not None and ref is not None and m <= ref - step:   # 성공이 중단보다 먼저다(멈춘 동안 새 최저에 닿았을 수 있다)
             self._ok += 1
             self._emit(SRC, 'loop_heading_result', {'id': self._bias_id, 'ok': True, 'reason': 'closer', 'm': m})
-            self._state = 'done'
+            self._end_episode('done')
             self._tried = []
             self._sends = {}
-            self._ends = []
-            self._start_m = None
-            self._worse_since = None
+            self._interrupts = {}
             return
+        reason, end_t = self._ended(bb, now_ns)
+        # 게임 화면이 아닌 동안(이 생산자가 멈춘 동안) 끝났어도 끝난 시각으로 판단한다
+        if reason is not None and reason not in _NORMAL_ENDS and end_t < self._until_ns:
+            return self._interrupt(reason, now_ns, m)
+        alive = reason is None and now_ns < self._until_ns
+        if alive and self._walk_last_ns is not None:
+            self._walk_ms += (now_ns - self._walk_last_ns) / 1e6
+        self._walk_last_ns = now_ns if alive else None
+        self._see_min(m)
+        short = self._walk_ms < self._min_walk_ms
         if new_end:
-            return self._fail('end', m)
-        if m is not None and m >= self._base_m + step:
+            return self._interrupt('end', now_ns, m) if short else self._fail('end', m)
+        if m is not None and ref is not None and m >= ref + self._p['far_m']:
             if self._worse_since is None:
                 self._worse_since = now_ns
             if (now_ns - self._worse_since) / 1e6 >= self._p['fail_hold_ms']:
@@ -281,14 +434,34 @@ class LoopHeading:
         else:
             self._worse_since = None
         if now_ns >= self._until_ns:
-            self._fail('timeout', m)
+            if short:
+                self._interrupt('timeout', now_ns, m)
+            else:
+                self._fail('timeout', m)
+
+    def _interrupt(self, cause: str, now_ns: int, m: Optional[int]) -> None:
+        """중단된(또는 거의 걷지 못한) 시도: 그 오프셋을 쓴 것으로 치지 않고 resend_ms 뒤 다시 낸다. max_interrupts번 넘게 중단되면 실패로 센다."""
+        n = self._interrupts.get(self._offset, 0) + 1
+        self._interrupts[self._offset] = n
+        if n > self._p['max_interrupts']:
+            return self._fail('interrupted', m)
+        self._retries += 1
+        self._emit(SRC, 'loop_heading_retry', {'id': self._bias_id, 'offset': self._offset, 'cause': cause,
+                                               'walk_ms': round(self._walk_ms), 'n': n})
+        if self._offset in self._tried:
+            self._tried.remove(self._offset)
+        self._state = 'want'
+        self._resend_after_ns = now_ns + int(self._p['resend_ms'] * 1e6)
+        self._worse_since = None
+        self._walk_last_ns = None
 
     def _fail(self, reason: str, m: Optional[int]) -> None:
         self._failed += 1
         self._emit(SRC, 'loop_heading_result', {'id': self._bias_id, 'ok': False, 'reason': reason, 'm': m})
         self._state = 'want'
         self._worse_since = None
+        self._walk_last_ns = None
 
     def stats(self) -> dict:
-        return {'issued': self._issued, 'ok': self._ok, 'failed': self._failed, 'state': self._state,
-                'tried': list(self._tried), 'loops_seen': self._loops_seen}
+        return {'issued': self._issued, 'ok': self._ok, 'failed': self._failed, 'retries': self._retries,
+                'unseen': self._unseen, 'state': self._state, 'tried': list(self._tried), 'loops_seen': self._loops_seen, 'ep_min_m': self._ep_min}

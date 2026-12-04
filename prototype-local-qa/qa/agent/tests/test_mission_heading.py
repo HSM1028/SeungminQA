@@ -45,7 +45,7 @@ class HeadingTest(unittest.TestCase):
 
     def tick(self, stable_m=500, dt_ms=100, end=False, seen=True, bearing=10.0, look=None, age_ms=0,
              state='gameplay', belief_class='gameplay', forbidden=False, combat=False, objective=None,
-             obs=True) -> None:
+             obs=True, edge='none') -> None:
         """시계를 dt_ms 올리고 한 틱 돌린다. end가 True면 route_end.n을 하나 올린다."""
         self.t += dt_ms
         now = self.now()
@@ -60,7 +60,7 @@ class HeadingTest(unittest.TestCase):
                     {'m': stable_m, 'raw': '', 'valid': True, 't_ns': now, 'stable_m': stable_m,
                      'stable_t_ns': now - int(age_ms * MS), 'reads': 2})
         self.bb.set('obs', Observation(now, self.t, state, 1.0, {
-            'combat': combat, 'marker_seen': seen, 'marker_bearing': bearing, 'marker_edge': 'none'}) if obs else None)
+            'combat': combat, 'marker_seen': seen, 'marker_bearing': bearing, 'marker_edge': edge}) if obs else None)
         self.h.update(self.bb.snapshot(), now, self.bb, last_look_ns=look)
 
     def hold(self, m, ms, **kw) -> None:
@@ -83,6 +83,10 @@ class HeadingTest(unittest.TestCase):
 
     def kinds(self):
         return [e[1] for e in self.events]
+
+    def walk(self, m=500, ms=10_000, **kw) -> None:
+        """trying에서 min_walk_ms(10초)만큼 게임 화면으로 걷는다(heading이 살아 있다)."""
+        self.hold(m, ms, **kw)
 
     def trying(self, m=500) -> None:
         """고리를 만들어 heading을 내고 ack를 받아 trying까지 간다."""
@@ -206,13 +210,13 @@ class HeadingTest(unittest.TestCase):
         self.ack(True)
         self.tick(490)
         self.assertEqual((self.state(), self.h.stats()['tried']), ('trying', [-20.0]))
-        self.assertEqual(self.h._base_m, 490)             # ack 때의 신선한 거리가 기준
+        self.assertEqual(self.h._ref_m, 490)              # ack 때까지의 에피소드 최저가 기준
 
     def test_applied_ack_without_fresh_distance_uses_issue_distance(self):
         self.ends(2, 500)
         self.ack(True)
         self.tick(None)
-        self.assertEqual((self.state(), self.h._base_m), ('trying', 500))
+        self.assertEqual((self.state(), self.h._ref_m), ('trying', 500))
 
     def test_no_ack_keeps_offset_untried_and_resends_the_same_offset_after_until(self):
         self.ends(2)
@@ -309,36 +313,37 @@ class HeadingTest(unittest.TestCase):
 
     def test_farther_needs_the_hold(self):
         self.trying(500)
-        self.tick(525)
-        self.hold(525, 2800)
+        self.tick(575)
+        self.hold(575, 2800)
         self.assertEqual(self.state(), 'trying')
-        self.tick(525, dt_ms=200)
+        self.tick(575, dt_ms=200)
         res = [e[2] for e in self.events if e[1] == 'loop_heading_result']
-        self.assertEqual(res, [{'id': 'heading:1', 'ok': False, 'reason': 'farther', 'm': 525}])
+        self.assertEqual(res, [{'id': 'heading:1', 'ok': False, 'reason': 'farther', 'm': 575}])
         self.assertEqual(self.bias()['id'], 'heading:2')   # 다음 후보를 바로 낸다
         self.assertEqual(self.events[-1][2]['offset'], 20.0)
 
     def test_recovering_resets_the_farther_timer(self):
         self.trying(500)
-        self.tick(525)
-        self.hold(525, 2000)
-        self.tick(510)
-        self.tick(525)
-        self.hold(525, 2000)
+        self.tick(575)
+        self.hold(575, 2000)
+        self.tick(550)
+        self.tick(575)
+        self.hold(575, 2000)
         self.assertEqual(self.state(), 'trying')
 
     def test_stale_distance_folds_the_farther_timer_and_never_succeeds(self):
         self.trying(500)
-        self.tick(525)
-        self.hold(525, 2000)
-        self.tick(525, age_ms=6000)
-        self.hold(525, 2000)
+        self.tick(575)
+        self.hold(575, 2000)
+        self.tick(575, age_ms=6000)
+        self.hold(575, 2000)
         self.assertEqual(self.state(), 'trying')
         self.tick(400, age_ms=6000)
         self.assertEqual(self.state(), 'trying')
 
     def test_a_new_end_while_trying_fails(self):
         self.trying(500)
+        self.walk()
         self.tick(500, end=True)
         res = [e[2] for e in self.events if e[1] == 'loop_heading_result']
         self.assertEqual([r['reason'] for r in res], ['end'])
@@ -352,7 +357,7 @@ class HeadingTest(unittest.TestCase):
 
     def test_timeout_fails(self):
         self.trying(500)
-        self.tick(500, dt_ms=26_000)
+        self.hold(500, 25_100)
         res = [e[2] for e in self.events if e[1] == 'loop_heading_result']
         self.assertEqual([r['reason'] for r in res], ['timeout'])
         self.assertEqual(self.bias()['id'], 'heading:2')
@@ -364,6 +369,7 @@ class HeadingTest(unittest.TestCase):
         for _ in range(2):
             self.ack(True)
             self.tick(500, bearing=0.0)
+            self.walk(bearing=0.0)
             self.tick(500, end=True, bearing=0.0)          # 실패 -> 다음 후보
             order.append(self.events[-1][2]['offset'])
         self.assertEqual(order, [-20.0, 20.0, -60.0])
@@ -372,6 +378,7 @@ class HeadingTest(unittest.TestCase):
     def test_exhausted_emits_once_and_stops(self):
         self.make({'offsets_deg': [-20]})
         self.trying(500)
+        self.walk()
         self.tick(500, end=True)                           # 실패, 후보 없음
         self.assertEqual(self.state(), 'exhausted')
         ex = [e for e in self.events if e[1] == 'loop_heading_exhausted']
@@ -381,6 +388,353 @@ class HeadingTest(unittest.TestCase):
         self.assertEqual(len([e for e in self.events if e[1] == 'loop_heading_exhausted']), 1)
         self.assertEqual(self.h.stats()['issued'], 1)
 
+    # ---------------------------------------------------------- 중단·걸은 시간 (18차 20261205-061625)
+
+    def end_heading(self, reason, t_ms=None, bias_id=None) -> None:
+        """route 잎이 heading을 끝냈다고 bb.route_heading_end에 쓴다."""
+        bias_id = bias_id if bias_id is not None else self.bias()['id']
+        t = self.now() if t_ms is None else NOW + t_ms * MS
+        self.bb.set('route_heading_end', {'id': bias_id, 'reason': reason, 'ms': 0, 't_ns': t})
+
+    def results(self):
+        return [e[2] for e in self.events if e[1] == 'loop_heading_result']
+
+    def retries(self):
+        return [e[2] for e in self.events if e[1] == 'loop_heading_retry']
+
+    def test_halted_heading_is_not_a_try_and_the_same_offset_is_reissued(self):
+        self.trying(500)
+        self.walk(ms=16_000)                               # 18차 heading:1: 16.5초 걷고 cutscene 오분류로 halted
+        self.end_heading('halted')
+        self.tick(500)
+        self.assertEqual(self.results(), [])
+        r = self.retries()
+        self.assertEqual([(x['id'], x['offset'], x['cause'], x['n']) for x in r], [('heading:1', -20.0, 'halted', 1)])
+        self.assertGreaterEqual(r[0]['walk_ms'], 15_000)
+        self.assertEqual((self.state(), self.h.stats()['tried'], self.h.stats()['failed']), ('want', [], 0))
+        self.tick(500, dt_ms=500)
+        self.assertEqual(self.state(), 'want')             # resend_ms(1초)를 기다린다
+        self.tick(500, dt_ms=600)
+        self.assertEqual((self.bias()['id'], self.events[-1][2]['offset']), ('heading:2', -20.0))
+        self.assertEqual(self.h.stats()['retries'], 1)
+
+    def test_lost_and_new_bias_are_interruptions_too(self):
+        for reason in ('lost', 'new_bias'):
+            self.make(None)
+            self.trying(500)
+            self.end_heading(reason)
+            self.tick(500)
+            self.assertEqual(self.retries()[0]['cause'], reason)
+            self.assertEqual(self.results(), [])
+
+    def test_halt_seen_after_until_still_counts_by_its_own_time(self):
+        # 오분류 동안(게임 화면 아님)에는 생산자가 멈춘다. 돌아왔을 때 until이 지났어도 끝난 시각이 until 전이면 중단이다
+        self.trying(500)
+        self.walk(ms=12_000)
+        self.end_heading('halted')
+        halted_at = self.t
+        self.hold(500, 30_000, belief_class='cutscene')
+        self.end_heading('halted', t_ms=halted_at)
+        self.tick(500)
+        self.assertEqual([x['cause'] for x in self.retries()], ['halted'])
+        self.assertEqual(self.results(), [])
+
+    def test_until_end_is_normal_and_a_full_walk_times_out(self):
+        self.trying(500)
+        self.hold(500, 24_900)
+        self.end_heading('until')
+        self.hold(500, 300)
+        self.assertEqual([r['reason'] for r in self.results()], ['timeout'])
+        self.assertEqual(self.retries(), [])
+
+    def test_end_for_another_id_is_ignored(self):
+        self.trying(500)
+        self.end_heading('halted', bias_id='heading:99')
+        self.tick(500)
+        self.assertEqual((self.retries(), self.state()), ([], 'trying'))
+
+    def test_short_walk_timeout_is_an_interruption(self):
+        self.trying(500)
+        self.walk(ms=5_000)
+        self.hold(500, 21_000, belief_class='cutscene')    # 오분류 구간: 걸은 시간에 넣지 않는다
+        self.tick(500)
+        self.assertEqual([(x['cause'], x['n']) for x in self.retries()], [('timeout', 1)])
+        self.assertLess(self.retries()[0]['walk_ms'], 6_000)
+        self.assertEqual(self.results(), [])
+
+    def test_short_walk_end_is_an_interruption(self):
+        self.trying(500)
+        self.walk(ms=3_000)
+        self.tick(500, end=True)
+        self.assertEqual([x['cause'] for x in self.retries()], ['end'])
+        self.assertEqual(self.h.stats()['failed'], 0)
+
+    def test_walk_stops_counting_after_the_heading_ended(self):
+        self.trying(500)
+        self.walk(ms=4_000)
+        self.end_heading('released')                       # 정상 종료: 그 뒤는 heading으로 걸은 것이 아니다
+        self.hold(500, 22_000)
+        self.assertEqual([x['cause'] for x in self.retries()], ['timeout'])
+        self.assertLess(self.retries()[0]['walk_ms'], 5_000)
+
+    def test_too_many_interruptions_count_as_a_failed_try(self):
+        self.make({'offsets_deg': [-20, 20], 'max_interrupts': 2})
+        self.trying(500)
+        for _ in range(3):
+            self.end_heading('halted')
+            self.tick(500)
+            self.tick(500, dt_ms=1100)                     # 같은 오프셋을 다시 낸다(마지막은 다음 후보)
+            self.ack(True)
+            self.tick(500)
+        self.assertEqual([x['n'] for x in self.retries()], [1, 2])     # 마지막 중단은 retry 없이 실패
+        self.assertEqual([r['reason'] for r in self.results()], ['interrupted'])
+        offsets = [e[2]['offset'] for e in self.events if e[1] == 'loop_heading_set']
+        self.assertEqual(offsets, [-20.0, -20.0, -20.0, 20.0])
+        self.assertEqual(self.h.stats()['tried'], [-20.0, 20.0])
+
+    def test_halt_after_until_is_a_normal_timeout(self):
+        self.trying(500)
+        self.hold(500, 25_100)
+        self.end_heading('halted')                         # until 뒤에 끝났다(18차 heading:9, 25.3초)
+        self.tick(500)
+        self.assertEqual([r['reason'] for r in self.results()], ['timeout'])
+        self.assertEqual(self.retries(), [])
+
+    def test_success_wins_over_a_simultaneous_halt(self):
+        self.trying(500)
+        self.walk(ms=3_000)
+        self.end_heading('halted')
+        self.tick(475)
+        self.assertEqual([r['reason'] for r in self.results()], ['closer'])
+        self.assertEqual(self.retries(), [])
+
+    def test_end_without_t_ns_uses_now(self):
+        self.trying(500)
+        self.bb.set('route_heading_end', {'id': self.bias()['id'], 'reason': 'lost', 'ms': 0})
+        self.tick(500)
+        self.assertEqual([x['cause'] for x in self.retries()], ['lost'])
+
+    def test_success_clears_interruption_counts(self):
+        self.trying(500)
+        self.end_heading('halted')
+        self.tick(500)
+        self.tick(500, dt_ms=1100)
+        self.ack(True)
+        self.tick(500)
+        self.tick(475)
+        self.assertEqual((self.state(), self.h._interrupts), ('done', {}))
+
+    def test_min_walk_is_capped_at_half_the_heading(self):
+        self.make({'heading_ms': 8000, 'min_walk_ms': 10000})
+        self.assertEqual(self.h._min_walk_ms, 4000)
+        self.trying(500)
+        self.hold(500, 8_100)
+        self.assertEqual([r['reason'] for r in self.results()], ['timeout'])
+
+    # ---------------------------------------------------------- 찾기 (마커가 가장자리)
+
+    def seeks(self):
+        return [e[2] for e in self.events if e[1] == 'loop_heading_seek']
+
+    def test_edge_marker_issues_a_seek_turn_not_an_offset(self):
+        # 18차 heading:1·8: behind -180에 -20을 더해 160도로 돌았다
+        for edge, bearing, deg in (('right', 90.0, 60.0), ('left', -90.0, -60.0),
+                                   ('behind', -180.0, -150.0), ('behind', 180.0, 150.0)):
+            with self.subTest(edge=edge, bearing=bearing):
+                self.make(None)
+                self.ends(2, edge=edge, bearing=bearing)
+                b = self.bias()
+                self.assertEqual((b['mode'], b['deg'], b['src']), ('heading', deg, 'loop_heading'))
+                self.assertEqual(b['until_ns'] - self.now(), 2000 * MS)
+                self.assertEqual([(s['edge'], s['deg'], s['turned_deg']) for s in self.seeks()], [(edge, deg, 0.0)])
+                self.assertEqual([e for e in self.events if e[1] == 'loop_heading_set'], [])
+                self.assertEqual(self.state(), 'seek_sent')
+
+    def test_seek_is_not_an_offset_try_and_the_offset_follows_once_on_screen(self):
+        self.ends(2, edge='right', bearing=90.0)
+        self.ack(True)
+        self.tick(500, edge='right', bearing=90.0)
+        self.assertEqual(self.state(), 'seeking')
+        self.tick(500, bearing=25.0)                                  # 받아들여진 지 100 ms: 아직 가라앉지 않았다
+        self.assertEqual(self.state(), 'seeking')
+        self.tick(500, bearing=25.0)                                  # 가라앉은 프레임에서 화면 안: 같은 틱에 오프셋
+        self.assertEqual(self.state(), 'sent')
+        sets = [e[2] for e in self.events if e[1] == 'loop_heading_set']
+        self.assertEqual([(s['offset'], s['deg'], s['marker_bearing']) for s in sets], [(-20.0, 5.0, 25.0)])
+        self.assertEqual((self.h.stats()['tried'], self.h.stats()['failed']), ([], 0))
+        self.assertEqual(self.h._seek_turned, 0.0)                    # 찾았으니 비운다
+
+    def test_seek_ends_early_when_the_leaf_ends_it(self):
+        self.ends(2, edge='left', bearing=-90.0)
+        self.ack(True)
+        self.tick(500, edge='left', bearing=-90.0)
+        self.bb.set('route_heading_end', {'id': self.bias()['id'], 'reason': 'halted', 'ms': 300, 't_ns': self.now()})
+        self.tick(500, edge='left', bearing=-90.0)                    # 잎이 끝냈다: 다시 보고 아직 가장자리라 다음 찾기
+        self.assertEqual((self.state(), len(self.seeks())), ('seek_sent', 2))
+        self.assertEqual(self.h.stats()['retries'], 0)
+
+    def test_seek_until_falls_back_to_looking_again(self):
+        self.ends(2, edge='right', bearing=90.0)
+        self.ack(True)
+        self.tick(500, edge='right', bearing=90.0)
+        self.tick(500, dt_ms=2000, seen=False)                        # 도는 동안 마커를 못 봤고 until이 지났다
+        self.assertEqual((self.state(), len(self.seeks())), ('want', 1))
+        self.tick(500, edge='right', bearing=90.0)
+        self.assertEqual(len(self.seeks()), 2)
+
+    def test_seek_turns_accumulate_before_the_leaf_turns_back(self):
+        # 리뷰 P1: until 뒤에는 route 잎이 선 쪽으로 시점을 되돌린다. 다음 찾기는 그 전에 나가야 각도가 쌓인다.
+        self.ends(2, edge='right', bearing=90.0)
+        for _ in range(3):
+            until = self.bias()['until_ns']
+            self.seek_round()
+            self.assertLess(self.now(), until)                        # 앞 찾기의 until 전에 다음 찾기를 냈다
+        self.assertEqual([s['turned_deg'] for s in self.seeks()], [0.0, 60.0, 120.0, 180.0])
+
+    def test_seek_needs_no_distance_and_ignores_unknown_edges(self):
+        self.ends(2, None, edge='right', bearing=90.0)                # 거리 없음(리뷰 P2)
+        self.assertEqual(len(self.seeks()), 1)
+        self.make(None)
+        self.ends(2, edge='top', bearing=90.0)                        # 모르는 edge 값(리뷰 P3)
+        self.assertEqual((self.seeks(), self.state(), self.bias()), ([], 'want', None))
+
+    def test_seek_angles_are_clamped_to_180(self):
+        self.make({'seek_deg': 200, 'seek_behind_deg': 270})
+        self.ends(2, edge='behind', bearing=180.0)
+        self.assertEqual(self.bias()['deg'], 180.0)
+
+    def test_rejected_seek_waits_and_does_not_count_the_turn(self):
+        self.ends(2, edge='right', bearing=90.0)
+        self.ack(False, reason='no_frame')
+        self.tick(500, edge='right', bearing=90.0)
+        self.assertEqual((self.state(), self.h._seek_turned), ('want', 0.0))
+        self.tick(500, edge='right', bearing=90.0)
+        self.assertEqual(len(self.seeks()), 1)                        # resend_ms 전
+        self.tick(500, dt_ms=1000, edge='right', bearing=90.0)
+        self.assertEqual(len(self.seeks()), 2)
+
+    def seek_round(self, edge='right', bearing=90.0):
+        """찾기를 받아들이고, 가라앉은 프레임(200 ms 뒤)에서 아직 가장자리면 until 전에 다음 찾기를 낸다."""
+        self.ack(True)
+        self.tick(500, edge=edge, bearing=bearing)
+        self.tick(500, dt_ms=200, edge=edge, bearing=bearing)
+
+    def test_a_full_turn_without_finding_gives_up_the_episode(self):
+        self.ends(2, edge='right', bearing=90.0)
+        for _ in range(6):                                            # 60도 x 6 = 360도
+            self.seek_round()
+        un = [e[2] for e in self.events if e[1] == 'loop_heading_unseen']
+        self.assertEqual(un, [{'edge': 'right', 'turned_deg': 360.0, 'sends': 6, 'start_m': 500}])
+        self.assertEqual((self.state(), self.h.stats()['unseen'], self.h.stats()['tried']), ('idle', 1, []))
+        self.assertEqual(len(self.seeks()), 6)
+        self.hold(500, 2000, edge='right', bearing=90.0)
+        self.assertEqual(len(self.seeks()), 6)                        # 포기한 뒤에는 새 고리 전까지 내지 않는다
+        self.ends(2, edge='right', bearing=90.0)                      # 새 고리는 처음부터
+        self.assertEqual(len(self.seeks()), 7)
+
+    def test_behind_turns_count_toward_the_full_turn_faster(self):
+        self.ends(2, edge='behind', bearing=180.0)
+        for _ in range(3):                                            # 150 x 3 = 450 >= 360
+            self.seek_round(edge='behind', bearing=180.0)
+        self.assertEqual(self.h.stats()['unseen'], 1)
+        self.assertEqual(len(self.seeks()), 3)
+
+    def test_unacked_seeks_are_capped(self):
+        self.make({'seek_max_sends': 3})
+        self.ends(2, edge='right', bearing=90.0)
+        for _ in range(3):
+            self.tick(500, dt_ms=2000, edge='right', bearing=90.0)    # ack 없이 until
+            self.tick(500, dt_ms=1000, edge='right', bearing=90.0)
+        self.assertEqual(self.h.stats()['unseen'], 1)
+        self.assertEqual(self.h._seek_turned, 0.0)
+
+    def test_seek_needs_settle_after_the_last_look(self):
+        self.ends(1, edge='right', bearing=90.0)
+        self.tick(500, end=True, edge='right', bearing=90.0, look=self.now() + 50 * MS)   # 이 틱 관측 50 ms 전에 돌렸다
+        self.assertEqual((self.state(), self.seeks()), ('want', []))
+        self.tick(500, edge='right', bearing=90.0, look=self.now() - 100 * MS)
+        self.assertEqual(len(self.seeks()), 1)
+
+    def test_seek_params_from_card(self):
+        self.make({'seek_deg': 45, 'seek_ms': 1500})
+        self.ends(2, edge='left', bearing=-90.0)
+        self.assertEqual((self.bias()['deg'], self.bias()['until_ns'] - self.now()), (-45.0, 1500 * MS))
+
+    # ---------------------------------------------------------- 에피소드 최저
+
+    def test_band_flicker_is_neither_success_nor_farther(self):
+        # 18차 441~452초: 500 -> 550이 farther 실패로, 550 -> 500이 성공으로 잡혔다
+        self.trying(500)
+        self.hold(550, 5_000)
+        self.hold(500, 2_000)
+        self.hold(550, 4_000)
+        self.hold(500, 1_000)
+        self.assertEqual((self.results(), self.state()), ([], 'trying'))
+        self.tick(475)                                     # 새 최저
+        self.assertEqual([(r['ok'], r['reason'], r['m']) for r in self.results()], [(True, 'closer', 475)])
+
+    def test_return_from_a_farther_value_is_not_success(self):
+        self.ends(1, 500, seen=False)
+        self.hold(550, 2_000, seen=False)
+        self.ends(1, 550)                                  # 고리. 에피소드 최저는 500
+        self.ack(True)
+        self.tick(550)
+        self.assertEqual(self.h._ref_m, 500)
+        self.tick(500)
+        self.assertEqual((self.results(), self.state()), ([], 'trying'))
+
+    def test_gradual_decrease_within_a_try_succeeds_against_the_frozen_reference(self):
+        self.trying(500)
+        for m in (490, 485, 480):
+            self.tick(m)
+        self.assertEqual(self.state(), 'trying')
+        self.assertEqual(self.h.stats()['ep_min_m'], 480)
+        self.tick(475)
+        self.assertEqual(self.results()[0]['reason'], 'closer')
+
+    def test_episode_minimum_carries_into_the_next_try(self):
+        self.make({'offsets_deg': [-20, 20]})
+        self.trying(500)
+        self.tick(480)
+        self.walk(m=480)
+        self.tick(480, end=True)                           # 실패. 다음 시도의 기준은 480
+        self.ack(True)
+        self.tick(480)
+        self.assertEqual(self.h._ref_m, 480)
+        self.tick(475)
+        self.assertEqual(self.state(), 'trying')           # 480 - 25 = 455가 새 최저 문턱
+        self.tick(455)
+        self.assertEqual(self.results()[-1]['reason'], 'closer')
+
+    def test_progress_clears_the_episode_minimum(self):
+        self.ends(1, 500, seen=False)
+        self.ends(1, 450, seen=False)                      # 50 M 진전: 새 에피소드
+        self.assertEqual(self.h.stats()['ep_min_m'], 450)
+
+    def test_idle_ticks_between_ends_lower_the_minimum(self):
+        self.ends(1, 500, seen=False)
+        self.hold(480, 1000, seen=False)
+        self.ends(1, 500)
+        self.ack(True)
+        self.tick(500)
+        self.assertEqual(self.h._ref_m, 480)
+
+    def test_second_episode_after_success_tracks_its_minimum(self):
+        self.trying(500)
+        self.tick(475)                                     # 성공 -> done
+        self.ends(1, 475, seen=False)
+        self.hold(460, 1000, seen=False)                   # done이어도 열린 에피소드의 최저를 본다
+        self.ends(1, 475)
+        self.ack(True)
+        self.tick(475)
+        self.assertEqual(self.h._ref_m, 460)
+
+    def test_far_m_from_card(self):
+        self.make({'far_m': 50})
+        self.trying(500)
+        self.hold(550, 3_200)
+        self.assertEqual([r['reason'] for r in self.results()], ['farther'])
+
     # ---------------------------------------------------------- 목표 바뀜
 
     def test_objective_change_resets_everything(self):
@@ -389,6 +743,7 @@ class HeadingTest(unittest.TestCase):
         self.ends(2, objective='q1')
         self.ack(True)
         self.tick(500, objective='q1')
+        self.walk(objective='q1')
         self.tick(500, end=True, objective='q1')           # 실패 -> exhausted
         self.assertEqual(self.state(), 'exhausted')
         self.tick(500, objective='q2')
