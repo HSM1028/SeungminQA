@@ -52,7 +52,7 @@ EVENT_KINDS = frozenset({
     # 성능
     'perf_frame', 'perf_sys', 'perf_missing',
     # 느린 지각(글자 읽기)
-    'text_read',
+    'text_read', 'objective_dist',
     # 지도
     'pose_est', 'map_node', 'explore_target', 'loop_closed',
     # 표지 기억
@@ -63,6 +63,8 @@ EVENT_KINDS = frozenset({
     'route', 'route_stuck', 'route_action', 'action_blocked',
     # 미션 행동(안내 누르기, 전투 감시, 전투 대응)
     'prompt_pressed', 'prompt_blocked', 'combat_start', 'combat_end', 'engage_start', 'engage_end',
+    # 거리 변화로 낸 route 편향(DistBias)
+    'route_bias_set',
     # 타임라인 자체
     'drop',
 })
@@ -109,6 +111,7 @@ EVENT_DATA = {
     'combat_end': 'ms',                                    # 전투가 이어진 시간
     'engage_start': 'yaw, pitch, count',                   # engage_enemy가 교전을 시작했다(src bt). yaw·pitch는 도, count는 보인 적 수
     'engage_end': 'ms, shots, reason',                     # reason: budget|lost|combat_off|refused|halted (src bt)
+    'route_bias_set': 'id, src, deg, reason, m, ref_m',    # DistBias(src mission)가 bb.route_bias를 냈다. reason: closer(deg 0, 계속)|farther(deg 180, 돌아서기). m은 확정 거리, ref_m은 직전 기준
     'slm_request': 'id, kind, belief_version',
     'slm_response': 'id, kind, ms, ok',
     'slm_timeout': 'id, kind, ms',
@@ -138,6 +141,7 @@ EVENT_DATA = {
     'explore_stop': 'node, reason',                    # 탐색(D1)이 걷기를 멈춘 까닭. reason: near_wall|blocked|prompt|door
     'door_seen': 'node, bearing, width',               # 탐색(D1)이 문을 봤다. bearing은 정면 기준 도, width는 화면 폭 비율(0..1)
     'text_read': 'roi, text, ms',                          # OCR이 읽은 글자. 바뀔 때만 낸다
+    'objective_dist': 'm, raw, t_ns',                      # 목표 마커 아래 거리 글자가 같은 값으로 두 번 읽혀 확정값이 바뀌었다(src perception). m은 미터, t_ns는 확정한 프레임 시각. 바뀔 때만 낸다
     'drop': 'subscriber, count',
 }
 
@@ -291,12 +295,16 @@ CARD_KEYS = {
         '"quest"?: {"roi": text_rois 이름, "stable_reads"?: 기본 2, "min_change"?: 0..1 기본 0.25, "min_chars"?: 기본 6} '
         '퀘스트 추적 문구가 바뀌면 목표 사건을 낸다, '
         '"choice"?: {"control": 조작 이름, "cooldown_ms"?: 기본 1200, "repeat_max"?: 기본 4} 대화 선택지의 강조 칸을 고른다, '
-        '"marker"?: {"align_deg"?: 기본 30, "turn_gain"?: 기본 0.8, "forward_ms"?: 기본 700} 경로가 안 보이면 목표 마커 쪽으로 걷는다, '
+        '"marker"?: {"align_deg"?: 기본 30, "turn_gain"?: 기본 0.8, "forward_ms"?: 기본 700, "near_m"?: 양수, 없으면 끔(마커까지 이 거리(m) 안이면 가깝다고 본다. '
+        'perception.marker_dist가 있어야 한다)} 경로가 안 보이면 목표 마커 쪽으로 걷는다, '
         '"combat"?: {"fire_key": MOUSE_KEYS 중 하나(controls에 넣지 않는다), "fire_ms"?: 20..6000 기본 80, "fire_interval_ms"?: 기본 250, '
         '"align_deg"?: 기본 2.0, "turn_gain"?: 기본 0.7, "pitch_scale"?: 0이 아닌 수 기본 1.0, "max_pitch_deg"?: 기본 20, '
-        '"engage_ms"?: 기본 1500, "yield_ms"?: 기본 2500, "lost_ms"?: 기본 500} 전투 신호가 켜진 동안 적 표시 쪽으로 돌아 쏜다} '
-        '다섯 절 가운데 하나 이상 있어야 하고, 절이 없으면 그 기능은 꺼진다. 숫자는 모두 양수다(pitch_scale은 0만 아니면 된다). '
-        'marker는 perception.quest_marker가, combat은 perception.enemy_marker와 perception.combat이 있어야 한다 (mission())',
+        '"engage_ms"?: 기본 1500, "yield_ms"?: 기본 2500, "lost_ms"?: 기본 500} 전투 신호가 켜진 동안 적 표시 쪽으로 돌아 쏜다, '
+        '"dist_bias"?: {"step_m"?: 기본 25, "worse_hold_ms"?: 기본 3000, "turn_until_ms"?: 기본 8000, "keep_until_ms"?: 기본 20000, '
+        '"turn_cooldown_ms"?: 기본 15000, "fresh_ms"?: 기본 5000} 확정 거리(objective_dist.stable_m)가 step_m 줄면 지금 방향을 유지하라는, '
+        'worse_hold_ms 넘게 step_m 늘면 뒤돌라는 bb.route_bias를 낸다(DistBias)} '
+        '여섯 절 가운데 하나 이상 있어야 하고, 절이 없으면 그 기능은 꺼진다. 숫자는 모두 양수다(pitch_scale은 0만 아니면 된다). '
+        'marker는 perception.quest_marker가, combat은 perception.enemy_marker와 perception.combat이, dist_bias는 perception.marker_dist가 있어야 한다 (mission())',
     'perception.quest_marker':
         '{"hsv_lo": [h, s, v], "hsv_hi": [h, s, v], "size_px": [최소, 최대] 연결 성분의 너비·높이 범위(ref_width 폭 기준 px), '
         '"hfov_deg": 화면 안 마커의 방위 = (x-0.5)*hfov_deg, "ref_width"?: 기본 1280, "aspect"?: [최소, 최대] w/h 기본 [0.75, 1.33], '
@@ -304,6 +312,14 @@ CARD_KEYS = {
         '"edge_margin"?: 0..0.5 기본 0.035, "behind_y"?: 0..1 기본 0.9} '
         '있으면 지각이 신호 marker_seen·marker_x·marker_y·marker_bearing·marker_edge를 낸다 (quest_marker()). '
         '채널마다 lo <= hi, 색상은 돌아 넘지 않는다',
+    'perception.marker_dist':
+        '{"box_px"?: [x0, y0, x1, y1] 마커 원 중심 기준 글자 상자 오프셋(ref_width 폭 기준 px) 기본 [-24, 10, 24, 27](x0 < x1, y0 < y1), '
+        '"ref_width"?: 기본 1280, "scale"?: 1..10 정수 기본 5(이진화 전 확대 배율), "level"?: 0 초과 1 미만 기본 0.75(밝기 문턱 위치), '
+        '"chars"?: OCR 화이트리스트 기본 "0123456789M", "pattern"?: 묶음 정확히 하나인 정규식 기본 "^(\d{1,4})M$"(글자 전체가 맞아야 하고 묶음이 미터 수), '
+        '"hz"?: 양수 기본 2.0} '
+        '마커 아래 거리 글자(500M)를 느린 지각이 읽어 블랙보드 objective_dist {m, raw, valid, t_ns, stable_m, stable_t_ns, reads}에 둔다. '
+        'stable_m은 같은 값이 연달아 두 번 읽힐 때 생기고 낡았는지는 stable_t_ns로 본다. 확정값이 바뀔 때 사건 objective_dist를 낸다. '
+        'perception.quest_marker가 있어야 한다 (marker_dist())',
     'perception.combat':
         '{"checks": [{"rect": 사각형, "ranges": [[[h, s, v], [h, s, v]], ...] 색 범위 목록(합집합), "gt": 0..1}, ...] 1개 이상, 모두 참이어야 원신호 참, '
         '"on_frames"?: 기본 3, "off_frames"?: 기본 10} '
@@ -411,6 +427,13 @@ class Blackboard:
       goal_done      dict | None   끝낸 목표 {'type', 'ok', 't_ns'}
       pitch_units    int           set_pitch가 지금까지 보낸 세로 시점 이동의 합(마우스 단위, 아래가 양수)
       text           dict          느린 지각이 읽은 글자 {영역: {'text', 'raw', 't_ns'}}
+      objective_dist dict          목표 마커 아래 거리 글자 {'m': int|None 이번 읽기, 'raw', 'valid', 't_ns', 'stable_m': int|None 같은 값이
+                                   연달아 두 번 읽힌 확정값, 'stable_t_ns': 확정한 프레임 시각, 'reads'}. 카드에 perception.marker_dist가 있을 때
+                                   느린 지각이 쓴다(읽는 쪽이 stable_t_ns로 나이를 본다)
+      route_bias     dict | None   미니맵 갈래 고르기 편향 {'deg': 유한한 수(bool 아님, 관측 t_ns 프레임 기준 화면 각도, +오른쪽, 0 앞,
+                                   180 뒤), 't_ns': 그 결정이 가리키는 프레임의 observation.t_ns(같은 시계), 'until_ns': 수, 'src': str,
+                                   'id': None 아닌 해시 가능한 값}. id마다 한 번만 소비된다(다시 쓰려면 새 id). 생산자: mission DistBias(src 'dist',
+                                   id 'dist:<n>', 다른 src의 유효한 편향은 덮어쓰지 않는다). 소비자: route 잎(40도 안의 갈래를 고른다)
       target         dict | None   SLM이 답한 대상의 방향 {'target', 'where', 't_ns'}
       target_doubt   dict | None   그 답을 믿지 않는 기간 {'objective', 'fails', 'until_ns'}. doubt_target이 쓴다
       view           dict | None   깊이 지각이 쓰는 최신 깊이 {'t_ns', 'frame_id', 'strips': [float × 16], 'hfov_deg'}.

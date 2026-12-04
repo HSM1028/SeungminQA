@@ -321,6 +321,159 @@ class MissionCardTest(unittest.TestCase):
                     self.assertIsNone(c.mission())
                     self.assertIsNone(c.quest_marker())
                     self.assertIsNone(c.combat_hud())
+                    self.assertIsNone(c.marker_dist())
+
+
+DIST = {'box_px': [-24, 10, 24, 27], 'scale': 5, 'level': 0.75}
+
+
+class MarkerDistCardTest(unittest.TestCase):
+    """perception.marker_dist와 mission.marker.near_m 카드 키, objective_dist 등록."""
+
+    def assertProblem(self, data, text):
+        problems = validate_card(data)
+        self.assertTrue(any(text in p for p in problems), f'{text!r} not in {problems}')
+
+    def dist_card(self, mission=None, **change):
+        spec = copy.deepcopy(DIST)
+        spec.update(change)
+        return card(mission, quest_marker=MARKER, marker_dist=spec)
+
+    def test_registered(self):
+        self.assertIn('objective_dist', EVENT_KINDS)
+        self.assertEqual(EVENT_DATA['objective_dist'], 'm, raw, t_ns')
+        self.assertIsNone(validate_event({'t_ns': 1, 'src': 'perception', 'kind': 'objective_dist',
+                                          'session': 's', 'data': {}}))
+        self.assertIn('perception.marker_dist', CARD_KEYS)
+
+    def test_valid_card_and_defaults(self):
+        c = GameCard.from_dict(self.dist_card({'marker': {'near_m': 50}}))
+        self.assertEqual(c.marker_dist(), {'box_px': [-24, 10, 24, 27], 'ref_width': 1280, 'scale': 5, 'level': 0.75,
+                                           'chars': '0123456789M', 'pattern': r'^(\d{1,4})M$', 'hz': 2.0})
+        self.assertEqual(c.mission()['marker']['near_m'], 50)
+
+    def test_empty_section_takes_all_defaults(self):
+        c = GameCard.from_dict(card(None, quest_marker=MARKER, marker_dist={}))
+        self.assertEqual(c.marker_dist()['box_px'], [-24, 10, 24, 27])
+        self.assertEqual(c.marker_dist()['scale'], 5)
+
+    def test_absent_or_null_gives_none(self):
+        self.assertIsNone(GameCard.from_dict(card(None, quest_marker=MARKER)).marker_dist())
+        self.assertIsNone(GameCard.from_dict(card(None, quest_marker=MARKER, marker_dist=None)).marker_dist())
+
+    def test_lookup_is_a_deep_copy(self):
+        c = GameCard.from_dict(self.dist_card())
+        c.marker_dist()['box_px'].append(9)
+        self.assertEqual(c.marker_dist()['box_px'], [-24, 10, 24, 27])
+
+    def test_rejections(self):
+        cases = [
+            ('box short', {'box_px': [-24, 10, 24]}, 'box_px'),
+            ('box x reversed', {'box_px': [24, 10, -24, 27]}, 'box_px'),
+            ('box y equal', {'box_px': [-24, 10, 24, 10]}, 'box_px'),
+            ('box str', {'box_px': ['a', 10, 24, 27]}, 'box_px'),
+            ('scale zero', {'scale': 0}, 'scale'),
+            ('scale 11', {'scale': 11}, 'scale'),
+            ('scale float', {'scale': 2.5}, 'scale'),
+            ('level zero', {'level': 0}, 'level'),
+            ('level one', {'level': 1}, 'level'),
+            ('level str', {'level': 'x'}, 'level'),
+            ('chars empty', {'chars': ''}, 'chars'),
+            ('chars list', {'chars': ['M']}, 'chars'),
+            ('pattern no group', {'pattern': r'^\d+M$'}, 'pattern'),
+            ('pattern two groups', {'pattern': r'^(\d+)(M)$'}, 'pattern'),
+            ('pattern broken', {'pattern': '^(\d+M$'}, 'pattern'),
+            ('pattern not str', {'pattern': 5}, 'pattern'),
+            ('hz zero', {'hz': 0}, 'hz'),
+            ('ref_width zero', {'ref_width': 0}, 'ref_width'),
+        ]
+        for label, change, text in cases:
+            with self.subTest(label=label):
+                self.assertProblem(self.dist_card(**change), f'marker_dist.{text}')
+
+    def test_not_object(self):
+        self.assertProblem(card(None, quest_marker=MARKER, marker_dist=[1]), 'perception.marker_dist: 객체가 아님')
+
+    def test_needs_quest_marker(self):
+        self.assertProblem(card(None, marker_dist=copy.deepcopy(DIST)), 'perception.marker_dist: perception.quest_marker가 필요')
+        d = card(None, quest_marker=None, marker_dist=copy.deepcopy(DIST))
+        self.assertProblem(d, 'perception.quest_marker가 필요')
+
+    def test_near_m_needs_marker_dist(self):
+        d = card({'marker': {'near_m': 50}}, quest_marker=MARKER)
+        self.assertProblem(d, 'mission.marker.near_m: perception.marker_dist가 필요')
+        d['perception']['marker_dist'] = None
+        self.assertProblem(d, 'mission.marker.near_m: perception.marker_dist가 필요')
+
+    def test_marker_without_near_m_needs_no_dist(self):
+        self.assertEqual(validate_card(card({'marker': {}}, quest_marker=MARKER)), [])
+
+    def test_near_m_rejections(self):
+        for bad in (0, -5, 'x'):
+            with self.subTest(value=bad):
+                self.assertProblem(self.dist_card({'marker': {'near_m': bad}}), 'marker.near_m')
+        self.assertEqual(validate_card(self.dist_card({'marker': {'near_m': 12.5}})), [])
+
+    def test_cyberpunk_card_validates_with_filled_defaults(self):
+        c = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
+        d = c.marker_dist()
+        self.assertEqual((d['box_px'], d['scale'], d['level']), ([-24, 10, 24, 27], 5, 0.75))
+        self.assertEqual((d['ref_width'], d['chars'], d['hz']), (1280, '0123456789M', 2.0))
+        self.assertEqual(c.mission()['marker']['near_m'], 50)
+
+
+class DistBiasCardTest(unittest.TestCase):
+    """mission.dist_bias 카드 키와 route_bias_set 사건 등록."""
+
+    def assertProblem(self, data, text):
+        problems = validate_card(data)
+        self.assertTrue(any(text in p for p in problems), f'{text!r} not in {problems}')
+
+    def bias_card(self, section):
+        return card({'dist_bias': section}, quest_marker=MARKER, marker_dist=copy.deepcopy(DIST))
+
+    def test_registered(self):
+        self.assertIn('route_bias_set', EVENT_KINDS)
+        self.assertEqual(EVENT_DATA['route_bias_set'].split('#')[0].strip(), 'id, src, deg, reason, m, ref_m')
+        self.assertIsNone(validate_event({'t_ns': 1, 'src': 'mission', 'kind': 'route_bias_set',
+                                          'session': 's', 'data': {}}))
+        self.assertIn('dist_bias', CARD_KEYS['mission'])
+
+    def test_empty_section_passes_and_takes_defaults(self):
+        d = self.bias_card({})
+        self.assertEqual(validate_card(d), [])
+        self.assertEqual(GameCard.from_dict(d).mission()['dist_bias'],
+                         {'step_m': 25, 'worse_hold_ms': 3000, 'turn_until_ms': 8000, 'keep_until_ms': 20000,
+                          'turn_cooldown_ms': 15000, 'fresh_ms': 5000})
+
+    def test_explicit_values_win(self):
+        m = GameCard.from_dict(self.bias_card({'step_m': 10.5, 'fresh_ms': 100})).mission()['dist_bias']
+        self.assertEqual((m['step_m'], m['fresh_ms'], m['worse_hold_ms']), (10.5, 100, 3000))
+
+    def test_null_section_means_absent(self):
+        d = self.bias_card(None)
+        d['mission'] = {'marker': {}, 'dist_bias': None}
+        self.assertNotIn('dist_bias', GameCard.from_dict(d).mission())
+
+    def test_rejections(self):
+        for key in ('step_m', 'worse_hold_ms', 'turn_until_ms', 'keep_until_ms', 'turn_cooldown_ms', 'fresh_ms'):
+            for bad in (0, -5, 'x', True, None):
+                with self.subTest(key=key, value=bad):
+                    self.assertProblem(self.bias_card({key: bad}), f'dist_bias.{key}')
+
+    def test_not_object(self):
+        self.assertProblem(self.bias_card([1]), 'mission.dist_bias: 객체가 아님')
+
+    def test_needs_marker_dist(self):
+        d = card({'dist_bias': {}}, quest_marker=MARKER)
+        self.assertProblem(d, 'mission.dist_bias: perception.marker_dist가 필요')
+        d['perception']['marker_dist'] = None
+        self.assertProblem(d, 'mission.dist_bias: perception.marker_dist가 필요')
+
+    def test_cyberpunk_card_has_dist_bias(self):
+        c = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
+        self.assertEqual(c.mission()['dist_bias']['step_m'], 25)
+        self.assertEqual(c.mission()['dist_bias']['worse_hold_ms'], 3000)
 
 
 if __name__ == '__main__':
