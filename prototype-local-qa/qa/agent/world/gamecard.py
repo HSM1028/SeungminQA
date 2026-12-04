@@ -579,6 +579,10 @@ def _check_marker_dist(spec: Any, out: list[str]) -> None:
             out.append(f'{w}.pattern: 올바른 정규식이고 묶음(group)이 정확히 하나여야 함')
     if 'hz' in spec and (not _num(spec['hz']) or spec['hz'] <= 0):
         out.append(f'{w}.hz: 양수여야 함')
+    if spec.get('grid_m') is not None and (not _int(spec['grid_m']) or spec['grid_m'] < 1):
+        out.append(f'{w}.grid_m: 1 이상 정수여야 함')
+    if 'grid_from_m' in spec and (not _int(spec['grid_from_m']) or spec['grid_from_m'] < 0):
+        out.append(f'{w}.grid_from_m: 0 이상 정수여야 함')
 
 
 def _check_combat(spec: Any, out: list[str]) -> None:

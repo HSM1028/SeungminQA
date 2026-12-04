@@ -830,7 +830,7 @@ class HeadingTest(unittest.TestCase):
     def test_distance_jump_after_the_text_change_resets_within_the_window(self):
         self.tick(500, objective='q1')
         self.ends(1, objective='q1')
-        self.hold(500, 5_000, objective='q2')              # 문구가 먼저, 새 거리는 몇 초 뒤 확정
+        self.hold(500, 25_000, objective='q2')             # 문구가 먼저, 새 거리는 20초 넘게 뒤 확정(사람 녹화 801 -> 824초)
         self.assertEqual(len(self.h._ends), 1)
         self.tick(1200, objective='q2')
         self.assertEqual((len(self.h._ends), self.h.stats()['objective_resets']), (0, 2))
@@ -844,7 +844,7 @@ class HeadingTest(unittest.TestCase):
 
     def test_old_distance_jump_does_not_make_a_text_change_real(self):
         self.tick(500, objective='q1')
-        self.hold(1200, 31_000, objective='q1')            # 30초 넘게 전에 뛰었다
+        self.hold(1200, 61_000, objective='q1')            # 60초 넘게 전에 뛰었다
         self.ends(1, 1200, objective='q1')
         self.tick(1200, objective='q2')
         self.assertEqual((len(self.h._ends), self.h.stats()['objective_resets']), (1, 1))

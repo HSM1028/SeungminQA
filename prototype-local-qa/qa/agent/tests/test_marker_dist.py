@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 from agent.contracts import Blackboard, Frame
-from agent.perception.marker_dist import DistParams, MarkerDistReader, binarize, dropped_digits, label_crop, parse_dist
+from agent.perception.marker_dist import DistParams, MarkerDistReader, binarize, label_crop, parse_dist
 from agent.perception.ocr import OcrUnavailable, TesseractOcr
 from agent.perception.quest_marker import MarkerObs, MarkerParams
 from agent.tests.test_ocr import FakeRun
@@ -55,7 +55,7 @@ class DistParamsTest(unittest.TestCase):
         p = DistParams.from_spec({})
         self.assertEqual((p.box_px, p.ref_width, p.scale, p.level, p.chars, p.pattern, p.hz),
                          ((-24.0, 10.0, 24.0, 27.0), 1280, 5, 0.75, '0123456789M', r'^(\d{1,4})M$', 2.0))
-        self.assertEqual((p.jump_m, p.jump_reads, p.suspect_reads), (100, 4, 10))
+        self.assertEqual((p.jump_m, p.jump_reads, p.grid_m, p.grid_from_m), (50, 10, None, 100))
 
     def test_overrides(self):
         p = DistParams.from_spec({'box_px': [-10, 5, 10, 20], 'scale': 3, 'level': 0.5, 'hz': 4})
@@ -162,21 +162,21 @@ class FakeOcr:
 
 
 class Rig:
-    def __init__(self, texts=(), raises=None, hz=2.0):
+    def __init__(self, texts=(), raises=None, hz=2.0, **params):
         self.bb = Blackboard()
         self.src = FakeSource()
         self.ocr = FakeOcr(texts, raises)
         self.events = []
         self.reader = MarkerDistReader(
-            self.src, MarkerParams.from_spec(SPEC), DistParams(hz=hz), self.ocr, self.bb,
+            self.src, MarkerParams.from_spec(SPEC), DistParams(hz=hz, **params), self.ocr, self.bb,
             emit=lambda s, k, d: self.events.append((s, k, dict(d))))
         self.n = 0
         self.seen_img = marker_frame()
         self.none_img = blank()
 
-    def step(self, seen=True):
+    def step(self, seen=True, t_ns=None):
         self.n += 1
-        self.src.put(self.n, self.n * 1000, self.seen_img if seen else self.none_img)
+        self.src.put(self.n, self.n * 1000 if t_ns is None else t_ns, self.seen_img if seen else self.none_img)
         return self.reader.step()
 
 
@@ -237,56 +237,63 @@ class ReaderTest(unittest.TestCase):
         self.assertEqual((new['stable_m'], new['stable_t_ns']), (550, 6000))
         self.assertEqual([e[2]['m'] for e in rig.events], [500, 550])
 
-    def test_far_jump_needs_four_equal_reads(self):
-        # 14차 실측: 오른쪽 끝에 붙은 마커의 '500M'을 '300M'으로 3번 연달아 읽었다. 100 M 넘는 변화는 4번이 필요하다
-        rig = Rig(['500M', '500M', '300M', '300M', '300M', '500M'])
+    def test_far_jump_needs_ten_equal_reads(self):
+        # 14차 실측: 오른쪽 끝 마커의 '500M'을 '300M'으로 3번, 21차(20261205-070830) 382~385초: '0M'·'00M'으로 4번 넘게 연달아 읽었다.
+        # 걸어서는 몇 초 안에 50 M 넘게 못 가니 그런 변화는 10번(2 Hz로 5초) 이어져야 한다
+        rig = Rig(['500M', '500M'] + ['0M', '00M'] * 4 + ['300M'] * 3 + ['500M'])
         rig.step(); rig.step()
-        for _ in range(3):
-            out = rig.step()
-            self.assertEqual(out['stable_m'], 500)
-        self.assertEqual((rig.step()['stable_m'], [e[2]['m'] for e in rig.events]), (500, [500]))
-
-    def test_far_jump_confirms_after_four_reads(self):
-        rig = Rig(['15M', '15M', '500M', '500M', '500M', '500M'])        # 목표가 바뀌어 거리가 크게 뛴다
-        rig.step(); rig.step()
-        outs = [rig.step()['stable_m'] for _ in range(4)]
-        self.assertEqual(outs, [15, 15, 15, 500])
-        self.assertEqual([e[2]['m'] for e in rig.events], [15, 500])
-
-    def test_edge_marker_far_jump_needs_ten_reads(self):
-        # 21차(20261205-070830) 382~385초: 오른쪽 끝에 붙은 마커의 '500M'을 '0M'·'00M'으로 4번 넘게 읽어 0 M가 확정됐다
-        rig = Rig(['500M', '500M'] + ['0M', '00M'] * 5)
-        rig.step(); rig.step()
-        rig.seen_img = marker_frame(cx=1262)                     # x 0.986 >= 1 - edge_margin: right
-        outs = [rig.step()['stable_m'] for _ in range(10)]
-        self.assertEqual(outs, [500] * 9 + [0])                  # 막지 않고 늦춘다(5초)
-        self.assertEqual(rig.reader.stats()['suspect_reads'], 10)
-
-    def test_edge_marker_near_change_is_unaffected(self):
-        rig = Rig(['500M', '500M', '550M', '550M'])
-        rig.step(); rig.step()
-        rig.seen_img = marker_frame(cx=1262)
-        self.assertEqual([rig.step()['stable_m'] for _ in range(2)], [500, 550])
-        self.assertEqual(rig.reader.stats()['suspect_reads'], 0)
-
-    def test_dropped_digit_far_jump_needs_ten_reads_on_screen_too(self):
-        rig = Rig(['500M', '500M'] + ['00M'] * 4 + ['500M'])
-        rig.step(); rig.step()
-        outs = [rig.step()['stable_m'] for _ in range(5)]
-        self.assertEqual(outs, [500] * 5)
+        outs = [rig.step()['stable_m'] for _ in range(12)]
+        self.assertEqual(outs, [500] * 12)
         self.assertEqual([e[2]['m'] for e in rig.events], [500])
 
-    def test_on_screen_far_jump_still_needs_four(self):
-        rig = Rig(['500M', '500M'] + ['1200M'] * 4)              # 목표가 바뀌어 더 멀어졌다: 빠진 자리가 아니다
+    def test_far_jump_confirms_after_ten_reads(self):
+        rig = Rig(['15M', '15M'] + ['500M'] * 10)                       # 목표가 바뀌어 거리가 크게 뛴다: 5초 늦게 확정
         rig.step(); rig.step()
-        self.assertEqual([rig.step()['stable_m'] for _ in range(4)], [500, 500, 500, 1200])
+        outs = [rig.step()['stable_m'] for _ in range(10)]
+        self.assertEqual(outs, [15] * 9 + [500])
+        self.assertEqual([e[2]['m'] for e in rig.events], [15, 500])
 
-    def test_dropped_digits(self):
-        for raw, stable, want in (('00M', 500, True), ('0M', 500, True), ('50M', 500, True), ('300M', 500, False),
-                                  ('1200M', 500, False), ('5M', 15, True), ('00M', None, False), ('M', 500, False),
-                                  ('60M', 500, False)):
-            with self.subTest(raw=raw, stable=stable):
-                self.assertEqual(dropped_digits(raw, stable), want)
+    def test_jump_over_50_m_needs_ten_and_50_m_needs_two(self):
+        # 21차 375·401초: '500M'에서 '600M'이 두 번 읽혀 확정됐다
+        rig = Rig(['500M', '500M', '600M', '600M', '550M', '550M'])
+        for _ in range(6):
+            rig.step()
+        self.assertEqual([e[2]['m'] for e in rig.events], [500, 550])
+
+    def test_change_allowance_grows_with_the_age_of_the_stable_value(self):
+        # 사람 녹화 20261204-000857: 마커가 안 보이는 동안 걸어 650 -> 475(11초). 50 M + 10 m/s x 지난 초 안이면 두 번이면 된다
+        rig = Rig(['650M', '650M', '475M', '475M'])
+        rig.step(t_ns=0); rig.step(t_ns=500_000_000)
+        rig.step(t_ns=12_000_000_000)                            # 11.5초 뒤: 여유 165 M < 175 M -> 큰 변화
+        self.assertEqual(rig.step(t_ns=12_500_000_000)['stable_m'], 650)
+        rig = Rig(['650M', '650M', '475M', '475M'])
+        rig.step(t_ns=0); rig.step(t_ns=500_000_000)
+        rig.step(t_ns=13_000_000_000)                            # 12.5초 뒤: 여유 175 M -> 걸어서 갈 수 있다
+        self.assertEqual(rig.step(t_ns=13_500_000_000)['stable_m'], 475)
+
+    def test_far_run_continues_within_one_grid_step_and_skips_invalid_reads(self):
+        # 사람 녹화 801초 뒤: 가장자리 마커가 500·550을 오가고 '500'·'560M' 같은 오독이 섞이며 실제로 줄었다
+        texts = ['15M', '15M', '500M', '500M', '500', '525M', '550M', '560M', '550M', '525M', '500M', '475M', '475M', '475M']
+        rig = Rig(texts, grid_m=25, grid_from_m=100)
+        outs = [rig.step()['stable_m'] for _ in texts]
+        self.assertEqual(outs, [None, 15] + [15] * 11 + [475])   # 형식에 맞는 큰 변화 읽기 10번째에서 확정
+        rig = Rig(['15M', '15M'] + ['500M', '600M'] * 6)         # 100 M씩 튀면 이어지지 않는다
+        self.assertEqual({rig.step()['stable_m'] for _ in range(14)} - {None}, {15})
+
+    def test_off_grid_reads_are_invalid_and_break_the_pair(self):
+        # 20차(20261205-065130): 왼쪽 끝 '500M'을 '590M'으로 두 번 읽은 확정이 3번 났다. 100 M 이상은 25 M 단위다
+        rig = Rig(['500M', '500M', '590M', '590M', '500M', '475M', '475M'], grid_m=25, grid_from_m=100)
+        outs = [rig.step() for _ in range(7)]
+        self.assertEqual([(o['m'], o['valid']) for o in outs[2:4]], [(None, False), (None, False)])
+        self.assertEqual(outs[2]['raw'], '590M')
+        self.assertEqual([e[2]['m'] for e in rig.events], [500, 475])
+        self.assertEqual(rig.reader.stats()['off_grid_reads'], 2)
+
+    def test_grid_from_card(self):
+        p = DistParams.from_spec({'grid_m': 25, 'grid_from_m': 100})
+        self.assertEqual((parse_dist('590M', p), parse_dist('575M', p), parse_dist('99M', p), parse_dist('100M', p)),
+                         (None, 575, 99, 100))
+        self.assertEqual(parse_dist('590M', DistParams()), 590)            # 카드에 grid_m이 없으면 검사하지 않는다
 
     def test_near_range_reads_within_tolerance_agree(self):
         # 걸으면서 가까운 거리를 읽으면 매번 몇 M씩 바뀐다(42, 39, 36). 100 M 아래에서는 5 M 차이까지 같은 값으로 본다
@@ -300,10 +307,10 @@ class ReaderTest(unittest.TestCase):
         self.assertEqual(outs, [None, None, 503])
 
     def test_near_change_still_needs_two_reads(self):
-        rig = Rig(['500M', '500M', '525M', '525M', '600M', '600M'])        # 25 M·75 M 변화는 두 번으로 확정
+        rig = Rig(['500M', '500M', '525M', '525M', '575M', '575M'])        # 25 M·50 M 변화는 두 번으로 확정
         for _ in range(6):
             rig.step()
-        self.assertEqual([e[2]['m'] for e in rig.events], [500, 525, 600])
+        self.assertEqual([e[2]['m'] for e in rig.events], [500, 525, 575])
 
     def test_unseen_frame_neither_breaks_nor_extends_the_pair(self):
         rig = Rig(['500M', '500M'])

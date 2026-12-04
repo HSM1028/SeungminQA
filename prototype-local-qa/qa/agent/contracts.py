@@ -349,7 +349,8 @@ CARD_KEYS = {
         '{"box_px"?: [x0, y0, x1, y1] 마커 원 중심 기준 글자 상자 오프셋(ref_width 폭 기준 px) 기본 [-24, 10, 24, 27](x0 < x1, y0 < y1), '
         '"ref_width"?: 기본 1280, "scale"?: 1..10 정수 기본 5(이진화 전 확대 배율), "level"?: 0 초과 1 미만 기본 0.75(밝기 문턱 위치), '
         '"chars"?: OCR 화이트리스트 기본 "0123456789M", "pattern"?: 묶음 정확히 하나인 정규식 기본 "^(\d{1,4})M$"(글자 전체가 맞아야 하고 묶음이 미터 수), '
-        '"hz"?: 양수 기본 2.0} '
+        '"hz"?: 양수 기본 2.0, "grid_m"?: 1 이상 정수 기본 없음(검사 안 함), "grid_from_m"?: 0 이상 정수 기본 100} '
+        'grid_m이 있으면 grid_from_m 이상인 값이 grid_m의 배수가 아닐 때 형식에 맞지 않은 읽기로 본다. '
         '마커 아래 거리 글자(500M)를 느린 지각이 읽어 블랙보드 objective_dist {m, raw, valid, t_ns, stable_m, stable_t_ns, reads}에 둔다. '
         'stable_m은 같은 값이 연달아 두 번 읽힐 때 생기고 낡았는지는 stable_t_ns로 본다. 확정값이 바뀔 때 사건 objective_dist를 낸다. '
         'perception.quest_marker가 있어야 한다 (marker_dist())',

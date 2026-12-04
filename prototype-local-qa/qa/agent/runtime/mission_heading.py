@@ -60,7 +60,7 @@ ack(sent): 내 id의 ack가 applied True면 그 오프셋을 쓴 것으로 기�
   시작 자리나 시점이 달라지면 같은 오프셋도 다른 길이다(20차 20261205-065130: 157초에 여섯 오프셋이 모두 timeout으로 소진된 뒤
   남은 740초 동안 heading이 한 번도 안 나왔다). 다시 무장하게 한 끝은 새 에피소드의 첫 끝으로 센다. 소진 횟수는 stats exhausted로 남는다.
 목표 바뀜: bb.objective.id가 바뀌고 확정 거리도 크게 뛰었을 때만(연달은 두 확정값의 차이가 objective_reset_m(100) 이상인 일이
-  문구 바뀜 전후 OBJ_JUMP_WINDOW_MS(30초) 안에 있었다) 센 끝, 쓴 오프셋, 에피소드 최저, 상태를 모두 새로 잡는다(누적 통계
+  문구 바뀜 전후 OBJ_JUMP_WINDOW_MS(60초) 안에 있었다) 센 끝, 쓴 오프셋, 에피소드 최저, 상태를 모두 새로 잡는다(누적 통계
   issued·ok·failed·loops_seen은 남는다). 지금까지 확정 거리를 한 번도 못 봤으면 문구 바뀜만으로 새로 잡는다(판단할 근거가 없다).
   문구만 바뀐 것은 무시한다: 21차(20261205-070830) 베이지 벽 위에서 추적 문구가 통째로 깨져 읽힌 가짜 바뀜 14건('Mast with
   Placidas dseglae' -> 곧바로 원문)이 239·390초 route_end 바로 뒤마다 고리 세기를 지워 LoopHeading이 한 번도 안 나왔다.
@@ -90,8 +90,8 @@ HEADING_DEFAULTS = {'offsets_deg': [-20, 20, -60, 60, -100, 100], 'loops': 2, 'l
 _POSITIVE = ('loop_window_ms', 'heading_ms', 'step_m', 'far_m', 'fail_hold_ms', 'fresh_ms', 'settle_ms', 'resend_ms',
              'min_walk_ms', 'seek_deg', 'seek_behind_deg', 'seek_ms', 'seek_turn_max_deg', 'exhausted_reset_ms',
              'objective_reset_m')
-OBJ_JUMP_WINDOW_MS = 30000
-"""목표 문구 바뀜과 확정 거리의 큰 변화를 같은 바뀜으로 보는 앞뒤 시간. 새 목표의 거리는 문구보다 몇 초 늦거나 이르게 확정된다."""
+OBJ_JUMP_WINDOW_MS = 60000
+"""목표 문구 바뀜과 확정 거리의 큰 변화를 같은 바뀜으로 보는 앞뒤 시간. 새 목표의 거리는 문구보다 늦거나 이르게 확정된다(사람 녹화 801초 바뀜: 큰 거리 변화는 10번 이어져야 해 824초에 확정)."""
 _EDGES = ('left', 'right', 'behind')
 """찾기를 낼 marker_edge 값. 'none'은 화면 안이고, 그 밖의 값은 무시한다."""
 _NORMAL_ENDS = ('until', 'released')
