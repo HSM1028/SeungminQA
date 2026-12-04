@@ -418,6 +418,13 @@ class FreezeTest(unittest.TestCase):
         self.assertEqual(feed_all(det, [obs(t, motion=0.0) for t in range(2, 10)]), [])
 
 
+def dark_obs(t, dark, route_visible=None):
+    e = obs(t, dark=dark)
+    if route_visible is not None:
+        e['data']['signals']['route_visible'] = route_visible
+    return e
+
+
 class BlackScreenTest(unittest.TestCase):
     def test_dark_in_gameplay(self):
         det = d.BlackScreenDetector()
@@ -457,6 +464,26 @@ class BlackScreenTest(unittest.TestCase):
         feed_all(det, [belief(0, 'gameplay'), obs(1, dark=0.99), obs(3, dark=0.99), belief(3.5, 'loading'),
                        belief(4, 'gameplay')])
         self.assertEqual(feed_all(det, [obs(4.5, dark=0.99), obs(6, dark=0.99)]), [])
+
+
+    def test_dark_with_route_visible_is_not_black_screen(self):
+        det = d.BlackScreenDetector()
+        det.feed(belief(0, 'gameplay'))
+        self.assertEqual(feed_all(det, [dark_obs(t, 0.975, True) for t in range(1, 6)]), [])
+        self.assertEqual(det.judged, 5)                                     # 평가는 센다
+
+    def test_dark_with_route_not_visible_is_black_screen(self):
+        det = d.BlackScreenDetector()
+        det.feed(belief(0, 'gameplay'))
+        self.assertEqual(len(feed_all(det, [dark_obs(t, 0.975, False) for t in range(1, 6)])), 1)
+
+    def test_route_visible_in_the_middle_resets_the_dark_run(self):
+        det = d.BlackScreenDetector()
+        det.feed(belief(0, 'gameplay'))
+        evs = [dark_obs(1, 0.99), dark_obs(2, 0.99), dark_obs(3, 0.99), dark_obs(4, 0.99, True),
+               dark_obs(5, 0.99), dark_obs(6, 0.99), dark_obs(7, 0.99)]
+        self.assertEqual(feed_all(det, evs), [])                            # 5초부터 다시 세어 7초에는 2초뿐
+        self.assertEqual(len(feed_all(det, [dark_obs(8.5, 0.99)])), 1)       # 5초에서 3.5초 지나 낸다
 
 
 class SimpleDetectorsTest(unittest.TestCase):

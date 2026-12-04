@@ -231,7 +231,13 @@ class FreezeDetector(Detector):
 
 
 class BlackScreenDetector(Detector):
-    """게임플레이 중 화면이 seconds 넘게 검은 상태."""
+    """게임플레이 중 화면이 seconds 넘게 검은 상태.
+
+    관측의 signals.route_visible이 True면(미니맵에서 경로를 찾았다 = HUD가 그려지고 있다) 어두워도 검은 화면이
+    아니다. HUD가 보이는 채 어두운 벽을 보는 게임 화면이 그렇다(실측: dark 값만으로는 못 가른다).
+    분류기 쪽 카드의 loading 규칙이 "미니맵 자리도 어둡다"를 요구하는 것과 같은 뜻이며,
+    지각이 미니맵 자리 어두움을 신호로 내지 않아 route_visible을 쓴다. 없거나 False면 어두움만 본다.
+    """
 
     INPUT_KINDS: tuple[str, ...] = ('belief_change', 'observation')
     CANDIDATE_KINDS: tuple[str, ...] = ('black_screen',)
@@ -249,12 +255,13 @@ class BlackScreenDetector(Detector):
             return []
         if event.get('kind') != 'observation':
             return []
-        dark = ((event.get('data') or {}).get('signals') or {}).get('dark')
+        signals = (event.get('data') or {}).get('signals') or {}
+        dark = signals.get('dark')
         if dark is None:
             return []
         if self._belief.state_class == 'gameplay':
             self.judged += 1   # 게이트(gameplay)를 통과한 어두움 관측만 평가로 센다
-        if dark <= _DARK_LIMIT or self._belief.state_class != 'gameplay':
+        if dark <= _DARK_LIMIT or self._belief.state_class != 'gameplay' or signals.get('route_visible') is True:
             self._dark_ns, self._fired = None, False
             return []
         t = event['t_ns']
