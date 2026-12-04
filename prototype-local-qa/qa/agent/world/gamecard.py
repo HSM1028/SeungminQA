@@ -316,6 +316,10 @@ def _check_perception(spec: Any, out: list[str], screen: Any = None, states: Any
         _check_knn(spec['knn'], out, states)
     if spec.get('minimap_route') is not None:
         _check_minimap_route(spec['minimap_route'], out, screen)
+    if spec.get('quest_marker') is not None:
+        _check_quest_marker(spec['quest_marker'], out)
+    if spec.get('combat') is not None:
+        _check_combat(spec['combat'], out)
 
 
 DEFAULT_KNN = {'k': 3, 'min_confidence': 0.6}
@@ -452,6 +456,147 @@ def _check_minimap_route(spec: Any, out: list[str], screen: Any = None) -> None:
             out.append(f'{w}.roi: 없으면 screen.hud_rois.minimap(비율 사각형)이 필요함')
 
 
+DEFAULT_QUEST_MARKER = {'ref_width': 1280, 'aspect': [0.75, 1.33], 'min_fill': 0.6, 'min_hole': 0.0, 'exclude': [],
+                        'edge_margin': 0.035, 'behind_y': 0.9}
+"""perception.quest_marker에서 적지 않은 값."""
+
+DEFAULT_COMBAT = {'on_frames': 3, 'off_frames': 10}
+"""perception.combat에서 적지 않은 값."""
+
+DEFAULT_MISSION = {
+    'prompt': {'min_chars': 3, 'fresh_ms': 1500, 'retry_ms': 1500, 'tries': 2, 'block_ms': 60000},
+    'quest': {'stable_reads': 2, 'min_change': 0.25, 'min_chars': 6},
+    'choice': {'cooldown_ms': 1200, 'repeat_max': 4},
+    'marker': {'align_deg': 30, 'turn_gain': 0.8, 'forward_ms': 700},
+}
+"""mission 절에서 적지 않은 값. 절이 카드에 있을 때만 채운다."""
+
+
+def _pair(v: Any, lo_ok: Any) -> bool:
+    """숫자 두 개 [최소, 최대] (최소 <= 최대). lo_ok는 각 값이 만족할 조건."""
+    return (isinstance(v, (list, tuple)) and len(v) == 2 and all(_num(c) and lo_ok(c) for c in v)
+            and v[0] <= v[1])
+
+
+def _check_quest_marker(spec: Any, out: list[str]) -> None:
+    """perception.quest_marker: 목표 마커의 색·크기·시야각. hsv_lo·hsv_hi·size_px·hfov_deg는 필수."""
+    w = 'perception.quest_marker'
+    if not isinstance(spec, dict):
+        out.append(f'{w}: 객체가 아님')
+        return
+    ok = True
+    for k in ('hsv_lo', 'hsv_hi'):
+        if not _hsv(spec.get(k)):
+            ok = False
+            out.append(f'{w}.{k}: [H 0..179, S 0..255, V 0..255] 숫자 세 개여야 함')
+    if ok and any(lo > hi for lo, hi in zip(spec['hsv_lo'], spec['hsv_hi'])):
+        out.append(f'{w}: hsv_lo가 hsv_hi보다 큰 채널이 있음(색상은 돌아 넘지 않는다)')
+    if not _pair(spec.get('size_px'), lambda c: c > 0):
+        out.append(f'{w}.size_px: 0 < 최소 <= 최대인 숫자 두 개여야 함')
+    if not _num(spec.get('hfov_deg')) or not 0 < spec['hfov_deg'] <= 360:
+        out.append(f'{w}.hfov_deg: 0 초과 360 이하여야 함(필수)')
+    if 'ref_width' in spec and (not _int(spec['ref_width']) or spec['ref_width'] < 1):
+        out.append(f'{w}.ref_width: 1 이상 정수여야 함')
+    if 'aspect' in spec and not _pair(spec['aspect'], lambda c: c > 0):
+        out.append(f'{w}.aspect: 0 < 최소 <= 최대인 숫자 두 개여야 함')
+    for k in ('min_fill', 'min_hole'):
+        if k in spec and (not _num(spec[k]) or not 0 <= spec[k] <= 1):
+            out.append(f'{w}.{k}: 0..1이어야 함')
+    if 'exclude' in spec and (not isinstance(spec['exclude'], list) or not all(_rect(r) for r in spec['exclude'])):
+        out.append(f'{w}.exclude: 비율 사각형 [x0, y0, x1, y1]의 목록이어야 함')
+    if 'edge_margin' in spec and (not _num(spec['edge_margin']) or not 0 <= spec['edge_margin'] < 0.5):
+        out.append(f'{w}.edge_margin: 0 이상 0.5 미만이어야 함')
+    if 'behind_y' in spec and (not _num(spec['behind_y']) or not 0 < spec['behind_y'] <= 1):
+        out.append(f'{w}.behind_y: 0 초과 1 이하여야 함')
+
+
+def _check_combat(spec: Any, out: list[str]) -> None:
+    """perception.combat: 전투 HUD의 색 비율 검사 목록과 히스테리시스 프레임 수. checks는 필수."""
+    w = 'perception.combat'
+    if not isinstance(spec, dict):
+        out.append(f'{w}: 객체가 아님')
+        return
+    checks = spec.get('checks')
+    if not isinstance(checks, list) or not checks:
+        out.append(f'{w}.checks: 1개 이상의 객체 목록이어야 함')
+    else:
+        for i, c in enumerate(checks):
+            wc = f'{w}.checks[{i}]'
+            if not isinstance(c, dict):
+                out.append(f'{wc}: 객체가 아님')
+                continue
+            if not _rect(c.get('rect')):
+                out.append(f'{wc}.rect: 비율 사각형 [x0, y0, x1, y1]이어야 함')
+            if not _num(c.get('gt')) or not 0 <= c['gt'] <= 1:
+                out.append(f'{wc}.gt: 0..1이어야 함(필수)')
+            ranges = c.get('ranges')
+            if not isinstance(ranges, list) or not ranges:
+                out.append(f'{wc}.ranges: 색 범위 [[h, s, v], [h, s, v]]의 목록(1개 이상)이어야 함')
+                continue
+            for j, r in enumerate(ranges):
+                if (not isinstance(r, (list, tuple)) or len(r) != 2 or not _hsv(r[0]) or not _hsv(r[1])):
+                    out.append(f'{wc}.ranges[{j}]: [[H, S, V], [H, S, V]] 두 점이어야 함(H 0..179, S·V 0..255)')
+                elif any(lo > hi for lo, hi in zip(r[0], r[1])):
+                    out.append(f'{wc}.ranges[{j}]: lo가 hi보다 큰 채널이 있음(색상은 돌아 넘지 않는다. 빨강은 범위 둘로)')
+    for k in DEFAULT_COMBAT:
+        if k in spec and (not _int(spec[k]) or spec[k] < 1):
+            out.append(f'{w}.{k}: 1 이상 정수여야 함')
+
+
+def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: list[str]) -> None:
+    """mission 섹션(선택). prompt·quest·choice·marker 중 하나 이상. roi는 screen.text_rois에, control은 controls의 null 아닌 조작에 있어야 한다."""
+    w = 'mission'
+    if not isinstance(spec, dict):
+        out.append(f'{w}: 객체가 아님')
+        return
+    sections = [k for k in DEFAULT_MISSION if spec.get(k) is not None]
+    if not sections:
+        out.append(f'{w}: prompt·quest·choice·marker 중 하나 이상 있어야 함')
+        return
+    rois = screen.get('text_rois') if isinstance(screen, dict) else None
+    ctl = controls if isinstance(controls, dict) else {}
+
+    def pos(name: str, sec: dict, k: str, whole: bool) -> None:
+        if k in sec and (not (_int(sec[k]) if whole else _num(sec[k])) or sec[k] <= 0):
+            out.append(f'{w}.{name}.{k}: 양수 {"정수" if whole else "숫자"}여야 함')
+
+    for name in sections:
+        sec = spec[name]
+        if not isinstance(sec, dict):
+            out.append(f'{w}.{name}: 객체가 아님')
+            continue
+        if name in ('prompt', 'quest'):
+            roi = sec.get('roi')
+            if not _text(roi) or not isinstance(rois, dict) or roi not in rois:
+                out.append(f'{w}.{name}.roi: screen.text_rois에 있는 이름이어야 함(필수)')
+        if name in ('prompt', 'choice'):
+            c = sec.get('control')
+            if not _text(c) or ctl.get(c) is None:
+                out.append(f'{w}.{name}.control: controls에 있고 null이 아닌 조작 이름이어야 함(필수)')
+        if name == 'prompt':
+            for k in ('deny', 'allow'):
+                if k in sec and (not isinstance(sec[k], list) or not all(_text(s) for s in sec[k])):
+                    out.append(f'{w}.prompt.{k}: 비어 있지 않은 문자열의 목록이어야 함')
+            for k in ('min_chars', 'tries'):
+                pos(name, sec, k, True)
+            for k in ('fresh_ms', 'retry_ms', 'block_ms'):
+                pos(name, sec, k, False)
+        elif name == 'quest':
+            for k in ('stable_reads', 'min_chars'):
+                pos(name, sec, k, True)
+            if 'min_change' in sec and (not _num(sec['min_change']) or not 0 < sec['min_change'] <= 1):
+                out.append(f'{w}.quest.min_change: 0 초과 1 이하여야 함')
+        elif name == 'choice':
+            pos(name, sec, 'repeat_max', True)
+            pos(name, sec, 'cooldown_ms', False)
+        else:
+            for k in ('align_deg', 'turn_gain', 'forward_ms'):
+                pos(name, sec, k, False)
+    if spec.get('marker') is not None:
+        if not isinstance(perception, dict) or perception.get('quest_marker') is None:
+            out.append(f'{w}.marker: perception.quest_marker가 필요함')
+
+
 def _check_detect_rule(where: str, rule: Any, out: list[str]) -> None:
     """detect 규칙 하나의 template·hsv_frac 형식. 다른 조건 키는 분류기가 만들 때 검사한다."""
     if not isinstance(rule, dict):
@@ -497,13 +642,23 @@ def _check_detect_rule(where: str, rule: Any, out: list[str]) -> None:
 
 
 def _check_screen(spec: Any, out: list[str]) -> None:
-    """screen 섹션(선택). 지금은 ocr_lang만 검사한다(text_rois는 쓰는 쪽이 읽는다)."""
+    """screen 섹션(선택). ocr_lang과 text_rois(이름 → 비율 사각형)를 검사한다."""
     if not isinstance(spec, dict):
         out.append('screen: 객체가 아님')
         return
     lang = spec.get('ocr_lang')
     if lang is not None and (not isinstance(lang, str) or not _OCR_LANG.match(lang)):
         out.append('screen.ocr_lang: "eng", "kor+eng" 같은 Tesseract 언어 이름이어야 함')
+    rois = spec.get('text_rois')
+    if rois is not None:
+        if not isinstance(rois, dict):
+            out.append('screen.text_rois: 객체가 아님')
+        else:
+            for name, r in rois.items():
+                if not _text(name):
+                    out.append('screen.text_rois: 이름이 빈 문자열')
+                if not _rect(r):
+                    out.append(f'screen.text_rois.{name}: 비율 사각형 [x0, y0, x1, y1]이어야 함(x0 < x1, y0 < y1)')
 
 
 def _check_loop(loop: Any, out: list[str]) -> None:
@@ -586,6 +741,8 @@ def validate_card(data: Any) -> list[str]:
         _check_map(data['map'], data.get('controls'), out)
     if 'perception' in data:
         _check_perception(data['perception'], out, data.get('screen'), data.get('states'))
+    if data.get('mission') is not None:
+        _check_mission(data['mission'], data.get('controls'), data.get('screen'), data.get('perception'), out)
     if 'states' in data:
         _check_states(data['states'], out)
     if 'transitions' in data:
@@ -683,6 +840,41 @@ class GameCard:
         out.setdefault('bottom_band', 0.0)
         if 'roi' not in out:
             out['roi'] = list(self.data['screen']['hud_rois']['minimap'])
+        return out
+
+    def mission(self) -> Optional[dict]:
+        """미션 행동 설정. 카드의 mission 깊은 사본에서 있는 절(prompt·quest·choice·marker)만 남기고
+        적지 않은 값을 DEFAULT_MISSION으로 채운다(prompt의 deny·allow는 기본값이 없어 적었을 때만 있다: allow가 없으면 제한 없음).
+        없거나 null이면 None(미션 행동을 끈다)."""
+        spec = self.data.get('mission')
+        if spec is None:
+            return None
+        out = {}
+        for name, defaults in DEFAULT_MISSION.items():
+            if spec.get(name) is not None:
+                sec = copy.deepcopy(defaults)
+                sec.update(copy.deepcopy(spec[name]))
+                out[name] = sec
+        return out
+
+    def quest_marker(self) -> Optional[dict]:
+        """목표 마커 지각 설정. 카드의 perception.quest_marker 깊은 사본에 적지 않은 값을 DEFAULT_QUEST_MARKER로 채운다.
+        없거나 null이면 None(marker_* 신호를 내지 않는다)."""
+        spec = (self.data.get('perception') or {}).get('quest_marker')
+        if spec is None:
+            return None
+        out = copy.deepcopy(DEFAULT_QUEST_MARKER)
+        out.update(copy.deepcopy(spec))
+        return out
+
+    def combat_hud(self) -> Optional[dict]:
+        """전투 HUD 지각 설정. 카드의 perception.combat 깊은 사본에 on_frames·off_frames 기본값을 채운다.
+        없거나 null이면 None(combat 신호를 내지 않는다)."""
+        spec = (self.data.get('perception') or {}).get('combat')
+        if spec is None:
+            return None
+        out = copy.deepcopy(DEFAULT_COMBAT)
+        out.update(copy.deepcopy(spec))
         return out
 
     def launch(self) -> Optional[str]:

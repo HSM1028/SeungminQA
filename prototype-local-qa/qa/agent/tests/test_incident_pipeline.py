@@ -107,6 +107,15 @@ class DetectorStatsTest(unittest.TestCase):
                          {'events': 5, 'judged': 0, 'candidates': 2, 'suppressed': 3, 'errors': 0})
         self.assertEqual((st['candidates'], st['suppressed']), (2, 3))
 
+    def test_detector_own_suppressed_is_added(self):
+        pipe, out = make([d.BlackScreenDetector()])
+        pipe.feed(E(0, 'belief_change', {'to': 'free_roam', 'state_class': 'gameplay'}))
+        for t in range(1, 6):
+            pipe.feed(E(t, 'observation', {'state': 'free_roam', 'signals': {'dark': 0.975, 'route_visible': True}}))
+        st = pipe.stats()['detectors']['BlackScreenDetector']
+        self.assertEqual((st['candidates'], st['suppressed']), (0, 1))
+        self.assertEqual(out, [])
+
     def test_errors_from_raising_detector(self):
         pipe, out = make([RaisingDetector(), FakeDetector()])
         pipe.feed(E(1, 'boom'))

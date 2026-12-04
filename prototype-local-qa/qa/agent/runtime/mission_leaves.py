@@ -1,0 +1,311 @@
+"""게임 중 상호작용 안내(prompt)와 대화 선택지(choice)를 누르는 BT 잎. 설정은 카드의 mission 절에서만 읽는다.
+
+  조건  prompt_usable, dialog_text_denied, choice_repeated
+  행동  press_prompt(지속형), press_choice(즉시형)
+
+카드에 mission이나 해당 하위 절(prompt/choice)이 없으면 조건은 거짓, 행동은 FAILURE다.
+블랙보드(틱을 도는 쪽만 쓴다):
+  bb['mission_prompt'] {'text': 마지막으로 누른 정규화 글자, 'tries': int, 'blocked': {정규화 글자: until_ns}}
+  bb['mission_choice'] {'text': 마지막으로 고른 정규화 prompt 글자('' 가능), 'count': int}
+글자는 느린 지각이 쓴 `text`(snap)를 읽기만 한다. 틱 안에서 OCR·파일·sleep을 쓰지 않는다.
+Enter 키(enter·return이 이름에 든 키)는 어떤 경우에도 누르지 않는다.
+"""
+from __future__ import annotations
+
+import re
+from typing import Any, Optional
+
+from agent.bt.registry import Registry
+from agent.contracts import Intent, Status, resolve
+from agent.runtime.leaves import DEFAULT_TAP_MS
+from agent.runtime.skills import _entry, _key
+
+SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
+
+MIN_CHARS = 3
+FRESH_MS = 1500
+RETRY_MS = 1500
+TRIES = 2
+BLOCK_MS = 60000
+REPEAT_MAX = 4
+
+_NON_ALNUM = re.compile(r'[^0-9a-z ]+')
+
+
+# ---------------------------------------------------------------- 도우미
+
+def _norm(text: Any) -> str:
+    """소문자, 영숫자와 공백만 남기고 공백 하나로."""
+    return ' '.join(_NON_ALNUM.sub('', str(text).lower()).split())
+
+
+def _chars(norm: str) -> int:
+    return len(norm.replace(' ', ''))
+
+
+def _num(section: dict, name: str, default: float) -> float:
+    v = section.get(name, default)
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else default
+
+
+def _section(ctx, name: str) -> Optional[dict]:
+    """카드의 mission[name] 절. 카드나 절이 없으면 None."""
+    card = ctx.services.get('card')
+    getter = getattr(card, 'mission', None)
+    mission = getter() if callable(getter) else None
+    section = mission.get(name) if isinstance(mission, dict) else None
+    return section if isinstance(section, dict) else None
+
+
+def _prompt_entry(ctx, cfg: dict) -> Optional[dict]:
+    roi = cfg.get('roi')
+    if not isinstance(roi, str):
+        return None
+    return _entry(ctx, roi, _num(cfg, 'fresh_ms', FRESH_MS))
+
+
+def _listed(norm: str, items: Any) -> bool:
+    """items 가운데 하나(정규화)가 글자 안에 들어 있는가. 빈 항목은 건너뛴다."""
+    if not isinstance(items, (list, tuple)):
+        return False
+    for item in items:
+        p = _norm(item)
+        if p and p in norm:
+            return True
+    return False
+
+
+def _denied(norm: str, cfg: dict) -> bool:
+    return _listed(norm, cfg.get('deny'))
+
+
+def _allowed(norm: str, cfg: dict) -> bool:
+    allow = cfg.get('allow')
+    return not allow or _listed(norm, allow)
+
+
+def _is_enter(key: str) -> bool:
+    k = str(key).lower()
+    return 'enter' in k or 'return' in k
+
+
+def _control_key(ctx, name: Any) -> Optional[str]:
+    """조작 이름의 키. 없거나 Enter면 None."""
+    if not isinstance(name, str):
+        return None
+    key = _key(ctx, name)
+    return key if key and not _is_enter(key) else None
+
+
+def _tap_ms(ctx, name: str) -> int:
+    spec = ctx.services['card'].control(name) or {}
+    ms = spec.get('ms', DEFAULT_TAP_MS)
+    return int(ms) if isinstance(ms, (int, float)) and not isinstance(ms, bool) else DEFAULT_TAP_MS
+
+
+def _tap(ctx, name: str, key: str) -> bool:
+    return bool(ctx.actuator.send(Intent('tap', key=key, ms=_tap_ms(ctx, name), tag=name)))
+
+
+def _blocked_until(ctx, norm: str) -> Optional[float]:
+    state = ctx.bb.get('mission_prompt')
+    blocked = state.get('blocked') if isinstance(state, dict) else None
+    until = blocked.get(norm) if isinstance(blocked, dict) else None
+    return until if isinstance(until, (int, float)) else None
+
+
+def _is_blocked(ctx, norm: str) -> bool:
+    until = _blocked_until(ctx, norm)
+    return until is not None and ctx.now_ns < until
+
+
+def _usable_text(ctx, cfg: dict, entry: Optional[dict]) -> Optional[str]:
+    """누를 만한 안내면 그 정규화 글자, 아니면 None(길이·deny·allow·차단을 본다)."""
+    if entry is None:
+        return None
+    norm = _norm(entry.get('text', ''))
+    if (_chars(norm) < _num(cfg, 'min_chars', MIN_CHARS) or _denied(norm, cfg)
+            or not _allowed(norm, cfg) or _is_blocked(ctx, norm)):
+        return None
+    return norm
+
+
+# ---------------------------------------------------------------- 조건
+
+def prompt_usable(ctx) -> bool:
+    """눌러도 되는 안내가 지금 신선하게 보인다. gameplay이고 전투 중이 아니어야 한다."""
+    cfg = _section(ctx, 'prompt')
+    if cfg is None:
+        return False
+    if resolve(ctx.snap, 'belief.state_class') != 'gameplay':
+        return False
+    signals = getattr(ctx.snap.get('obs'), 'signals', None) or {}
+    if signals.get('combat'):
+        return False
+    return _usable_text(ctx, cfg, _prompt_entry(ctx, cfg)) is not None
+
+
+def dialog_text_denied(ctx) -> bool:
+    """prompt 영역의 신선한 글자가 deny에 걸린다."""
+    cfg = _section(ctx, 'prompt')
+    if cfg is None:
+        return False
+    entry = _prompt_entry(ctx, cfg)
+    return entry is not None and _denied(_norm(entry.get('text', '')), cfg)
+
+
+def choice_repeated(ctx) -> bool:
+    """같은 prompt 글자에서 선택지를 repeat_max번 이상 눌렀다."""
+    choice = _section(ctx, 'choice')
+    prompt = _section(ctx, 'prompt')
+    if choice is None or prompt is None:
+        return False
+    entry = _prompt_entry(ctx, prompt)
+    norm = _norm(entry.get('text', '')) if entry is not None else ''
+    last = ctx.bb.get('mission_choice')
+    if not norm or not isinstance(last, dict) or last.get('text') != norm:
+        return False
+    count = last.get('count')
+    return isinstance(count, (int, float)) and count >= _num(choice, 'repeat_max', REPEAT_MAX)
+
+
+# ---------------------------------------------------------------- 즉시형 행동
+
+def press_choice(ctx) -> Status:
+    """choice.control 키를 한 번 탭하고 mission_choice를 갱신한다(같은 prompt 글자면 count+1, 아니면 1)."""
+    choice = _section(ctx, 'choice')
+    if choice is None:
+        return FAILURE
+    name = choice.get('control')
+    key = _control_key(ctx, name)
+    if key is None or not _tap(ctx, name, key):
+        return FAILURE
+    prompt = _section(ctx, 'prompt')
+    entry = _prompt_entry(ctx, prompt) if prompt is not None else None
+    norm = _norm(entry.get('text', '')) if entry is not None else ''
+    last = ctx.bb.get('mission_choice')
+    same = (bool(norm) and isinstance(last, dict) and last.get('text') == norm
+            and isinstance(last.get('count'), int))
+    ctx.bb.set('mission_choice', {'text': norm, 'count': last['count'] + 1 if same else 1})
+    return SUCCESS
+
+
+# ---------------------------------------------------------------- 지속형 행동
+
+class PressPrompt:
+    """안내 글자를 읽고 카드 control 키를 누른다. 글자가 사라지거나 바뀌면 SUCCESS.
+
+    1. 시작 시각과 마지막 시점 회전(actuator.last_look_ns, 모르면 무시)보다 뒤에 읽은 안내 글자를 기다린다
+       (누를 만한 글자가 안 나오고 fresh_ms가 지나면 FAILURE).
+    2. 키를 한 번 탭한다(prompt_pressed). 3. 탭 뒤 retry_ms가 지나고 새로 읽은 글자가 같은 글자(정규화)면
+       tries만큼 눌렀을 때 blocked[글자]=now+block_ms로 차단(prompt_blocked)하고 FAILURE, 아니면 다시 탭한다.
+       retry_ms 뒤의 새 읽기가 retry_ms+fresh_ms 안에 없으면(OCR이 멎음) FAILURE.
+    halt 때 누른 키가 있으면 뗀다.
+    """
+
+    def __init__(self) -> None:
+        self._reset()
+
+    def _reset(self) -> None:
+        self._cfg: Optional[dict] = None
+        self._name = ''
+        self._key: Optional[str] = None
+        self._t0 = 0
+        self._text = ''
+        self._tries = 0
+        self._tapped_ns = 0
+        self._pressed = False
+
+    def start(self, ctx) -> None:
+        self._reset()
+        self._t0 = ctx.now_ns
+        cfg = _section(ctx, 'prompt')
+        if cfg is None:
+            return
+        name = cfg.get('control')
+        key = _control_key(ctx, name)
+        if key is None or not isinstance(cfg.get('roi'), str):
+            return
+        self._cfg, self._name, self._key = cfg, name, key
+
+    def tick(self, ctx) -> Status:
+        if self._cfg is None:
+            return FAILURE
+        if self._tries == 0:
+            return self._wait_read(ctx)
+        return self._wait_retry(ctx)
+
+    def halt(self, ctx) -> None:
+        self._release(ctx)
+
+    def _after(self, ctx, floor_ns: float) -> Optional[dict]:
+        """floor_ns와 마지막 시점 회전보다 뒤에 읽은 신선한 글자 기록."""
+        entry = _prompt_entry(ctx, self._cfg)
+        if entry is None or not entry['t_ns'] > floor_ns:
+            return None
+        looked = getattr(ctx.actuator, 'last_look_ns', None)
+        if isinstance(looked, (int, float)) and not entry['t_ns'] > looked:
+            return None
+        return entry
+
+    def _wait_read(self, ctx) -> Status:
+        entry = self._after(ctx, self._t0)
+        norm = _usable_text(ctx, self._cfg, entry)
+        if norm is not None:
+            return self._press(ctx, norm)
+        if (ctx.now_ns - self._t0) / 1e6 >= _num(self._cfg, 'fresh_ms', FRESH_MS):
+            return self._end(FAILURE)
+        return RUNNING
+
+    def _wait_retry(self, ctx) -> Status:
+        retry_ns = _num(self._cfg, 'retry_ms', RETRY_MS) * 1_000_000
+        if ctx.now_ns - self._tapped_ns < retry_ns:
+            return RUNNING
+        entry = self._after(ctx, self._tapped_ns + retry_ns)
+        if entry is None:
+            timeout_ns = retry_ns + _num(self._cfg, 'fresh_ms', FRESH_MS) * 1_000_000
+            return self._end(FAILURE) if ctx.now_ns - self._tapped_ns >= timeout_ns else RUNNING
+        if _norm(entry.get('text', '')) != self._text:
+            return self._end(SUCCESS)
+        if self._tries >= _num(self._cfg, 'tries', TRIES):
+            return self._block(ctx)
+        return self._press(ctx, self._text)
+
+    def _press(self, ctx, norm: str) -> Status:
+        if not _tap(ctx, self._name, self._key):
+            return self._end(FAILURE)
+        self._pressed = True
+        self._text = norm
+        self._tries += 1
+        self._tapped_ns = ctx.now_ns
+        state = ctx.bb.get('mission_prompt')
+        blocked = dict(state.get('blocked') or {}) if isinstance(state, dict) else {}
+        ctx.bb.set('mission_prompt', {'text': norm, 'tries': self._tries, 'blocked': blocked})
+        ctx.emit('bt', 'prompt_pressed', {'text': norm, 'tries': self._tries})
+        return RUNNING
+
+    def _block(self, ctx) -> Status:
+        block_ms = _num(self._cfg, 'block_ms', BLOCK_MS)
+        state = ctx.bb.get('mission_prompt')
+        blocked = dict(state.get('blocked') or {}) if isinstance(state, dict) else {}
+        blocked[self._text] = ctx.now_ns + int(block_ms * 1_000_000)
+        ctx.bb.set('mission_prompt', {'text': self._text, 'tries': self._tries, 'blocked': blocked})
+        ctx.emit('bt', 'prompt_blocked', {'text': self._text, 'tries': self._tries, 'block_ms': block_ms})
+        return self._end(FAILURE)
+
+    def _end(self, status: Status) -> Status:
+        self._pressed = False
+        return status
+
+    def _release(self, ctx) -> None:
+        if self._pressed and self._key is not None:
+            ctx.actuator.send(Intent('release', key=self._key, tag=self._name))
+        self._pressed = False
+
+
+def register_mission_leaves(registry: Registry) -> None:
+    registry.register_condition('prompt_usable', prompt_usable)
+    registry.register_condition('dialog_text_denied', dialog_text_denied)
+    registry.register_condition('choice_repeated', choice_repeated)
+    registry.register_action('press_prompt', PressPrompt)
+    registry.register_action('press_choice', press_choice, instant=True)

@@ -211,10 +211,18 @@ def _slope_per_min(points: list) -> float:
 
 
 class MemoryGrowthDetector(Detector):
-    """메모리 증가. perf_sys의 private_mb(없으면 rss_mb)가 window_s 동안 분당 slope_mb_per_min을 넘게 는다.
+    """메모리 증가. perf_sys의 private_mb(없으면 rss_mb)가 window_s 동안 분당 slope_mb_per_min을 넘게 계속 는다.
 
-    창 안에 표본이 min_samples개 이상이고 시간 폭이 min_span_s(기본 window_s의 절반) 이상일 때만 판정한다
-    (짧은 구간의 기울기는 로딩 같은 일시 상승에 속는다). 한 번 내고 기울기가 문턱 아래로 내려가면 다시 낼 수 있다.
+    창 안에 표본이 min_samples개 이상이고 시간 폭이 min_span_s(기본 window_s의 0.9배) 이상일 때만 판정한다
+    (짧은 구간의 기울기는 로딩 같은 일시 상승에 속는다). 0.9배는 계획 문서 70 §4의 "10분 창"에 맞춘 값이다.
+    창을 정확히 window_s로 두면 표본이 popleft 뒤 늘 window_s보다 짧아(1 Hz 표본 간격이 1초보다 조금 길다)
+    한 번도 판정하지 못한다.
+    후보는 창 전체의 기울기와 창의 앞 절반·뒤 절반의 기울기가 모두 문턱을 넘을 때만 낸다
+    (절반은 창의 첫 표본 시각과 지금 시각의 가운데로 나눈다). 한 번 오르고 멈춘 계단(게임 진입 로딩·스트리밍)은
+    한쪽 절반에만 기울기가 있어 내지 않고, 계속 느는 누수는 두 절반 모두 는다.
+    계획 70 §4의 "같은 장소로 돌아와도 내려가지 않는다"의 근사다.
+    한 번 내고 창 전체 기울기가 문턱 아래로 내려가면 다시 낼 수 있다. 절반 조건만 못 넘은 경우에는
+    후보를 내지 않되 풀지도 않는다(문턱 근처 잡음 누수에서 같은 누수를 두 번 내지 않는다).
     """
 
     INPUT_KINDS: tuple[str, ...] = ('perf_sys',)
@@ -225,7 +233,7 @@ class MemoryGrowthDetector(Detector):
         self._window_ns = int(window_s * _NS)
         self._slope = slope_mb_per_min
         self._min_samples = min_samples
-        self._min_span_ns = int((window_s / 2 if min_span_s is None else min_span_s) * _NS)
+        self._min_span_ns = int((window_s * 0.9 if min_span_s is None else min_span_s) * _NS)
         self._pts: deque = deque()
         self._active = False
 
@@ -252,9 +260,15 @@ class MemoryGrowthDetector(Detector):
             return []
         if self._active:
             return []
+        mid = (pts[0][0] + t) / 2
+        first = _slope_per_min([p for p in pts if p[0] <= mid])
+        second = _slope_per_min([p for p in pts if p[0] > mid])
+        if first <= self._slope or second <= self._slope:
+            return []
         self._active = True
         return [_cand('memory_growth', 'S2', pts[0][0], t, slope_mb_per_min=round(slope, 3),
-                      start_mb=pts[0][1], end_mb=pts[-1][1], samples=len(pts))]
+                      start_mb=pts[0][1], end_mb=pts[-1][1], samples=len(pts),
+                      slope_first_half=round(first, 3), slope_second_half=round(second, 3))]
 
 
 class LongLoadingDetector(Detector):

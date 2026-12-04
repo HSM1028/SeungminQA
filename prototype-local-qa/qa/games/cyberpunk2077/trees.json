@@ -1,0 +1,11 @@
+{
+  "notes": [
+    "12-05(main-mission): 사이버펑크 미션 과제. 본문 task_mission은 코드(agent/runtime/mission_trees.py)가 카드의 mission 절로 만든다. --no-task로 끄면 경로 따라가기만 돈다."
+  ],
+  "default_goal": {
+    "type": "mission"
+  },
+  "tasks": {
+    "mission": "task_mission"
+  }
+}

@@ -61,6 +61,8 @@ EVENT_KINDS = frozenset({
     'view', 'scan', 'explore_stop', 'door_seen',
     # 미니맵 경로 구동기(route_slm)
     'route', 'route_stuck', 'route_action', 'action_blocked',
+    # 미션 행동(안내 누르기, 전투 감시)
+    'prompt_pressed', 'prompt_blocked', 'combat_start', 'combat_end',
     # 타임라인 자체
     'drop',
 })
@@ -101,6 +103,10 @@ EVENT_DATA = {
     'route_stuck': 'count, still_ms, angle',
     'route_action': 'action, ms',                          # route_slm이 실행한 SLM 행동
     'action_blocked': 'action, ms, repeats',
+    'prompt_pressed': 'text, tries',                       # press_prompt가 안내를 눌렀다(src bt). tries는 같은 글자를 누른 횟수
+    'prompt_blocked': 'text, tries, block_ms',             # 눌러도 안내가 남아 block_ms 동안 그 글자를 누르지 않는다(src bt)
+    'combat_start': 'frac',                                # MissionMonitor(src mission). frac는 첫 check의 비율
+    'combat_end': 'ms',                                    # 전투가 이어진 시간
     'slm_request': 'id, kind, belief_version',
     'slm_response': 'id, kind, ms, ok',
     'slm_timeout': 'id, kind, ms',
@@ -274,6 +280,30 @@ CARD_KEYS = {
         '게임 창이 뜰 때까지 기다리는 초(양수, 기본 60). 런처가 오래 걸리는 게임에 쓴다 (window_wait_s())',
     'screen.ocr_lang':
         'Tesseract 언어("eng", "kor", "eng+kor" 등, 기본 "eng") (ocr_lang())',
+    'screen.text_rois':
+        '{"<이름>": 사각형, ...} OCR이 읽는 글자 영역. 사각형은 비율 좌표 [x0, y0, x1, y1](0..1, x0 < x1, y0 < y1). '
+        '느린 지각이 이름마다 읽어 bb.text[이름] = {"text", "raw", "t_ns"}에 둔다. mission.prompt·quest의 roi가 이 이름을 가리킨다',
+    'mission':
+        '{"prompt"?: {"roi": text_rois 이름, "control": controls의 null 아닌 조작, "deny"?: 소문자 부분 문자열 목록(맞으면 누르지 않는다), '
+        '"allow"?: 목록(있으면 이 중 하나와 맞아야 누른다), "min_chars"?: 기본 3, "fresh_ms"?: 기본 1500, "retry_ms"?: 기본 1500, '
+        '"tries"?: 기본 2, "block_ms"?: 기본 60000} 게임 중 상호작용 안내를 누른다, '
+        '"quest"?: {"roi": text_rois 이름, "stable_reads"?: 기본 2, "min_change"?: 0..1 기본 0.25, "min_chars"?: 기본 6} '
+        '퀘스트 추적 문구가 바뀌면 목표 사건을 낸다, '
+        '"choice"?: {"control": 조작 이름, "cooldown_ms"?: 기본 1200, "repeat_max"?: 기본 4} 대화 선택지의 강조 칸을 고른다, '
+        '"marker"?: {"align_deg"?: 기본 30, "turn_gain"?: 기본 0.8, "forward_ms"?: 기본 700} 경로가 안 보이면 목표 마커 쪽으로 걷는다} '
+        '네 절 가운데 하나 이상 있어야 하고, 절이 없으면 그 기능은 꺼진다. 숫자는 모두 양수다. '
+        'marker는 perception.quest_marker가 있어야 한다 (mission())',
+    'perception.quest_marker':
+        '{"hsv_lo": [h, s, v], "hsv_hi": [h, s, v], "size_px": [최소, 최대] 연결 성분의 너비·높이 범위(ref_width 폭 기준 px), '
+        '"hfov_deg": 화면 안 마커의 방위 = (x-0.5)*hfov_deg, "ref_width"?: 기본 1280, "aspect"?: [최소, 최대] w/h 기본 [0.75, 1.33], '
+        '"min_fill"?: 0..1 기본 0.6, "min_hole"?: 0..1 기본 0(끔, "!" 구멍 비율 하한), "exclude"?: 사각형 목록 기본 [](HUD), '
+        '"edge_margin"?: 0..0.5 기본 0.035, "behind_y"?: 0..1 기본 0.9} '
+        '있으면 지각이 신호 marker_seen·marker_x·marker_y·marker_bearing·marker_edge를 낸다 (quest_marker()). '
+        '채널마다 lo <= hi, 색상은 돌아 넘지 않는다',
+    'perception.combat':
+        '{"checks": [{"rect": 사각형, "ranges": [[[h, s, v], [h, s, v]], ...] 색 범위 목록(합집합), "gt": 0..1}, ...] 1개 이상, 모두 참이어야 원신호 참, '
+        '"on_frames"?: 기본 3, "off_frames"?: 기본 10} '
+        '있으면 지각이 신호 combat(히스테리시스)·combat_frac(첫 check의 비율)를 낸다 (combat_hud())',
 }
 
 
@@ -290,6 +320,11 @@ class Observation:
                route_branches(list[도], 카드에 branch_ring_px가 있을 때만. 첫 원소가 route_bearing, 안 보이면 []),
                near_wall(0..1, 1이 바로 앞), prompt_on(bool, 안내 상자가 떠 있다),
                door_seen(bool), door_bearing(도, 정면 0·왼쪽 음수), door_width(0..1 화면 폭 비율),
+               marker_seen(bool, 카드에 perception.quest_marker가 있을 때만. 목표 마커가 보인다),
+               marker_x·marker_y(0..1, 마커가 없으면 -1.0), marker_bearing(도, 오른쪽 양수, 없으면 0.0),
+               marker_edge('none'|'left'|'right'|'behind'),
+               combat(bool, 카드에 perception.combat이 있을 때만. 연달아 on_frames장 참이면 True, off_frames장 거짓이면 False),
+               combat_frac(0..1, 첫 check의 색 비율),
                self_motion(0..1, 카드에 perception.motion_roi가 있을 때만. 미니맵·HUD 같은 가림 영역을 뺀
                화면 변화다. 막힘·부딪힘·진행 판정은 이 값이 있으면 motion보다 먼저 쓴다).
     landmarks  {kind: {'u','v','area','width'}}. 화면에서 찾은 색 단서. u는 오른쪽이 +, v는 아래가 +(-1..1),
