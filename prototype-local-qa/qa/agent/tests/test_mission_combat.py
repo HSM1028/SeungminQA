@@ -1,0 +1,775 @@
+"""engage_enemy·enemy_engageable 잎(mission_combat) 시험. 카드·입력·사건 전달은 모두 가짜다.
+
+가장 중요한 시험은 안전 규칙이다: 발사(fire_key)는 obs.signals.combat이 True 그 자체이고 게임 화면일 때만 나간다.
+"""
+import copy
+import unittest
+
+from agent.bt import TickContext
+from agent.bt.registry import Registry
+from agent.contracts import Belief, Blackboard, Observation, Status
+from agent.runtime.leaves import look_units
+from agent.runtime.mission_combat import EngageEnemy, enemy_engageable, register_combat_leaves
+
+S, F, R = Status.SUCCESS, Status.FAILURE, Status.RUNNING
+MS = 1_000_000
+FIRE = 'mouse_left'
+MISSING = object()
+
+COMBAT = {'fire_key': FIRE, 'fire_ms': 80, 'fire_interval_ms': 250, 'align_deg': 2.0, 'turn_gain': 0.7,
+          'pitch_scale': 1.0, 'max_pitch_deg': 20, 'engage_ms': 1500, 'yield_ms': 2500, 'lost_ms': 500}
+CLASSES = {'play': 'gameplay', 'menu': 'menu', 'dialog': 'dialog', 'forbid': 'forbidden'}
+
+
+class FakeCard:
+    def __init__(self, combat=None, mission=True, enemy_marker=True, combat_hud=True, units_per_degree=10, **over) -> None:
+        section = dict(COMBAT, **over) if combat is None else combat
+        self._mission = {'combat': section} if mission else None
+        self._enemy_marker = {'hfov_deg': 80} if enemy_marker else None
+        self._combat_hud = {'checks': []} if combat_hud else None
+        self._controls = {'look': {'units_per_degree': units_per_degree}, 'forward': {'key': 'w'}}
+
+    def mission(self):
+        return copy.deepcopy(self._mission)
+
+    def enemy_marker(self):
+        return self._enemy_marker
+
+    def combat_hud(self):
+        return self._combat_hud
+
+    def control(self, name):
+        return self._controls.get(name)
+
+    def state_class(self, state):
+        return CLASSES.get(state, 'unknown')
+
+
+class Rig:
+    """가짜 ctx 하나를 들고 있다. observe가 관측을 새로 올리고, tick이 잎을 한 번 돌려 그 틱에 보낸 의도를 준다.
+
+    rig 자체가 Actuator다. last_look_ns는 track_look이 켜졌을 때만 move를 보낸 시각으로 갱신한다.
+    """
+
+    def __init__(self, card=None, track_look=False) -> None:
+        self.card = card or FakeCard()
+        self.leaf = EngageEnemy()
+        self.bb = Blackboard()
+        self.bb.set('belief', Belief('play', 'gameplay', 0, 1, 1.0))
+        self.sent, self.all_sent, self.events = [], [], []
+        self.refuse = set()
+        self.frame, self.t_ms = 0, 0
+        self.track_look = track_look
+        if track_look:
+            self.last_look_ns = None
+        self.fired_when = []                       # 발사 의도를 보낸 순간의 (combat 신호, 믿음 부류, forbidden)
+
+    def make_ctx(self) -> TickContext:
+        return TickContext(bb=self.bb, snap=self.bb.snapshot(), now_ns=int(self.t_ms * MS), actuator=self,
+                           emit=lambda src, kind, data: self.events.append((src, kind, dict(data))),
+                           services={'card': self.card})
+
+    # Actuator
+    def send(self, intent) -> bool:
+        self.sent.append(intent)
+        self.all_sent.append(intent)
+        if intent.kind == 'tap':
+            obs = self.bb.get('obs')
+            self.fired_when.append((getattr(obs, 'signals', {}).get('combat', MISSING),
+                                    self.bb.get('belief').state_class, self.bb.get('forbidden')))
+        if self.track_look and intent.kind == 'move':
+            self.last_look_ns = int(self.t_ms * MS)
+        return intent.kind not in self.refuse
+
+    def observe(self, dt_ms=100, state='play', **sig) -> None:
+        self.frame += 1
+        self.advance(dt_ms)
+        signals = {'combat': True, 'enemy_seen': True, 'enemy_yaw': 0.0, 'enemy_pitch': 0.0, 'enemy_count': 1}
+        for name, value in sig.items():
+            if value is MISSING:
+                signals.pop(name, None)
+            else:
+                signals[name] = value
+        self.bb.set('obs', Observation(int(self.t_ms * MS), self.frame, state, 1.0, signals))
+
+    def advance(self, dt_ms) -> None:
+        self.t_ms += dt_ms
+
+    def set_class(self, cls) -> None:
+        self.bb.set('belief', Belief('s', cls, 0, 1, 1.0))
+
+    def begin(self) -> None:
+        self.leaf.start(self.make_ctx())
+
+    def ready(self, **sig) -> None:
+        """0 ms에 관측 하나를 올리고 시작한다(시작 시각 0)."""
+        self.observe(0, **sig)
+        self.begin()
+
+    def cond(self) -> bool:
+        return enemy_engageable(self.make_ctx())
+
+    def tick(self):
+        self.sent.clear()
+        status = self.leaf.tick(self.make_ctx())
+        return status, list(self.sent)
+
+    def step(self, dt_ms=100, **kw):
+        self.observe(dt_ms, **kw)
+        return self.tick()
+
+    def halt(self) -> list:
+        self.sent.clear()
+        self.leaf.halt(self.make_ctx())
+        return list(self.sent)
+
+    def kinds(self, name):
+        return [e for e in self.events if e[1] == name]
+
+    def state(self) -> dict:
+        return self.bb.get('combat_engage')
+
+
+def taps(sent) -> list:
+    return [i for i in sent if i.kind == 'tap']
+
+
+def moves(sent) -> list:
+    return [i for i in sent if i.kind == 'move']
+
+
+def fire_intents(sent) -> list:
+    return [i for i in sent if i.key == FIRE and i.kind in ('tap', 'hold')]
+
+
+class RegistrationTest(unittest.TestCase):
+    def test_registers_leaves(self):
+        registry = Registry()
+        register_combat_leaves(registry)
+        self.assertIsNotNone(registry.get_condition('enemy_engageable'))
+        spec = registry.get_action('engage_enemy')
+        self.assertIsNotNone(spec)
+        self.assertFalse(spec.instant)
+        self.assertEqual(spec.required, frozenset())
+        self.assertIs(spec.impl, EngageEnemy)
+
+
+class NeverFireWithoutCombatTest(unittest.TestCase):
+    """안전 규칙: combat 신호가 True 그 자체가 아니면 어떤 틱에서도 쏘지 않는다."""
+
+    def test_no_fire_when_combat_is_not_true(self):
+        for combat in (False, MISSING, 1, 'True', None, 1.0):
+            with self.subTest(combat=combat):
+                rig = Rig()
+                rig.observe(combat=combat)
+                rig.begin()
+                for _ in range(50):
+                    rig.observe(combat=combat)           # 적이 한가운데 있다
+                    self.assertFalse(rig.cond())
+                    status, _ = rig.tick()
+                    self.assertEqual(status, F)
+                self.assertEqual(fire_intents(rig.all_sent), [])
+                self.assertEqual(rig.all_sent, [])
+                end = rig.kinds('engage_end')
+                self.assertEqual(len(end), 1)
+                self.assertEqual(end[0][2]['reason'], 'combat_off')
+                self.assertEqual(end[0][2]['shots'], 0)
+
+    def test_no_fire_outside_gameplay(self):
+        def belief_menu(r): r.set_class('menu')
+        def belief_dialog(r): r.set_class('dialog')
+        def belief_forbidden(r): r.set_class('forbidden')
+        def belief_unknown(r): r.set_class('unknown')
+        def forbidden_flag(r): r.bb.set('forbidden', True)
+        cases = [(belief_menu, {}), (belief_dialog, {}), (belief_forbidden, {}), (belief_unknown, {}),
+                 (forbidden_flag, {}), (lambda r: None, {'state': 'menu'}), (lambda r: None, {'state': 'dialog'}),
+                 (lambda r: None, {'state': 'zzz'})]
+        for i, (setup, obs_kw) in enumerate(cases):
+            with self.subTest(case=i):
+                rig = Rig()
+                setup(rig)
+                rig.observe(**obs_kw)
+                rig.begin()
+                for _ in range(50):
+                    rig.observe(**obs_kw)
+                    self.assertFalse(rig.cond())
+                    self.assertEqual(rig.tick()[0], F)
+                self.assertEqual(rig.all_sent, [])
+
+    def test_no_fire_without_observation(self):
+        rig = Rig()
+        rig.begin()
+        self.assertFalse(rig.cond())
+        self.assertEqual(rig.tick(), (F, []))
+
+    def test_leaving_gameplay_mid_engagement_stops_firing(self):
+        rig = Rig()
+        rig.ready()
+        rig.step()                                       # 쏜다
+        self.assertEqual(len(fire_intents(rig.all_sent)), 1)
+        rig.set_class('menu')
+        status, sent = rig.step(dt_ms=400)
+        self.assertEqual(status, F)
+        self.assertEqual(fire_intents(sent), [])
+        self.assertEqual(rig.kinds('engage_end')[0][2]['reason'], 'combat_off')
+
+    def test_combat_turning_off_mid_engagement_stops_firing(self):
+        rig = Rig()
+        rig.ready()
+        rig.step()
+        status, sent = rig.step(dt_ms=400, combat=False)
+        self.assertEqual(status, F)
+        self.assertEqual(fire_intents(sent), [])
+        self.assertEqual([(i.kind, i.key) for i in sent], [('release', FIRE)])   # 뗀다. 쏘지는 않는다
+        self.assertEqual(rig.state()['reason'], 'combat_off')
+
+    def test_every_tap_is_sent_only_while_combat_true_in_gameplay(self):
+        rig = Rig(track_look=True)
+        rig.ready()
+        # combat을 켜고 끄고 화면 부류를 바꿔 가며 오래 돌린다. 끝난 잎은 새 인스턴스로 다시 시작한다
+        for n in range(200):
+            combat = (n // 3) % 3 != 0
+            state = 'menu' if n % 17 == 5 else 'play'
+            rig.observe(dt_ms=120, combat=combat if n % 11 else MISSING, state=state,
+                        enemy_yaw=0.0 if n % 2 else 1.5, enemy_pitch=0.5)
+            if not rig.cond():
+                continue
+            if not rig.leaf._active:
+                rig.leaf = EngageEnemy()
+                rig.begin()
+            rig.tick()
+        self.assertGreater(len(rig.fired_when), 0)
+        for combat, cls, forbidden in rig.fired_when:
+            self.assertIs(combat, True)
+            self.assertEqual(cls, 'gameplay')
+            self.assertFalse(forbidden)
+
+    def test_movement_keys_are_never_pressed(self):
+        rig = Rig()
+        rig.ready()
+        for n in range(30):
+            rig.step(enemy_yaw=5.0 if n % 2 else 0.0, enemy_pitch=1.0)
+        rig.halt()
+        for i in rig.all_sent:
+            self.assertIn(i.kind, ('tap', 'move', 'release'))
+            if i.kind in ('tap', 'release'):
+                self.assertEqual(i.key, FIRE)
+            self.assertNotEqual(i.key, 'w')
+
+
+class MissingSectionTest(unittest.TestCase):
+    def check_off(self, card):
+        rig = Rig(card)
+        rig.observe()
+        self.assertFalse(rig.cond())
+        rig.begin()
+        for _ in range(5):
+            self.assertEqual(rig.step(), (F, []))
+        self.assertEqual(rig.events, [])
+        self.assertIsNone(rig.state())
+
+    def test_no_mission(self):
+        self.check_off(FakeCard(mission=False))
+
+    def test_mission_without_combat_section(self):
+        card = FakeCard()
+        card._mission = {'prompt': {}}
+        self.check_off(card)
+
+    def test_no_enemy_marker_perception(self):
+        self.check_off(FakeCard(enemy_marker=False))
+
+    def test_no_combat_hud_perception(self):
+        self.check_off(FakeCard(combat_hud=False))
+
+    def test_bad_fire_key(self):
+        for key in ('space', 'w', None, 5, ''):
+            with self.subTest(key=key):
+                self.check_off(FakeCard(fire_key=key))
+
+    def test_fire_key_missing(self):
+        section = dict(COMBAT)
+        del section['fire_key']
+        self.check_off(FakeCard(combat=section))
+
+    def test_no_card(self):
+        rig = Rig()
+        rig.observe()
+        ctx = rig.make_ctx()
+        ctx.services.clear()
+        self.assertFalse(enemy_engageable(ctx))
+        rig.leaf.start(ctx)
+        self.assertEqual(rig.leaf.tick(ctx), F)
+        self.assertEqual(rig.sent, [])
+
+    def test_card_without_methods(self):
+        rig = Rig(object())
+        rig.observe()
+        self.assertFalse(rig.cond())
+        rig.begin()
+        self.assertEqual(rig.tick(), (F, []))
+
+
+class FireAndTurnTest(unittest.TestCase):
+    def rig(self, **kw):
+        rig = Rig(FakeCard(**kw), track_look=kw.pop('track_look', False))
+        rig.ready()
+        return rig
+
+    def test_aligned_taps_fire_key(self):
+        rig = self.rig()
+        status, sent = rig.step(enemy_yaw=1.0, enemy_pitch=-1.0)
+        self.assertEqual(status, R)
+        self.assertEqual(len(sent), 1)
+        tap = sent[0]
+        self.assertEqual((tap.kind, tap.key, tap.ms, tap.tag), ('tap', FIRE, 80, 'fire'))
+        self.assertEqual(rig.state()['shots'], 1)
+
+    def test_fire_ms_comes_from_card(self):
+        rig = self.rig(fire_ms=120)
+        self.assertEqual(rig.step()[1][0].ms, 120)
+
+    def test_invalid_fire_ms_falls_back_to_default(self):
+        for bad in (5, 7000, 'x', True, None):
+            with self.subTest(bad=bad):
+                rig = self.rig(fire_ms=bad)
+                self.assertEqual(rig.step()[1][0].ms, 80)
+
+    def test_align_boundary_is_inclusive(self):
+        rig = self.rig()
+        self.assertEqual(len(taps(rig.step(enemy_yaw=2.0, enemy_pitch=-2.0)[1])), 1)
+        rig = self.rig()
+        _, sent = rig.step(enemy_yaw=2.1, enemy_pitch=0.0)
+        self.assertEqual(taps(sent), [])
+        self.assertEqual(len(moves(sent)), 1)
+        rig = self.rig()
+        _, sent = rig.step(enemy_yaw=0.0, enemy_pitch=2.1)
+        self.assertEqual(taps(sent), [])
+
+    def test_fire_interval_is_respected(self):
+        rig = self.rig()
+        shot_times = []
+        for _ in range(14):                                  # 100 ms 간격 관측, 간격 250 ms
+            _, sent = rig.step()
+            if taps(sent):
+                shot_times.append(rig.t_ms)
+        self.assertEqual(shot_times, [100, 400, 700, 1000, 1300])
+        self.assertEqual(rig.state()['shots'], 5)
+
+    def test_waiting_for_interval_sends_nothing(self):
+        rig = self.rig()
+        rig.step()
+        self.assertEqual(rig.step(), (R, []))                # 정렬이라 돌지도 않는다
+        self.assertEqual(rig.step(enemy_yaw=1.0), (R, []))
+
+    def test_misaligned_turns_and_does_not_fire(self):
+        rig = self.rig()
+        status, sent = rig.step(enemy_yaw=10.0, enemy_pitch=5.0)
+        self.assertEqual(status, R)
+        self.assertEqual(taps(sent), [])
+        self.assertEqual(len(sent), 1)
+        look = sent[0]
+        self.assertEqual((look.kind, look.tag), ('move', 'look'))
+        self.assertEqual(look.dx, look_units(rig.card, 10.0 * 0.7))
+        self.assertEqual(look.dy, int(round(look_units(rig.card, 5.0 * 0.7) * 1.0)))
+        self.assertGreater(look.dx, 0)
+        self.assertGreater(look.dy, 0)
+
+    def test_negative_angles_turn_left_and_up(self):
+        rig = self.rig()
+        _, sent = rig.step(enemy_yaw=-8.0, enemy_pitch=-4.0)
+        self.assertLess(sent[0].dx, 0)
+        self.assertLess(sent[0].dy, 0)
+
+    def test_pitch_scale_flips_vertical(self):
+        rig = self.rig(pitch_scale=-1.0)
+        _, sent = rig.step(enemy_yaw=0.0, enemy_pitch=5.0)
+        self.assertEqual(sent[0].dy, -int(round(look_units(rig.card, 3.5))))
+        self.assertEqual(sent[0].dx, 0)
+
+    def test_pitch_scale_and_gain_overrides(self):
+        rig = self.rig(pitch_scale=2.0, turn_gain=0.5)
+        _, sent = rig.step(enemy_yaw=10.0, enemy_pitch=4.0)
+        self.assertEqual(sent[0].dx, look_units(rig.card, 5.0))
+        self.assertEqual(sent[0].dy, int(round(look_units(rig.card, 2.0) * 2.0)))
+
+    def test_same_frame_never_yields_two_decisions(self):
+        rig = self.rig()
+        rig.observe(enemy_yaw=10.0)
+        first = rig.tick()
+        self.assertEqual(len(first[1]), 1)
+        for _ in range(5):
+            self.assertEqual(rig.tick(), (R, []))
+        rig = self.rig()
+        rig.observe()
+        self.assertEqual(len(taps(rig.tick()[1])), 1)
+        rig.advance(300)                                     # 같은 관측으로 간격이 지나도 또 쏘지 않는다
+        self.assertEqual(rig.tick(), (R, []))
+
+    def test_turn_and_fire_never_share_an_observation(self):
+        rig = self.rig()
+        for n in range(40):
+            _, sent = rig.step(enemy_yaw=4.0 if n % 2 else 0.0, enemy_pitch=0.0)
+            self.assertLessEqual(len(sent), 1)
+            self.assertFalse(taps(sent) and moves(sent))
+
+    def test_big_turn_is_split_by_move_limit(self):
+        rig = self.rig(units_per_degree=100)
+        _, sent = rig.step(enemy_yaw=40.0, enemy_pitch=0.0)       # 28도 * 100 = 2800 단위 > MAX_MOVE
+        self.assertGreater(len(moves(sent)), 1)
+        self.assertEqual(sum(m.dx for m in moves(sent)), look_units(rig.card, 40.0 * 0.7))
+        for m in moves(sent):
+            self.assertLessEqual(abs(m.dx), 2000)
+
+    def test_enemy_seen_must_be_true_and_angles_finite(self):
+        for sig in ({'enemy_seen': False}, {'enemy_seen': 1}, {'enemy_seen': MISSING},
+                    {'enemy_yaw': float('nan')}, {'enemy_pitch': None}, {'enemy_yaw': True}):
+            with self.subTest(sig=sig):
+                rig = self.rig()
+                status, sent = rig.step(**sig)
+                self.assertEqual((status, sent), (R, []))
+
+
+class SettleTest(unittest.TestCase):
+    def rig(self):
+        rig = Rig(track_look=True)
+        rig.ready()
+        return rig
+
+    def test_unsettled_frame_neither_turns_nor_fires(self):
+        rig = self.rig()
+        _, first = rig.step(dt_ms=100, enemy_yaw=10.0)           # 100 ms에 돌았다
+        self.assertEqual(len(moves(first)), 1)
+        self.assertEqual(rig.step(dt_ms=50, enemy_yaw=10.0), (R, []))     # 150 ms: 아직 돌기 전 화면일 수 있다
+        self.assertEqual(rig.step(dt_ms=50, enemy_yaw=0.0), (R, []))      # 200 ms(= 100 + 설정 100): 아직 안
+        status, sent = rig.step(dt_ms=50, enemy_yaw=0.0)                  # 250 ms: 새 화면이다
+        self.assertEqual(len(taps(sent)), 1)
+
+    def test_settled_frame_turns_again(self):
+        rig = self.rig()
+        rig.step(dt_ms=100, enemy_yaw=10.0)
+        _, later = rig.step(dt_ms=150, enemy_yaw=10.0)
+        self.assertEqual(len(moves(later)), 1)
+
+    def test_unsettled_frame_does_not_refresh_last_seen(self):
+        rig = self.rig()
+        rig.step(dt_ms=100, enemy_yaw=10.0)
+        rig.step(dt_ms=50)
+        self.assertEqual(rig.state()['last_seen_ns'], 100 * MS)
+
+    def test_unknown_last_look_is_treated_as_settled(self):
+        rig = Rig()                                               # last_look_ns가 없는 actuator
+        rig.ready()
+        rig.step(dt_ms=100, enemy_yaw=10.0)
+        _, again = rig.step(dt_ms=10, enemy_yaw=10.0)
+        self.assertEqual(len(moves(again)), 1)
+        rig = Rig(track_look=True)                               # 있지만 None
+        rig.ready()
+        _, sent = rig.step()
+        self.assertEqual(len(taps(sent)), 1)
+
+
+class EndingTest(unittest.TestCase):
+    def rig(self, **kw):
+        rig = Rig(FakeCard(**kw))
+        rig.ready()
+        return rig
+
+    def test_budget_ends_and_yield_blocks_condition(self):
+        rig = self.rig(engage_ms=300)
+        self.assertEqual(rig.step()[0], R)
+        self.assertEqual(rig.step()[0], R)
+        status, _ = rig.step()                                    # 300 ms
+        self.assertEqual(status, S)
+        end = rig.kinds('engage_end')
+        self.assertEqual(len(end), 1)
+        self.assertEqual(end[0][2]['reason'], 'budget')
+        self.assertEqual(rig.state()['yield_until_ns'], (300 + 2500) * MS)
+        self.assertEqual(rig.state()['reason'], 'budget')
+        rig.observe(dt_ms=100)
+        self.assertFalse(rig.cond())                              # 양보 중
+        rig.observe(dt_ms=2299)                                   # 2699 ms
+        self.assertFalse(rig.cond())
+        rig.observe(dt_ms=101)                                    # 2800 ms
+        self.assertTrue(rig.cond())
+
+    def test_budget_checked_before_judging(self):
+        rig = self.rig(engage_ms=300)
+        rig.advance(400)
+        rig.observe(dt_ms=0)
+        status, sent = rig.tick()
+        self.assertEqual((status, sent), (S, []))                 # 쏘지 않고 끝난다
+
+    def test_lost_ends_after_lost_ms(self):
+        rig = self.rig()
+        self.assertEqual(rig.step(enemy_seen=True)[0], R)         # 100 ms에 봤다
+        for _ in range(5):                                        # 200..600 ms: 경과 100..500 <= 500
+            self.assertEqual(rig.step(enemy_seen=False)[0], R)
+        status, sent = rig.step(enemy_seen=False)                 # 700 ms: 600 > 500
+        self.assertEqual(status, S)
+        self.assertEqual([(i.kind, i.key) for i in sent], [('release', FIRE)])      # 쏜 적이 있으니 뗀다
+        end = rig.kinds('engage_end')
+        self.assertEqual(end[0][2]['reason'], 'lost')
+        self.assertEqual(rig.state()['yield_until_ns'], (700 + 2500) * MS)
+
+    def test_lost_with_no_enemy_from_the_start(self):
+        rig = Rig()
+        rig.ready(enemy_seen=False)                               # 시작 시각부터 lost_ms를 센다
+        for _ in range(5):                                        # 100..500 ms
+            self.assertEqual(rig.step(enemy_seen=False)[0], R)
+        self.assertEqual(rig.step(enemy_seen=False)[0], S)        # 600 ms
+
+    def test_seen_again_resets_lost_timer(self):
+        rig = self.rig()
+        for n in range(14):
+            status, _ = rig.step(enemy_seen=(n % 4 == 0), enemy_yaw=5.0)    # 400 ms마다 보인다
+            self.assertEqual(status, R)
+
+    def test_condition_stays_true_within_lost_ms(self):
+        rig = self.rig()
+        rig.step(enemy_seen=True)                                 # 100 ms: last_seen 기록
+        rig.observe(dt_ms=500, enemy_seen=False)                  # 600 ms
+        self.assertTrue(rig.cond())
+        rig.observe(dt_ms=1, enemy_seen=False)                    # 601 ms
+        self.assertFalse(rig.cond())
+
+    def test_condition_false_without_enemy_and_no_history(self):
+        rig = Rig()
+        rig.observe(enemy_seen=False)
+        self.assertFalse(rig.cond())
+        rig.observe(enemy_seen=True)
+        self.assertTrue(rig.cond())
+
+    def test_condition_requires_enemy_seen_true(self):
+        rig = Rig()
+        rig.observe(enemy_seen=1)
+        self.assertFalse(rig.cond())
+        rig.observe(enemy_seen=MISSING)
+        self.assertFalse(rig.cond())
+
+    def test_refused_tap_fails_with_yield(self):
+        rig = self.rig()
+        rig.refuse.add('tap')
+        status, sent = rig.step()
+        self.assertEqual(status, F)
+        self.assertEqual(rig.kinds('engage_end')[0][2], {'ms': 100, 'shots': 0, 'reason': 'refused'})
+        self.assertEqual(rig.state()['reason'], 'refused')
+        self.assertEqual(rig.state()['yield_until_ns'], (100 + 2500) * MS)
+        self.assertIn(('release', FIRE), [(i.kind, i.key) for i in sent])   # 눌렸을지 모르니 뗀다
+        rig.observe()
+        self.assertFalse(rig.cond())
+
+    def test_refused_look_fails_with_yield(self):
+        rig = self.rig()
+        rig.refuse.add('move')
+        status, sent = rig.step(enemy_yaw=10.0)
+        self.assertEqual(status, F)
+        self.assertEqual(rig.kinds('engage_end')[0][2]['reason'], 'refused')
+        self.assertEqual(rig.state()['yield_until_ns'], (100 + 2500) * MS)
+        self.assertEqual([i for i in sent if i.kind == 'release'], [])   # 쏜 적이 없으면 떼지 않는다
+
+    def test_finished_leaf_sends_nothing_more(self):
+        rig = self.rig(engage_ms=100)
+        self.assertEqual(rig.step()[0], S)
+        for _ in range(3):
+            self.assertEqual(rig.step(), (S, []))
+        self.assertEqual(len(rig.kinds('engage_end')), 1)
+
+    def test_end_releases_fire_key_only_if_shot(self):
+        rig = self.rig(engage_ms=200)
+        rig.step(enemy_yaw=10.0)                                  # 돌기만 했다
+        status, sent = rig.step(enemy_yaw=10.0)
+        self.assertEqual(status, S)
+        self.assertEqual([i for i in sent if i.kind == 'release'], [])
+        rig = self.rig(engage_ms=200)
+        rig.step()                                                # 쐈다
+        _, sent = rig.step()
+        self.assertEqual([(i.kind, i.key, i.tag) for i in sent if i.kind == 'release'], [('release', FIRE, 'fire')])
+
+
+class PitchTest(unittest.TestCase):
+    def rig(self, **kw):
+        rig = Rig(FakeCard(**kw))
+        rig.ready()
+        return rig
+
+    def test_accumulated_pitch_is_clamped(self):
+        rig = self.rig(max_pitch_deg=5)
+        _, first = rig.step(enemy_pitch=10.0)                     # 7도를 원하지만 5도까지
+        self.assertEqual(moves(first)[0].dy, look_units(rig.card, 5.0))
+        self.assertEqual(moves(first)[0].dx, 0)
+        for _ in range(5):
+            self.assertEqual(rig.step(enemy_pitch=10.0), (R, []))  # 상한이라 더 돌지 않는다
+        total = sum(m.dy for m in moves(rig.all_sent))
+        self.assertEqual(total, 50)
+
+    def test_negative_clamp_and_return_path(self):
+        rig = self.rig(max_pitch_deg=5, turn_gain=0.5)
+        rig.step(enemy_pitch=-20.0)                               # -10도를 원하지만 -5도까지
+        rig.step(enemy_pitch=-20.0)
+        self.assertEqual(sum(m.dy for m in moves(rig.all_sent)), -50)
+        # 위쪽 상한에서 아래 적을 보면 되돌아오는 방향으로는 돈다
+        _, sent = rig.step(enemy_pitch=4.0)
+        self.assertEqual(moves(sent)[0].dy, 20)
+        self.assertEqual(sum(m.dy for m in moves(rig.all_sent)), -30)
+
+    def test_halt_undoes_pitch_in_gameplay(self):
+        rig = self.rig()
+        rig.step(enemy_yaw=10.0, enemy_pitch=5.0)                 # dy +35
+        rig.step()                                                # 쐈다
+        sent = rig.halt()
+        self.assertEqual([(i.kind, i.key) for i in sent[:1]], [('release', FIRE)])
+        self.assertEqual([(m.dx, m.dy, m.tag) for m in moves(sent)], [(0, -35, 'look')])
+
+    def test_end_undoes_pitch_in_gameplay(self):
+        rig = self.rig(engage_ms=200)
+        rig.step(enemy_yaw=10.0, enemy_pitch=5.0)
+        _, sent = rig.step()
+        self.assertEqual([(m.dx, m.dy) for m in moves(sent)], [(0, -35)])
+
+    def test_undo_follows_pitch_scale(self):
+        rig = self.rig(pitch_scale=-1.0)
+        rig.step(enemy_pitch=5.0)                                 # dy -35
+        self.assertEqual([m.dy for m in moves(rig.halt())], [35])
+
+    def test_halt_outside_gameplay_does_not_undo(self):
+        for setup in (lambda r: r.set_class('menu'), lambda r: r.bb.set('forbidden', True),
+                      lambda r: r.set_class('forbidden')):
+            rig = self.rig()
+            rig.step(enemy_yaw=10.0, enemy_pitch=5.0)
+            setup(rig)
+            self.assertEqual(moves(rig.halt()), [])
+
+    def test_halt_with_observed_non_gameplay_does_not_undo(self):
+        rig = self.rig()
+        rig.step(enemy_yaw=10.0, enemy_pitch=5.0)
+        rig.observe(state='menu')
+        self.assertEqual(moves(rig.halt()), [])
+
+    def test_no_undo_when_no_pitch_was_sent(self):
+        rig = self.rig()
+        rig.step(enemy_yaw=10.0, enemy_pitch=0.0)
+        self.assertEqual(moves(rig.halt()), [])
+
+    def test_large_undo_is_chunked(self):
+        rig = self.rig(units_per_degree=150, max_pitch_deg=20)
+        for _ in range(3):
+            rig.step(enemy_pitch=20.0)                            # 14도 -> 2100 단위는 2000으로 자른다
+        before = sum(m.dy for m in moves(rig.all_sent))
+        self.assertGreater(before, 2000)
+        sent = rig.halt()
+        self.assertGreater(len(moves(sent)), 1)
+        for m in moves(sent):
+            self.assertLessEqual(abs(m.dy), 2000)
+        self.assertEqual(sum(m.dy for m in moves(sent)), -before)
+
+
+class HaltTest(unittest.TestCase):
+    def rig(self, **kw):
+        rig = Rig(FakeCard(**kw))
+        rig.ready()
+        return rig
+
+    def test_halt_releases_sets_yield_and_emits(self):
+        rig = self.rig()
+        rig.step()                                                # 100 ms: 쐈다
+        rig.advance(50)
+        sent = rig.halt()
+        self.assertEqual([(i.kind, i.key, i.tag) for i in sent], [('release', FIRE, 'fire')])
+        self.assertEqual(rig.state()['yield_until_ns'], (150 + 2500) * MS)
+        self.assertEqual(rig.state()['reason'], 'halted')
+        end = rig.kinds('engage_end')
+        self.assertEqual(len(end), 1)
+        self.assertEqual(end[0][2], {'ms': 150, 'shots': 1, 'reason': 'halted'})
+        rig.observe()
+        self.assertFalse(rig.cond())                              # halt도 양보를 둔다
+
+    def test_halt_without_shot_sends_no_release(self):
+        rig = self.rig()
+        rig.step(enemy_yaw=0.0, enemy_seen=False)
+        self.assertEqual(rig.halt(), [])
+        self.assertEqual(rig.kinds('engage_end')[0][2]['reason'], 'halted')
+        self.assertEqual(rig.kinds('engage_end')[0][2]['shots'], 0)
+
+    def test_halt_twice_emits_once(self):
+        rig = self.rig()
+        rig.step()
+        rig.halt()
+        self.assertEqual(rig.halt(), [])
+        self.assertEqual(len(rig.kinds('engage_end')), 1)
+
+    def test_halt_after_natural_end_emits_nothing_more(self):
+        rig = self.rig(engage_ms=100)
+        rig.step()
+        before = len(rig.events)
+        self.assertEqual(rig.halt(), [])
+        self.assertEqual(len(rig.events), before)
+
+    def test_halt_never_started_does_nothing(self):
+        rig = Rig(FakeCard(mission=False))
+        rig.begin()
+        self.assertEqual(rig.halt(), [])
+        self.assertEqual(rig.events, [])
+        self.assertIsNone(rig.state())
+
+    def test_tick_after_halt_sends_nothing(self):
+        rig = self.rig()
+        rig.step()
+        rig.halt()
+        rig.observe()
+        self.assertEqual(rig.tick()[1], [])
+
+
+class EventAndBlackboardTest(unittest.TestCase):
+    def test_start_event_payload(self):
+        rig = Rig()
+        rig.observe(enemy_yaw=3.5, enemy_pitch=-1.25, enemy_count=3)
+        rig.begin()
+        self.assertEqual(rig.events, [('bt', 'engage_start', {'yaw': 3.5, 'pitch': -1.25, 'count': 3})])
+        for v in rig.events[0][2].values():
+            self.assertNotIsInstance(v, bool)
+
+    def test_start_event_defaults_when_signals_absent(self):
+        rig = Rig()
+        rig.observe(enemy_yaw=MISSING, enemy_pitch=MISSING, enemy_count=MISSING)
+        rig.begin()
+        self.assertEqual(rig.events[0][2], {'yaw': 0.0, 'pitch': 0.0, 'count': 0})
+
+    def test_end_event_payload_keys(self):
+        rig = Rig(FakeCard(engage_ms=300))
+        rig.ready()
+        rig.step()
+        rig.step()
+        rig.step()
+        (src, kind, data), = rig.kinds('engage_end')
+        self.assertEqual((src, kind), ('bt', 'engage_end'))
+        self.assertEqual(set(data), {'ms', 'shots', 'reason'})
+        self.assertEqual(data, {'ms': 300, 'shots': 1, 'reason': 'budget'})
+        self.assertIsInstance(data['ms'], int)
+
+    def test_blackboard_layout(self):
+        rig = Rig()
+        rig.observe()
+        self.assertIsNone(rig.state())                            # 시작 전에는 쓰지 않는다
+        rig.cond()
+        self.assertIsNone(rig.state())                            # 조건은 쓰지 않는다
+        rig.begin()
+        self.assertEqual(rig.state(), {'last_seen_ns': 0 + 100 * MS, 'yield_until_ns': None, 'shots': 0, 'reason': ''})
+        rig.step()
+        self.assertEqual(rig.state(), {'last_seen_ns': 200 * MS, 'yield_until_ns': None, 'shots': 1, 'reason': ''})
+        self.assertEqual(set(rig.state()), {'last_seen_ns', 'yield_until_ns', 'shots', 'reason'})
+
+    def test_new_engagement_keeps_yield_until_prior_value_valid(self):
+        rig = Rig(FakeCard(engage_ms=100))
+        rig.ready()
+        rig.step()
+        until = rig.state()['yield_until_ns']
+        rig.observe(dt_ms=3000)
+        self.assertTrue(rig.cond())
+        rig.leaf = EngageEnemy()
+        rig.begin()
+        self.assertEqual(rig.state()['yield_until_ns'], until)
+
+
+if __name__ == '__main__':
+    unittest.main()

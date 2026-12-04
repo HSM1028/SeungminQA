@@ -61,8 +61,8 @@ EVENT_KINDS = frozenset({
     'view', 'scan', 'explore_stop', 'door_seen',
     # 미니맵 경로 구동기(route_slm)
     'route', 'route_stuck', 'route_action', 'action_blocked',
-    # 미션 행동(안내 누르기, 전투 감시)
-    'prompt_pressed', 'prompt_blocked', 'combat_start', 'combat_end',
+    # 미션 행동(안내 누르기, 전투 감시, 전투 대응)
+    'prompt_pressed', 'prompt_blocked', 'combat_start', 'combat_end', 'engage_start', 'engage_end',
     # 타임라인 자체
     'drop',
 })
@@ -107,6 +107,8 @@ EVENT_DATA = {
     'prompt_blocked': 'text, tries, block_ms',             # 눌러도 안내가 남아 block_ms 동안 그 글자를 누르지 않는다(src bt)
     'combat_start': 'frac',                                # MissionMonitor(src mission). frac는 첫 check의 비율
     'combat_end': 'ms',                                    # 전투가 이어진 시간
+    'engage_start': 'yaw, pitch, count',                   # engage_enemy가 교전을 시작했다(src bt). yaw·pitch는 도, count는 보인 적 수
+    'engage_end': 'ms, shots, reason',                     # reason: budget|lost|combat_off|refused|halted (src bt)
     'slm_request': 'id, kind, belief_version',
     'slm_response': 'id, kind, ms, ok',
     'slm_timeout': 'id, kind, ms',
@@ -289,9 +291,12 @@ CARD_KEYS = {
         '"quest"?: {"roi": text_rois 이름, "stable_reads"?: 기본 2, "min_change"?: 0..1 기본 0.25, "min_chars"?: 기본 6} '
         '퀘스트 추적 문구가 바뀌면 목표 사건을 낸다, '
         '"choice"?: {"control": 조작 이름, "cooldown_ms"?: 기본 1200, "repeat_max"?: 기본 4} 대화 선택지의 강조 칸을 고른다, '
-        '"marker"?: {"align_deg"?: 기본 30, "turn_gain"?: 기본 0.8, "forward_ms"?: 기본 700} 경로가 안 보이면 목표 마커 쪽으로 걷는다} '
-        '네 절 가운데 하나 이상 있어야 하고, 절이 없으면 그 기능은 꺼진다. 숫자는 모두 양수다. '
-        'marker는 perception.quest_marker가 있어야 한다 (mission())',
+        '"marker"?: {"align_deg"?: 기본 30, "turn_gain"?: 기본 0.8, "forward_ms"?: 기본 700} 경로가 안 보이면 목표 마커 쪽으로 걷는다, '
+        '"combat"?: {"fire_key": MOUSE_KEYS 중 하나(controls에 넣지 않는다), "fire_ms"?: 20..6000 기본 80, "fire_interval_ms"?: 기본 250, '
+        '"align_deg"?: 기본 2.0, "turn_gain"?: 기본 0.7, "pitch_scale"?: 0이 아닌 수 기본 1.0, "max_pitch_deg"?: 기본 20, '
+        '"engage_ms"?: 기본 1500, "yield_ms"?: 기본 2500, "lost_ms"?: 기본 500} 전투 신호가 켜진 동안 적 표시 쪽으로 돌아 쏜다} '
+        '다섯 절 가운데 하나 이상 있어야 하고, 절이 없으면 그 기능은 꺼진다. 숫자는 모두 양수다(pitch_scale은 0만 아니면 된다). '
+        'marker는 perception.quest_marker가, combat은 perception.enemy_marker와 perception.combat이 있어야 한다 (mission())',
     'perception.quest_marker':
         '{"hsv_lo": [h, s, v], "hsv_hi": [h, s, v], "size_px": [최소, 최대] 연결 성분의 너비·높이 범위(ref_width 폭 기준 px), '
         '"hfov_deg": 화면 안 마커의 방위 = (x-0.5)*hfov_deg, "ref_width"?: 기본 1280, "aspect"?: [최소, 최대] w/h 기본 [0.75, 1.33], '
@@ -303,6 +308,14 @@ CARD_KEYS = {
         '{"checks": [{"rect": 사각형, "ranges": [[[h, s, v], [h, s, v]], ...] 색 범위 목록(합집합), "gt": 0..1}, ...] 1개 이상, 모두 참이어야 원신호 참, '
         '"on_frames"?: 기본 3, "off_frames"?: 기본 10} '
         '있으면 지각이 신호 combat(히스테리시스)·combat_frac(첫 check의 비율)를 낸다 (combat_hud())',
+    'perception.enemy_marker':
+        '{"ranges": [[[h, s, v], [h, s, v]], ...] 색 범위 목록(합집합, 1개 이상), "w_px": [최소, 최대] 해골 성분 너비, "h_px": [최소, 최대] 높이'
+        '(ref_width 폭 기준 px), "hfov_deg": 0 초과 180 미만(핀홀 가로 시야각), "ref_width"?: 기본 1280, "aspect"?: [최소, 최대] w/h 기본 [0.5, 1.5], '
+        '"fill"?: [최소, 최대] 0..1 기본 [0.6, 1.0](넓이/외접사각형), "aim_dy"?: -0.5..0.5 기본 0(조준점 = 해골 중심 y + aim_dy*H), '
+        '"exclude"?: 사각형 목록 기본 [](HUD), "chevron"?: {"w_px": [최소, 최대], "h_px": [최소, 최대], "dx_px": 해골 중심과의 x 차 상한, '
+        '"dy_px": [최소, 최대] 성분 중심 y 차(아래쪽)} 있으면 해골 아래에 이 갈매기표 성분이 있어야 해골로 센다} '
+        '있으면 지각이 신호 enemy_seen·enemy_count·enemy_x·enemy_y·enemy_yaw·enemy_pitch를 낸다 (enemy_marker()). '
+        '채널마다 lo <= hi, 색상은 돌아 넘지 않는다',
 }
 
 
@@ -324,6 +337,8 @@ class Observation:
                marker_edge('none'|'left'|'right'|'behind'),
                combat(bool, 카드에 perception.combat이 있을 때만. 연달아 on_frames장 참이면 True, off_frames장 거짓이면 False),
                combat_frac(0..1, 첫 check의 색 비율),
+               enemy_seen(bool)·enemy_count(int)·enemy_x·enemy_y(0..1 해골 중심, 없으면 -1.0)·enemy_yaw·enemy_pitch(도, 오른쪽·아래 양수,
+               없으면 0.0)  카드에 perception.enemy_marker가 있을 때만. 조준점이 화면 중심에 가장 가까운 해골이 대상이다,
                self_motion(0..1, 카드에 perception.motion_roi가 있을 때만. 미니맵·HUD 같은 가림 영역을 뺀
                화면 변화다. 막힘·부딪힘·진행 판정은 이 값이 있으면 motion보다 먼저 쓴다).
     landmarks  {kind: {'u','v','area','width'}}. 화면에서 찾은 색 단서. u는 오른쪽이 +, v는 아래가 +(-1..1),

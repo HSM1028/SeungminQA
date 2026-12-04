@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-from agent.contracts import MAX_HOLD_MS, MAX_MOVE, STATE_CLASSES, UNKNOWN_STATE
+from agent.contracts import MAX_HOLD_MS, MAX_MOVE, MOUSE_KEYS, STATE_CLASSES, UNKNOWN_STATE
 
 REQUIRED_FIELDS = ('game', 'build', 'controls', 'states', 'transitions', 'default_actions', 'rules')
 """없으면 카드가 아니다. title, capabilities, objective_types는 없어도 된다."""
@@ -320,6 +320,8 @@ def _check_perception(spec: Any, out: list[str], screen: Any = None, states: Any
         _check_quest_marker(spec['quest_marker'], out)
     if spec.get('combat') is not None:
         _check_combat(spec['combat'], out)
+    if spec.get('enemy_marker') is not None:
+        _check_enemy_marker(spec['enemy_marker'], out)
 
 
 DEFAULT_KNN = {'k': 3, 'min_confidence': 0.6}
@@ -460,11 +462,16 @@ DEFAULT_QUEST_MARKER = {'ref_width': 1280, 'aspect': [0.75, 1.33], 'min_fill': 0
 DEFAULT_COMBAT = {'on_frames': 3, 'off_frames': 10}
 """perception.combat에서 적지 않은 값."""
 
+DEFAULT_ENEMY_MARKER = {'ref_width': 1280, 'aspect': [0.5, 1.5], 'fill': [0.6, 1.0], 'aim_dy': 0.0, 'exclude': []}
+"""perception.enemy_marker에서 적지 않은 값."""
+
 DEFAULT_MISSION = {
     'prompt': {'min_chars': 3, 'fresh_ms': 1500, 'retry_ms': 1500, 'tries': 2, 'block_ms': 60000},
     'quest': {'stable_reads': 2, 'min_change': 0.25, 'min_chars': 6},
     'choice': {'cooldown_ms': 1200, 'repeat_max': 4},
     'marker': {'align_deg': 30, 'turn_gain': 0.8, 'forward_ms': 700},
+    'combat': {'fire_ms': 80, 'fire_interval_ms': 250, 'align_deg': 2.0, 'turn_gain': 0.7, 'pitch_scale': 1.0,
+               'max_pitch_deg': 20, 'engage_ms': 1500, 'yield_ms': 2500, 'lost_ms': 500},
 }
 """mission 절에서 적지 않은 값. 절이 카드에 있을 때만 채운다."""
 
@@ -540,15 +547,60 @@ def _check_combat(spec: Any, out: list[str]) -> None:
             out.append(f'{w}.{k}: 1 이상 정수여야 함')
 
 
+def _check_enemy_marker(spec: Any, out: list[str]) -> None:
+    """perception.enemy_marker: 적 머리 위 해골 표시의 색 범위·크기·시야각. ranges·w_px·h_px·hfov_deg는 필수."""
+    w = 'perception.enemy_marker'
+    if not isinstance(spec, dict):
+        out.append(f'{w}: 객체가 아님')
+        return
+    ranges = spec.get('ranges')
+    if not isinstance(ranges, list) or not ranges:
+        out.append(f'{w}.ranges: 색 범위 [[h, s, v], [h, s, v]]의 목록(1개 이상)이어야 함')
+    else:
+        for j, r in enumerate(ranges):
+            if not isinstance(r, (list, tuple)) or len(r) != 2 or not _hsv(r[0]) or not _hsv(r[1]):
+                out.append(f'{w}.ranges[{j}]: [[H, S, V], [H, S, V]] 두 점이어야 함(H 0..179, S·V 0..255)')
+            elif any(lo > hi for lo, hi in zip(r[0], r[1])):
+                out.append(f'{w}.ranges[{j}]: lo가 hi보다 큰 채널이 있음(색상은 돌아 넘지 않는다. 빨강은 범위 둘로)')
+    for k in ('w_px', 'h_px'):
+        if not _pair(spec.get(k), lambda c: c > 0):
+            out.append(f'{w}.{k}: 0 < 최소 <= 최대인 숫자 두 개여야 함')
+    if not _num(spec.get('hfov_deg')) or not 0 < spec['hfov_deg'] < 180:
+        out.append(f'{w}.hfov_deg: 0 초과 180 미만이어야 함(필수)')
+    if 'ref_width' in spec and (not _int(spec['ref_width']) or spec['ref_width'] < 1):
+        out.append(f'{w}.ref_width: 1 이상 정수여야 함')
+    if 'aspect' in spec and not _pair(spec['aspect'], lambda c: c > 0):
+        out.append(f'{w}.aspect: 0 < 최소 <= 최대인 숫자 두 개여야 함')
+    if 'fill' in spec and not _pair(spec['fill'], lambda c: 0 <= c <= 1):
+        out.append(f'{w}.fill: 0..1 범위의 최소 <= 최대인 숫자 두 개여야 함')
+    if 'aim_dy' in spec and (not _num(spec['aim_dy']) or not -0.5 <= spec['aim_dy'] <= 0.5):
+        out.append(f'{w}.aim_dy: -0.5..0.5여야 함')
+    if 'exclude' in spec and (not isinstance(spec['exclude'], list) or not all(_rect(r) for r in spec['exclude'])):
+        out.append(f'{w}.exclude: 비율 사각형 [x0, y0, x1, y1]의 목록이어야 함')
+    chev = spec.get('chevron')
+    if chev is not None:
+        wc = f'{w}.chevron'
+        if not isinstance(chev, dict):
+            out.append(f'{wc}: 객체가 아님')
+        else:
+            for k in ('w_px', 'h_px'):
+                if not _pair(chev.get(k), lambda c: c > 0):
+                    out.append(f'{wc}.{k}: 0 < 최소 <= 최대인 숫자 두 개여야 함')
+            if not _num(chev.get('dx_px')) or chev['dx_px'] < 0:
+                out.append(f'{wc}.dx_px: 0 이상 숫자여야 함(필수)')
+            if not _pair(chev.get('dy_px'), lambda c: True):
+                out.append(f'{wc}.dy_px: 최소 <= 최대인 숫자 두 개여야 함(필수)')
+
+
 def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: list[str]) -> None:
-    """mission 섹션(선택). prompt·quest·choice·marker 중 하나 이상. roi는 screen.text_rois에, control은 controls의 null 아닌 조작에 있어야 한다."""
+    """mission 섹션(선택). prompt·quest·choice·marker·combat 중 하나 이상. roi는 screen.text_rois에, control은 controls의 null 아닌 조작에 있어야 한다."""
     w = 'mission'
     if not isinstance(spec, dict):
         out.append(f'{w}: 객체가 아님')
         return
     sections = [k for k in DEFAULT_MISSION if spec.get(k) is not None]
     if not sections:
-        out.append(f'{w}: prompt·quest·choice·marker 중 하나 이상 있어야 함')
+        out.append(f'{w}: prompt·quest·choice·marker·combat 중 하나 이상 있어야 함')
         return
     rois = screen.get('text_rois') if isinstance(screen, dict) else None
     ctl = controls if isinstance(controls, dict) else {}
@@ -586,12 +638,30 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
         elif name == 'choice':
             pos(name, sec, 'repeat_max', True)
             pos(name, sec, 'cooldown_ms', False)
-        else:
+        elif name == 'marker':
             for k in ('align_deg', 'turn_gain', 'forward_ms'):
                 pos(name, sec, k, False)
+        elif name == 'combat':
+            if sec.get('fire_key') not in MOUSE_KEYS:
+                out.append(f'{w}.combat.fire_key: {list(MOUSE_KEYS)} 중 하나여야 함(필수)')
+            if 'fire_ms' in sec and (not _num(sec['fire_ms']) or not 20 <= sec['fire_ms'] <= 6000):
+                out.append(f'{w}.combat.fire_ms: 20..6000이어야 함')
+            for k in ('fire_interval_ms', 'align_deg', 'turn_gain', 'max_pitch_deg', 'engage_ms', 'yield_ms', 'lost_ms'):
+                pos(name, sec, k, False)
+            if 'pitch_scale' in sec and (not _num(sec['pitch_scale']) or sec['pitch_scale'] == 0):
+                out.append(f'{w}.combat.pitch_scale: 0이 아닌 숫자여야 함(음수면 세로가 뒤집힘)')
     if spec.get('marker') is not None:
         if not isinstance(perception, dict) or perception.get('quest_marker') is None:
             out.append(f'{w}.marker: perception.quest_marker가 필요함')
+    if spec.get('combat') is not None:
+        for k in ('enemy_marker', 'combat'):
+            if not isinstance(perception, dict) or perception.get(k) is None:
+                out.append(f'{w}.combat: perception.{k}가 필요함')
+        # 발사 키가 controls에 있으면 SLM 행동 목록과 이름으로 누르는 잎이 전투 신호 없이 누를 수 있다
+        fire = spec['combat'].get('fire_key') if isinstance(spec['combat'], dict) else None
+        for cname, c in (controls.items() if isinstance(controls, dict) else ()):
+            if fire is not None and isinstance(c, dict) and c.get('key') == fire:
+                out.append(f'controls.{cname}: 발사 키 {fire}를 조작에 둘 수 없음(mission.combat.fire_key만 쓴다)')
 
 
 def _check_detect_rule(where: str, rule: Any, out: list[str]) -> None:
@@ -840,7 +910,7 @@ class GameCard:
         return out
 
     def mission(self) -> Optional[dict]:
-        """미션 행동 설정. 카드의 mission 깊은 사본에서 있는 절(prompt·quest·choice·marker)만 남기고
+        """미션 행동 설정. 카드의 mission 깊은 사본에서 있는 절(prompt·quest·choice·marker·combat)만 남기고
         적지 않은 값을 DEFAULT_MISSION으로 채운다(prompt의 deny·allow는 기본값이 없어 적었을 때만 있다: allow가 없으면 제한 없음).
         없거나 null이면 None(미션 행동을 끈다)."""
         spec = self.data.get('mission')
@@ -861,6 +931,16 @@ class GameCard:
         if spec is None:
             return None
         out = copy.deepcopy(DEFAULT_QUEST_MARKER)
+        out.update(copy.deepcopy(spec))
+        return out
+
+    def enemy_marker(self) -> Optional[dict]:
+        """적 표시(해골) 지각 설정. 카드의 perception.enemy_marker 깊은 사본에 적지 않은 값을 DEFAULT_ENEMY_MARKER로 채운다.
+        없거나 null이면 None(enemy_* 신호를 내지 않는다)."""
+        spec = (self.data.get('perception') or {}).get('enemy_marker')
+        if spec is None:
+            return None
+        out = copy.deepcopy(DEFAULT_ENEMY_MARKER)
         out.update(copy.deepcopy(spec))
         return out
 
