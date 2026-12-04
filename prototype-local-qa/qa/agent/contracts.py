@@ -68,6 +68,8 @@ EVENT_KINDS = frozenset({
     'prompt_pressed', 'prompt_blocked', 'combat_start', 'combat_end', 'engage_start', 'engage_end',
     # 거리 변화로 낸 route 편향(DistBias), 경로 끝 고리에서 낸 heading 편향(LoopHeading)
     'route_bias_set', 'loop_heading_set', 'loop_heading_result', 'loop_heading_exhausted',
+    # 컷신 건너뛰기 효과 없음: 분류 의심(gameplay 행동 트리에 제어를 넘긴다)
+    'cutscene_skip_ineffective',
     # 타임라인 자체
     'drop',
 })
@@ -126,6 +128,7 @@ EVENT_DATA = {
     'loop_heading_set': 'id, deg, offset, marker_bearing, m, start_m',  # LoopHeading(src mission)이 heading 편향을 보냈다(ack 전). deg는 마커 방위+offset, m은 확정 거리, start_m은 고리의 첫 끝 거리
     'loop_heading_result': 'id, ok, reason, m',            # ok True면 reason closer. False면 end|farther|timeout|unacked(max_resend번 보내도 route 잎이 받아들이지 않음)
     'loop_heading_exhausted': 'tried, loops, start_m',     # 쓸 오프셋이 다 떨어졌다(목표가 바뀔 때까지 더 내지 않는다)
+    'cutscene_skip_ineffective': 'skips, handover_ms',     # 건너뛰기를 skips번 눌러도 믿음이 cutscene이다(src bt). 분류 의심. handover_ms 동안 gameplay 가지를 돈다
     'slm_request': 'id, kind, belief_version',
     'slm_response': 'id, kind, ms, ok',
     'slm_timeout': 'id, kind, ms',
