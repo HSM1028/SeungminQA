@@ -68,7 +68,7 @@ EVENT_KINDS = frozenset({
     'prompt_pressed', 'prompt_blocked', 'combat_start', 'combat_end', 'engage_start', 'engage_end',
     # 거리 변화로 낸 route 편향(DistBias), 경로 끝 고리에서 낸 heading 편향(LoopHeading)
     'route_bias_set', 'loop_heading_set', 'loop_heading_result', 'loop_heading_retry', 'loop_heading_seek', 'loop_heading_unseen',
-    'loop_heading_exhausted',
+    'loop_heading_exhausted', 'loop_heading_rearm',
     # 타임라인 자체
     'drop',
 })
@@ -129,7 +129,8 @@ EVENT_DATA = {
     'loop_heading_retry': 'id, offset, cause, walk_ms, n',  # 시도가 중단돼(cause halted|lost|new_bias, 또는 걸은 시간이 짧은 end|timeout) 같은 오프셋을 다시 낸다. n은 그 오프셋의 중단 수
     'loop_heading_seek': 'id, deg, edge, marker_bearing, turned_deg',  # 마커가 가장자리(edge left|right|behind)라 그쪽으로 짧게 도는 찾기 heading을 냈다. turned_deg는 이번 찾기 단계에서 받아들여진 각도의 합(이번 것 전)
     'loop_heading_unseen': 'edge, turned_deg, sends, start_m',  # 한 바퀴 돌아도(또는 찾기를 seek_max_sends번 보내도) 마커가 화면 안에 안 들어와 이 고리 에피소드를 포기했다
-    'loop_heading_exhausted': 'tried, loops, start_m',     # 쓸 오프셋이 다 떨어졌다(목표가 바뀔 때까지 더 내지 않는다)
+    'loop_heading_exhausted': 'tried, loops, start_m',     # 쓸 오프셋이 다 떨어졌다(loop_heading_rearm까지 더 내지 않는다)
+    'loop_heading_rearm': 'cause, after_ms, ends, tried, exhausted',  # 소진 뒤 exhausted_reset_ms가 지났거나(cause time) route_end가 exhausted_reset_ends번 늘어(ends) 실패 기억을 비우고 새 에피소드로 끝을 센다. exhausted는 누적 소진 수
     'slm_request': 'id, kind, belief_version',
     'slm_response': 'id, kind, ms, ok',
     'slm_timeout': 'id, kind, ms',
@@ -328,7 +329,8 @@ CARD_KEYS = {
         '"loop_heading"?: {"offsets_deg"?: -180..180 숫자의 비어 있지 않은 목록 기본 [-20, 20, -60, 60, -100, 100], "loops"?: 정수 기본 2, '
         '"loop_window_ms"?: 기본 180000, "heading_ms"?: 기본 25000, "step_m"?: 기본 25, "fail_hold_ms"?: 기본 3000, "fresh_ms"?: 기본 5000, '
         '"settle_ms"?: 기본 100, "max_resend"?: 정수 기본 5, "far_m"?: 기본 75, "min_walk_ms"?: 기본 10000, "max_interrupts"?: 정수 기본 5, "seek_deg"?: 기본 60, '
-        '"seek_behind_deg"?: 기본 150, "seek_ms"?: 기본 2000, "seek_turn_max_deg"?: 기본 360, "seek_max_sends"?: 정수 기본 12} route 잎이 남기는 bb.route_end가 거리 진전 없이 loop_window_ms 안에 loops번 늘면 '
+        '"seek_behind_deg"?: 기본 150, "seek_ms"?: 기본 2000, "seek_turn_max_deg"?: 기본 360, "seek_max_sends"?: 정수 기본 12, '
+        '"exhausted_reset_ms"?: 기본 120000, "exhausted_reset_ends"?: 정수 기본 4} route 잎이 남기는 bb.route_end가 거리 진전 없이 loop_window_ms 안에 loops번 늘면 '
         '마커 방위 + offsets_deg 방향의 heading 편향(bb.route_bias mode heading)을 차례로 낸다(LoopHeading)} '
         '일곱 절 가운데 하나 이상 있어야 하고, 절이 없으면 그 기능은 꺼진다. 숫자는 모두 양수다(pitch_scale은 0만 아니면 된다). '
         'marker는 perception.quest_marker가, combat은 perception.enemy_marker와 perception.combat이, dist_bias는 perception.marker_dist가, '

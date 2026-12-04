@@ -508,7 +508,8 @@ DEFAULT_MISSION = {
     'loop_heading': {'offsets_deg': [-20, 20, -60, 60, -100, 100], 'loops': 2, 'loop_window_ms': 180000,
                      'heading_ms': 25000, 'step_m': 25, 'far_m': 75, 'fail_hold_ms': 3000, 'fresh_ms': 5000,
                      'settle_ms': 100, 'max_resend': 5, 'min_walk_ms': 10000, 'max_interrupts': 5, 'seek_deg': 60,
-                     'seek_behind_deg': 150, 'seek_ms': 2000, 'seek_turn_max_deg': 360, 'seek_max_sends': 12},
+                     'seek_behind_deg': 150, 'seek_ms': 2000, 'seek_turn_max_deg': 360, 'seek_max_sends': 12,
+                     'exhausted_reset_ms': 120000, 'exhausted_reset_ends': 4},
 }
 """mission 절에서 적지 않은 값. 절이 카드에 있을 때만 채운다."""
 
@@ -724,10 +725,10 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
             if 'offsets_deg' in sec and (not isinstance(offsets, list) or not offsets
                                          or not all(_num(o) and -180 <= o <= 180 for o in offsets)):
                 out.append(f'{w}.loop_heading.offsets_deg: -180..180 숫자의 비어 있지 않은 목록이어야 함')
-            for k in ('loops', 'max_resend', 'max_interrupts', 'seek_max_sends'):
+            for k in ('loops', 'max_resend', 'max_interrupts', 'seek_max_sends', 'exhausted_reset_ends'):
                 pos(name, sec, k, True)
             for k in ('loop_window_ms', 'heading_ms', 'step_m', 'far_m', 'fail_hold_ms', 'fresh_ms', 'settle_ms',
-                      'min_walk_ms', 'seek_deg', 'seek_behind_deg', 'seek_ms', 'seek_turn_max_deg'):
+                      'min_walk_ms', 'seek_deg', 'seek_behind_deg', 'seek_ms', 'seek_turn_max_deg', 'exhausted_reset_ms'):
                 pos(name, sec, k, False)
             for k in ('seek_deg', 'seek_behind_deg'):
                 if _num(sec.get(k)) and sec[k] > 180:
