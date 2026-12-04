@@ -16,6 +16,11 @@
    갈래마다 5.와 같은 규칙으로 겨눌 점을 잡고, 겨눌 점이 같은 갈래는 하나로 낸다(look_px 안에서 같은 길이고 그 뒤
    원 안에서 갈라지는 갈래는 지금 조향이 같으므로 합친다. 실행 153728 프레임의 약 4분의 1에서 이렇게 합쳐졌다). 지하에서 경로가 화살표 근처에서 여러 갈래로 보여 "가장 멀리
    뻗은 끝" 하나만 고르면 지도가 돌 때마다 다른 갈래를 고르기 때문이다(12-05 실측). 호출자가 갈래를 따라간다.
+   바깥 원이 보는 갈래가 하나뿐이고 그 갈래가 뒤(|각도| > INNER_BEHIND_DEG)를 향하면, look_px 반지름의
+   안쪽 원과 만나는 호도 갈래로 더한다(주 갈래의 길이 지나는 호는 뺀다). 경로가 앞에서 그리는 작은 닫힌 고리는 통째로
+   바깥 원 안에 들어 갈래로 잡히지 않았다(12-05 실행 034856·040056, 주차장 위층에서 [173, -4]가 [173]이 되어 잎이
+   21번쯤 뒤돌았다). 화살표가 선을 가려 고리가 따로 떨어진 덩어리가 되므로 화살표 근처의 덩어리를 모두 본다. 이 경우
+   (경로를 등지고 섰을 때 등)에는 화살표 옆 구역 테두리도 갈래로 낄 수 있다. 그 밖의 경우는 그대로다.
 
 입력 프레임은 (H, W, 3) uint8 RGB다(harness.capture, contracts.Frame과 같다). roi는 (x0, y0, x1, y1) 프레임 비율.
 params는 detect_route의 필수 키워드 인자다. 호출자가 functools.partial(detect_route, params=...)로 감싸 쓴다.
@@ -30,6 +35,8 @@ from typing import Callable, Mapping, Optional, Sequence
 
 import cv2
 import numpy as np
+
+INNER_BEHIND_DEG = 90.0   # 바깥 원의 유일한 갈래가 이보다 더 뒤(|각도|)를 향할 때만 안쪽 원 갈래를 더한다
 
 @dataclass(frozen=True)
 class RouteParams:
@@ -185,8 +192,10 @@ def detect_route(rgb: np.ndarray, roi: Sequence[float], *, params: RouteParams) 
     ring_px = params.branch_ring_px
     if ring_px > 0:
         gy, gx = np.mgrid[0:keep.shape[0], 0:keep.shape[1]]
-        ring_mask = np.abs(np.hypot(gx - ax, gy - ay) - ring_px) <= 1.0
+        ring_r = np.hypot(gx - ax, gy - ay)
+        ring_mask = np.abs(ring_r - ring_px) <= 1.0
     aims: list[tuple[tuple[int, int], int, set]] = []  # 덩어리·호 순서의 (갈래 겨눌 점, 덩어리, 호의 픽셀)
+    pieces: list = []                                  # 덩어리마다 (번호, 시작점, BFS 거리, BFS 이전 칸, 시작점 거리). 안쪽 원에 쓴다
     best = None
     for c in range(1, n):
         sel = labels[ys, xs] == c
@@ -202,6 +211,7 @@ def detect_route(rgb: np.ndarray, roi: Sequence[float], *, params: RouteParams) 
         if best is None or reach > best[0]:
             best = (reach, cstart, (int(ry[k]), int(rx[k])), cprev, float(cd[j]), c)
         if ring_px > 0:
+            pieces.append((c, cstart, cdist, cprev, float(cd[j])))
             # 원과 만나는 픽셀을 8-연결 호로 나누고, 호마다 시작점에 가장 가까운(BFS 거리) 픽셀까지 길을 되짚는다.
             na, arcs = cv2.connectedComponents(((cdist >= 0) & ring_mask).astype(np.uint8), connectivity=8)
             for a in range(1, na):
@@ -236,6 +246,27 @@ def detect_route(rgb: np.ndarray, roi: Sequence[float], *, params: RouteParams) 
             if t not in seen:
                 seen.add(t)
                 out.append(bearing(t))
+        if len(out) == 1 and abs(angle) > INNER_BEHIND_DEG:
+            # 바깥 원의 유일한 갈래가 뒤를 향하면 앞으로 이어지는 길이 원 안에 있을 수 있다(작은 닫힌 고리). 덩어리마다
+            # look_px 원의 호를 같은 방식으로 더한다. 주 갈래의 길이 지나는 호는 주 갈래 자신이라 뺀다. 화살표가 선을 가려
+            # 고리는 주 덩어리와 따로 떨어진 덩어리가 된다(실제 프레임). 그래서 따로 떨어진 덩어리도 보며, 이때 화살표 옆
+            # 구역 테두리도 갈래로 낄 수 있다(받아들인 대가. 첫 원소는 그대로 주 판독이다).
+            inner_mask = np.abs(ring_r - params.look_px) <= 1.0
+            for c, cstart, cdist, cprev, cd0 in pieces:
+                ni, inner = cv2.connectedComponents(((cdist >= 0) & inner_mask).astype(np.uint8), connectivity=8)
+                for a in range(1, ni):
+                    py, px = np.nonzero(inner == a)
+                    if c == best_c and not set(zip(py.tolist(), px.tolist())).isdisjoint(on_main):
+                        continue
+                    q = int(np.argmin(cdist[py, px]))
+                    arc_path = [(int(py[q]), int(px[q]))]
+                    while arc_path[-1] != cstart:
+                        arc_path.append(cprev[arc_path[-1]])
+                    arc_path.reverse()                   # 시작점 -> 호의 픽셀
+                    t = _aim(arc_path, cd0, params.look_px)
+                    if t not in seen:
+                        seen.add(t)
+                        out.append(bearing(t))
         branches = tuple(out)
     return RouteObs(arrow=arrow, visible=True, angle_deg=angle, dist_px=dmin, path_px=len(path), branches=branches)
 
