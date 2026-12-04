@@ -11,6 +11,7 @@ from agent.incidents import detectors as d
 from agent.incidents import perf_detectors as pd
 from agent.incidents import replay as rp
 from agent.incidents.pipeline import IncidentPipeline
+from agent.report.render import _detector_state
 
 NS = 1_000_000_000
 
@@ -317,6 +318,29 @@ class MainTest(unittest.TestCase):
         self.assertIn('frame_hitch: 기록 1 / 재생 1', out)
         self.assertNotIn('빠짐', out)
         self.assertNotIn('더함', out)
+
+    def test_summary_lists_each_detector_with_state(self):
+        code, out, _ = self.run_main(self.dir)
+        self.assertIn('탐지기별(받은 사건 / 판정 / 후보 / 억제 / 오류):', out)
+        result = rp.replay_session(self.dir)
+        for name, st in result['stats']['detectors'].items():
+            state = _detector_state(st['events'], st['judged'])   # R0 가동 표와 같은 규칙
+            self.assertIn(f"  {name}: {st['events']} / {st['judged']} / {st['candidates']} / "
+                          f"{st['suppressed']} / {st['errors']} {state}", out)
+        self.assertIn('  CrashDetector: 1 / 1 / 1 / 0 / 0 가동', out)
+
+    def test_summary_state_words(self):
+        # 입력 없음(받은 사건 0)과 판정 없음(받고도 판정 0)을 실제 문자열로 고정한다
+        result = {'perf': False, 'recorded': [], 'replayed': [],
+                  'compare': {'same': True, 'matched': 0, 'missing': [], 'extra': [], 'by_kind': {}},
+                  'stats': {'detectors': {
+                      'A': {'events': 0, 'judged': 0, 'candidates': 0, 'suppressed': 0, 'errors': 0},
+                      'B': {'events': 3, 'judged': 0, 'candidates': 0, 'suppressed': 0, 'errors': 0},
+                      'C': {'events': 3, 'judged': None, 'candidates': 0, 'suppressed': 0, 'errors': 0}}}}
+        out = rp._format('x', result)
+        self.assertIn('  A: 0 / 0 / 0 / 0 / 0 입력 없음', out)
+        self.assertIn('  B: 3 / 0 / 0 / 0 / 0 판정 없음', out)
+        self.assertIn('  C: 3 / None / 0 / 0 / 0 가동', out)
 
     def test_exit_two_and_missing_lines_when_different(self):
         with open(os.path.join(self.dir, 'summary.json'), 'w', encoding='utf-8') as f:
