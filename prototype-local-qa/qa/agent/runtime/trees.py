@@ -13,6 +13,7 @@ from agent.runtime.leaves import look_units
 RECOVER_CLASSES = ('loading', 'cutscene', 'dialog', 'menu', 'dead', 'unknown')
 PLAN_TIMEOUT_MS = 60_000
 MENU_BACK_SETTLE_MS = 1500
+ROUTE_DETOUR_MS = 1500
 
 
 # ---------------------------------------------------------------- 스펙 조각
@@ -99,6 +100,19 @@ def _explore_roam(card) -> dict:
     ]})
 
 
+def _follow_route(card) -> dict:
+    """미니맵 경로를 따라 걷는다. 앞이 막히면(bb.blocked) 방향을 틀어 ROUTE_DETOUR_MS 동안 걷고 다시 경로를 본다.
+
+    미니맵 경로는 벽을 모른다. 경로 쪽이 벽이면 잎이 같은 벽으로 계속 걷고, 막힘 사다리는 뒤로 한 걸음에 풀려
+    첫 단계만 되풀이한다(12-04 실측). 돌아가는 동안에는 막힘 신호를 다시 보지 않는다(Sequence가 이어 간다)."""
+    return timeout(25_000, {'type': 'ReactiveFallback', 'name': 'follow_route', 'children': [
+        seq('route_detour', cond('bb_true', path='blocked'),
+            act('turn_away', min_deg=50, max_deg=110),
+            act('hold_control', name='forward', ms=ROUTE_DETOUR_MS)),
+        act('follow_minimap_route', ms=20_000),
+    ]})
+
+
 def core_library(card) -> dict[str, dict]:
     """게임과 무관한 서브트리. 게임 카드의 조작과 예산으로 만든다."""
     menu_budget = card.budget_ms('menu') or 10_000
@@ -142,7 +156,7 @@ def core_library(card) -> dict[str, dict]:
         'explore_map': timeout(20_000, fallback(
             'explore_map', act('explore_visual' if card.explorer() == 'visual' else 'explore_unvisited', ms=15_000),
             subtree('explore_roam'))),
-        'follow_route': timeout(25_000, act('follow_minimap_route', ms=20_000)),
+        'follow_route': _follow_route(card),
         'wait_idle': act('noop'),
     }
 

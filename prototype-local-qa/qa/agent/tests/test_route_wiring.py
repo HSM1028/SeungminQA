@@ -166,6 +166,24 @@ class CardWithRouteTest(unittest.TestCase):
         self.assertEqual(route_moves(rig.game.intents[n:]), [])           # 시점은 한 번만 돌린다(걷기 hold는 틱마다 갱신한다)
         self.assertEqual(rig.agent.report()['tree_errors'], 0)
 
+    def test_blocked_route_turns_away_and_walks_before_steering_again(self):
+        """경로 쪽이 벽이다: 막힘 신호가 서면 방향을 틀고 ROUTE_DETOUR_MS 동안 경로 조향 없이 걷는다."""
+        rig, _ = route_rig(True, 2.0, x=96.0)             # 데드존 안의 각도: 벽으로 곧장 걷는다
+        for _ in range(40):
+            n = len(rig.game.intents)
+            rig.run(1)
+            turned = [i for i in rig.game.intents[n:] if i.kind == 'move' and i.tag == 'look']
+            if turned:
+                break
+        self.assertTrue(turned, '막힘 신호 뒤에 turn_away가 나와야 한다')
+        self.assertGreater(rig.agent.bump.count, 0)
+        n = len(rig.game.intents)
+        rig.run(int(trees.ROUTE_DETOUR_MS / 100) - 2)     # 돌아가는 동안
+        detour = rig.game.intents[n:]
+        self.assertEqual(route_moves(detour), [])
+        self.assertTrue([i for i in detour if i.kind == 'hold' and i.key == 'w'])
+        self.assertEqual(rig.agent.report()['tree_errors'], 0)
+
     def test_stuck_branch_preempts_the_route_branch(self):
         rig, fake = route_rig(True, 2.0, x=96.0, trap=True)   # 데드존 안의 각도: 돌지 않고 앞으로만 간다
         for _ in range(80):
