@@ -505,6 +505,9 @@ DEFAULT_MISSION = {
                'max_pitch_deg': 20, 'engage_ms': 1500, 'yield_ms': 2500, 'lost_ms': 500},
     'dist_bias': {'step_m': 25, 'worse_hold_ms': 3000, 'turn_until_ms': 8000, 'keep_until_ms': 20000,
                   'turn_cooldown_ms': 15000, 'fresh_ms': 5000},
+    'loop_heading': {'offsets_deg': [-20, 20, -60, 60, -100, 100], 'loops': 2, 'loop_window_ms': 180000,
+                     'heading_ms': 25000, 'step_m': 25, 'fail_hold_ms': 3000, 'fresh_ms': 5000, 'settle_ms': 100,
+                     'max_resend': 5},
 }
 """mission 절에서 적지 않은 값. 절이 카드에 있을 때만 채운다."""
 
@@ -655,14 +658,14 @@ def _check_enemy_marker(spec: Any, out: list[str]) -> None:
 
 
 def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: list[str]) -> None:
-    """mission 섹션(선택). prompt·quest·choice·marker·combat·dist_bias 중 하나 이상. roi는 screen.text_rois에, control은 controls의 null 아닌 조작에 있어야 한다."""
+    """mission 섹션(선택). prompt·quest·choice·marker·combat·dist_bias·loop_heading 중 하나 이상. roi는 screen.text_rois에, control은 controls의 null 아닌 조작에 있어야 한다."""
     w = 'mission'
     if not isinstance(spec, dict):
         out.append(f'{w}: 객체가 아님')
         return
     sections = [k for k in DEFAULT_MISSION if spec.get(k) is not None]
     if not sections:
-        out.append(f'{w}: prompt·quest·choice·marker·combat·dist_bias 중 하나 이상 있어야 함')
+        out.append(f'{w}: prompt·quest·choice·marker·combat·dist_bias·loop_heading 중 하나 이상 있어야 함')
         return
     rois = screen.get('text_rois') if isinstance(screen, dict) else None
     ctl = controls if isinstance(controls, dict) else {}
@@ -715,6 +718,15 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
         elif name == 'dist_bias':
             for k in DEFAULT_MISSION['dist_bias']:
                 pos(name, sec, k, False)
+        elif name == 'loop_heading':
+            offsets = sec.get('offsets_deg')
+            if 'offsets_deg' in sec and (not isinstance(offsets, list) or not offsets
+                                         or not all(_num(o) and -180 <= o <= 180 for o in offsets)):
+                out.append(f'{w}.loop_heading.offsets_deg: -180..180 숫자의 비어 있지 않은 목록이어야 함')
+            for k in ('loops', 'max_resend'):
+                pos(name, sec, k, True)
+            for k in ('loop_window_ms', 'heading_ms', 'step_m', 'fail_hold_ms', 'fresh_ms', 'settle_ms'):
+                pos(name, sec, k, False)
     if spec.get('marker') is not None:
         if not isinstance(perception, dict) or perception.get('quest_marker') is None:
             out.append(f'{w}.marker: perception.quest_marker가 필요함')
@@ -724,6 +736,10 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
     if spec.get('dist_bias') is not None:
         if not isinstance(perception, dict) or perception.get('marker_dist') is None:
             out.append(f'{w}.dist_bias: perception.marker_dist가 필요함')
+    if spec.get('loop_heading') is not None:
+        for k in ('marker_dist', 'quest_marker'):
+            if not isinstance(perception, dict) or perception.get(k) is None:
+                out.append(f'{w}.loop_heading: perception.{k}가 필요함')
     if spec.get('combat') is not None:
         for k in ('enemy_marker', 'combat'):
             if not isinstance(perception, dict) or perception.get(k) is None:
@@ -981,7 +997,7 @@ class GameCard:
         return out
 
     def mission(self) -> Optional[dict]:
-        """미션 행동 설정. 카드의 mission 깊은 사본에서 있는 절(prompt·quest·choice·marker·combat·dist_bias)만 남기고
+        """미션 행동 설정. 카드의 mission 깊은 사본에서 있는 절(prompt·quest·choice·marker·combat·dist_bias·loop_heading)만 남기고
         적지 않은 값을 DEFAULT_MISSION으로 채운다(prompt의 deny·allow는 기본값이 없어 적었을 때만 있다: allow가 없으면 제한 없음).
         없거나 null이면 None(미션 행동을 끈다)."""
         spec = self.data.get('mission')

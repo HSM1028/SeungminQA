@@ -476,5 +476,72 @@ class DistBiasCardTest(unittest.TestCase):
         self.assertEqual(c.mission()['dist_bias']['worse_hold_ms'], 3000)
 
 
+class LoopHeadingCardTest(unittest.TestCase):
+    """mission.loop_heading 카드 키와 loop_heading_* 사건 등록."""
+
+    DEFAULTS = {'offsets_deg': [-20, 20, -60, 60, -100, 100], 'loops': 2, 'loop_window_ms': 180000,
+                'heading_ms': 25000, 'step_m': 25, 'fail_hold_ms': 3000, 'fresh_ms': 5000, 'settle_ms': 100,
+                'max_resend': 5}
+
+    def assertProblem(self, data, text):
+        problems = validate_card(data)
+        self.assertTrue(any(text in p for p in problems), f'{text!r} not in {problems}')
+
+    def head_card(self, section):
+        return card({'loop_heading': section}, quest_marker=MARKER, marker_dist=copy.deepcopy(DIST))
+
+    def test_registered(self):
+        for kind, keys in (('loop_heading_set', 'id, deg, offset, marker_bearing, m, start_m'),
+                           ('loop_heading_result', 'id, ok, reason, m'),
+                           ('loop_heading_exhausted', 'tried, loops, start_m')):
+            with self.subTest(kind=kind):
+                self.assertIn(kind, EVENT_KINDS)
+                self.assertEqual(EVENT_DATA[kind].split('#')[0].strip(), keys)
+                self.assertIsNone(validate_event({'t_ns': 1, 'src': 'mission', 'kind': kind, 'session': 's', 'data': {}}))
+        self.assertIn('loop_heading', CARD_KEYS['mission'])
+
+    def test_empty_section_passes_and_takes_defaults(self):
+        d = self.head_card({})
+        self.assertEqual(validate_card(d), [])
+        self.assertEqual(GameCard.from_dict(d).mission()['loop_heading'], self.DEFAULTS)
+
+    def test_explicit_values_win(self):
+        m = GameCard.from_dict(self.head_card({'offsets_deg': [10, -10.5], 'loops': 3, 'step_m': 10.5})).mission()['loop_heading']
+        self.assertEqual((m['offsets_deg'], m['loops'], m['step_m'], m['heading_ms']), ([10, -10.5], 3, 10.5, 25000))
+
+    def test_null_section_means_absent(self):
+        d = self.head_card(None)
+        d['mission'] = {'marker': {}, 'loop_heading': None}
+        self.assertNotIn('loop_heading', GameCard.from_dict(d).mission())
+
+    def test_offsets_rejections(self):
+        for bad in ([], 'x', None, [True], ['a'], [181], [-180.5], [float('nan')], [20, None]):
+            with self.subTest(value=bad):
+                self.assertProblem(self.head_card({'offsets_deg': bad}), 'loop_heading.offsets_deg')
+        for ok in ([180], [-180, 0, 180.0]):
+            self.assertEqual(validate_card(self.head_card({'offsets_deg': ok})), [])
+
+    def test_number_rejections(self):
+        for key in ('loop_window_ms', 'heading_ms', 'step_m', 'fail_hold_ms', 'fresh_ms', 'settle_ms', 'loops', 'max_resend'):
+            for bad in (0, -5, 'x', True, None):
+                with self.subTest(key=key, value=bad):
+                    self.assertProblem(self.head_card({key: bad}), f'loop_heading.{key}')
+        for key in ('loops', 'max_resend'):
+            self.assertProblem(self.head_card({key: 1.5}), f'loop_heading.{key}')
+
+    def test_not_object(self):
+        self.assertProblem(self.head_card([1]), 'mission.loop_heading: 객체가 아님')
+
+    def test_needs_marker_dist_and_quest_marker(self):
+        d = card({'loop_heading': {}}, quest_marker=MARKER)
+        self.assertProblem(d, 'mission.loop_heading: perception.marker_dist가 필요')
+        d = card({'loop_heading': {}}, marker_dist=copy.deepcopy(DIST))
+        self.assertProblem(d, 'mission.loop_heading: perception.quest_marker가 필요')
+
+    def test_cyberpunk_card_has_loop_heading(self):
+        c = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
+        self.assertEqual(c.mission()['loop_heading'], self.DEFAULTS)
+
+
 if __name__ == '__main__':
     unittest.main()
