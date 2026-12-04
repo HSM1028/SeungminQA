@@ -312,6 +312,8 @@ def _check_perception(spec: Any, out: list[str], screen: Any = None, states: Any
                 out.append(f'perception.landmarks.{kind}.height_m: 0 이상이어야 함')
     if spec.get('motion_roi') is not None:        # null은 없는 것과 같다
         _check_motion_roi(spec['motion_roi'], out)
+    if spec.get('place_stuck') is not None:
+        _check_place_stuck(spec['place_stuck'], out)
     if spec.get('knn') is not None:
         _check_knn(spec['knn'], out, states)
     if spec.get('minimap_route') is not None:
@@ -387,6 +389,18 @@ def _check_motion_roi(spec: Any, out: list[str]) -> None:
     ok = spec.get('ok', DEFAULT_MOTION_OK)
     if _num(low) and _num(ok) and low > ok:
         out.append(f'{w}: low가 ok보다 클 수 없음')
+
+
+def _check_place_stuck(spec: Any, out: list[str]) -> None:
+    """perception.place_stuck: StuckMonitor의 place 해시 뒷받침. 두 키 모두 필수."""
+    w = 'perception.place_stuck'
+    if not isinstance(spec, dict):
+        out.append(f'{w}: 객체가 아님')
+        return
+    if not _int(spec.get('max_bits')) or not 0 <= spec['max_bits'] <= 64:
+        out.append(f'{w}.max_bits: 0..64 정수여야 함(필수)')
+    if not _int(spec.get('after_ms')) or not 1000 <= spec['after_ms'] <= 120000:
+        out.append(f'{w}.after_ms: 1000..120000 정수여야 함(필수)')
 
 
 def _check_knn(spec: Any, out: list[str], states: Any = None) -> None:
@@ -1003,6 +1017,14 @@ class GameCard:
                 'stat': spec.get('stat', 'mean'),
                 'low': float(spec.get('low', DEFAULT_MOTION_LOW)),
                 'ok': float(spec.get('ok', DEFAULT_MOTION_OK))}
+
+    def place_stuck(self) -> Optional[dict]:
+        """place 해시 막힘 뒷받침 {'max_bits', 'after_ms'}. 이동 키를 누르는 동안 신호 place가 max_bits 이하로 after_ms 이어지면
+        StuckMonitor가 막힘으로 본다. perception.place_stuck이 없으면 None(뒷받침 없음)."""
+        spec = (self.data.get('perception') or {}).get('place_stuck')
+        if spec is None:
+            return None
+        return {'max_bits': int(spec['max_bits']), 'after_ms': int(spec['after_ms'])}
 
     def knn(self) -> Optional[dict]:
         """kNN 설정 {'path': 푼 경로(Path), 'k', 'min_confidence', 'rules_only': 상태 이름 튜플(없으면 빈 튜플)}.

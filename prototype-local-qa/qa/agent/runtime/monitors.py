@@ -1,7 +1,7 @@
 """틱마다 도는 감시자들. 신호를 만들고 사건을 남긴다. 행동은 BT가 한다.
 
 TrackingActuator  보낸 의도를 기록하고 무엇이 눌려 있는지 안다.
-StuckMonitor      움직이려는데 화면이 안 변하면 bb.stuck을 세운다.
+StuckMonitor      움직이려는데 화면이 안 변하면(카드에 place_stuck이 있으면 장면 해시가 그대로여도) bb.stuck을 세운다.
 RecoveryMonitor   끼어드는 상태와 막힘의 시작·끝을 사건으로 남기고 예산 초과를 본다.
 ProgressMonitor   진행 사건을 낸다.
 MapMonitor        화면이 멈췄는지로 자세 추정을 굴리고, 지도를 갱신하고, 지도 사건을 낸다.
@@ -168,11 +168,30 @@ def _self_limits(card) -> Optional[tuple[float, float]]:
     return (float(spec['low']), float(spec['ok'])) if spec else None
 
 
+def _place_limits(card) -> Optional[tuple[int, float]]:
+    """카드 perception.place_stuck의 (max_bits, after_ms). 없으면 None(place 해시로는 막힘을 보지 않는다)."""
+    getter = getattr(card, 'place_stuck', None)
+    spec = getter() if callable(getter) else None
+    return (int(spec['max_bits']), float(spec['after_ms'])) if spec else None
+
+
+def _place_bits(a: Any, b: Any) -> Optional[int]:
+    """두 place 해시(16진 문자열)의 해밍 거리. 둘 중 하나라도 16진 문자열이 아니면 None."""
+    try:
+        return bin(int(a, 16) ^ int(b, 16)).count('1')
+    except (TypeError, ValueError):
+        return None
+
+
 class StuckMonitor:
     """이동 키를 누르고 있는데 화면 변화가 없으면 막힘으로 본다.
 
     탐침 중에는 보지 않는다(벽에 미는 것이 탐침의 목적이다).
     시점을 돌리면 제자리에서도 화면이 변하므로, 최근에 시점을 돌렸으면 '움직였다'로 치지 않는다.
+    카드에 perception.place_stuck(max_bits, after_ms)이 있으면 뒷받침 하나를 더한다: 이동 키를 누르고 있는 동안 신호 place
+    (장면 해시)가 창 시작 해시에서 max_bits 이하로 after_ms 이어지면 화면 변화와 상관없이 막힘이다(벽 앞에서 그림자·빛이 움직여
+    화면 변화가 문턱을 넘는 경우. 12-05 실행 072549에서 564초 동안 막힘이 안 났다). 이렇게 선 막힘은 화면 변화로 풀지 않고
+    place가 창 시작 해시에서 max_bits보다 멀어지면 푼다. 시점을 돌리면 해시가 바뀌어 창이 새로 시작한다.
     """
 
     def __init__(self, card, stuck_after_ms: float = 3000, motion_low: float = 0.01,
@@ -186,12 +205,39 @@ class StuckMonitor:
         self._low_since: Optional[int] = None
         self._suppress_until = 0
         self.stuck = False
+        self._place = _place_limits(card)         # (max_bits, after_ms) 또는 None
+        self._place0: Optional[tuple[int, str]] = None   # place 창의 (시작 시각, 시작 해시)
+        self.by_place = False                     # 지금 막힘이 place 뒷받침으로 섰다
 
     def give_up(self, now_ns: int, quiet_ms: float = 10_000) -> None:
         """사다리로도 못 빠져나왔다. 잠시 막힘 판정을 쉬고 기본 진행으로 돌아간다."""
         self.stuck = False
         self._low_since = None
+        self._place0 = None
+        self.by_place = False
         self._suppress_until = now_ns + int(quiet_ms * 1e6)
+
+    def _place_update(self, snap: Mapping[str, Any], tracker: TrackingActuator, now_ns: int) -> None:
+        """place 뒷받침. 막힘을 세우거나(by_place) place로 선 막힘을 푼다. 카드에 place_stuck이 없으면 아무것도 안 한다."""
+        if self._place is None:
+            return
+        max_bits, after_ms = self._place
+        obs = snap.get('obs')
+        place = obs.signals.get('place') if obs is not None else None
+        moving = tracker.active_recently(self._keys, now_ns)
+        bits = _place_bits(place, self._place0[1]) if self._place0 is not None else None
+        if self.stuck and self.by_place:
+            if bits is not None and bits > max_bits:
+                self.stuck = self.by_place = False
+                self._place0 = None
+                self._low_since = None
+            return
+        if not moving or _place_bits(place, place) is None:
+            self._place0 = None
+        elif bits is None or bits > max_bits:
+            self._place0 = (now_ns, place)
+        elif not self.stuck and (now_ns - self._place0[0]) / 1e6 >= after_ms:
+            self.stuck = self.by_place = True
 
     def update(self, snap: Mapping[str, Any], tracker: TrackingActuator, now_ns: int) -> bool:
         belief: Belief = snap.get('belief')
@@ -200,9 +246,16 @@ class StuckMonitor:
         if belief is None or belief.state_class != 'gameplay' or motion is None \
                 or snap.get('mode') == 'probe' or now_ns < self._suppress_until:
             self._low_since = None
+            if not self.by_place:                 # place로 선 막힘은 창 시작 해시를 쥐고 있어야 place로 풀 수 있다
+                self._place0 = None
             if belief is not None and belief.state_class != 'gameplay':
                 self.stuck = False
+                self.by_place = False
+                self._place0 = None
             return self.stuck
+        self._place_update(snap, tracker, now_ns)
+        if self.by_place:
+            return self.stuck                     # place로 선 막힘은 place로만 푼다
         if (now_ns - tracker.last_look_ns) / 1e6 < self.look_grace_ms:
             return self.stuck                     # 방금 시점을 돌렸다. 이 표본으로는 판단하지 않는다
         moving = tracker.active_recently(self._keys, now_ns)
