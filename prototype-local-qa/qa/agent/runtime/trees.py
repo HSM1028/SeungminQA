@@ -13,6 +13,9 @@ from agent.runtime.leaves import look_units
 RECOVER_CLASSES = ('loading', 'cutscene', 'dialog', 'menu', 'dead', 'unknown')
 PLAN_TIMEOUT_MS = 60_000
 MENU_BACK_SETTLE_MS = 1500
+# menu_back(Esc)은 믿음 신뢰도가 이 값 이상일 때만 누른다(규칙 0.9, 확신 있는 kNN). 낮은 확신 메뉴 판정에서 Esc는
+# 게임 화면이면 진짜 일시정지 메뉴를 연다(16차 20261205-054241: kNN 0.52 오분류 → Esc 14번 고리)
+MENU_BACK_MIN_CONFIDENCE = 0.6
 ROUTE_DETOUR_MS = 4000
 
 
@@ -135,8 +138,10 @@ def core_library(card) -> dict[str, dict]:
             timeout(menu_budget, act('follow_path', cls='gameplay')),
             # menu_back 뒤에는 화면이 바뀐 것을 읽을 때까지 기다린다. 바로 follow_path로 돌아가면 같은 키(Esc)를
             # 0.1초 간격으로 두 번 눌러, 닫은 메뉴를 다시 연다
-            cooldown(2000, timeout(MENU_BACK_SETTLE_MS + 1000, seq(
-                'menu_back_settle', act('control', name='menu_back'), act('wait', ms=MENU_BACK_SETTLE_MS)))),
+            seq('menu_back_if_confident',
+                {'type': 'Inverter', 'child': cond('bb_lt', path='belief.confidence', value=MENU_BACK_MIN_CONFIDENCE)},
+                cooldown(2000, timeout(MENU_BACK_SETTLE_MS + 1000, seq(
+                    'menu_back_settle', act('control', name='menu_back'), act('wait', ms=MENU_BACK_SETTLE_MS))))),
             act('noop')),
         'recover_dead': fallback(
             'dead', timeout(dead_budget, act('follow_path', cls='gameplay')), act('noop')),

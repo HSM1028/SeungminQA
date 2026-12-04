@@ -158,6 +158,46 @@ class RecoveryTest(unittest.TestCase):
         self.assertIn('softlock', [c['data']['kind'] for c in candidates])
 
 
+class FixedConfidenceClassifier:
+    """규칙 분류기의 답 중 state의 신뢰도만 conf로 바꾼다(kNN이 0.5대로 맞힌 메뉴를 흉내)."""
+
+    def __init__(self, states, state, conf) -> None:
+        self._rules, self._state, self._conf = RuleClassifier(states), state, conf
+
+    def predict(self, image, signals=None):
+        s, c = self._rules.predict(image, signals)
+        return (s, self._conf) if s == self._state else (s, c)
+
+
+class MenuBackConfidenceTest(unittest.TestCase):
+    """menu_back(Esc)은 믿음 신뢰도 0.6 이상일 때만. 전이 매크로(여기서도 Esc)는 신뢰도와 상관없이 그대로 돈다."""
+
+    def taps(self, conf):
+        card = sim_card()
+        rig = Rig(card, classifier=FixedConfidenceClassifier(card['states'], 'paused', conf))
+        rig.run(10)
+        rig.game.state = 'paused'
+        rig.game.accept_escape = False                  # 메뉴가 닫히지 않는다
+        rig.run(175)                                    # 메뉴 예산 10초를 넘긴다
+        self.assertEqual(rig.agent.beliefs.current().state, 'paused')
+        self.assertEqual(rig.agent.tree.error_count, 0)
+        escapes = [i for i in rig.game.intents if i.kind == 'tap' and i.key == 'escape']
+        return sum(1 for i in escapes if i.tag == 'menu_back'), sum(1 for i in escapes if i.tag != 'menu_back')
+
+    def test_confident_menu_still_gets_menu_back(self):
+        for conf in (0.9, 0.6):
+            with self.subTest(conf=conf):
+                back, macro = self.taps(conf)
+                self.assertGreater(back, 0)
+                self.assertGreater(macro, 0)
+
+    def test_low_confidence_menu_gets_no_menu_back(self):
+        # 16차 20261205-054241: kNN intro_splash 0.52 믿음에서 menu_back이 진짜 일시정지 메뉴를 열었다
+        back, macro = self.taps(0.52)
+        self.assertEqual(back, 0)
+        self.assertGreater(macro, 0)                    # 전이 매크로는 그대로
+
+
 class StuckTest(unittest.TestCase):
     def test_wall_is_detected_as_stuck_and_the_ladder_gets_out(self):
         rig = Rig(x=96.0)

@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 from agent.contracts import Status
 from agent.runtime.leaves import FollowPath
-from agent.runtime.trees import MENU_BACK_SETTLE_MS, core_library
+from agent.runtime.trees import MENU_BACK_MIN_CONFIDENCE, MENU_BACK_SETTLE_MS, core_library
 from agent.tests.simgame import sim_card
 from agent.world.gamecard import GameCard
 
@@ -84,7 +84,13 @@ class MenuBackSettleTest(unittest.TestCase):
     def test_menu_back_is_followed_by_a_wait_inside_the_cooldown(self):
         """menu_back(Esc) 직후 follow_path가 같은 키를 다시 누르면 닫은 메뉴가 다시 열린다."""
         menu = core_library(GameCard.from_dict(sim_card()))['recover_menu']
-        back = menu['children'][1]
+        gate = menu['children'][1]
+        self.assertEqual(gate['type'], 'Sequence')
+        inv = gate['children'][0]
+        self.assertEqual((inv['type'], inv['child']['condition'], inv['child']['args']),
+                         ('Inverter', 'bb_lt', {'path': 'belief.confidence', 'value': MENU_BACK_MIN_CONFIDENCE}))
+        self.assertEqual(MENU_BACK_MIN_CONFIDENCE, 0.6)
+        back = gate['children'][1]
         self.assertEqual(back['type'], 'Cooldown')
         self.assertEqual(back['child']['type'], 'Timeout')
         steps = back['child']['child']['children']
