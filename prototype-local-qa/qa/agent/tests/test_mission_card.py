@@ -480,8 +480,9 @@ class LoopHeadingCardTest(unittest.TestCase):
     """mission.loop_heading 카드 키와 loop_heading_* 사건 등록."""
 
     DEFAULTS = {'offsets_deg': [-20, 20, -60, 60, -100, 100], 'loops': 2, 'loop_window_ms': 180000,
-                'heading_ms': 25000, 'step_m': 25, 'fail_hold_ms': 3000, 'fresh_ms': 5000, 'settle_ms': 100,
-                'max_resend': 5}
+                'heading_ms': 25000, 'step_m': 25, 'far_m': 75, 'fail_hold_ms': 3000, 'fresh_ms': 5000,
+                'settle_ms': 100, 'max_resend': 5, 'min_walk_ms': 10000, 'max_interrupts': 5, 'seek_deg': 60,
+                'seek_behind_deg': 150, 'seek_ms': 2000, 'seek_turn_max_deg': 360, 'seek_max_sends': 12}
 
     def assertProblem(self, data, text):
         problems = validate_card(data)
@@ -493,6 +494,9 @@ class LoopHeadingCardTest(unittest.TestCase):
     def test_registered(self):
         for kind, keys in (('loop_heading_set', 'id, deg, offset, marker_bearing, m, start_m'),
                            ('loop_heading_result', 'id, ok, reason, m'),
+                           ('loop_heading_retry', 'id, offset, cause, walk_ms, n'),
+                           ('loop_heading_seek', 'id, deg, edge, marker_bearing, turned_deg'),
+                           ('loop_heading_unseen', 'edge, turned_deg, sends, start_m'),
                            ('loop_heading_exhausted', 'tried, loops, start_m')):
             with self.subTest(kind=kind):
                 self.assertIn(kind, EVENT_KINDS)
@@ -522,15 +526,27 @@ class LoopHeadingCardTest(unittest.TestCase):
             self.assertEqual(validate_card(self.head_card({'offsets_deg': ok})), [])
 
     def test_number_rejections(self):
-        for key in ('loop_window_ms', 'heading_ms', 'step_m', 'fail_hold_ms', 'fresh_ms', 'settle_ms', 'loops', 'max_resend'):
+        for key in ('loop_window_ms', 'heading_ms', 'step_m', 'far_m', 'fail_hold_ms', 'fresh_ms', 'settle_ms', 'min_walk_ms',
+                    'seek_deg', 'seek_behind_deg', 'seek_ms', 'seek_turn_max_deg',
+                    'loops', 'max_resend', 'max_interrupts', 'seek_max_sends'):
             for bad in (0, -5, 'x', True, None):
                 with self.subTest(key=key, value=bad):
                     self.assertProblem(self.head_card({key: bad}), f'loop_heading.{key}')
-        for key in ('loops', 'max_resend'):
+        for key in ('loops', 'max_resend', 'max_interrupts', 'seek_max_sends'):
             self.assertProblem(self.head_card({key: 1.5}), f'loop_heading.{key}')
 
     def test_not_object(self):
         self.assertProblem(self.head_card([1]), 'mission.loop_heading: 객체가 아님')
+
+    def test_min_walk_must_be_under_half_the_heading(self):
+        self.assertProblem(self.head_card({'heading_ms': 8000}), 'loop_heading.min_walk_ms')
+        self.assertProblem(self.head_card({'min_walk_ms': 12500}), 'loop_heading.min_walk_ms')
+        self.assertEqual(validate_card(self.head_card({'min_walk_ms': 12000})), [])
+
+    def test_seek_angles_must_be_at_most_180(self):
+        for key in ('seek_deg', 'seek_behind_deg'):
+            self.assertProblem(self.head_card({key: 181}), f'loop_heading.{key}: 180 이하')
+            self.assertEqual(validate_card(self.head_card({key: 180})), [])
 
     def test_needs_marker_dist_and_quest_marker(self):
         d = card({'loop_heading': {}}, quest_marker=MARKER)
