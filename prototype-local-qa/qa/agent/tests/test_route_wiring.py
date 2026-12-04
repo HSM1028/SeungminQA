@@ -167,7 +167,7 @@ class CardWithRouteTest(unittest.TestCase):
         self.assertEqual(rig.agent.report()['tree_errors'], 0)
 
     def test_blocked_route_turns_away_and_walks_before_steering_again(self):
-        """경로 쪽이 벽이다: 막힘 신호가 서면 방향을 틀고 ROUTE_DETOUR_MS 동안 경로 조향 없이 걷는다."""
+        """경로 쪽이 벽이다: 막힘 신호가 서면 방향을 틀고 ROUTE_DETOUR_MS 동안 경로 조향 없이 돌아다닌다."""
         rig, _ = route_rig(True, 2.0, x=96.0)             # 데드존 안의 각도: 벽으로 곧장 걷는다
         for _ in range(40):
             n = len(rig.game.intents)

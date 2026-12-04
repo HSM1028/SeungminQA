@@ -13,7 +13,7 @@ from agent.runtime.leaves import look_units
 RECOVER_CLASSES = ('loading', 'cutscene', 'dialog', 'menu', 'dead', 'unknown')
 PLAN_TIMEOUT_MS = 60_000
 MENU_BACK_SETTLE_MS = 1500
-ROUTE_DETOUR_MS = 1500
+ROUTE_DETOUR_MS = 4000
 
 
 # ---------------------------------------------------------------- 스펙 조각
@@ -101,14 +101,14 @@ def _explore_roam(card) -> dict:
 
 
 def _follow_route(card) -> dict:
-    """미니맵 경로를 따라 걷는다. 앞이 막히면(bb.blocked) 방향을 틀어 ROUTE_DETOUR_MS 동안 걷고 다시 경로를 본다.
+    """미니맵 경로를 따라 걷는다. 앞이 막히면(bb.blocked) ROUTE_DETOUR_MS 동안 explore_roam으로 돌아가고 다시 경로를 본다.
 
     미니맵 경로는 벽을 모른다. 경로 쪽이 벽이면 잎이 같은 벽으로 계속 걷고, 막힘 사다리는 뒤로 한 걸음에 풀려
-    첫 단계만 되풀이한다(12-04 실측). 돌아가는 동안에는 막힘 신호를 다시 보지 않는다(Sequence가 이어 간다)."""
+    첫 단계만 되풀이한다(12-04 실측). 돌아가는 동안에는 경로를 보지 않고(Sequence가 이어 간다), 또 막히면
+    explore_roam이 다시 방향을 튼다. 1.5초 직진으로는 같은 구석을 벗어나지 못했다(12-04 실행 151534)."""
     return timeout(25_000, {'type': 'ReactiveFallback', 'name': 'follow_route', 'children': [
         seq('route_detour', cond('bb_true', path='blocked'),
-            act('turn_away', min_deg=50, max_deg=110),
-            act('hold_control', name='forward', ms=ROUTE_DETOUR_MS)),
+            timeout(ROUTE_DETOUR_MS, {'type': 'Repeat', 'child': subtree('explore_roam')})),
         act('follow_minimap_route', ms=20_000),
     ]})
 
