@@ -65,8 +65,8 @@ EVENT_KINDS = frozenset({
     'route_detour', 'route_detour_end', 'route_bias', 'route_reanchor', 'route_end', 'route_end_switch',
     # 미션 행동(안내 누르기, 전투 감시, 전투 대응)
     'prompt_pressed', 'prompt_blocked', 'combat_start', 'combat_end', 'engage_start', 'engage_end',
-    # 거리 변화로 낸 route 편향(DistBias)
-    'route_bias_set',
+    # 거리 변화로 낸 route 편향(DistBias), 경로 끝 고리에서 낸 heading 편향(LoopHeading)
+    'route_bias_set', 'loop_heading_set', 'loop_heading_result', 'loop_heading_exhausted',
     # 타임라인 자체
     'drop',
 })
@@ -120,6 +120,9 @@ EVENT_DATA = {
     'engage_start': 'yaw, pitch, count',                   # engage_enemy가 교전을 시작했다(src bt). yaw·pitch는 도, count는 보인 적 수
     'engage_end': 'ms, shots, reason',                     # reason: budget|lost|combat_off|refused|halted (src bt)
     'route_bias_set': 'id, src, deg, reason, m, ref_m',    # DistBias(src mission)가 bb.route_bias를 냈다. reason: closer(deg 0, 계속)|farther(deg 180, 돌아서기). m은 확정 거리, ref_m은 직전 기준
+    'loop_heading_set': 'id, deg, offset, marker_bearing, m, start_m',  # LoopHeading(src mission)이 heading 편향을 보냈다(ack 전). deg는 마커 방위+offset, m은 확정 거리, start_m은 고리의 첫 끝 거리
+    'loop_heading_result': 'id, ok, reason, m',            # ok True면 reason closer. False면 end|farther|timeout|unacked(max_resend번 보내도 route 잎이 받아들이지 않음)
+    'loop_heading_exhausted': 'tried, loops, start_m',     # 쓸 오프셋이 다 떨어졌다(목표가 바뀔 때까지 더 내지 않는다)
     'slm_request': 'id, kind, belief_version',
     'slm_response': 'id, kind, ms, ok',
     'slm_timeout': 'id, kind, ms',
@@ -314,9 +317,14 @@ CARD_KEYS = {
         '"engage_ms"?: 기본 1500, "yield_ms"?: 기본 2500, "lost_ms"?: 기본 500} 전투 신호가 켜진 동안 적 표시 쪽으로 돌아 쏜다, '
         '"dist_bias"?: {"step_m"?: 기본 25, "worse_hold_ms"?: 기본 3000, "turn_until_ms"?: 기본 8000, "keep_until_ms"?: 기본 20000, '
         '"turn_cooldown_ms"?: 기본 15000, "fresh_ms"?: 기본 5000} 확정 거리(objective_dist.stable_m)가 step_m 줄면 지금 방향을 유지하라는, '
-        'worse_hold_ms 넘게 step_m 늘면 뒤돌라는 bb.route_bias를 낸다(DistBias)} '
-        '여섯 절 가운데 하나 이상 있어야 하고, 절이 없으면 그 기능은 꺼진다. 숫자는 모두 양수다(pitch_scale은 0만 아니면 된다). '
-        'marker는 perception.quest_marker가, combat은 perception.enemy_marker와 perception.combat이, dist_bias는 perception.marker_dist가 있어야 한다 (mission())',
+        'worse_hold_ms 넘게 step_m 늘면 뒤돌라는 bb.route_bias를 낸다(DistBias), '
+        '"loop_heading"?: {"offsets_deg"?: -180..180 숫자의 비어 있지 않은 목록 기본 [-20, 20, -60, 60, -100, 100], "loops"?: 정수 기본 2, '
+        '"loop_window_ms"?: 기본 180000, "heading_ms"?: 기본 25000, "step_m"?: 기본 25, "fail_hold_ms"?: 기본 3000, "fresh_ms"?: 기본 5000, '
+        '"settle_ms"?: 기본 100, "max_resend"?: 정수 기본 5} route 잎이 남기는 bb.route_end가 거리 진전 없이 loop_window_ms 안에 loops번 늘면 '
+        '마커 방위 + offsets_deg 방향의 heading 편향(bb.route_bias mode heading)을 차례로 낸다(LoopHeading)} '
+        '일곱 절 가운데 하나 이상 있어야 하고, 절이 없으면 그 기능은 꺼진다. 숫자는 모두 양수다(pitch_scale은 0만 아니면 된다). '
+        'marker는 perception.quest_marker가, combat은 perception.enemy_marker와 perception.combat이, dist_bias는 perception.marker_dist가, '
+        'loop_heading은 perception.marker_dist와 perception.quest_marker가 있어야 한다 (mission())',
     'perception.quest_marker':
         '{"hsv_lo": [h, s, v], "hsv_hi": [h, s, v], "size_px": [최소, 최대] 연결 성분의 너비·높이 범위(ref_width 폭 기준 px), '
         '"hfov_deg": 화면 안 마커의 방위 = (x-0.5)*hfov_deg, "ref_width"?: 기본 1280, "aspect"?: [최소, 최대] w/h 기본 [0.75, 1.33], '
@@ -446,6 +454,13 @@ class Blackboard:
                                    180 뒤), 't_ns': 그 결정이 가리키는 프레임의 observation.t_ns(같은 시계), 'until_ns': 수, 'src': str,
                                    'id': None 아닌 해시 가능한 값}. id마다 한 번만 소비된다(다시 쓰려면 새 id). 생산자: mission DistBias(src 'dist',
                                    id 'dist:<n>', 다른 src의 유효한 편향은 덮어쓰지 않는다). 소비자: route 잎(40도 안의 갈래를 고른다)
+                                   'mode': 'heading'이 더해진 변형: 생산자 mission LoopHeading(src 'loop_heading', id 'heading:<n>', 유효한 다른
+                                   편향도 덮어쓴다). deg는 관측 t_ns 프레임 기준 화면 각도(+오른쪽, 180 뒤). route 잎은 until_ns·새 id·halt까지
+                                   미니맵 선을 무시하고 그 쪽으로 걷고, t_ns 뒤에 시점 회전이 있었으면(last_look_ns >= t_ns) 받지 않는다
+      route_end      dict | None   route 잎이 "앞 갈래가 사라져 뒷 갈래로 바꾼다"고 정할 때마다 쓴다 {'t_ns': int, 'n': 단조 증가 횟수}.
+                                   LoopHeading이 읽어 같은 거리에서 되풀이되는 끝(고리)을 센다
+      route_bias_ack dict | None   route 잎이 편향(갈래·heading 모두)을 다룰 때마다 쓴다 {'id', 'applied': bool, 'reason': str, 't_ns': 잎의 now_ns}.
+                                   잎이 멈춰 있으면 다루지 않아 ack가 없다(다시 켜지면 다루고 until이 지났으면 expired). LoopHeading이 읽는다
       target         dict | None   SLM이 답한 대상의 방향 {'target', 'where', 't_ns'}
       target_doubt   dict | None   그 답을 믿지 않는 기간 {'objective', 'fails', 'until_ns'}. doubt_target이 쓴다
       view           dict | None   깊이 지각이 쓰는 최신 깊이 {'t_ns', 'frame_id', 'strips': [float × 16], 'hfov_deg'}.
