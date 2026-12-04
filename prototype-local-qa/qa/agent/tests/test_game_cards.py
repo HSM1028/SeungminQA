@@ -53,7 +53,7 @@ class L3CardTest(unittest.TestCase):
     def test_runtime_can_build_classifier_and_trees(self):
         for game, data in self.cards():
             with self.subTest(game=game):
-                card = GameCard.from_dict(data)
+                card = GameCard.from_dict(data, GAMES_DIR / game)   # 템플릿·kNN 경로는 카드 폴더 기준이다
                 build_classifier(card)                    # 런타임과 같은 길: 규칙(템플릿 그림 읽기 포함) → kNN 자료 읽기
                 library = trees.core_library(card)
                 self.assertEqual(trees.missing_defaults(card, library), [])
