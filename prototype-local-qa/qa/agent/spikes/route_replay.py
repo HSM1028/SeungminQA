@@ -17,6 +17,7 @@ prototype-local-qa/qa 에서:
   flips                   연속한 두 move의 dx 부호가 다른 횟수.
   max_moves_per_frame     한 관측 프레임에 대한 move 수의 최댓값.
   jumps, switches         leaf는 route_stats, route_slm은 route_jumps(switches는 없어 null).
+  alt                     leaf만. 주 판독과 다른 갈래를 따른 조향 수(route_stats). 카드에 branch_ring_px가 없으면 늘 0.
   judgeable_ratio         판정 가능 틱 비율. 판정 가능 = forward를 누르고 있고(마지막 hold의 임대가 안 끝났고 뒤에 release가 없음)
                           직전 move에서 400 ms 이상 지난 틱. 시점 이동 뒤 400 ms 동안 막힘·진행 감시자가 쉬기 때문이다.
   longest_unjudgeable_s   판정 불가가 이어진 가장 긴 구간(초).
@@ -59,12 +60,14 @@ BLANK_THUMB = np.zeros((18, 32), np.uint8)
 
 @dataclass(frozen=True, eq=False)
 class Det:
-    """프레임 한 장의 검출 결과. thumb는 막힘 판정이 보는 회색조 썸네일(uint8 18x32)이고, 없으면 변화 없는 검은 화면이다."""
+    """프레임 한 장의 검출 결과. thumb는 막힘 판정이 보는 회색조 썸네일(uint8 18x32)이고, 없으면 변화 없는 검은 화면이다.
+    branches는 갈래 후보 각도(카드에 branch_ring_px가 없으면 비어 있다). leaf 팔에 신호 route_branches로 넘긴다."""
     t_ns: int
     frame_id: int
     visible: bool
     angle: float
     thumb: Optional[np.ndarray] = None
+    branches: tuple = ()
 
 
 # ---------------------------------------------------------------- 프레임 읽기·검출
@@ -93,7 +96,7 @@ def load_detections(session, spec: dict, limit: Optional[int] = None) -> tuple[l
         obs = detect_route(rgb, roi, params=params)
         detect_ms.append((time.perf_counter() - start) * 1000.0)
         dets.append(Det(t_ns, _parse(path)[1], bool(obs.visible), float(obs.angle_deg) if obs.visible else 0.0,
-                        np.rint(thumbnail(rgb) * 255).astype(np.uint8)))
+                        np.rint(thumbnail(rgb) * 255).astype(np.uint8), tuple(obs.branches)))
     return dets, detect_ms
 
 
@@ -145,19 +148,22 @@ class Recorder:
 
 
 def play_leaf(ticks: list[tuple[int, Det]], card: GameCard) -> tuple[list, dict]:
-    """FollowMinimapRoute를 루트 트리의 가드처럼 돌린다. (의도 기록, {'jumps', 'switches'})."""
+    """FollowMinimapRoute를 루트 트리의 가드처럼 돌린다. (의도 기록, {'jumps', 'switches', 'alt'})."""
     rec = Recorder()
     stats: dict = {}
     snap = {'obs': None}
     ctx = SimpleNamespace(now_ns=0, snap=snap, services={'card': card, 'route_stats': stats}, actuator=rec,
                           emit=lambda src, kind, data: None)
     state = gameplay_state(card)
+    ring = bool((card.minimap_route() or {}).get('branch_ring_px'))
     leaf = FollowMinimapRoute()
     running = False
     for t, d in ticks:
         rec.now, rec.frame_id, ctx.now_ns = t, d.frame_id, t
-        snap['obs'] = Observation(d.t_ns, d.frame_id, state, 1.0,
-                                  {'route_visible': d.visible, 'route_bearing': d.angle})
+        signals = {'route_visible': d.visible, 'route_bearing': d.angle}
+        if ring or d.branches:                          # 지각(make_signals)처럼 카드에 갈래 키가 있으면 늘 낸다
+            signals['route_branches'] = list(d.branches)
+        snap['obs'] = Observation(d.t_ns, d.frame_id, state, 1.0, signals)
         if d.visible:
             if not running:
                 leaf.start(ctx)
@@ -167,7 +173,7 @@ def play_leaf(ticks: list[tuple[int, Det]], card: GameCard) -> tuple[list, dict]
         elif running:
             leaf.halt(ctx)
             running = False
-    return rec.log, {'jumps': stats.get('jumps'), 'switches': stats.get('switches')}
+    return rec.log, {'jumps': stats.get('jumps'), 'switches': stats.get('switches'), 'alt': stats.get('alt')}
 
 
 class _Source:
@@ -315,6 +321,7 @@ def main(argv=None) -> int:
             a = r[arm]
             print(f"tick {r['tick_hz']:g} Hz {arm:9s} moves {a['moves']} flips {a['flips']} "
                   f"max/frame {a['max_moves_per_frame']} jumps {a['jumps']} switches {a['switches']} "
+                  + (f"alt {a['alt']} " if 'alt' in a else '') +
                   f"judgeable {a['judgeable_ratio']:.3f} longest_unjudgeable_s {a['longest_unjudgeable_s']}")
     print(f"invariant_ok {result['invariant_ok']}" + (f"  -> {args.out}" if args.out else ''))
     return 0 if result['invariant_ok'] else 1

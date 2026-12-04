@@ -6,12 +6,30 @@ from types import SimpleNamespace
 from agent.bt import default_registry, load_tree, validate_tree
 from agent.contracts import MAX_MOVE, Observation, Status
 from agent.runtime.leaves import look_units
-from agent.runtime.route_leaves import (SWITCH_N, FollowMinimapRoute, RouteSteer, register_route_leaves)
+from agent.runtime.route_leaves import (MATCH_DEG, MAX_SHIFT_DEG, RESYNC_MS, SWITCH_N, FollowMinimapRoute, RouteSteer, _diff,
+                                        register_route_leaves)
 from agent.tests.simgame import sim_card
 from agent.world.gamecard import GameCard
 
 S, F, R = Status.SUCCESS, Status.FAILURE, Status.RUNNING
 MS = 1_000_000
+BASE = (-22.0, 21.0, 159.0)                  # 지하에서 세 갈래로 보이는 경로(도, 0 정면, + 오른쪽)
+
+
+def wrap(a: float) -> float:
+    return (a + 180.0) % 360.0 - 180.0
+
+
+def rotated_set(rot: float, k: int) -> tuple:
+    """BASE를 rot도 돌린 갈래 묶음. 주 판독(첫 원소)은 k번째 관측마다 다른 갈래다."""
+    ring = [wrap(b + rot) for b in BASE]
+    i = k % len(ring)
+    return tuple([ring[i]] + ring[:i] + ring[i + 1:])
+
+
+def swing(k: int) -> float:
+    """지도가 매 관측 +17/-17도씩 번갈아 돈 누적 회전."""
+    return 17.0 if k % 2 else 0.0
 
 
 def make_card(units_per_degree=20, forward=True, sprint=True) -> GameCard:
@@ -50,12 +68,14 @@ class Rig:
         self.sent.append(intent)
         return intent.kind not in self.refuse
 
-    def observe(self, bearing=None, state='gameplay', visible=True, dt_ms=100) -> None:
+    def observe(self, bearing=None, state='gameplay', visible=True, dt_ms=100, branches=None) -> None:
         self.frame += 1
         self.t_ms += dt_ms
         signals = {'route_visible': visible}
         if bearing is not None:
             signals['route_bearing'] = bearing
+        if branches is not None:
+            signals['route_branches'] = branches
         self.snap['obs'] = Observation(int(self.t_ms * MS), self.frame, state, 1.0, signals)
         self.ctx.now_ns = int(self.t_ms * MS)
 
@@ -94,7 +114,7 @@ class RouteSteerTest(unittest.TestCase):
         self.assertEqual(RouteSteer().step(-70.0, 0).turn_deg, -30.0)
 
     def test_deadzone_does_not_turn(self):
-        for angle in (-3.0, 4.0, 0.0):
+        for angle in (-3.0, 4.0, 0.0, 8.0, -7.5):
             got = RouteSteer().step(angle, 0)
             self.assertEqual((got.turn_deg, got.forward, got.sprint), (0.0, True, True), angle)
 
@@ -153,6 +173,126 @@ class RouteSteerTest(unittest.TestCase):
         self.assertIsNone(steer.step(-100.0, 1000 * MS))                    # 1000 ms는 아직 안 지났다
         got = steer.step(-100.0, 2100 * MS)                                  # 마지막 받아들임(0)에서 1000 ms 넘게 지났다
         self.assertEqual(got.turn_deg, -30.0)
+
+
+class BranchSetSteerTest(unittest.TestCase):
+    def test_swinging_map_keeps_following_the_first_branch(self):
+        # 매 관측 지도가 +17/-17도 번갈아 돌고 주 판독은 매번 다른 갈래다
+        steer = RouteSteer()
+        n = 12
+        for k in range(n):
+            br = rotated_set(swing(k), k)
+            self.assertIsNotNone(steer.step(br[0], k * 100 * MS, br), k)
+            self.assertAlmostEqual(_diff(steer._prev, BASE[0] + swing(k)), 0.0, places=6, msg=k)
+        self.assertEqual((steer.seen, steer.accepted, steer.jumps, steer.switches), (n, n, 0, 0))
+        self.assertEqual(steer.alt, sum(1 for k in range(1, n) if k % 3))
+
+    def test_the_same_series_without_branches_jumps(self):
+        steer = RouteSteer()
+        for k in range(12):
+            steer.step(rotated_set(swing(k), k)[0], k * 100 * MS)
+        self.assertGreater(steer.jumps, 0)
+        self.assertEqual(steer.alt, 0)
+
+    def test_map_turned_by_own_steering_keeps_the_branch(self):
+        # 이번에 돌린 만큼 묶음 전체가 -turn만큼 돈다
+        steer = RouteSteer()
+        cum = 0.0
+        for k in range(6):
+            br = rotated_set(cum, k)
+            got = steer.step(br[0], k * 100 * MS, br)
+            self.assertIsNotNone(got, k)
+            self.assertAlmostEqual(_diff(steer._prev, BASE[0] + cum), 0.0, places=6, msg=k)
+            cum -= got.turn_deg
+        self.assertNotEqual(cum, 0.0)
+        self.assertEqual((steer.jumps, steer.switches), (0, 0))
+        self.assertEqual(steer.alt, 4)                                      # k = 1, 2, 4, 5
+
+    def test_vanished_branch_falls_back_to_accept_and_switches_after_switch_n(self):
+        steer = RouteSteer()
+        steer.step(-22.0, 0, BASE)
+        other = (100.0, -120.0)                                             # 지도 회전으로는 BASE와 맞출 수 없다
+        got = [steer.step(100.0, (k + 1) * 100 * MS, other) for k in range(SWITCH_N)]
+        self.assertEqual(got[:SWITCH_N - 1], [None] * (SWITCH_N - 1))
+        self.assertIsNotNone(got[-1])
+        self.assertEqual((steer.jumps, steer.switches, steer.alt), (SWITCH_N, 1, 0))
+        self.assertEqual((steer._prev, steer._set), (100.0, other))
+
+    def test_first_observation_and_resync_follow_the_main_reading(self):
+        steer = RouteSteer()
+        steer.step(159.0, 0, BASE)                                          # 처음: 주 판독을 따른다
+        self.assertEqual((steer._prev, steer._set), (159.0, BASE))
+        later = rotated_set(17.0, 1)                                        # 38, -5, 176
+        steer.step(later[0], int((RESYNC_MS + 100) * MS), later)            # 오래 못 받아들였다: 주 판독을 따른다
+        self.assertEqual((steer._prev, steer.alt), (38.0, 0))
+        self.assertEqual(steer._set, later)
+
+    def test_single_element_sets_use_the_plain_rules(self):
+        bearings = (10.0, -120.0, 10.0, -100.0, -100.0, -100.0, -100.0, 20.0, 150.0)
+        plain, single = RouteSteer(), RouteSteer()
+        for k, b in enumerate(bearings):
+            self.assertEqual(plain.step(b, k * 100 * MS), single.step(b, k * 100 * MS, (b,)), k)
+        for name in ('seen', 'accepted', 'jumps', 'switches', 'alt'):
+            self.assertEqual(getattr(plain, name), getattr(single, name), name)
+        self.assertEqual(single.alt, 0)
+
+    def test_a_rejected_reading_keeps_the_last_accepted_set(self):
+        steer = RouteSteer()
+        steer.step(-22.0, 0, BASE)
+        self.assertIsNone(steer.step(100.0, 100 * MS, (100.0, -120.0)))
+        self.assertEqual(steer._set, BASE)
+
+    def test_rotation_beyond_max_shift_falls_back_to_the_plain_rules(self):
+        steer = RouteSteer()
+        steer.step(-22.0, 0, BASE)
+        rot = MAX_SHIFT_DEG + 15.0
+        br = tuple(wrap(b + rot) for b in BASE)
+        steer.step(br[1], 100 * MS, (br[1], br[0], br[2]))     # 묶음으로는 못 맞추고 주 판독이 기존 규칙을 탄다
+        self.assertEqual(steer.alt, 0)
+        self.assertEqual(steer.jumps, 1)
+
+    def test_one_coincident_pair_is_not_a_rotation(self):
+        # 직전 (0, 100), 이번 (170, 30): 30도 회전이면 한 쌍만 맞는다. 새 갈림길로 보고 기존 규칙(주 판독)으로 넘어간다
+        steer = RouteSteer()
+        steer.step(0.0, 0, (0.0, 100.0))
+        self.assertIsNone(steer.step(170.0, 100 * MS, (170.0, 30.0)))
+        self.assertEqual((steer.alt, steer.jumps), (0, 1))
+
+    def test_main_reading_that_keeps_pointing_elsewhere_does_not_pull_the_leaf(self):
+        # 묶음이 맞는 동안에는 주 판독이 계속 다른 갈래여도 따르던 갈래를 지킨다. 받아들이지 못한 채 RESYNC_MS가 지나면 놓는다
+        steer = RouteSteer()
+        steer.step(0.0, 0, (0.0, 90.0))
+        for k in range(1, 30):
+            steer.step(90.0, k * 100 * MS, (90.0, 0.0))
+        self.assertAlmostEqual(steer._prev, 0.0)
+        self.assertEqual((steer.switches, steer.alt), (0, 29))
+        later = 29 * 100 * MS + int((RESYNC_MS + 1) * MS)
+        steer.step(90.0, later, (90.0,))                        # 묶음이 하나뿐이고 오래 비었다: 주 판독을 받는다
+        self.assertAlmostEqual(steer._prev, 90.0)
+
+    def test_followed_branch_across_plus_minus_180(self):
+        steer = RouteSteer()
+        steer.step(175.0, 0, (175.0, 10.0, -60.0))
+        out = steer.step(10.0 + 10.0, 100 * MS, (20.0, wrap(175.0 + 10.0), -50.0))
+        self.assertIsNotNone(out)
+        self.assertAlmostEqual(_diff(steer._prev, -175.0), 0.0, places=6)
+        self.assertEqual(steer.alt, 1)
+
+    def test_near_duplicate_branches_still_follow_the_same_direction(self):
+        steer = RouteSteer()
+        steer.step(-22.0, 0, (-22.0, -19.0, 21.0, 159.0))
+        steer.step(40.0, 100 * MS, (40.0, -5.0, -2.0, 162.0))
+        self.assertLessEqual(_diff(steer._prev, -22.0 + 18.0), MATCH_DEG)
+        self.assertEqual(steer.jumps, 0)
+
+    def test_halt_then_a_new_observation_inside_resync_keeps_the_branch(self):
+        rig = Rig()
+        rig.step(-22.0, branches=list(BASE))
+        rig.halt()
+        rig.leaf.start(rig.ctx)
+        br = rotated_set(17.0, 1)
+        rig.step(br[0], branches=list(br), dt_ms=300)
+        self.assertAlmostEqual(_diff(rig.leaf._steer._prev, BASE[0] + 17.0), 0.0, places=6)
 
 
 class NavTest(unittest.TestCase):
@@ -310,6 +450,53 @@ class OncePerObservationTest(unittest.TestCase):
         self.assertEqual(moves_one, moves_three)
 
 
+class BranchSignalTest(unittest.TestCase):
+    def test_swinging_map_through_the_leaf_counts_alt_and_never_jumps(self):
+        rig = Rig(stats=True)
+        n = 12
+        for k in range(n):
+            br = rotated_set(swing(k), k)
+            status, _ = rig.step(br[0], branches=list(br))
+            self.assertEqual(status, R, k)
+        expected_alt = sum(1 for k in range(1, n) if k % 3)
+        self.assertGreater(expected_alt, 0)
+        self.assertEqual((rig.stats['accepted'], rig.stats['jumps'], rig.stats['switches'], rig.stats['alt']),
+                         (n, 0, 0, expected_alt))
+        self.assertEqual(rig.leaf._steer.alt, expected_alt)
+
+    def test_same_frame_id_moves_once_with_branches(self):
+        rig = Rig()
+        rig.step(BASE[0], branches=list(BASE))
+        later = rotated_set(-17.0, 1)                         # 따르는 갈래가 -39도로 와 데드존 밖이다
+        rig.observe(later[0], branches=list(later))
+        moves = []
+        for _ in range(4):
+            moves += dxs(rig.tick()[1])
+        self.assertEqual(len(moves), 1)
+
+    def test_malformed_branches_are_ignored_without_failure(self):
+        for raw in (True, 'x', {'a': 1.0}, 5.0, None):
+            rig = Rig()
+            status, sent = rig.step(10, branches=raw)
+            self.assertEqual(status, R, raw)
+            self.assertIn(('hold', 'w'), sent)
+            self.assertEqual(rig.leaf._steer._set, (), raw)
+
+    def test_bad_elements_are_filtered_out(self):
+        rig = Rig()
+        status, _ = rig.step(10, branches=[1.0, float('nan'), True, 'a', float('inf'), 7])
+        self.assertEqual(status, R)
+        self.assertEqual(rig.leaf._steer._set, (1.0, 7.0))
+        rig = Rig()
+        rig.step(10, branches=(5, -30.5))
+        self.assertEqual(rig.leaf._steer._set, (5.0, -30.5))
+
+    def test_missing_branches_leave_the_set_empty(self):
+        rig = Rig()
+        self.assertEqual(rig.step(10)[0], R)
+        self.assertEqual(rig.leaf._steer._set, ())
+
+
 class FailureTest(unittest.TestCase):
     def test_failure_ticks_send_no_move_or_hold(self):
         rig = Rig()
@@ -412,7 +599,7 @@ class LifecycleTest(unittest.TestCase):
         rig.step(-120)                                                      # 튐
         rig.step(30, state='paused')                                        # 소비만
         rig.tick()                                                          # 같은 관측: 세지 않는다
-        self.assertEqual(rig.stats, {'obs': 3, 'accepted': 1, 'jumps': 1, 'switches': 0, 'moves': 1})
+        self.assertEqual(rig.stats, {'obs': 3, 'accepted': 1, 'jumps': 1, 'switches': 0, 'alt': 0, 'moves': 1})
 
     def test_no_stats_service_is_fine(self):
         rig = Rig()

@@ -12,6 +12,9 @@
    작은 틈(아이콘에 가린 자리)을 잇는다.
 5. 화살표에서 가장 가까운 경로 픽셀을 시작점으로 삼아 8-이웃 BFS로 가장 먼 픽셀까지의 길을 되짚고,
    시작점에서 look_px칸 앞 픽셀을 겨눈다. 경로가 look_px보다 멀리 떨어져 있으면 가장 가까운 점을 겨눈다.
+6. branch_ring_px가 있으면 화살표 중심에서 그 반지름의 원과 만나는 경로 갈래를 모두 낸다(RouteObs.branches).
+   갈래마다 5.와 같은 규칙으로 겨눌 점을 잡는다. 지하에서 경로가 화살표 근처에서 여러 갈래로 보여 "가장 멀리
+   뻗은 끝" 하나만 고르면 지도가 돌 때마다 다른 갈래를 고르기 때문이다(12-05 실측). 호출자가 갈래를 따라간다.
 
 입력 프레임은 (H, W, 3) uint8 RGB다(harness.capture, contracts.Frame과 같다). roi는 (x0, y0, x1, y1) 프레임 비율.
 params는 detect_route의 필수 키워드 인자다. 호출자가 functools.partial(detect_route, params=...)로 감싸 쓴다.
@@ -53,6 +56,8 @@ class RouteParams:
     """끊긴 경로를 잇는 닫기 연산의 지름(ROI 픽셀). 0이면 잇지 않는다(선택 값이라 이것만 기본값이 있다).
     경로 선이 차량·NPC 아이콘에 가려 끊기면 화살표 쪽 토막이 짧아져, 옆에 붙은 구역 테두리가 더 멀리 뻗은
     덩어리로 뽑힌다(12-04 실측)."""
+    branch_ring_px: int = 0
+    """화살표 중심에서 이 반지름(ROI 픽셀)의 원과 만나는 경로 갈래를 모두 낸다(RouteObs.branches). 0이면 내지 않는다."""
 
     @classmethod
     def from_spec(cls, spec: Mapping) -> "RouteParams":
@@ -70,6 +75,7 @@ class RouteParams:
             look_px=int(spec['look_px']),
             seed_slack_px=float(spec['seed_slack_px']),
             route_close_px=int(route.get('close_px') or 0),
+            branch_ring_px=int(spec.get('branch_ring_px') or 0),
         )
 
 
@@ -80,6 +86,7 @@ class RouteObs:
     angle_deg: float = 0.0                 # 목표 방향. 0 정면, + 오른쪽
     dist_px: float = 0.0                   # 화살표에서 가장 가까운 경로까지(ROI 픽셀)
     path_px: int = 0                       # 되짚은 길의 길이
+    branches: tuple[float, ...] = ()       # 화살표 둘레 원과 만나는 갈래들의 방향(도). 비어 있지 않으면 첫 원소가 angle_deg
 
 
 def _in_range(a: np.ndarray, lo: int, hi: int) -> np.ndarray:
@@ -132,6 +139,13 @@ def _bfs(mask: np.ndarray, start: tuple[int, int]):
     return dist, prev
 
 
+def _aim(path: Sequence[tuple[int, int]], dstart: float, look_px: int) -> tuple[int, int]:
+    """시작점 -> 끝 순서의 길에서 겨눌 픽셀(y, x). 시작점에서 look_px칸 앞, 시작점이 look_px보다 멀면 시작점."""
+    if dstart > look_px:
+        return path[0]
+    return path[min(look_px, len(path) - 1)]
+
+
 def detect_route(rgb: np.ndarray, roi: Sequence[float], *, params: RouteParams) -> RouteObs:
     """rgb: HxWx3 uint8 RGB 프레임 전체. roi: (x0, y0, x1, y1) 프레임 비율. params: 카드의 색·픽셀 값."""
     h, w = rgb.shape[:2]
@@ -166,6 +180,11 @@ def detect_route(rgb: np.ndarray, roi: Sequence[float], *, params: RouteParams) 
     # 덩어리마다 가장 가까운 점에서 BFS를 돌리고, 직선거리로 가장 멀리 뻗은 덩어리를 경로로 고른다.
     # 경로에 붙은 노란 퀘스트 구역 테두리(작은 닫힌 고리)는 멀리 뻗지 않아 지게 된다(12-04 실측).
     n, labels = cv2.connectedComponents(keep.astype(np.uint8), connectivity=8)
+    ring_px = params.branch_ring_px
+    if ring_px > 0:
+        gy, gx = np.mgrid[0:keep.shape[0], 0:keep.shape[1]]
+        ring_mask = np.abs(np.hypot(gx - ax, gy - ay) - ring_px) <= 1.0
+    aims: list[tuple[tuple[int, int], int, set]] = []  # 덩어리·호 순서의 (갈래 겨눌 점, 덩어리, 호의 픽셀)
     best = None
     for c in range(1, n):
         sel = labels[ys, xs] == c
@@ -179,32 +198,63 @@ def detect_route(rgb: np.ndarray, roi: Sequence[float], *, params: RouteParams) 
         k = int(np.argmax(np.hypot(rx - ax, ry - ay)))
         reach = float(np.hypot(rx[k] - ax, ry[k] - ay))
         if best is None or reach > best[0]:
-            best = (reach, cstart, (int(ry[k]), int(rx[k])), cprev, float(cd[j]))
-    _, start, far, prev, dstart = best
+            best = (reach, cstart, (int(ry[k]), int(rx[k])), cprev, float(cd[j]), c)
+        if ring_px > 0:
+            # 원과 만나는 픽셀을 8-연결 호로 나누고, 호마다 시작점에 가장 가까운(BFS 거리) 픽셀까지 길을 되짚는다.
+            na, arcs = cv2.connectedComponents(((cdist >= 0) & ring_mask).astype(np.uint8), connectivity=8)
+            for a in range(1, na):
+                py, px = np.nonzero(arcs == a)
+                q = int(np.argmin(cdist[py, px]))
+                arc_path = [(int(py[q]), int(px[q]))]
+                while arc_path[-1] != cstart:
+                    arc_path.append(cprev[arc_path[-1]])
+                arc_path.reverse()                       # 시작점 -> 호의 픽셀
+                aims.append((_aim(arc_path, float(cd[j]), params.look_px), c, set(zip(py.tolist(), px.tolist()))))
+    _, start, far, prev, dstart, best_c = best
     path = [far]
     while path[-1] != start:
         path.append(prev[path[-1]])
     path.reverse()                                   # 시작점 -> 가장 먼 픽셀
-    ty, tx = path[min(params.look_px, len(path) - 1)]
-    if dstart > params.look_px:                                # 경로가 멀면 가장 가까운 점부터 간다
-        ty, tx = start
-    angle = float(np.degrees(np.arctan2(tx - ax, -(ty - ay))))
-    return RouteObs(arrow=arrow, visible=True, angle_deg=angle, dist_px=dmin, path_px=len(path))
+    main = _aim(path, dstart, params.look_px)         # 경로가 멀면 가장 가까운 점부터 간다
+
+    def bearing(t: tuple[int, int]) -> float:
+        return float(np.degrees(np.arctan2(t[1] - ax, -(t[0] - ay))))
+
+    angle = bearing(main)
+    branches: tuple[float, ...] = ()
+    if ring_px > 0:
+        # 주 갈래가 맨 앞이다. 주 갈래의 길이 지나는 호는 주 갈래 자신이라 뺀다(굵은 비스듬한 선에서 두 길이 굵기 안에서
+        # 갈라져 몇 도 차이의 같은 갈래가 둘 나왔다). 같은 픽셀을 겨누는 갈래도 한 번만 낸다.
+        on_main = set(path)
+        seen = {main}
+        out = [angle]
+        for t, c, arc in aims:
+            if c == best_c and not arc.isdisjoint(on_main):
+                continue
+            if t not in seen:
+                seen.add(t)
+                out.append(bearing(t))
+        branches = tuple(out)
+    return RouteObs(arrow=arrow, visible=True, angle_deg=angle, dist_px=dmin, path_px=len(path), branches=branches)
 
 
 def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
     """카드 perception.minimap_route spec(GameCard.minimap_route())로 프레임 -> 신호 dict 함수를 만든다.
 
     반환 키: route_visible(bool), route_bearing(float 도. 0 정면, + 오른쪽. 경로가 안 보이면 0.0).
+    카드에 branch_ring_px(> 0)가 있을 때만 route_branches(list[float] 도. 첫 원소가 route_bearing, 안 보이면 [])를 더한다.
     """
     roi = tuple(float(v) for v in spec['roi'])
     params = RouteParams.from_spec(spec)
 
     def signals(image: np.ndarray) -> dict:
         obs = detect_route(image, roi, params=params)
-        return {
+        out = {
             'route_visible': bool(obs.visible),
             'route_bearing': float(obs.angle_deg) if obs.visible else 0.0,
         }
+        if params.branch_ring_px > 0:
+            out['route_branches'] = list(obs.branches) if obs.visible else []
+        return out
 
     return signals

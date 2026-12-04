@@ -64,6 +64,28 @@ class ReplayTest(unittest.TestCase):
         self.assertGreater(got['route_slm']['jumps'], 0)
         self.assertIsNone(got['route_slm']['switches'])
 
+    def test_branch_sets_keep_the_leaf_on_one_branch_while_the_map_turns(self):
+        # 12-04 실행 153728의 무늬: 지도가 5장마다 20°씩 오가고, 주 판독은 지도 회전에 따라 ㄴ자 팔(-22)과
+        # 직선 위쪽(21+20)을 번갈아 고른다. 갈래 묶음을 넘기면 잎은 처음 갈래(ㄴ자 팔)를 계속 따른다.
+        def wrap(a):
+            return (a + 180.0) % 360.0 - 180.0
+        rots = ([0] * 5 + [20] * 5) * 3
+        dets_br, dets_main = [], []
+        for i, r in enumerate(rots):
+            arm, up, down = wrap(-22 + r), wrap(21 + r), wrap(159 + r)
+            main = arm if r == 0 else up
+            br = (main,) + tuple(a for a in (arm, up, down) if a != main)
+            t = T0 + i * FRAME_MS * rr.MS
+            dets_br.append(Det(t, i + 1, True, main, branches=br))
+            dets_main.append(Det(t, i + 1, True, main))
+        with_br = replay(dets_br, self.card, tick_hz=10)['leaf']
+        without = replay(dets_main, self.card, tick_hz=10)['leaf']
+        self.assertEqual(with_br['flips'], 0)
+        self.assertEqual(with_br['switches'], 0)
+        self.assertGreater(with_br['alt'], 0)
+        self.assertGreater(without['switches'], 0)            # 지금 규칙만으로는 4장 연달아 나온 다른 가지로 바꾼다
+        self.assertGreater(without['flips'], 0)
+
     def test_steering_that_changes_direction_is_counted_as_flips(self):
         got = self.go([20, 20, -20, -20, 20])                  # 따르는 가지 안의 판독이라 모두 따른다
         self.assertEqual(got['leaf']['moves'], 5)
@@ -136,6 +158,7 @@ class ReplayTest(unittest.TestCase):
         keys = {'moves', 'flips', 'max_moves_per_frame', 'jumps', 'switches', 'judgeable_ratio', 'longest_unjudgeable_s'}
         self.assertTrue(keys <= set(got['leaf']), keys - set(got['leaf']))
         self.assertTrue(keys <= set(got['route_slm']), keys - set(got['route_slm']))
+        self.assertIn('alt', got['leaf'])
         self.assertEqual(set(summarize(dets_from([30]), [1.0])), {'frames', 'visible_ratio', 'flicker', 'detect_ms'})
         json.dumps(got)                                          # JSON으로 쓸 수 있다
 
@@ -169,6 +192,15 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(len(detect_ms), 3)
         self.assertEqual(dets[0].thumb.shape, (18, 32))
         self.assertEqual(len(load_detections(self.session, spec, limit=2)[0]), 2)
+        self.assertEqual(dets[0].branches, ())                   # 카드에 branch_ring_px가 없으면 갈래를 내지 않는다
+
+    def test_branch_ring_stores_the_branch_angles(self):
+        data = card_dict()
+        data['perception']['minimap_route']['branch_ring_px'] = 12
+        dets, _ = load_detections(self.session, route_spec(GameCard.from_dict(data)))
+        self.assertTrue(dets[0].visible)
+        self.assertGreaterEqual(len(dets[0].branches), 1)
+        self.assertEqual(dets[0].branches[0], dets[0].angle)
 
     def test_run_goes_through_with_several_tick_rates(self):
         got = rr.run(self.session, self.card_path, [7, 10, 20], 0.0, None)
