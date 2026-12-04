@@ -438,6 +438,46 @@ class MarkerDistCardTest(unittest.TestCase):
         self.assertEqual(c.control('advance')['key'], 'f')
         self.assertEqual(validate_card(json.loads((GAMES / 'cyberpunk2077' / 'gamecard.json').read_text(encoding='utf-8'))), [])
 
+    def test_cyberpunk_card_presses_the_key_box_within_50_m(self):
+        # 25차(20261205-082910): 2 Hz OCR이 0.3~0.5초 안내를 놓쳤다. 키 상자 템플릿은 빠른 지각이 매 프레임 본다
+        c = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
+        self.assertEqual(c.mission()['prompt']['cue_m'], 50)
+        cue = c.prompt_cue()
+        self.assertEqual((cue['template'], cue['gt']), ('templates/dialogue_f_key.png', 0.7))
+        self.assertTrue((c.base_dir / cue['template']).is_file())
+
+    # ---------------------------------------------------------- prompt_cue
+
+    CUE = {'template': 'key.png', 'rect': [0.4, 0.77, 0.5, 0.87]}
+
+    def test_prompt_cue_passes_and_fills_defaults(self):
+        d = card({'prompt': {'roi': 'prompt', 'control': 'interact', 'cue_m': 50}}, prompt_cue=self.CUE)
+        self.assertEqual(validate_card(d), [])
+        self.assertEqual(GameCard.from_dict(d).prompt_cue(), dict(self.CUE, gt=0.7, ref_width=1280))
+        self.assertIsNone(GameCard.from_dict(card(None)).prompt_cue())
+        self.assertIn('perception.prompt_cue', CARD_KEYS)
+
+    def test_prompt_cue_rejections(self):
+        for text, spec in (
+            ('perception.prompt_cue: 객체가 아님', [1]),
+            ('perception.prompt_cue.template', {'rect': self.CUE['rect']}),
+            ('perception.prompt_cue.template', dict(self.CUE, template='')),
+            ('perception.prompt_cue.rect', {'template': 'key.png'}),
+            ('perception.prompt_cue.rect', dict(self.CUE, rect=[0.5, 0, 0.4, 1])),
+            ('perception.prompt_cue.gt', dict(self.CUE, gt=1.5)),
+            ('perception.prompt_cue.gt', dict(self.CUE, gt='x')),
+            ('perception.prompt_cue.ref_width', dict(self.CUE, ref_width=0)),
+            ('perception.prompt_cue.ref_width', dict(self.CUE, ref_width=1280.5)),
+        ):
+            with self.subTest(text=text, spec=spec):
+                self.assertProblem(card(None, prompt_cue=spec), text)
+
+    def test_cue_m_needs_prompt_cue_and_a_positive_number(self):
+        self.assertProblem(card({'prompt': {'roi': 'prompt', 'control': 'interact', 'cue_m': 50}}),
+                           'mission.prompt.cue_m: perception.prompt_cue가 필요함')
+        self.assertProblem(card({'prompt': {'roi': 'prompt', 'control': 'interact', 'cue_m': 0}}, prompt_cue=self.CUE),
+                           'mission.prompt.cue_m')
+
 
 class DistBiasCardTest(unittest.TestCase):
     """mission.dist_bias 카드 키와 route_bias_set 사건 등록."""

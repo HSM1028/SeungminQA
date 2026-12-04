@@ -1,13 +1,18 @@
 """게임 중 상호작용 안내(prompt)와 대화 선택지(choice)를 누르는 BT 잎. 설정은 카드의 mission 절에서만 읽는다.
 
-  조건  prompt_usable, dialog_text_denied, choice_repeated
-  행동  press_prompt(지속형), press_choice(즉시형)
+  조건  prompt_usable, prompt_cue_near, dialog_text_denied, choice_repeated
+  행동  press_prompt(지속형), press_prompt_cue(지속형), press_choice(즉시형)
 
 카드에 mission이나 해당 하위 절(prompt/choice)이 없으면 조건은 거짓, 행동은 FAILURE다.
 블랙보드(틱을 도는 쪽만 쓴다):
   bb['mission_prompt'] {'text': 마지막으로 누른 정규화 글자, 'tries': int, 'blocked': {정규화 글자: until_ns}}
   bb['mission_choice'] {'text': 마지막으로 고른 정규화 prompt 글자('' 가능), 'count': int}
 글자는 느린 지각이 쓴 `text`(snap)를 읽기만 한다. 틱 안에서 OCR·파일·sleep을 쓰지 않는다.
+안내 키 상자(빠른 지각 신호 obs.signals.prompt_cue): 안내는 그 대상을 마주 볼 때만 0.3~0.6초 떠서 2 Hz OCR이 놓치거나 깨진 글자로
+읽는다(25차 20261205-082910: 안내 두 번, 살아 있는 prompt 읽기 281번 가운데 허용 단어 0번). 그래서 prompt.cue_m이 있으면 신호가 참이고
+확정 목표 거리(objective_dist.stable_m, 낡아도 쓴다: 바로 옆이면 마커가 가려 거리를 못 읽는다)가 cue_m 이하일 때 글자 없이 누른다
+(prompt_cue_near -> press_prompt_cue). 목표 가까이에서 뜬 안내는 그 목표의 대화일 가능성이 크고, 줍기 같은 다른 안내를 눌러도
+금지 화면으로 가지 않는다. 차단 키는 '(cue)'다.
 Enter 키(enter·return이 이름에 든 키)는 어떤 경우에도 누르지 않는다.
 """
 from __future__ import annotations
@@ -143,6 +148,33 @@ def prompt_usable(ctx) -> bool:
     if signals.get('combat'):
         return False
     return _usable_text(ctx, cfg, _prompt_entry(ctx, cfg)) is not None
+
+
+CUE = '(cue)'
+
+
+def _cue_seen(obs) -> bool:
+    signals = getattr(obs, 'signals', None) or {}
+    return signals.get('prompt_cue') is True
+
+
+def prompt_cue_near(ctx) -> bool:
+    """안내 키 상자가 보이고(obs.signals.prompt_cue) 확정 목표 거리가 prompt.cue_m 이하다. gameplay·비전투, '(cue)' 차단 아님."""
+    cfg = _section(ctx, 'prompt')
+    cue_m = cfg.get('cue_m') if cfg is not None else None
+    if not isinstance(cue_m, (int, float)) or isinstance(cue_m, bool):
+        return False
+    if resolve(ctx.snap, 'belief.state_class') != 'gameplay':
+        return False
+    obs = ctx.snap.get('obs')
+    signals = getattr(obs, 'signals', None) or {}
+    if signals.get('combat') or not _cue_seen(obs):
+        return False
+    dist = ctx.snap.get('objective_dist')
+    m = dist.get('stable_m') if isinstance(dist, dict) else None
+    if not isinstance(m, int) or isinstance(m, bool) or m > cue_m:
+        return False
+    return not _is_blocked(ctx, CUE)
 
 
 def dialog_text_denied(ctx) -> bool:
@@ -303,8 +335,89 @@ class PressPrompt:
         self._pressed = False
 
 
+class PressPromptCue:
+    """안내 키 상자 신호(obs.signals.prompt_cue)를 보고 prompt.control 키를 누른다. 키 상자가 사라지면 SUCCESS.
+
+    1. 시작 시각과 마지막 시점 회전보다 뒤 프레임의 관측에서 키 상자가 보이면 한 번 탭한다(prompt_pressed text '(cue)').
+       fresh_ms 안에 그런 관측이 없으면 FAILURE. 2. 탭 뒤 retry_ms가 지난 프레임의 관측에 키 상자가 없으면 SUCCESS,
+       아직 있으면 tries까지 다시 탭하고 넘으면 '(cue)'를 block_ms 차단(prompt_blocked)하고 FAILURE.
+       retry_ms 뒤 관측이 retry_ms+fresh_ms 안에 없으면 FAILURE.
+    """
+
+    def __init__(self) -> None:
+        self._cfg: Optional[dict] = None
+        self._name = ''
+        self._key: Optional[str] = None
+        self._t0 = 0
+        self._tries = 0
+        self._tapped_ns = 0
+
+    def start(self, ctx) -> None:
+        self.__init__()
+        self._t0 = ctx.now_ns
+        cfg = _section(ctx, 'prompt')
+        if cfg is None:
+            return
+        key = _control_key(ctx, cfg.get('control'))
+        if key is not None:
+            self._cfg, self._name, self._key = cfg, cfg['control'], key
+
+    def halt(self, ctx) -> None:
+        pass                                            # 탭만 보내므로 뗄 키가 없다
+
+    def _obs_after(self, ctx, floor_ns: float):
+        obs = ctx.snap.get('obs')
+        t = getattr(obs, 't_ns', None)
+        if not isinstance(t, (int, float)) or not t > floor_ns:
+            return None
+        looked = getattr(ctx.actuator, 'last_look_ns', None)
+        if isinstance(looked, (int, float)) and not t > looked:
+            return None
+        return obs
+
+    def tick(self, ctx) -> Status:
+        if self._cfg is None:
+            return FAILURE
+        fresh_ns = _num(self._cfg, 'fresh_ms', FRESH_MS) * 1_000_000
+        if self._tries == 0:
+            obs = self._obs_after(ctx, self._t0)
+            if obs is not None and _cue_seen(obs):
+                return self._press(ctx)
+            return FAILURE if ctx.now_ns - self._t0 >= fresh_ns else RUNNING
+        retry_ns = _num(self._cfg, 'retry_ms', RETRY_MS) * 1_000_000
+        if ctx.now_ns - self._tapped_ns < retry_ns:
+            return RUNNING
+        obs = self._obs_after(ctx, self._tapped_ns + retry_ns)
+        if obs is None:
+            return FAILURE if ctx.now_ns - self._tapped_ns >= retry_ns + fresh_ns else RUNNING
+        if not _cue_seen(obs):
+            return SUCCESS
+        if self._tries >= _num(self._cfg, 'tries', TRIES):
+            block_ms = _num(self._cfg, 'block_ms', BLOCK_MS)
+            state = ctx.bb.get('mission_prompt')
+            blocked = dict(state.get('blocked') or {}) if isinstance(state, dict) else {}
+            blocked[CUE] = ctx.now_ns + int(block_ms * 1_000_000)
+            ctx.bb.set('mission_prompt', {'text': CUE, 'tries': self._tries, 'blocked': blocked})
+            ctx.emit('bt', 'prompt_blocked', {'text': CUE, 'tries': self._tries, 'block_ms': block_ms})
+            return FAILURE
+        return self._press(ctx)
+
+    def _press(self, ctx) -> Status:
+        if not _tap(ctx, self._name, self._key):
+            return FAILURE
+        self._tries += 1
+        self._tapped_ns = ctx.now_ns
+        state = ctx.bb.get('mission_prompt')
+        blocked = dict(state.get('blocked') or {}) if isinstance(state, dict) else {}
+        ctx.bb.set('mission_prompt', {'text': CUE, 'tries': self._tries, 'blocked': blocked})
+        ctx.emit('bt', 'prompt_pressed', {'text': CUE, 'tries': self._tries})
+        return RUNNING
+
+
 def register_mission_leaves(registry: Registry) -> None:
     registry.register_condition('prompt_usable', prompt_usable)
+    registry.register_condition('prompt_cue_near', prompt_cue_near)
+    registry.register_action('press_prompt_cue', PressPromptCue)
     registry.register_condition('dialog_text_denied', dialog_text_denied)
     registry.register_condition('choice_repeated', choice_repeated)
     registry.register_action('press_prompt', PressPrompt)

@@ -326,6 +326,8 @@ def _check_perception(spec: Any, out: list[str], screen: Any = None, states: Any
         _check_combat(spec['combat'], out)
     if spec.get('enemy_marker') is not None:
         _check_enemy_marker(spec['enemy_marker'], out)
+    if spec.get('prompt_cue') is not None:
+        _check_prompt_cue(spec['prompt_cue'], out)
 
 
 DEFAULT_KNN = {'k': 3, 'min_confidence': 0.6}
@@ -513,6 +515,9 @@ DEFAULT_COMBAT = {'on_frames': 3, 'off_frames': 10}
 DEFAULT_ENEMY_MARKER = {'ref_width': 1280, 'aspect': [0.5, 1.5], 'fill': [0.6, 1.0], 'aim_dy': 0.0, 'exclude': []}
 """perception.enemy_marker에서 적지 않은 값."""
 
+DEFAULT_PROMPT_CUE = {'gt': 0.7, 'ref_width': 1280}
+"""perception.prompt_cue에서 적지 않은 값."""
+
 DEFAULT_MISSION = {
     'prompt': {'min_chars': 3, 'fresh_ms': 1500, 'retry_ms': 1500, 'tries': 2, 'block_ms': 60000},
     'quest': {'stable_reads': 2, 'min_change': 0.25, 'min_chars': 6},
@@ -636,6 +641,22 @@ def _check_combat(spec: Any, out: list[str]) -> None:
             out.append(f'{w}.{k}: 1 이상 정수여야 함')
 
 
+def _check_prompt_cue(spec: Any, out: list[str]) -> None:
+    """perception.prompt_cue: 상호작용 안내 키 상자 템플릿. template·rect는 필수."""
+    w = 'perception.prompt_cue'
+    if not isinstance(spec, dict):
+        out.append(f'{w}: 객체가 아님')
+        return
+    if not _text(spec.get('template')):
+        out.append(f'{w}.template: 템플릿 그림 경로(비어 있지 않은 문자열)여야 함(필수)')
+    if not _rect(spec.get('rect')):
+        out.append(f'{w}.rect: 비율 사각형 [x0, y0, x1, y1]이어야 함(필수)')
+    if 'gt' in spec and (not _num(spec['gt']) or not 0 <= spec['gt'] <= 1):
+        out.append(f'{w}.gt: 0..1이어야 함')
+    if 'ref_width' in spec and (not _int(spec['ref_width']) or spec['ref_width'] < 1):
+        out.append(f'{w}.ref_width: 1 이상 정수여야 함')
+
+
 def _check_enemy_marker(spec: Any, out: list[str]) -> None:
     """perception.enemy_marker: 적 머리 위 해골 표시의 색 범위·크기·시야각. ranges·w_px·h_px·hfov_deg는 필수."""
     w = 'perception.enemy_marker'
@@ -717,8 +738,10 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                     out.append(f'{w}.prompt.{k}: 비어 있지 않은 문자열의 목록이어야 함')
             for k in ('min_chars', 'tries'):
                 pos(name, sec, k, True)
-            for k in ('fresh_ms', 'retry_ms', 'block_ms'):
+            for k in ('fresh_ms', 'retry_ms', 'block_ms', 'cue_m'):
                 pos(name, sec, k, False)
+            if sec.get('cue_m') is not None and (not isinstance(perception, dict) or perception.get('prompt_cue') is None):
+                out.append(f'{w}.prompt.cue_m: perception.prompt_cue가 필요함')
         elif name == 'quest':
             for k in ('stable_reads', 'min_chars'):
                 pos(name, sec, k, True)
@@ -1061,6 +1084,16 @@ class GameCard:
         if spec is None:
             return None
         out = copy.deepcopy(DEFAULT_MARKER_DIST)
+        out.update(copy.deepcopy(spec))
+        return out
+
+    def prompt_cue(self) -> Optional[dict]:
+        """상호작용 안내 키 상자 지각 설정. 카드의 perception.prompt_cue 깊은 사본에 적지 않은 값을 DEFAULT_PROMPT_CUE로 채운다.
+        없거나 null이면 None(prompt_cue 신호를 내지 않는다). template의 상대 경로는 base_dir 기준이다."""
+        spec = (self.data.get('perception') or {}).get('prompt_cue')
+        if spec is None:
+            return None
+        out = copy.deepcopy(DEFAULT_PROMPT_CUE)
         out.update(copy.deepcopy(spec))
         return out
 
