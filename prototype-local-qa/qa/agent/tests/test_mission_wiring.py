@@ -127,6 +127,11 @@ class CyberpunkWiringTest(unittest.TestCase):
         self.assertEqual(self.agent.report()['dist_bias'], self.agent.dist_bias.stats())
         self.assertEqual(self.agent.report()['dist_bias']['issued'], 0)
 
+    def test_loop_heading_producer_and_report(self):
+        self.assertIsNotNone(self.agent.loop_heading)
+        self.assertEqual(self.agent.report()['loop_heading'], self.agent.loop_heading.stats())
+        self.assertEqual(self.agent.report()['loop_heading']['state'], 'idle')
+
 
 class OtherCardsTest(unittest.TestCase):
     def check(self, name: str) -> None:
@@ -142,6 +147,8 @@ class OtherCardsTest(unittest.TestCase):
         self.assertIsNone(agent.report()['mission'])
         self.assertIsNone(agent.dist_bias)
         self.assertIsNone(agent.report()['dist_bias'])
+        self.assertIsNone(agent.loop_heading)
+        self.assertIsNone(agent.report()['loop_heading'])
         self.assertEqual(mission_library(card), {})
 
     def test_arena(self):
