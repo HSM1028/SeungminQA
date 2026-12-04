@@ -12,7 +12,7 @@ Candidate = dict
 
 _MOTION_STILL = 0.001
 _DARK_LIMIT = 0.97
-_BEARING_MOVED = 5.0   # 도. 정지 탐지에서 미니맵 경로 방향이 이만큼 바뀌면 화면이 움직였다
+_BEARING_MOVED = 20.0  # 도. 정지 탐지에서 시점 입력 직후 미니맵 경로 방향이 이만큼 바뀌면 화면이 움직였다
 
 
 def _cand(kind: str, severity: str, t0_ns: int, t1_ns: int, **detail: Any) -> Candidate:
@@ -120,9 +120,12 @@ class FreezeDetector(Detector):
     시간이 없어 세지 않는다), 또는 keys > 0이면서 프레임이 stalled(frames_stalled)나
     unknown(keys_no_effect, 성능 수집 없음). keys만 있고 프레임이 normal이면 벽·고정 시점이므로 내지 않고
     정지가 이어지는 동안 계속 본다. 한 정지 구간에서 한 번만 낸다.
-    경로가 보이는(route_visible) 두 관측 사이에 route_bearing이 _BEARING_MOVED도 넘게 바뀌면 화면이 움직인
-    것으로 보고 구간을 끝낸다. 멈춘 게임은 같은 프레임을 내므로 판독도 같다. 어두운 벽 앞에서는 움직임 값이
-    문턱 아래여도 시점 이동마다 미니맵이 돈다(실측: 13차 20261205-044402 452~458초, −55 → −136 → 47도).
+    경로가 보이는(route_visible) 두 관측 사이에 route_bearing이 _BEARING_MOVED도 넘게 바뀌었고 그 관측이 시점
+    입력 뒤 look_settle_s 안이면 화면이 움직인 것으로 보고 구간을 끝낸다. 어두운 벽 앞에서는 움직임 값이 문턱
+    아래여도 시점 이동마다 미니맵이 돈다(실측: 13차 20261205-044402 452~458초, −55 → −136 → 47도).
+    시점 입력을 요구하는 까닭: 판독은 갈래 모호성으로 혼자 튄다. 기록 24개에서 입력 없이 서 있는 연속 관측 쌍의
+    7.2%가 5도 넘게, 1.3%가 20도(45도도 같다) 넘게 바뀌었다. 입력 없이 튄 판독은 이 규칙으로 구간을 끝내지 않는다.
+    정지한 화면에서 미니맵만 따로 움직이는 게임이면 이 규칙 때문에 정지를 놓친다.
     """
 
     INPUT_KINDS: tuple[str, ...] = ('belief_change', 'input_sent', 'input_released', 'observation',
@@ -136,6 +139,7 @@ class FreezeDetector(Detector):
         self._belief = _BeliefClass()
         self._held: set = set()   # 지금 눌려 있는 키. 물리 상태이므로 정지 구간 초기화와 상관없이 이어진다
         self._bearing: Optional[float] = None   # 직전 관측의 route_bearing(경로가 보일 때만)
+        self._last_look_ns: Optional[int] = None   # 마지막 시점 입력 시각(정지 구간과 상관없이)
         self._reset()
 
     def _reset(self) -> None:
@@ -159,7 +163,10 @@ class FreezeDetector(Detector):
             return
         key = data.get('key')
         if key is None:
-            if self._still_ns is not None and abs(_num(data.get('dx'))) + abs(_num(data.get('dy'))) >= 1:
+            if abs(_num(data.get('dx'))) + abs(_num(data.get('dy'))) < 1:
+                return
+            self._last_look_ns = event['t_ns']
+            if self._still_ns is not None:
                 self._looks += 1
                 if self._first_look_ns is None:
                     self._first_look_ns = event['t_ns']
@@ -215,6 +222,7 @@ class FreezeDetector(Detector):
         bearing = signals.get('route_bearing') if signals.get('route_visible') is True else None
         bearing = float(bearing) if isinstance(bearing, (int, float)) and not isinstance(bearing, bool) else None
         turned = (bearing is not None and self._bearing is not None
+                  and self._last_look_ns is not None and event['t_ns'] - self._last_look_ns <= self._look_settle_ns
                   and abs((bearing - self._bearing + 180.0) % 360.0 - 180.0) >= _BEARING_MOVED)
         self._bearing = bearing
         if motion >= _MOTION_STILL or turned or self._belief.state_class != 'gameplay':

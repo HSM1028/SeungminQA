@@ -204,6 +204,15 @@ class FreezeTest(unittest.TestCase):
         # 경로가 안 보이는 관측의 방향은 보지 않는다(경로 없음일 때 방향은 0.0)
         evs = [belief(0, 'gameplay'), robs(0, -55), look(0.5, dx=1331)] + [robs(t, 0.0, False) for t in range(1, 8)]
         self.assertEqual(len(feed_all(d.FreezeDetector(), evs)), 1)
+        # 시점 입력 없이 혼자 튄 판독(갈래 모호성)은 움직임으로 보지 않는다: 첫 시점 입력 1초 뒤부터 튀어도 낸다
+        evs = [belief(0, 'gameplay'), robs(0, -55), look(0.5, dx=1331)] + [robs(t, -55 if t % 2 else 120)
+                                                                              for t in range(2, 9)]
+        self.assertEqual(len(feed_all(d.FreezeDetector(), evs)), 1)
+        # 시점 입력 직후라도 20도 미만의 변화는 움직임으로 보지 않는다
+        evs = [belief(0, 'gameplay'), robs(0, -55)]
+        for t in range(1, 8):
+            evs += [look(t - 0.5, dx=5), robs(t, -55 + 10 * (t % 2))]
+        self.assertEqual(len(feed_all(d.FreezeDetector(), evs)), 1)
         # 각도는 ±180도에서 이어진다: 179 → −179는 2도 바뀐 것이다
         evs = [belief(0, 'gameplay'), robs(0, 179), look(0.5, dx=5)] + [robs(t, -179 if t % 2 else 179) for t in range(1, 8)]
         self.assertEqual(len(feed_all(d.FreezeDetector(), evs)), 1)
