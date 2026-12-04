@@ -17,9 +17,12 @@ bb['objective_dist'] = {'m': 이번 읽기(int|None), 'raw': OCR 원문, 'valid'
 375 -> 80(25초)처럼 크게 줄었고, 801초 목표가 바뀐 뒤에는 가장자리 마커가 500·550·600을 오가며 실제로 475·450으로 줄었다.
 시간 여유 없이 10번 연속만 요구하면 이 확정들이 아예 안 났다. 이 규칙으로는 191·824초에 확정된다(옛 규칙 187·803초).
 대가: 확정값이 오래 묵은 뒤(마커가 오래 안 보임)의 오독은 그만큼 쉽게 들어온다(20초 묵으면 250 M 차이까지 두 번).
-다만 0이거나 자리가 빠진 꼴(읽은 숫자가 확정값 숫자보다 짧고 그 안에 들어 있다: 500 -> 0·00·50)인 값이 jump_m보다 크게 다르면
-묵은 시간과 상관없이 항상 큰 변화로 본다. 가장 잦고 위험한 오독이다(21차 '0M'·'00M'): 가짜 작은 값은 M2 거짓 성공과
-LoopHeading 거짓 성공으로 바로 이어진다. stats suspect_reads가 그런 읽기 수다.
+0·자리 빠짐: 확정값과 jump_m보다 크게 다르면서 0이거나 자리가 빠진 꼴(읽은 숫자가 확정값 숫자보다 짧고 그 안에 들어 있다:
+500 -> 0·00·50)인 읽기는 몇 번이 이어져도 확정에 쓰지 않는다(형식에 맞지 않은 읽기처럼 m None. stats suspect_reads).
+가장 잦고 위험한 오독이다: 21차(20261205-070830) 오른쪽 끝, 23차(20261205-074714) 181.5초 아래 끝(뒤) 마커가 어두운 벽 앞에서
+'500M'을 '0M'으로 10번 넘게 읽어 0 M가 확정됐고, 가짜 작은 값은 M2 거짓 성공과 LoopHeading 거짓 성공으로 바로 이어진다.
+걸어서 500에서 0이나 50으로 가려면 그 사이 값(475, 450, …, 100, 90, …)을 지나고 그 값들은 이 꼴이 아니라 차례로 확정된다.
+대가: 새 목표의 거리가 마침 지난 확정값의 일부 숫자면(500 -> 50) 숫자가 그 꼴에서 벗어날 때까지(걸어서 45 M 등) 확정되지 않는다.
 격자(카드 grid_m, grid_from_m): grid_from_m 이상인 값이 grid_m의 배수가 아니면 형식에 맞지 않은 읽기로 본다(m None, 짝을 끊는다).
 사이버펑크는 100 M 이상을 25 M 단위로 보인다(사람 녹화 20261204-000857: 950·900·…·650, 475·450·425·400·375, 550·500만 두 번 넘게
 이어졌고 730·590·508·460·430·153은 한두 번 튄 오독). 20차(20261205-065130) 왼쪽 끝 '500M'을 '590M'으로 읽은 확정 3번이 이것으로 걸린다.
@@ -177,7 +180,7 @@ class MarkerDistReader:
         self._far_m: Optional[int] = None        # 큰 변화 읽기의 마지막 값
         self._far_len = 0                         # 큰 변화 읽기가 jump_band_m 안에서 이어진 횟수
         self._off_grid = 0                        # 형식은 맞지만 격자 밖이라 버린 읽기 수
-        self._suspect = 0                         # 0이거나 자리가 빠진 꼴이라 묵은 시간과 상관없이 큰 변화로 본 읽기 수
+        self._suspect = 0                         # 0이거나 자리가 빠진 꼴이라 확정에 쓰지 않은 읽기 수
         self._stable_m: Optional[int] = None
         self._stable_t_ns: Optional[int] = None
         self._stop = threading.Event()
@@ -198,12 +201,13 @@ class MarkerDistReader:
         if self._stable_m is None or self._stable_t_ns is None:
             return False
         p = self._params
-        diff = abs(m - self._stable_m)
-        if diff > p.jump_m and dropped_digits(m, self._stable_m):
-            self._suspect += 1
-            return True                            # 0·자리 빠짐은 묵은 시간과 상관없이 큰 변화다
         allow = p.jump_m + p.walk_mps * max(0.0, (t_ns - self._stable_t_ns) / 1e9)
-        return diff > allow
+        return abs(m - self._stable_m) > allow
+
+    def _suspect_read(self, m: int) -> bool:
+        """확정값과 jump_m보다 크게 다르면서 0이거나 자리가 빠진 꼴이다(500 -> 0·00·50). 확정에 쓰지 않는다."""
+        return (self._stable_m is not None and abs(m - self._stable_m) > self._params.jump_m
+                and dropped_digits(m, self._stable_m))
 
     @property
     def available(self) -> bool:
@@ -257,6 +261,9 @@ class MarkerDistReader:
                 m = parse_dist(raw, self._params)
                 if m is None and parse_dist(raw, replace(self._params, grid_m=None)) is not None:
                     self._off_grid += 1
+                if m is not None and self._suspect_read(m):
+                    self._suspect += 1
+                    m = None                      # 몇 번이 이어져도 확정에 쓰지 않는다
                 if m is None:
                     self._run_m, self._run_len = None, 0
                 else:

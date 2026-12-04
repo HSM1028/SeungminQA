@@ -271,15 +271,26 @@ class ReaderTest(unittest.TestCase):
         rig.step(t_ns=13_000_000_000)                            # 12.5초 뒤: 여유 175 M -> 걸어서 갈 수 있다
         self.assertEqual(rig.step(t_ns=13_500_000_000)['stable_m'], 475)
 
-    def test_zero_or_dropped_digits_always_need_ten_reads_even_when_stale(self):
-        # 시간 여유는 확정값이 묵으면 느슨해진다(45초면 500 -> 0도 두 번). '500M' -> '0M'·'00M'·'50M'은 항상 10번이다
-        for texts in (['0M', '00M'] * 5, ['50M'] * 10):
+    def test_zero_or_dropped_digits_are_never_confirmed(self):
+        # 23차(20261205-074714) 181.5초: 아래 끝 마커의 '500M'을 어두운 벽 앞에서 '0M'으로 10번 넘게 읽어 0 M가 확정됐다
+        for texts in (['0M', '00M'] * 10, ['50M'] * 20):
             with self.subTest(texts=texts[:2]):
                 rig = Rig(['500M', '500M'] + texts)
                 rig.step(t_ns=0); rig.step(t_ns=500_000_000)
-                outs = [rig.step(t_ns=45_000_000_000 + i * 500_000_000)['stable_m'] for i in range(10)]
-                self.assertEqual(outs, [500] * 9 + [texts[-1] and int(texts[-1][:-1])])
-                self.assertEqual(rig.reader.stats()['suspect_reads'], 10)
+                outs = [rig.step(t_ns=45_000_000_000 + i * 500_000_000) for i in range(20)]
+                self.assertEqual({o['stable_m'] for o in outs}, {500})
+                self.assertEqual({(o['m'], o['valid']) for o in outs}, {(None, False)})
+                self.assertEqual(rig.reader.stats()['suspect_reads'], 20)
+                self.assertEqual([e[2]['m'] for e in rig.events], [500])
+
+    def test_walking_down_through_the_values_reaches_small_distances(self):
+        texts = ['500M', '500M', '475M', '475M', '450M', '450M', '100M', '100M', '90M', '90M', '50M', '50M', '0M', '0M']
+        rig = Rig(texts)
+        t = 0
+        for i, text in enumerate(texts):
+            t += 40_000_000_000 if text == '100M' and texts[i - 1] == '450M' else 3_000_000_000   # 450 -> 100은 40초 걸어서
+            rig.step(t_ns=t)
+        self.assertEqual([e[2]['m'] for e in rig.events], [500, 475, 450, 100, 90, 50, 0])
 
     def test_stale_other_values_still_use_the_time_allowance(self):
         rig = Rig(['500M', '500M', '300M', '300M'])

@@ -131,6 +131,7 @@ class HeadingTest(unittest.TestCase):
         self.assertEqual(self.state(), 'want')
 
     def test_ends_outside_the_window_are_dropped(self):
+        self.make({'stall_ms': 10 ** 9})              # 고리 조건만 본다(거리 정체로는 시작하지 않게)
         self.tick(500, end=True, seen=False)
         self.tick(500, dt_ms=181_000, end=True, seen=False)
         self.assertEqual(self.state(), 'idle')
@@ -440,6 +441,127 @@ class HeadingTest(unittest.TestCase):
         self.assertEqual(self.rearms(), [])
         self.tick(500)                                     # 게임 화면으로 돌아온 첫 틱
         self.assertEqual([r['cause'] for r in self.rearms()], ['time'])
+
+    # ---------------------------------------------------------- 거리 정체 (23차 20261205-074714)
+
+    def stalls(self):
+        return [e[2] for e in self.events if e[1] == 'loop_heading_stall']
+
+    def until_sent(self, m=500, limit_ms=200_000, **kw) -> int:
+        """state가 sent가 될 때까지 100 ms씩 돌리고 걸린 시간(ms)을 돌려준다."""
+        t0 = self.t
+        while self.state() != 'sent' and self.t - t0 < limit_ms:
+            self.tick(m, **kw)
+        self.assertEqual(self.state(), 'sent')
+        return self.t - t0
+
+    def test_distance_stall_starts_an_episode_without_route_ends(self):
+        self.hold(500, 75_000)
+        self.assertEqual((self.state(), self.stalls()), ('idle', []))
+        self.tick(500)                                     # 75초: 같은 틱에 마커 방위 + 첫 오프셋을 낸다
+        self.assertEqual(self.stalls(), [{'stall_ms': 75000, 'min_m': 500, 'm': 500}])
+        self.assertEqual(self.state(), 'sent')
+        sets = [e[2] for e in self.events if e[1] == 'loop_heading_set']
+        self.assertEqual([(s['offset'], s['start_m']) for s in sets], [(-20.0, 500)])
+        self.assertEqual((self.h.stats()['stalls'], self.h.stats()['loops_seen']), (1, 0))
+
+    def test_lower_minimum_restarts_the_stall_clock(self):
+        self.hold(500, 60_000)
+        self.hold(475, 60_000)                             # 새 최저: 여기서 다시 잰다
+        self.hold(500, 15_000)                             # 띠 경계 깜빡임은 최저를 올리지 않는다
+        self.assertEqual(self.state(), 'idle')
+        self.tick(500)
+        self.assertEqual(self.stalls(), [{'stall_ms': 75000, 'min_m': 475, 'm': 500}])
+        self.assertEqual(self.h.stats()['ep_min_m'], 475)
+
+    def test_stall_needs_a_confirmed_distance(self):
+        self.hold(None, 200_000)
+        self.assertEqual((self.state(), self.stalls()), ('idle', []))
+
+    def test_stale_distance_keeps_the_clock_running(self):
+        self.tick(500)
+        self.hold(500, 75_000, age_ms=6000)                # 마커가 안 보여 확정값이 낡아도 최저는 안 내려갔다
+        self.assertEqual(self.stalls(), [{'stall_ms': 75000, 'min_m': 500, 'm': None}])
+        self.assertEqual(self.state(), 'want')             # 오프셋은 신선한 거리가 있어야 낸다
+        self.tick(500)
+        self.assertEqual(self.state(), 'sent')
+
+    def test_stall_time_counts_only_in_gameplay_out_of_combat(self):
+        self.hold(500, 50_000)
+        self.hold(500, 60_000, state='menu', belief_class='menu')
+        self.hold(500, 30_000, combat=True)
+        self.assertEqual(self.h.stats()['stall_ms'], 49_900)
+        self.hold(500, 25_100)                             # 돌아온 첫 틱은 시간을 더하지 않는다
+        self.assertEqual(self.state(), 'idle')
+        self.tick(500)
+        self.assertEqual(self.state(), 'sent')
+
+    def test_success_restarts_the_stall_clock(self):
+        self.hold(500, 75_100)
+        self.ack(True)
+        self.tick(500)
+        self.tick(475)                                     # ep_min 500 - 25: 성공
+        self.assertEqual((self.state(), self.h.stats()['stall_ms']), ('done', 0))
+        self.assertEqual(self.until_sent(475), 75_000)
+        self.assertEqual([s['min_m'] for s in self.stalls()], [500, 475])
+
+    def test_route_end_loop_still_starts_first_and_no_stall_during_the_episode(self):
+        self.hold(500, 30_000)
+        self.ends(2)
+        self.assertEqual(self.state(), 'sent')
+        self.ack(True)
+        self.hold(500, 60_000)                             # 시도 중(timeout 실패 뒤 다음 오프셋)에는 정체로 시작하지 않는다
+        self.assertEqual((self.stalls(), self.h.stats()['loops_seen']), ([], 1))
+
+    def test_after_exhaust_and_rearm_a_full_stall_is_needed_again(self):
+        self.make({'offsets_deg': [-20]})
+        self.hold(500, 75_100)
+        self.ack(True)
+        self.hold(500, 25_000)                             # timeout 실패, 후보가 없어 소진
+        self.assertEqual(self.state(), 'exhausted')
+        self.hold(500, 120_000)
+        self.assertEqual([r['cause'] for r in self.rearms()], ['time'])
+        self.assertEqual(self.state(), 'idle')
+        self.assertGreaterEqual(self.until_sent(), 74_800)
+        sets = [e[2] for e in self.events if e[1] == 'loop_heading_set']
+        self.assertEqual([s['offset'] for s in sets], [-20.0, -20.0])
+        self.assertEqual(self.h.stats()['stalls'], 2)
+
+    def test_stall_ms_from_card(self):
+        self.make({'stall_ms': 5000})
+        self.hold(500, 5_000)
+        self.assertEqual(self.state(), 'idle')
+        self.tick(500)
+        self.assertEqual([s['stall_ms'] for s in self.stalls()], [5000])
+
+    def test_no_stall_near_the_target(self):
+        # 24차(20261205-080558) 315초 뒤: NPC 앞 70·60·50 M에서 서서 대화를 기다린다. heading이 NPC에게서 떼어 놓으면 안 된다
+        self.hold(70, 1_000)
+        self.hold(50, 200_000)
+        self.hold(50, 100_000, age_ms=6000)                # 대화 겹침 화면에서 마커가 가려져 거리가 낡아도 마지막 값이 가깝다
+        self.hold(None, 100_000)
+        self.assertEqual((self.state(), self.stalls(), self.h.stats()['stall_ms']), ('idle', [], 0))
+
+    def test_moving_away_from_near_starts_a_fresh_stall(self):
+        self.hold(60, 100_000)
+        self.hold(300, 74_900)                             # 100 M 넘게 멀어졌다: 여기서부터 75초
+        self.assertEqual((self.state(), self.stalls()), ('idle', []))
+        self.tick(300)
+        self.assertEqual(self.stalls(), [{'stall_ms': 75000, 'min_m': 60, 'm': 300}])
+
+    def test_stall_near_m_from_card(self):
+        self.make({'stall_near_m': 40})
+        self.hold(50, 75_000)
+        self.tick(50)
+        self.assertEqual([s['min_m'] for s in self.stalls()], [50])
+
+    def test_objective_change_restarts_the_stall_clock(self):
+        self.hold(500, 60_000, objective='a')
+        self.tick(900, objective='b')                      # 문구가 바뀌고 거리가 크게 뛰었다: 새 목표
+        self.hold(900, 60_000, objective='b')
+        self.assertEqual((self.state(), self.stalls()), ('idle', []))
+        self.until_sent(900, objective='b')
+        self.assertEqual([s['min_m'] for s in self.stalls()], [900])
 
     # ---------------------------------------------------------- 중단·걸은 시간 (18차 20261205-061625)
 

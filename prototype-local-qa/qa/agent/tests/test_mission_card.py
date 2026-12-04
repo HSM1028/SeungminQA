@@ -491,7 +491,8 @@ class LoopHeadingCardTest(unittest.TestCase):
                 'heading_ms': 25000, 'step_m': 25, 'far_m': 75, 'fail_hold_ms': 3000, 'fresh_ms': 5000,
                 'settle_ms': 100, 'max_resend': 5, 'min_walk_ms': 10000, 'max_interrupts': 5, 'seek_deg': 60,
                 'seek_behind_deg': 150, 'seek_ms': 2000, 'seek_turn_max_deg': 360, 'seek_max_sends': 12,
-                'exhausted_reset_ms': 120000, 'exhausted_reset_ends': 4, 'objective_reset_m': 100}
+                'exhausted_reset_ms': 120000, 'exhausted_reset_ends': 4, 'objective_reset_m': 100, 'stall_ms': 75000,
+                'stall_near_m': 100}
 
     def assertProblem(self, data, text):
         problems = validate_card(data)
@@ -507,7 +508,8 @@ class LoopHeadingCardTest(unittest.TestCase):
                            ('loop_heading_seek', 'id, deg, edge, marker_bearing, turned_deg'),
                            ('loop_heading_unseen', 'edge, turned_deg, sends, start_m'),
                            ('loop_heading_exhausted', 'tried, loops, start_m'),
-                           ('loop_heading_rearm', 'cause, after_ms, ends, tried, exhausted')):
+                           ('loop_heading_rearm', 'cause, after_ms, ends, tried, exhausted'),
+                           ('loop_heading_stall', 'stall_ms, min_m, m')):
             with self.subTest(kind=kind):
                 self.assertIn(kind, EVENT_KINDS)
                 self.assertEqual(EVENT_DATA[kind].split('#')[0].strip(), keys)
@@ -538,7 +540,7 @@ class LoopHeadingCardTest(unittest.TestCase):
     def test_number_rejections(self):
         for key in ('loop_window_ms', 'heading_ms', 'step_m', 'far_m', 'fail_hold_ms', 'fresh_ms', 'settle_ms', 'min_walk_ms',
                     'seek_deg', 'seek_behind_deg', 'seek_ms', 'seek_turn_max_deg', 'exhausted_reset_ms', 'objective_reset_m',
-                    'loops', 'max_resend', 'max_interrupts', 'seek_max_sends', 'exhausted_reset_ends'):
+                    'stall_ms', 'stall_near_m', 'loops', 'max_resend', 'max_interrupts', 'seek_max_sends', 'exhausted_reset_ends'):
             for bad in (0, -5, 'x', True, None):
                 with self.subTest(key=key, value=bad):
                     self.assertProblem(self.head_card({key: bad}), f'loop_heading.{key}')
