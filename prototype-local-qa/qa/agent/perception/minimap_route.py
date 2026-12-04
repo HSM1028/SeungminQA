@@ -8,7 +8,8 @@
 1. ROI를 HSV(OpenCV 0..180)로 바꾼다. 화살표와 경로는 각자 채널별 [lo, hi] 범위(양 끝 포함)로 가른다.
 2. ROI 아래 bottom_band 비율의 띠(글자 띠 등)는 화살표와 경로 모두에서 뺀다.
 3. 화살표는 넓이가 알맞은 연결 성분 가운데 ROI 가로 가운데에 가장 가까운 것의 중심이다.
-4. 경로는 너무 작은 덩어리(퀘스트 아이콘 등)를 뺀 연결 성분이다.
+4. 경로는 너무 작은 덩어리(퀘스트 아이콘 등)를 뺀 연결 성분이다. route_close_px가 있으면 그 뒤에 닫기 연산으로
+   작은 틈(아이콘에 가린 자리)을 잇는다.
 5. 화살표에서 가장 가까운 경로 픽셀을 시작점으로 삼아 8-이웃 BFS로 가장 먼 픽셀까지의 길을 되짚고,
    시작점에서 look_px칸 앞 픽셀을 겨눈다. 경로가 look_px보다 멀리 떨어져 있으면 가장 가까운 점을 겨눈다.
 
@@ -48,6 +49,10 @@ class RouteParams:
     bottom_band: float
     look_px: int
     seed_slack_px: float
+    route_close_px: int = 0
+    """끊긴 경로를 잇는 닫기 연산의 지름(ROI 픽셀). 0이면 잇지 않는다(선택 값이라 이것만 기본값이 있다).
+    경로 선이 차량·NPC 아이콘에 가려 끊기면 화살표 쪽 토막이 짧아져, 옆에 붙은 구역 테두리가 더 멀리 뻗은
+    덩어리로 뽑힌다(12-04 실측)."""
 
     @classmethod
     def from_spec(cls, spec: Mapping) -> "RouteParams":
@@ -64,6 +69,7 @@ class RouteParams:
             bottom_band=float(spec['bottom_band']),
             look_px=int(spec['look_px']),
             seed_slack_px=float(spec['seed_slack_px']),
+            route_close_px=int(route.get('close_px') or 0),
         )
 
 
@@ -145,6 +151,10 @@ def detect_route(rgb: np.ndarray, roi: Sequence[float], *, params: RouteParams) 
     route_mask = _in_hsv(hsv, params.route_lo, params.route_hi).astype(np.uint8)
     route_mask[cut:] = 0
     keep = _keep_route(route_mask, params.route_min_extent, params.route_min_area)
+    if params.route_close_px > 1:
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (params.route_close_px, params.route_close_px))
+        keep = cv2.morphologyEx(keep.astype(np.uint8), cv2.MORPH_CLOSE, kernel).astype(bool)
+        keep[cut:] = False
     ys, xs = np.nonzero(keep)
     if len(xs) == 0:
         return RouteObs(arrow=arrow, visible=False)

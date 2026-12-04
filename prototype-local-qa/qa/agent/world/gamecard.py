@@ -422,6 +422,10 @@ def _check_minimap_route(spec: Any, out: list[str], screen: Any = None) -> None:
         for k in counts:
             if not _int(sec.get(k)) or sec[k] < 0:
                 out.append(f'{ws}.{k}: 0 이상 정수여야 함')
+    route = spec.get('route')
+    if isinstance(route, dict) and route.get('close_px') is not None:
+        if not _int(route['close_px']) or not 0 <= route['close_px'] <= 31:
+            out.append(f'{w}.route.close_px: 0..31 정수여야 함')
     arrow = spec.get('arrow')
     if isinstance(arrow, dict):
         a = arrow.get('area_px')

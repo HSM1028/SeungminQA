@@ -259,7 +259,8 @@ CARD_KEYS = {
         '있으면 분류기가 규칙 → kNN 체인이 된다 (knn())',
     'perception.minimap_route':
         '{"arrow": {"hsv_lo": [h, s, v], "hsv_hi": [h, s, v], "area_px": [최소, 최대]} 미니맵 속 플레이어 화살표의 색과 넓이, '
-        '"route": {"hsv_lo", "hsv_hi", "min_extent_px": 정수, "min_area_px": 정수} 경로선의 색과 최소 길이·넓이, '
+        '"route": {"hsv_lo", "hsv_hi", "min_extent_px": 정수, "min_area_px": 정수, "close_px"?: 0..31 정수(아이콘에 가려 '
+        '끊긴 경로를 잇는 닫기 연산의 지름, 없거나 0이면 잇지 않는다)} 경로선의 색과 최소 길이·넓이, '
         '"look_px": 정수 >= 1, "seed_slack_px": 숫자 >= 0, "bottom_band"?: 0 이상 1 미만(기본 0.0, 미니맵 아래에서 뺄 비율), '
         '"roi"?: 사각형(기본 screen.hud_rois.minimap, 둘 다 없으면 오류)} '
         '있으면 지각이 신호 route_visible·route_bearing을 내고 BT 가지 follow_route가 켜진다 (minimap_route()). '

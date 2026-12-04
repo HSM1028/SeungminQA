@@ -76,6 +76,28 @@ class MinimapRouteTest(unittest.TestCase):
         self.assertTrue(obs.visible)
         self.assertGreater(abs(obs.angle_deg), 90)              # 오른쪽 뒤(네모는 왼쪽 앞)
 
+    def test_route_cut_by_an_icon_loses_to_the_box_unless_bridged(self):
+        # 12-04 실측: 앞으로 가는 경로가 아이콘에 가려 끊기고(틈 6칸), 화살표 뒤에 구역 테두리(열린 네모)가 붙어 있다.
+        # 잇지 않으면 화살표 쪽 토막(24칸)보다 네모가 멀리 뻗어 네모를 고른다. 이으면 경로가 훨씬 멀리 뻗는다.
+        img = blank()
+        draw_line(img, [(76, 88), (76, 64)])                    # 화살표 쪽 토막
+        draw_line(img, [(76, 55), (76, 10)])                    # 틈 뒤의 경로
+        draw_line(img, [(82, 112), (82, 142), (112, 142), (112, 112), (90, 112)])
+        draw_arrow(img)
+        cut = detect_route(img, ROI, params=PARAMS)
+        self.assertGreater(abs(cut.angle_deg), 90, '잇지 않으면 뒤쪽 네모를 고른다')
+        bridged = detect_route(img, ROI, params=dataclasses.replace(PARAMS, route_close_px=9))
+        self.assertTrue(bridged.visible)
+        self.assertAlmostEqual(bridged.angle_deg, 0, delta=10)
+
+    def test_close_px_does_not_bridge_into_the_bottom_band(self):
+        img = blank()
+        draw_arrow(img)
+        draw_line(img, [(80, 88), (130, 38)])
+        a = detect_route(img, ROI, params=PARAMS)
+        b = detect_route(img, ROI, params=dataclasses.replace(PARAMS, route_close_px=9))
+        self.assertAlmostEqual(a.angle_deg, b.angle_deg, delta=3)
+
     def test_route_behind(self):
         img = blank()
         draw_arrow(img)
@@ -149,6 +171,9 @@ class MinimapRouteTest(unittest.TestCase):
         self.assertEqual(p.bottom_band, 0.3)
         self.assertEqual(p.look_px, 17)
         self.assertEqual(p.seed_slack_px, 18.5)
+        self.assertEqual(p.route_close_px, 0)
+        spec['route']['close_px'] = 9
+        self.assertEqual(RouteParams.from_spec(spec).route_close_px, 9)
         self.assertEqual(RouteParams.from_spec(SPEC), PARAMS)
 
     def test_route_color_outside_range_is_not_route(self):
