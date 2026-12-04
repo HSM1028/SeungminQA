@@ -300,8 +300,7 @@ def route_thumb(rgb: np.ndarray, roi: Sequence[float], arrow: Optional[tuple[flo
 def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
     """카드 perception.minimap_route spec(GameCard.minimap_route())로 프레임 -> 신호 dict 함수를 만든다.
 
-    반환 키: route_visible(bool), route_bearing(float 도. 0 정면, + 오른쪽. 경로가 안 보이면 0.0),
-    route_arrow(bool. 미니맵에서 플레이어 화살표를 찾았다 = 경로가 없어도 미니맵 HUD가 그려지고 있다).
+    반환 키: route_visible(bool), route_bearing(float 도. 0 정면, + 오른쪽. 경로가 안 보이면 0.0).
     카드에 branch_ring_px(> 0)가 있을 때만 route_branches(list[float] 도. 첫 원소가 route_bearing, 안 보이면 [])를 더한다.
     카드에 stall이 있을 때만 route_thumb(str 256자 16진. route_thumb 참고)을 더한다. 경로가 안 보이는 프레임에도 낸다.
     """
@@ -314,7 +313,6 @@ def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
         out = {
             'route_visible': bool(obs.visible),
             'route_bearing': float(obs.angle_deg) if obs.visible else 0.0,
-            'route_arrow': obs.arrow is not None,
         }
         if params.branch_ring_px > 0:
             out['route_branches'] = list(obs.branches) if obs.visible else []

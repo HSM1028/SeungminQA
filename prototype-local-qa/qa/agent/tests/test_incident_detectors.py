@@ -446,12 +446,10 @@ class FreezeTest(unittest.TestCase):
         self.assertEqual(feed_all(det, [obs(t, motion=0.0) for t in range(2, 10)]), [])
 
 
-def dark_obs(t, dark, route_visible=None, route_arrow=None):
+def dark_obs(t, dark, route_visible=None):
     e = obs(t, dark=dark)
     if route_visible is not None:
         e['data']['signals']['route_visible'] = route_visible
-    if route_arrow is not None:
-        e['data']['signals']['route_arrow'] = route_arrow
     return e
 
 
@@ -537,25 +535,6 @@ class BlackScreenTest(unittest.TestCase):
         det.feed(belief(0, 'gameplay'))
         feed_all(det, [obs(t, dark=0.99) for t in range(1, 6)])
         self.assertEqual(det.suppressed, 0)                                 # route_visible이 없는 게임
-
-    def test_dark_with_minimap_arrow_but_no_route_is_not_black_screen(self):
-        # 24차 20261205-080558 518초: 밤거리 어두운 구석, 미니맵에 경로 선은 없고(route_visible False) 화살표는 보였다
-        det = d.BlackScreenDetector()
-        det.feed(belief(0, 'gameplay'))
-        self.assertEqual(feed_all(det, [dark_obs(t, 0.98, False, True) for t in range(1, 11)]), [])
-        self.assertEqual(det.suppressed, 1)                                 # 거른 구간은 억제로 센다
-        det = d.BlackScreenDetector()
-        det.feed(belief(0, 'gameplay'))
-        self.assertEqual(len(feed_all(det, [dark_obs(t, 0.98, False, False) for t in range(1, 6)])), 1)
-
-    def test_minimap_arrow_in_the_middle_resets_the_dark_run(self):
-        det = d.BlackScreenDetector()
-        det.feed(belief(0, 'gameplay'))
-        evs = [dark_obs(1, 0.99, False, False), dark_obs(2, 0.99, False, False), dark_obs(3, 0.99, False, False),
-               dark_obs(4, 0.99, False, True), dark_obs(5, 0.99, False, False), dark_obs(6, 0.99, False, False),
-               dark_obs(7, 0.99, False, False)]
-        self.assertEqual(feed_all(det, evs), [])                            # 5초부터 다시 세어 7초에는 2초뿐
-        self.assertEqual(len(feed_all(det, [dark_obs(8.5, 0.99, False, False)])), 1)
 
 
 class SimpleDetectorsTest(unittest.TestCase):

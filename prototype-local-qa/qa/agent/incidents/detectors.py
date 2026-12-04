@@ -258,10 +258,7 @@ class BlackScreenDetector(Detector):
     아니다. HUD가 보이는 채 어두운 벽을 보는 게임 화면이 그렇다(실측: dark 값만으로는 못 가른다).
     분류기 쪽 카드의 loading 규칙이 "미니맵 자리도 어둡다"를 요구하는 것과 같은 뜻이며,
     지각이 미니맵 자리 어두움을 신호로 내지 않아 route_visible을 쓴다. 없거나 False면 어두움만 본다.
-    route_arrow가 True여도(미니맵에서 플레이어 화살표를 찾았다) 같다. 경로가 없는 미니맵(목표 경로가 안 그려진
-    밤거리)에서도 HUD가 보이는 게임 화면을 거른다(실측: 24차 20261205-080558 518초, dark 0.98이 3초, route_visible
-    False, 화살표는 보임).
-    이렇게 걸러 낸 것이 조용히 사라지지 않게, 두 신호를 보지 않았다면 냈을 후보를 suppressed로 센다
+    이렇게 걸러 낸 것이 조용히 사라지지 않게, route_visible을 보지 않았다면 냈을 후보를 suppressed로 센다
     (HUD는 보이는데 월드만 검게 그려지는 결함은 이 수로만 보인다).
     """
 
@@ -273,7 +270,7 @@ class BlackScreenDetector(Detector):
         self._belief = _BeliefClass()
         self._dark_ns: Optional[int] = None
         self._fired = False
-        self._raw_ns: Optional[int] = None   # route_visible·route_arrow를 보지 않은 어두움 구간
+        self._raw_ns: Optional[int] = None   # route_visible을 보지 않은 어두움 구간
         self._raw_fired = False
 
     def feed(self, event: dict) -> list[Candidate]:
@@ -297,7 +294,7 @@ class BlackScreenDetector(Detector):
         t = event['t_ns']
         if self._raw_ns is None:
             self._raw_ns = t
-        if signals.get('route_visible') is True or signals.get('route_arrow') is True:
+        if signals.get('route_visible') is True:
             self._dark_ns, self._fired = None, False
         elif self._dark_ns is None:
             self._dark_ns = t
@@ -305,7 +302,7 @@ class BlackScreenDetector(Detector):
         if not self._raw_fired and t - self._raw_ns > self._limit_ns:
             self._raw_fired = True
             if not fire:
-                self.suppressed += 1   # route_visible·route_arrow가 구간을 끊어 내지 않았다
+                self.suppressed += 1   # route_visible이 구간을 끊어 내지 않았다
         if not fire:
             return []
         self._fired = True
