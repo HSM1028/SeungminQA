@@ -1,6 +1,7 @@
 """미션 행동 카드 키(U0) 시험: screen.text_rois, mission, perception.quest_marker, perception.combat의
 검증·조회 기본값, 새 사건 등록, 기존 카드가 그대로 통과하는지."""
 import copy
+import json
 import unittest
 from pathlib import Path
 
@@ -428,6 +429,14 @@ class MarkerDistCardTest(unittest.TestCase):
         self.assertEqual((d['box_px'], d['scale'], d['level']), ([-24, 10, 24, 27], 5, 0.75))
         self.assertEqual((d['ref_width'], d['chars'], d['hz']), (1280, '0123456789M', 2.0))
         self.assertEqual(c.mission()['marker']['near_m'], 50)
+
+    def test_cyberpunk_card_presses_only_conversation_prompts(self):
+        # 24차(20261205-080558): NPC 앞 '[F] Continue conversation'을 누르는 가지가 없어 M4에서 맴돌았다
+        c = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
+        p = c.mission()['prompt']
+        self.assertEqual((p['roi'], p['control'], p['allow']), ('prompt', 'advance', ['continue', 'conversation', 'talk']))
+        self.assertEqual(c.control('advance')['key'], 'f')
+        self.assertEqual(validate_card(json.loads((GAMES / 'cyberpunk2077' / 'gamecard.json').read_text(encoding='utf-8'))), [])
 
 
 class DistBiasCardTest(unittest.TestCase):

@@ -166,6 +166,24 @@ class TestPromptUsable(unittest.TestCase):
         h.put_text('Press F to pickup', 1000)
         self.assertFalse(cond(h, 'prompt_usable', 1100))
 
+    def test_cyberpunk_card_reads_of_the_npc_prompt(self):
+        # 24차(20261205-080558) NPC 앞 '[F] Continue conversation'을 prompt 영역에서 OCR로 읽은 실제 글자
+        from pathlib import Path
+        from agent.world.gamecard import GameCard
+        card = GameCard.load(Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json')
+        for raw, want in (('(F] Continue conversation', True), ('(F) [| continue conversatighf=', True),
+                          ('FD (E) contingfieonversatign sa', False), ('CHAIR [F] Sit', False), ('= | «i', False)):
+            with self.subTest(raw=raw):
+                h = Harness(card)
+                h.put_text(raw, 1000)
+                self.assertEqual(cond(h, 'prompt_usable', 1100), want)
+        h = Harness(card)
+        h.put_text('(F] Continue conversation', 1000)
+        leaf = new_press(h, 1000)
+        h.put_text('(F] Continue conversation', 1100)
+        self.assertEqual(tick(leaf, h, 1100), R)
+        self.assertEqual(h.act.kinds(), [('tap', 'f')])
+
     def test_not_gameplay(self):
         for cls in ('dialog', 'loading', 'unknown'):
             self.h.set_class(cls)
