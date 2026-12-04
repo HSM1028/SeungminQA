@@ -195,6 +195,52 @@ class CardWithRouteTest(unittest.TestCase):
         self.assertTrue([i for i in detour if i.kind == 'hold' and i.key == 'w'])
         self.assertEqual(rig.agent.report()['tree_errors'], 0)
 
+    def detour_rig(self, jump: bool, bearing: float = 2.0) -> Rig:
+        card = card_with_route()
+        card['perception']['minimap_route']['detour'] = {
+            'bout_ms': 5000, 'step_deg': 40, 'max_deg': 120, 'flip_deg': 500, 'walk_ms': 1000}
+        if not jump:
+            del card['controls']['jump']
+        return Rig(card, extra_signals=[FakeRoute(True, bearing)], x=96.0)
+
+    def test_blocked_route_with_detour_card_turns_in_place_with_detour_moves_and_walks(self):
+        """카드에 detour가 있으면 막혔을 때 잎이 제자리에서 돌고(tag detour) 걷는다. BT의 turn_away(look)는 나오지 않는다."""
+        rig = self.detour_rig(jump=False)
+        for _ in range(40):
+            n = len(rig.game.intents)
+            rig.run(1)
+            turned = [i for i in rig.game.intents[n:] if i.kind == 'move' and i.tag == 'detour']
+            if turned:
+                break
+        self.assertTrue(turned, '막힘 신호 뒤에 detour 이동이 나와야 한다')
+        self.assertGreater(rig.agent.bump.count, 0)
+        n = len(rig.game.intents)
+        rig.run(8)
+        after = rig.game.intents[n:]
+        self.assertEqual(route_moves(after), [])
+        self.assertEqual([i for i in rig.game.intents if i.kind == 'move' and i.tag == 'look'], [])
+        self.assertTrue([i for i in after if i.kind == 'hold' and i.key == 'w'])
+        self.assertEqual(rig.agent.report()['tree_errors'], 0)
+
+    def test_blocked_route_with_detour_and_jump_card_jumps_first_then_turns(self):
+        rig = self.detour_rig(jump=True)
+        for _ in range(80):
+            rig.run(1)
+            if [i for i in rig.game.intents if i.kind == 'move' and i.tag == 'detour']:
+                break
+        seq = [i.tag for i in rig.game.intents if i.tag in ('jump', 'detour')]
+        self.assertEqual(seq[0], 'jump')
+        self.assertIn('detour', seq)
+        self.assertEqual([i for i in rig.game.intents if i.kind == 'move' and i.tag == 'look'], [])
+        self.assertEqual(rig.agent.report()['tree_errors'], 0)
+
+    def test_follow_route_tree_has_no_detour_branch_when_the_card_has_a_detour(self):
+        rig = self.detour_rig(jump=False)
+        spec = trees.build_root(rig.agent.card, rig.agent.library)
+        self.assertEqual(validate_tree(spec, rig.agent.registry, rig.agent.library), [])
+        follow = rig.agent.library['follow_route']
+        self.assertEqual([c['type'] for c in follow['child']['children']], ['Action'])
+
     def test_stuck_branch_preempts_the_route_branch(self):
         rig, fake = route_rig(True, 2.0, x=96.0, trap=True)   # 데드존 안의 각도: 돌지 않고 앞으로만 간다
         for _ in range(80):

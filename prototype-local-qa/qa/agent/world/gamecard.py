@@ -438,6 +438,26 @@ def _check_minimap_route(spec: Any, out: list[str], screen: Any = None) -> None:
     if spec.get('turn_deadzone_deg') is not None:
         if not _num(spec['turn_deadzone_deg']) or not 0 <= spec['turn_deadzone_deg'] <= 45:
             out.append(f'{w}.turn_deadzone_deg: 0..45 숫자여야 함')
+    if spec.get('detour') is not None:
+        wd = f'{w}.detour'
+        dt = spec['detour']
+        if not isinstance(dt, dict):
+            out.append(f'{wd}: 객체여야 함')
+        else:
+            bout, step, mx, flip, walk = (dt.get(k) for k in ('bout_ms', 'step_deg', 'max_deg', 'flip_deg', 'walk_ms'))
+            if not _int(bout) or not 0 <= bout <= 60000:
+                out.append(f'{wd}.bout_ms: 0..60000 정수여야 함(필수)')
+            step_ok = _num(step) and 1 <= step <= 180
+            if not step_ok:
+                out.append(f'{wd}.step_deg: 1..180 숫자여야 함(필수)')
+            max_ok = _num(mx) and (step if step_ok else 1) <= mx <= 180
+            if not max_ok:
+                out.append(f'{wd}.max_deg: step_deg 이상 180 이하 숫자여야 함(필수)')
+            # flip_deg가 한 번 도는 각도보다 작으면 걸음마다 쪽이 바뀐다
+            if not _num(flip) or not max(30, mx if max_ok else 30) <= flip <= 1080:
+                out.append(f'{wd}.flip_deg: 30 이상, max_deg 이상, 1080 이하 숫자여야 함(필수)')
+            if not _int(walk) or not 100 <= walk <= 10000:
+                out.append(f'{wd}.walk_ms: 100..10000 정수여야 함(필수)')
     arrow = spec.get('arrow')
     if isinstance(arrow, dict):
         a = arrow.get('area_px')
