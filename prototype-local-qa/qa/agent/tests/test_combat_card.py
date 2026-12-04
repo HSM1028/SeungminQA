@@ -1,0 +1,300 @@
+"""전투 대응 카드 키(U1) 시험: perception.enemy_marker, mission.combat의 검증·조회 기본값,
+새 사건 등록(engage_start·engage_end), 기존 카드가 그대로 통과하는지."""
+import copy
+import unittest
+from pathlib import Path
+
+from agent.contracts import CARD_KEYS, EVENT_DATA, EVENT_KINDS, MOUSE_KEYS
+from agent.tests.test_gamecard import VIRTUAL_CARD
+from agent.timeline.schema import validate_event
+from agent.world.gamecard import CardError, DEFAULT_MISSION, GameCard, validate_card
+
+GAMES = Path(__file__).resolve().parents[2] / 'games'
+
+ENEMY = {'ranges': [[[0, 150, 150], [8, 255, 255]], [[172, 150, 150], [179, 255, 255]]],
+         'w_px': [8, 12], 'h_px': [9, 14], 'hfov_deg': 80}
+CHEVRON = {'w_px': [3, 12], 'h_px': [2, 10], 'dx_px': 5, 'dy_px': [12, 30]}
+COMBAT = {'checks': [{'rect': [0.4, 0.9, 0.6, 0.95], 'ranges': [[[0, 120, 100], [10, 255, 255]],
+                                                                [[170, 120, 100], [179, 255, 255]]], 'gt': 0.3}]}
+FIRE = {'fire_key': 'mouse_left'}
+
+
+def card(mission=None, **perception):
+    d = copy.deepcopy(VIRTUAL_CARD)
+    if perception:
+        d['perception'] = copy.deepcopy(perception)
+    if mission is not None:
+        d['mission'] = copy.deepcopy(mission)
+    return d
+
+
+def combat_card(sec=None, enemy=None):
+    """mission.combat와 그에 필요한 perception 두 절을 갖춘 카드."""
+    s = copy.deepcopy(FIRE)
+    s.update(sec or {})
+    return card({'combat': s}, enemy_marker=enemy if enemy is not None else ENEMY, combat=COMBAT)
+
+
+class CombatCardTest(unittest.TestCase):
+    def assertProblem(self, data, text):
+        problems = validate_card(data)
+        self.assertTrue(any(text in p for p in problems), f'{text!r} not in {problems}')
+
+    # ---------------------------------------------------------- 등록
+
+    def test_new_events_registered(self):
+        for kind, keys in (('engage_start', 'yaw, pitch, count'), ('engage_end', 'ms, shots, reason')):
+            with self.subTest(kind=kind):
+                self.assertIn(kind, EVENT_KINDS)
+                self.assertEqual(EVENT_DATA[kind], keys)
+                self.assertIsNone(validate_event({'t_ns': 1, 'src': 'bt', 'kind': kind, 'session': 's', 'data': {}}))
+
+    def test_event_data_covers_every_kind(self):
+        self.assertEqual(set(EVENT_DATA), set(EVENT_KINDS))
+
+    def test_card_keys_documented(self):
+        self.assertIn('perception.enemy_marker', CARD_KEYS)
+        self.assertIn('combat', CARD_KEYS['mission'])
+
+    # ---------------------------------------------------------- 통과
+
+    def test_valid_combat_card_passes(self):
+        d = combat_card({'fire_ms': 100, 'pitch_scale': -1.0}, dict(ENEMY, chevron=CHEVRON, aim_dy=0.06,
+                                                                    exclude=[[0, 0, 0.25, 0.12]]))
+        self.assertEqual(validate_card(d), [])
+        GameCard.from_dict(d)
+
+    def test_minimal_combat_card_passes(self):
+        self.assertEqual(validate_card(combat_card()), [])
+
+    def test_mission_with_only_combat_passes(self):
+        self.assertEqual(validate_card(combat_card()), [])
+        m = GameCard.from_dict(combat_card()).mission()
+        self.assertEqual(set(m), {'combat'})
+
+    def test_every_mouse_key_accepted(self):
+        for key in MOUSE_KEYS:
+            with self.subTest(key=key):
+                self.assertEqual(validate_card(combat_card({'fire_key': key})), [])
+
+    def test_null_sections_mean_absent(self):
+        d = card(None)
+        d['perception'] = {'enemy_marker': None, 'combat': None}
+        self.assertEqual(validate_card(d), [])
+        c = GameCard.from_dict(d)
+        self.assertIsNone(c.enemy_marker())
+        self.assertIsNone(c.combat_hud())
+        self.assertIsNone(c.mission())
+
+    def test_null_combat_section_is_absent(self):
+        d = card({'prompt': None, 'combat': None})
+        self.assertProblem(d, '하나 이상')
+
+    # ---------------------------------------------------------- enemy_marker 거부
+
+    def with_enemy(self, **change):
+        spec = copy.deepcopy(ENEMY)
+        spec.update(change)
+        return card(None, enemy_marker=spec)
+
+    def test_enemy_marker_rejections(self):
+        cases = [
+            ('ranges empty', {'ranges': []}, 'ranges'),
+            ('ranges not list', {'ranges': 'red'}, 'ranges'),
+            ('range one point', {'ranges': [[[0, 150, 150]]]}, 'ranges[0]'),
+            ('range hue over', {'ranges': [[[0, 0, 0], [200, 255, 255]]]}, 'ranges[0]'),
+            ('range lo > hi', {'ranges': [[[10, 0, 0], [5, 255, 255]]]}, 'ranges[0]'),
+            ('w_px one', {'w_px': [8]}, 'w_px'),
+            ('w_px reversed', {'w_px': [12, 8]}, 'w_px'),
+            ('w_px zero', {'w_px': [0, 12]}, 'w_px'),
+            ('h_px not numbers', {'h_px': ['a', 'b']}, 'h_px'),
+            ('hfov zero', {'hfov_deg': 0}, 'hfov_deg'),
+            ('hfov 180', {'hfov_deg': 180}, 'hfov_deg'),
+            ('hfov str', {'hfov_deg': '80'}, 'hfov_deg'),
+            ('ref_width zero', {'ref_width': 0}, 'ref_width'),
+            ('ref_width float', {'ref_width': 1280.5}, 'ref_width'),
+            ('aspect reversed', {'aspect': [1.5, 0.5]}, 'aspect'),
+            ('aspect zero', {'aspect': [0, 1.5]}, 'aspect'),
+            ('fill over 1', {'fill': [0.6, 1.2]}, 'fill'),
+            ('fill negative', {'fill': [-0.1, 1.0]}, 'fill'),
+            ('fill reversed', {'fill': [0.9, 0.6]}, 'fill'),
+            ('fill one', {'fill': [0.6]}, 'fill'),
+            ('aim_dy over', {'aim_dy': 0.6}, 'aim_dy'),
+            ('aim_dy under', {'aim_dy': -0.6}, 'aim_dy'),
+            ('aim_dy str', {'aim_dy': 'x'}, 'aim_dy'),
+            ('exclude bad rect', {'exclude': [[0, 0, 1]]}, 'exclude'),
+            ('exclude not list', {'exclude': [0, 0, 1, 1]}, 'exclude'),
+        ]
+        for label, change, text in cases:
+            with self.subTest(label=label):
+                self.assertProblem(self.with_enemy(**change), text)
+
+    def test_enemy_marker_required_keys(self):
+        for k in ENEMY:
+            with self.subTest(missing=k):
+                spec = copy.deepcopy(ENEMY)
+                del spec[k]
+                self.assertProblem(card(None, enemy_marker=spec), f'enemy_marker.{k}')
+
+    def test_enemy_marker_not_object(self):
+        self.assertProblem(card(None, enemy_marker=[1]), 'perception.enemy_marker: 객체가 아님')
+
+    def test_chevron_rejections(self):
+        cases = [
+            ('not object', [1], 'chevron: 객체가 아님'),
+            ('w_px reversed', dict(CHEVRON, w_px=[12, 3]), 'chevron.w_px'),
+            ('w_px zero', dict(CHEVRON, w_px=[0, 12]), 'chevron.w_px'),
+            ('h_px one', dict(CHEVRON, h_px=[2]), 'chevron.h_px'),
+            ('dx_px negative', dict(CHEVRON, dx_px=-1), 'chevron.dx_px'),
+            ('dx_px str', dict(CHEVRON, dx_px='5'), 'chevron.dx_px'),
+            ('dy_px reversed', dict(CHEVRON, dy_px=[30, 12]), 'chevron.dy_px'),
+            ('dy_px number', dict(CHEVRON, dy_px=12), 'chevron.dy_px'),
+        ]
+        for label, chev, text in cases:
+            with self.subTest(label=label):
+                self.assertProblem(self.with_enemy(chevron=chev), text)
+
+    def test_chevron_required_sub_keys(self):
+        for k in CHEVRON:
+            with self.subTest(missing=k):
+                chev = copy.deepcopy(CHEVRON)
+                del chev[k]
+                self.assertProblem(self.with_enemy(chevron=chev), f'chevron.{k}')
+
+    def test_chevron_null_is_absent(self):
+        self.assertEqual(validate_card(self.with_enemy(chevron=None)), [])
+
+    # ---------------------------------------------------------- combat 거부
+
+    def test_fire_key_rejections(self):
+        for label, change in (('wrong key', {'fire_key': 'enter'}), ('letter', {'fire_key': 'w'}),
+                              ('not text', {'fire_key': 1}), ('null', {'fire_key': None})):
+            with self.subTest(label=label):
+                self.assertProblem(combat_card(change), 'combat.fire_key')
+        d = combat_card()
+        del d['mission']['combat']['fire_key']
+        self.assertProblem(d, 'combat.fire_key')
+
+    def test_fire_key_must_not_be_a_control(self):
+        d = combat_card()
+        d['controls']['fire'] = {'key': 'mouse_left'}
+        self.assertProblem(d, 'controls.fire')
+        d['controls']['fire'] = {'key': 'mouse_right'}          # 발사 키가 아닌 마우스 키는 이 규칙이 막지 않는다
+        self.assertEqual(validate_card(d), [])
+
+    def test_fire_ms_rejections(self):
+        for bad in (10, 19, 6001, 0, -5, 'x', True):
+            with self.subTest(value=bad):
+                self.assertProblem(combat_card({'fire_ms': bad}), 'combat.fire_ms')
+        for ok in (20, 80, 6000):
+            with self.subTest(ok=ok):
+                self.assertEqual(validate_card(combat_card({'fire_ms': ok})), [])
+
+    def test_non_positive_numbers_rejected(self):
+        for k in ('fire_interval_ms', 'align_deg', 'turn_gain', 'max_pitch_deg', 'engage_ms', 'yield_ms', 'lost_ms'):
+            for bad in (0, -1, 'x'):
+                with self.subTest(key=k, value=bad):
+                    self.assertProblem(combat_card({k: bad}), f'combat.{k}')
+
+    def test_pitch_scale_rejections(self):
+        for bad in (0, 0.0, 'x', None):
+            with self.subTest(value=bad):
+                self.assertProblem(combat_card({'pitch_scale': bad}), 'combat.pitch_scale')
+        for ok in (1.0, -1.0, 0.5):
+            with self.subTest(ok=ok):
+                self.assertEqual(validate_card(combat_card({'pitch_scale': ok})), [])
+
+    def test_combat_section_must_be_object(self):
+        self.assertProblem(card({'combat': 'fire'}, enemy_marker=ENEMY, combat=COMBAT), 'mission.combat: 객체가 아님')
+
+    def test_combat_needs_enemy_marker(self):
+        self.assertProblem(card({'combat': FIRE}, combat=COMBAT), 'perception.enemy_marker가 필요')
+        d = card({'combat': FIRE}, enemy_marker=None, combat=COMBAT)
+        self.assertProblem(d, 'perception.enemy_marker가 필요')
+
+    def test_combat_needs_perception_combat(self):
+        self.assertProblem(card({'combat': FIRE}, enemy_marker=ENEMY), 'perception.combat가 필요')
+        d = card({'combat': FIRE}, enemy_marker=ENEMY, combat=None)
+        self.assertProblem(d, 'perception.combat가 필요')
+
+    def test_combat_without_any_perception(self):
+        d = card({'combat': FIRE})
+        problems = validate_card(d)
+        self.assertTrue(any('perception.enemy_marker' in p for p in problems), problems)
+        self.assertTrue(any('perception.combat' in p for p in problems), problems)
+
+    def test_other_sections_unaffected_by_combat_rule(self):
+        d = card({'marker': {}})
+        self.assertProblem(d, 'perception.quest_marker가 필요')
+        self.assertFalse(any('combat' in p for p in validate_card(d)))
+
+    # ---------------------------------------------------------- 조회
+
+    def test_absent_sections_give_none(self):
+        c = GameCard.from_dict(copy.deepcopy(VIRTUAL_CARD))
+        self.assertIsNone(c.enemy_marker())
+        self.assertIsNone(c.mission())
+
+    def test_enemy_marker_fills_defaults(self):
+        e = GameCard.from_dict(combat_card()).enemy_marker()
+        self.assertEqual(e, {**ENEMY, 'ref_width': 1280, 'aspect': [0.5, 1.5], 'fill': [0.6, 1.0], 'aim_dy': 0.0,
+                             'exclude': []})
+        self.assertNotIn('chevron', e)
+
+    def test_enemy_marker_explicit_values_win(self):
+        spec = dict(ENEMY, chevron=CHEVRON, aim_dy=0.06, aspect=[0.6, 1.05], fill=[0.7, 0.92], ref_width=1920,
+                    exclude=[[0, 0, 0.25, 0.12]])
+        e = GameCard.from_dict(combat_card(enemy=spec)).enemy_marker()
+        self.assertEqual(e, spec)
+
+    def test_mission_combat_fills_defaults(self):
+        m = GameCard.from_dict(combat_card({'fire_ms': 120, 'pitch_scale': -1.0})).mission()
+        self.assertEqual(m['combat'], {'fire_key': 'mouse_left', 'fire_ms': 120, 'fire_interval_ms': 250,
+                                       'align_deg': 2.0, 'turn_gain': 0.7, 'pitch_scale': -1.0, 'max_pitch_deg': 20,
+                                       'engage_ms': 1500, 'yield_ms': 2500, 'lost_ms': 500})
+
+    def test_default_mission_has_combat_defaults_without_fire_key(self):
+        self.assertNotIn('fire_key', DEFAULT_MISSION['combat'])
+        self.assertEqual(DEFAULT_MISSION['combat']['fire_ms'], 80)
+
+    def test_lookups_return_deep_copies(self):
+        c = GameCard.from_dict(combat_card(enemy=dict(ENEMY, chevron=CHEVRON)))
+        c.enemy_marker()['aspect'].append(9)
+        c.enemy_marker()['ranges'].clear()
+        c.enemy_marker()['chevron']['dy_px'].append(1)
+        c.enemy_marker()['exclude'].append([0, 0, 1, 1])
+        e = c.enemy_marker()
+        self.assertEqual(e['aspect'], [0.5, 1.5])
+        self.assertEqual(len(e['ranges']), 2)
+        self.assertEqual(e['chevron']['dy_px'], [12, 30])
+        self.assertEqual(e['exclude'], [])
+
+    def test_card_error_on_bad_combat(self):
+        with self.assertRaises(CardError):
+            GameCard.from_dict(combat_card({'fire_key': 'enter'}))
+        with self.assertRaises(CardError):
+            GameCard.from_dict(combat_card(enemy={'ranges': []}))
+
+    # ---------------------------------------------------------- 기존 카드
+
+    def test_existing_cards_still_validate(self):
+        for game in ('cyberpunk2077', 'arena', 'unload'):
+            path = GAMES / game / 'gamecard.json'
+            with self.subTest(game=game):
+                self.assertTrue(path.exists(), path)
+                c = GameCard.load(path)
+                if game != 'cyberpunk2077':        # 사이버펑크 카드는 전투 절을 더할 수 있다
+                    self.assertIsNone(c.enemy_marker())
+                    m = c.mission()
+                    self.assertTrue(m is None or 'combat' not in m)
+
+    def test_all_shipped_cards_validate(self):
+        paths = sorted(GAMES.glob('*/gamecard.json'))
+        self.assertTrue(paths)
+        for path in paths:
+            with self.subTest(game=path.parent.name):
+                GameCard.load(path)
+
+
+if __name__ == '__main__':
+    unittest.main()

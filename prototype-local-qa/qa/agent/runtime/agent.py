@@ -22,6 +22,8 @@ from agent.runtime.leaves import register_runtime_leaves
 from agent.runtime.skills import register_skill_leaves
 from agent.runtime.landmark_leaves import register_landmark_leaves
 from agent.runtime.route_leaves import register_route_leaves
+from agent.runtime.mission_combat import register_combat_leaves
+from agent.runtime.mission_dist import DistBias, dist_bias_enabled, register_dist_leaves
 from agent.runtime.mission_leaves import register_mission_leaves
 from agent.runtime.mission_steer import register_marker_leaves
 from agent.runtime.mission_monitor import MissionMonitor
@@ -81,7 +83,7 @@ class Agent:
                  register: Optional[Callable] = None,
                  hz: float = 10.0, inline_perception: bool = False, seed: int = 0,
                  world_model: bool = True, goal: Optional[Mapping[str, Any]] = None,
-                 ocr: Any = None, depth: Any = None, place: Any = None,
+                 ocr: Any = None, depth: Any = None, place: Any = None, marker_ocr: Any = None,
                  prior: Optional[Mapping[str, Any]] = None) -> None:
         """depth: 화면 탐색(map.explorer가 visual)일 때의 깊이 지각. None이면 카드로 스스로 만들고,
         False면 만들지 않고, 객체면 그것을 쓴다(start·stop·stats·available을 가진 것). 그 밖의 구성에서는 쓰지 않는다.
@@ -125,6 +127,8 @@ class Agent:
         register_route_leaves(registry)
         register_mission_leaves(registry)          # 카드에 mission 절이 없으면 조건이 거짓, 행동이 FAILURE다
         register_marker_leaves(registry)
+        register_combat_leaves(registry)           # 카드에 mission.combat·perception.enemy_marker·perception.combat가 없으면 꺼진다
+        register_dist_leaves(registry)
         library = dict(trees.core_library(card))
         self.director = None
         probe_branch = None
@@ -156,6 +160,8 @@ class Agent:
         # 퀘스트 문구 변화(목표 사건)와 전투 시작·끝. 카드에 mission.quest도 perception.combat도 없으면 만들지 않는다
         self.mission = MissionMonitor(card, emit) \
             if (card.mission() or {}).get('quest') is not None or card.combat_hud() is not None else None
+        # 거리 변화로 route_bias를 내는 생산자. 카드에 mission.dist_bias와 perception.marker_dist가 모두 있을 때만 만든다
+        self.dist_bias = DistBias(card, emit) if dist_bias_enabled(card) else None
         self.slm = SlmBridge(advisor, card, emit, subtree_ok=self.subtrees.ok)
         # 지도(구조형 월드모델의 공간 부분). 게임 카드에 map이 있고 월드모델을 켰을 때만 만든다.
         # 자기 입력으로 자세를 추정하고, 다닌 곳을 노드와 방향 칸으로 남긴다. 틱 스레드만 만진다
@@ -224,13 +230,16 @@ class Agent:
             extra_signals = [minimap_route.make_signals(route_spec), *(extra_signals or [])]
             self.route_stats = {}
         # 미션 단서(목표 마커, 전투 HUD): 카드에 그 절이 있을 때만 신호를 더한다. route처럼 앞에 둔다
-        marker_spec, combat_spec = card.quest_marker(), card.combat_hud()
+        marker_spec, combat_spec, enemy_spec = card.quest_marker(), card.combat_hud(), card.enemy_marker()
         if marker_spec is not None:
             from agent.perception import quest_marker
             extra_signals = [quest_marker.make_signals(marker_spec), *(extra_signals or [])]
         if combat_spec is not None:
             from agent.perception import combat_hud
             extra_signals = [combat_hud.make_signals(combat_spec), *(extra_signals or [])]
+        if enemy_spec is not None:
+            from agent.perception import enemy_marker
+            extra_signals = [enemy_marker.make_signals(enemy_spec), *(extra_signals or [])]
         self.perception = FastPerception(
             source, classifier or build_classifier(card), self._on_observation,
             clock=clock, emit=emit, hz=hz, extra_signals=extra_signals,
@@ -244,6 +253,21 @@ class Agent:
                                            clock=clock, emit=emit)
             except OcrUnavailable:
                 self.slow = None
+        # 마커 거리 글자: 카드에 perception.marker_dist와 quest_marker가 모두 있을 때만 읽는다. 숫자만 읽는 OCR을 따로 둔다
+        dist_spec = card.marker_dist()
+        self.marker_dist = None
+        if dist_spec is not None and marker_spec is not None:
+            from agent.perception.marker_dist import DistParams, MarkerDistReader
+            from agent.perception.quest_marker import MarkerParams
+            try:
+                # marker_ocr: 시험이 넘기는 대역(read(image) -> str). 없으면 숫자 전용 Tesseract를 만든다
+                dist_ocr = marker_ocr or TesseractOcr(lang='eng', psm=7, preprocess=False,
+                                                      config=['-c', f"tessedit_char_whitelist={dist_spec['chars']}"])
+                self.marker_dist = MarkerDistReader(source, MarkerParams.from_spec(marker_spec),
+                                                    DistParams.from_spec(dist_spec), dist_ocr, self.bb,
+                                                    clock=clock, emit=emit)
+            except OcrUnavailable:
+                self.marker_dist = None
         self.services = {
             'card': card, 'world': self.world, 'expect': self.expect, 'probe': self.director,
             'slm': self.slm, 'frame_source': source, 'subtrees': self.subtrees, 'seed': seed,
@@ -276,6 +300,8 @@ class Agent:
             self.perception.step()
             if self.slow is not None:
                 self.slow.step()                  # 시험용. 실제 실행에서는 따로 도는 스레드다
+            if self.marker_dist is not None:
+                self.marker_dist.step()
         frame = self.source.latest()
         obs = self.bb.get('obs')
         # 눈먼 상태는 캡처가 멎었을 때만이 아니다. 지각이 멎어 관측이 낡아도 행동의 근거가 없다(I7)
@@ -338,6 +364,8 @@ class Agent:
         self.slm.poll(self.bb, now)
         if self.mission is not None:
             self.mission.update(snap, now, self.bb)
+        if self.dist_bias is not None:
+            self.dist_bias.update(snap, now, self.bb)
 
     # ------------------------------------------------------------ 실행
 
@@ -349,6 +377,8 @@ class Agent:
             self.perception.start()
             if self.slow is not None:
                 self.slow.start()
+            if self.marker_dist is not None:
+                self.marker_dist.start()
             if self.depth is not None:
                 self.depth.start()
                 self._depth_started = True
@@ -378,6 +408,8 @@ class Agent:
             self.perception.stop()
             if self.slow is not None:
                 self.slow.stop()
+            if self.marker_dist is not None:
+                self.marker_dist.stop()
             if self.depth is not None:
                 self.depth.stop()
             if self.place is not None:
@@ -405,6 +437,7 @@ class Agent:
             'probe': self.director.stats() if self.director is not None else None,
             'perception': self.perception.stats(),
             'slow_perception': self.slow.stats() if self.slow is not None else None,
+            'marker_dist': self.marker_dist.stats() if self.marker_dist is not None else None,
             'depth_perception': self.depth.stats() if self.depth is not None else None,
             'place_perception': self.place.stats() if self.place is not None else None,
             'goal': self.bb.get('goal'),
@@ -412,4 +445,5 @@ class Agent:
             'goal_done': self.bb.get('goal_done'),
             'route': dict(self.route_stats) if self.route_stats is not None else None,
             'mission': self.mission.stats() if self.mission is not None else None,
+            'dist_bias': self.dist_bias.stats() if self.dist_bias is not None else None,
         }

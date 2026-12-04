@@ -7,8 +7,10 @@
 - 정규화: 소문자, 글자·숫자·공백만 남기고 공백은 하나로(str.isalnum이라 한글도 남는다). 정규화한 글자 수 < min_chars면
   무시한다(ignored_reads). 후보와 확정 상태는 건드리지 않는다.
 - 편집거리 비율 = 레벤슈타인 거리 / 두 글자 중 긴 쪽 길이 (0이면 같음, 1이면 완전히 다름).
-- 직전 후보와 비율 <= min_change면 연속 수 +1, 아니면 1로 새 후보. 연속 수가 stable_reads에 닿고, 확정 글자가 없거나
-  확정 글자와의 비율 > min_change면 목표가 바뀐 것이다(한 번 튄 오독은 연속 수가 닿기 전에 끊긴다).
+- 직전 후보와 비율 <= STABLE_JITTER(와 min_change 중 작은 값)면 연속 수 +1, 아니면 1로 새 후보. 연속 수가 stable_reads에
+  닿고, 확정 글자가 없거나 확정 글자와의 비율 > min_change면 목표가 바뀐 것이다(한 번 튄 오독은 연속 수가 닿기 전에 끊긴다).
+  연속 판정을 min_change보다 좁히는 이유: 밝은 배경에서 깨진 읽기들('meet wit i', 'meet wi a')은 서로 0.2쯤 달라
+  0.25 문턱이면 같은 새 문구로 이어져 목표가 바뀐 것으로 잡혔다(main-live 11차 20261205-040056 382.8초).
 - 바뀌면 이전 목표가 있을 때 objective_done(id, ok=True, ms) -> objective_start(id='quest:<n>', type='quest', text)
   -> progress(signal='objective', value=n) 순으로 src 'mission' 사건을 내고 bb.objective를 쓴다.
   사건 data 키는 agent.contracts.EVENT_DATA를 따른다(progress는 signal, value라 id는 value 자리의 n으로 대신한다).
@@ -27,6 +29,8 @@ SRC = 'mission'
 _DEFAULT_STABLE_READS = 2
 _DEFAULT_MIN_CHANGE = 0.25
 _DEFAULT_MIN_CHARS = 6
+STABLE_JITTER = 0.1
+"""연달은 두 읽기를 같은 글자로 보는 편집거리 비율 상한. 같은 문구를 다시 읽은 OCR 흔들림은 이 안이다."""
 
 
 def _normalize(text: Any) -> str:
@@ -127,7 +131,7 @@ class MissionMonitor:
         if len(norm) < q['min_chars'] or not norm:
             self._ignored += 1
             return
-        if self._run > 0 and edit_ratio(norm, self._cand) <= q['change']:
+        if self._run > 0 and edit_ratio(norm, self._cand) <= min(q['change'], STABLE_JITTER):
             self._run += 1
         else:
             self._run = 1

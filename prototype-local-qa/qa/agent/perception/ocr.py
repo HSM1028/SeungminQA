@@ -8,7 +8,7 @@ import io
 import os
 import shutil
 import subprocess
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, Optional, Sequence, Union
 
 import numpy as np
 from PIL import Image
@@ -44,22 +44,24 @@ class TesseractOcr:
 
     시간 초과·0이 아닌 종료 코드·실행 오류는 빈 문자열을 주고 errors를 올린다.
     preprocess가 참이면 읽기 전에 prepare()를 거친다(기본은 하지 않는다. 부르는 쪽이 정한다).
+    config는 명령줄 끝에 그대로 붙는 인자다(예: ['-c', 'tessedit_char_whitelist=0123456789M']).
     """
 
     def __init__(self, exe: Optional[str] = None, lang: str = 'eng', psm: int = 7,
                  timeout_s: float = 3.0, run: Callable[..., Any] = subprocess.run,
-                 preprocess: bool = False) -> None:
+                 preprocess: bool = False, config: Sequence[str] = ()) -> None:
         self.exe = find_tesseract(exe)
         self.lang = lang
         self.psm = psm
         self.timeout_s = timeout_s
         self.preprocess = preprocess
+        self.config = [str(c) for c in config]
         self._run = run
         self.errors = 0
         self.last_error: Optional[str] = None
 
     def _command(self) -> list[str]:
-        return [self.exe, 'stdin', 'stdout', '--psm', str(self.psm), '-l', self.lang]
+        return [self.exe, 'stdin', 'stdout', '--psm', str(self.psm), '-l', self.lang, *self.config]
 
     def _fail(self, why: str) -> str:
         self.errors += 1

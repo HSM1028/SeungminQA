@@ -50,7 +50,7 @@ DETECTORS = [
     ('FrameHitchDetector', '프레임 정지', 'perf', ('session_start', 'belief_change', 'perf_frame'),
      ('frame_hitch',)),
     ('StutterDetector', '스터터', 'perf', ('session_start', 'belief_change', 'perf_frame'), ('stutter',)),
-    ('MemoryGrowthDetector', '메모리 증가', 'perf', ('perf_sys',), ('memory_growth',)),
+    ('MemoryGrowthDetector', '메모리 증가', 'perf', ('belief_change', 'perf_sys'), ('memory_growth',)),
     ('LongLoadingDetector', '긴 로딩', 'perf', ('belief_change',), ('long_loading',)),
 ]
 _KIND_LABEL = {kind: label for _, label, _, _, kinds in DETECTORS for kind in kinds}

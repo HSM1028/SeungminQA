@@ -190,9 +190,14 @@ def _noise(i, amp):
     return ((i * 5) % 7 - 3) * amp / 3
 
 
+def mg(**kw):
+    """준비 시간 없는 메모리 증가 탐지기. 기울기·절반·히스테리시스 규칙만 볼 때 쓴다."""
+    return pd.MemoryGrowthDetector(warmup_s=0, **kw)
+
+
 class MemoryGrowthTest(unittest.TestCase):
     def test_growth_fires_once(self):
-        out = feed_all(pd.MemoryGrowthDetector(), mem_series(0, 600, 1000.0, 0.5))
+        out = feed_all(mg(), mem_series(0, 600, 1000.0, 0.5))
         self.assertEqual(len(out), 1)
         c = out[0]
         self.assertEqual((c['kind'], c['severity']), ('memory_growth', 'S2'))
@@ -201,21 +206,21 @@ class MemoryGrowthTest(unittest.TestCase):
         self.assertGreater(c['detail']['end_mb'], c['detail']['start_mb'])
 
     def test_flat_does_not_fire(self):
-        self.assertEqual(feed_all(pd.MemoryGrowthDetector(), mem_series(0, 700, 1000.0, 0.0)), [])
+        self.assertEqual(feed_all(mg(), mem_series(0, 700, 1000.0, 0.0)), [])
         slow = mem_series(0, 700, 1000.0, 0.1)                           # 분당 6 MB
-        self.assertEqual(feed_all(pd.MemoryGrowthDetector(), slow), [])
+        self.assertEqual(feed_all(mg(), slow), [])
 
     def test_falls_back_to_rss(self):
-        out = feed_all(pd.MemoryGrowthDetector(), mem_series(0, 600, 1000.0, 0.5, key='rss_mb'))
+        out = feed_all(mg(), mem_series(0, 600, 1000.0, 0.5, key='rss_mb'))
         self.assertEqual(len(out), 1)
 
     def test_too_few_samples(self):
         sparse = [ps(i * 10, private=1000.0 + i * 20) for i in range(61)]   # 60개, 분당 120 MB
-        self.assertEqual(feed_all(pd.MemoryGrowthDetector(), sparse), [])
-        self.assertEqual(len(feed_all(pd.MemoryGrowthDetector(min_samples=50), sparse)), 1)
+        self.assertEqual(feed_all(mg(), sparse), [])
+        self.assertEqual(len(feed_all(mg(min_samples=50), sparse)), 1)
 
     def test_none_values_are_skipped(self):
-        det = pd.MemoryGrowthDetector()
+        det = mg()
         self.assertEqual(det.feed(ps(1)), [])
         self.assertEqual(det.feed(E(2, 'perf_frame', {'ft_max': 1})), [])
 
@@ -223,11 +228,11 @@ class MemoryGrowthTest(unittest.TestCase):
         evs = mem_series(0, 600, 1000.0, 0.5)
         evs += mem_series(601, 650, 1300.0, 0.0)
         evs += [ps(1252 + i, private=1300.0 + 0.5 * (i + 1)) for i in range(600)]
-        self.assertEqual(len(feed_all(pd.MemoryGrowthDetector(), evs)), 2)
+        self.assertEqual(len(feed_all(mg(), evs)), 2)
 
     def test_steady_leak_with_noise_fires_once_when_window_fills(self):
         evs = [ps(i, private=1000.0 + 0.2 * i + _noise(i, 20)) for i in range(1801)]     # 분당 12 MB
-        out = feed_all(pd.MemoryGrowthDetector(), evs)
+        out = feed_all(mg(), evs)
         self.assertEqual(len(out), 1)
         self.assertGreaterEqual(out[0]['t1_ns'], 540 * NS)                           # 창 폭 0.9배에서 처음 판정한다
         self.assertLess(out[0]['t1_ns'], 600 * NS)
@@ -236,11 +241,11 @@ class MemoryGrowthTest(unittest.TestCase):
 
     def test_leak_after_loading_step_fires(self):
         evs = [ps(i, private=1000.0 if i < 30 else 1300.0 + 0.25 * (i - 30)) for i in range(1201)]   # 계단 뒤 분당 15 MB
-        self.assertEqual(len(feed_all(pd.MemoryGrowthDetector(), evs)), 1)
+        self.assertEqual(len(feed_all(mg(), evs)), 1)
 
     def test_one_step_then_flat_does_not_fire(self):
         evs = [ps(i, private=1000.0 + min(i, 30) * 3.0 + _noise(i, 10)) for i in range(631)]     # 30초에 90 MB 뒤 평탄
-        det = pd.MemoryGrowthDetector()
+        det = mg()
         self.assertEqual(feed_all(det, evs), [])
         self.assertGreater(det.judged, 0)
 
@@ -250,26 +255,78 @@ class MemoryGrowthTest(unittest.TestCase):
                 return 1000.0 + 160.0 * (i // 50) / 3                               # 50초마다 계단, 150초에 160 MB
             return 1160.0 - 60.0 * (i - 150) / 450
         evs = [ps(i, private=mb(i) + _noise(i, 10)) for i in range(601)]
-        self.assertEqual(feed_all(pd.MemoryGrowthDetector(), evs), [])
+        self.assertEqual(feed_all(mg(), evs), [])
 
     def test_noisy_leak_near_threshold_fires_only_once(self):
         evs = [ps(i, private=1000.0 + (11.0 / 60.0) * i + _noise(i, 40)) for i in range(1801)]   # 분당 11 MB
-        self.assertEqual(len(feed_all(pd.MemoryGrowthDetector(), evs)), 1)
+        self.assertEqual(len(feed_all(mg(), evs)), 1)
 
     def test_step_with_window_slope_over_threshold_is_blocked_by_halves(self):
         evs = [ps(i, private=1000.0 + (200.0 if i >= 270 else 0.0)) for i in range(701)]   # 270초에 200 MB 뒤 평탄
         window = [(i * NS, 1000.0 + (200.0 if i >= 270 else 0.0)) for i in range(541)]
-        self.assertGreater(pd._slope_per_min(window), 10)                  # 창 전체 기울기만으로는 낸다(전제)
-        det = pd.MemoryGrowthDetector()
+        self.assertGreater(pd._theil_sen_per_min(window), 10)                  # 창 전체 기울기만으로는 낸다(전제)
+        det = mg()
         self.assertEqual(feed_all(det, evs), [])
         self.assertGreater(det.judged, 0)
 
     def test_halves_failing_after_fire_does_not_rearm(self):
-        # 누수(분당 30 MB) → 200초 평탄 → 다시 누수. 평탄 동안 창 전체 기울기는 문턱 위(최소 15.6)이고
-        # 뒤 절반만 문턱 아래로 내려간다. 이때 풀어 버리면 같은 누수를 다시 낸다(풀면 3건).
+        # 누수(분당 30 MB) → 300초 평탄 → 다시 누수. 평탄 동안 창 전체 기울기는 문턱 아래로 내려가도 문턱의 절반
+        # 위에 머물고, 뒤 절반은 문턱 아래로 내려간다. 문턱에서 바로 풀면 같은 누수를 다시 낸다.
         def mb(i):
-            return 1000.0 + 0.5 * i if i <= 600 else 1300.0 if i <= 800 else 1300.0 + 0.5 * (i - 800)
-        self.assertEqual(len(feed_all(pd.MemoryGrowthDetector(), [ps(i, private=mb(i)) for i in range(1401)])), 1)
+            return 1000.0 + 0.5 * i if i <= 600 else 1300.0 if i <= 900 else 1300.0 + 0.5 * (i - 900)
+        self.assertEqual(len(feed_all(mg(), [ps(i, private=mb(i)) for i in range(1801)])), 1)
+
+    def test_samples_in_warmup_after_first_gameplay_are_not_used(self):
+        # 게임 진입 로딩(0~60초에 2500 MB) 뒤 평탄. 시작부터 보면 계단이 창을 끌지만 처음 gameplay 뒤 120초는 쓰지 않는다
+        evs = [belief(20, 'gameplay')] + [ps(i, private=5000.0 + 2500.0 * min(i, 60) / 60 + _noise(i, 20))
+                                          for i in range(1201)]
+        det = pd.MemoryGrowthDetector()
+        self.assertEqual(feed_all(det, evs), [])
+        self.assertGreater(det.judged, 0)
+
+    def test_first_judgement_waits_for_warmup_and_span(self):
+        evs = [belief(20, 'gameplay')] + mem_series(0, 1200, 1000.0, 0.5)
+        out = feed_all(pd.MemoryGrowthDetector(), evs)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]['t0_ns'], 140 * NS)                        # gameplay 20초 + 준비 120초
+        self.assertEqual(out[0]['t1_ns'], 680 * NS)                        # 그로부터 540초
+
+    def test_samples_before_any_belief_are_reanchored_on_gameplay(self):
+        evs = mem_series(0, 99, 1000.0, 0.0) + [belief(100, 'menu'), belief(150, 'gameplay')]
+        evs += mem_series(100, 1100, 1000.0, 0.5)
+        out = feed_all(pd.MemoryGrowthDetector(), evs)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]['t0_ns'], 270 * NS)                        # 첫 표본(0초)이 아니라 gameplay(150초) 기준
+
+    def test_reanchor_drops_samples_collected_under_the_provisional_anchor(self):
+        # 믿음 없이 300초(120~300초 표본이 창에 쌓인다) → gameplay. 앞 표본이 남으면 창 시작이 120초가 된다
+        evs = mem_series(0, 300, 1000.0, 0.0) + [belief(301, 'gameplay')] + mem_series(301, 1100, 1000.0, 0.5)
+        out = feed_all(pd.MemoryGrowthDetector(), evs)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]['t0_ns'], 421 * NS)
+
+    def test_reanchor_rearms_after_a_provisional_candidate(self):
+        # 믿음 없이 누수 → 임시 기준으로 1건 → gameplay가 와서 다시 잡으면 이어지는 누수를 새 창에서 또 낸다
+        evs = mem_series(0, 700, 1000.0, 0.5) + [belief(701, 'gameplay')] + mem_series(701, 1500, 1350.0, 0.5)
+        out = feed_all(pd.MemoryGrowthDetector(), evs)
+        self.assertEqual([c['t0_ns'] for c in out], [120 * NS, 821 * NS])
+
+    def test_only_the_first_gameplay_sets_the_anchor(self):
+        evs = [belief(0, 'gameplay'), belief(200, 'loading'), belief(230, 'gameplay')] + mem_series(0, 900, 1000.0, 0.5)
+        out = feed_all(pd.MemoryGrowthDetector(), evs)
+        self.assertEqual(out[0]['t0_ns'], 120 * NS)                        # 230초가 아니라 0초 기준
+
+    def test_without_beliefs_first_sample_is_the_anchor(self):
+        out = feed_all(pd.MemoryGrowthDetector(), mem_series(0, 700, 1000.0, 0.5))
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]['t0_ns'], 120 * NS)
+
+    def test_theil_sen_ignores_a_short_step_and_thins(self):
+        pts = [(i * NS, 1000.0 + (2000.0 if i >= 570 else 0.0)) for i in range(600)]   # 끝 30초에 큰 계단
+        self.assertLess(pd._theil_sen_per_min(pts), 1.0)
+        line = [(i * NS, 1000.0 + 0.2 * i) for i in range(600)]                       # 분당 12 MB, 100점으로 솎음
+        self.assertAlmostEqual(pd._theil_sen_per_min(line), 12.0, places=6)
+        self.assertEqual(pd._theil_sen_per_min([(0, 1.0)]), 0.0)
 
 
 class LongLoadingTest(unittest.TestCase):
