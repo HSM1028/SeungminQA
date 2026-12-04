@@ -497,7 +497,8 @@
           "pattern": "NEW GAME|LIFE PATH|난이도|DIFFICULTY",
           "note": "New Game 뒤 난이도 선택·캐릭터 생성(생애 경로) 화면. 메인 메뉴에서 Continue 대신 잘못 눌렀을 때 나온다"
         }
-      ]
+      ],
+      "note": "주의(12-05): 규칙이 없고 rules_only도 아니다. kNN 라벨만 넣으면 미니맵 경로가 거짓으로 보일 때 gameplay의 route_visible 규칙(0.9)이 먼저 맞아 gameplay로 읽힌다. 라벨을 넣을 때는 템플릿 규칙을 함께 만들고 rules_only에 넣는다"
     },
     "death": {
       "class": "dead",
