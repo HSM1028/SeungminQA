@@ -7,13 +7,21 @@
 MarkerDistReader가 SlowPerception처럼 스레드로 돌며 블랙보드에 쓴다:
 bb['objective_dist'] = {'m': 이번 읽기(int|None), 'raw': OCR 원문, 'valid': 형식에 맞았는가, 't_ns': 프레임 시각,
                         'stable_m': 확정값(int|None), 'stable_t_ns': 확정한 읽기의 프레임 시각, 'reads': OCR을 돌린 횟수}
-(통째로 바꿔 쓴다). stable_m은 형식에 맞는 같은 값이 연달아 두 번 읽힐 때 생긴다. 지금 stable_m과 jump_m(100 M)보다
-크게 다른 값은 jump_reads(4)번 연달아 읽혀야 한다: 14차(20261205-050046) 1000번 읽기에서 마커가 화면 오른쪽 끝에 붙은 '500M'을
-'300M'·'200M'으로 2~3번 연달아 잘못 읽어 두 번 규칙으로는 가짜 확정이 3번 났다. 걸어서는 1~2초에 100 M를 못 간다(목표가 바뀌면 2초 늦게 확정된다).
-그 큰 변화가 의심스러운 읽기(마커가 화면 가장자리에 붙어 있다(edge가 'none'이 아님), 또는 읽은 숫자가 지금 stable_m 숫자의 일부라
-자리가 빠진 꼴이다: 500 -> '00'·'0'·'50')이면 suspect_reads(10, 2 Hz로 5초)번이 필요하다: 21차(20261205-070830) 382~385초에 오른쪽 끝에
-붙은 마커의 '500M'을 상자가 프레임 안인데도 '0M'·'00M'으로 4번 넘게 연달아 읽어 0 M가 확정됐다(앞의 '50'이 베이지 벽 위 이진화에서 사라진다).
-막지 않고 늦추기만 하므로 진짜로 그 값이면(목표가 바뀌어 50 M) 5초 뒤 확정된다. 사이에 틀리거나 다른 값이 끼면 짝만 끊기고
+(통째로 바꿔 쓴다). stable_m은 형식에 맞는 같은 값이 연달아 두 번 읽힐 때 생긴다.
+큰 변화: 지금 stable_m과의 차이가 jump_m(50 M) + walk_mps(10 m/s) x (stable_t_ns부터 지난 초)보다 크면 짧은 시간에 걸어서 못 가는
+변화다. 그런 값은 jump_reads(10, 2 Hz로 5초)번 이어져야 확정한다. 이어짐은 앞 읽기와 jump_band_m(25 M, 한 칸) 안이면 센다(걸으면서 475 -> 450으로
+줄어도 이어진다). 형식에 맞지 않은 읽기는 이 이어짐을 끊지 않고 건너뛴다(가장자리 마커는 '500'·'560M' 같은 오독이 섞인다).
+마커가 화면 끝에 붙거나 밝은 배경이면 같은 오독이 몇 번씩 이어진다: 14차(20261205-050046) 오른쪽 끝 '500M'을 '300M'·'200M'으로 2~3번,
+21차(20261205-070830) 382~385초 오른쪽 끝 '500M'을 '0M'·'00M'으로 4번 넘게(상자는 프레임 안, 앞의 '50'이 베이지 벽 위 이진화에서 사라짐),
+21차 375·401초 '600M' 두 번. 시간 여유를 두는 까닭: 사람 녹화 20261204-000857은 마커가 안 보이는 동안 걸어 650 -> 475(11초),
+375 -> 80(25초)처럼 크게 줄었고, 801초 목표가 바뀐 뒤에는 가장자리 마커가 500·550·600을 오가며 실제로 475·450으로 줄었다.
+시간 여유 없이 10번 연속만 요구하면 이 확정들이 아예 안 났다. 이 규칙으로는 191·824초에 확정된다(옛 규칙 187·803초).
+대가: 확정값이 오래 묵은 뒤(마커가 오래 안 보임)의 오독은 그만큼 쉽게 들어온다(20초 묵으면 250 M 차이까지 두 번).
+격자(카드 grid_m, grid_from_m): grid_from_m 이상인 값이 grid_m의 배수가 아니면 형식에 맞지 않은 읽기로 본다(m None, 짝을 끊는다).
+사이버펑크는 100 M 이상을 25 M 단위로 보인다(사람 녹화 20261204-000857: 950·900·…·650, 475·450·425·400·375, 550·500만 두 번 넘게
+이어졌고 730·590·508·460·430·153은 한두 번 튄 오독). 20차(20261205-065130) 왼쪽 끝 '500M'을 '590M'으로 읽은 확정 3번이 이것으로 걸린다.
+100 M 아래는 단위가 잘다(100·90·…·50·40·35·…·15·10, 15·16). 카드에 grid_m이 없으면 검사하지 않는다.
+사이에 틀리거나 다른 값이 끼면 짝만 끊기고
 지난 stable_m은 그대로 둔다(낡았는지는 읽는 쪽이 stable_t_ns로 본다). 마커가 안 보인 프레임은 OCR을 돌리지 않고 짝도 건드리지 않는다.
 stable_m이 바뀔 때 사건 perception/objective_dist{m, raw, t_ns}를 낸다.
 
@@ -24,7 +32,7 @@ from __future__ import annotations
 import re
 import threading
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Mapping, Optional
 
 import cv2
@@ -53,9 +61,12 @@ class DistParams:
     chars: str = '0123456789M'
     pattern: str = r'^(\d{1,4})M$'
     hz: float = 2.0
-    jump_m: int = 100           # 아래 다섯은 카드에서 읽지 않는다(실측으로 정한 판정 규칙)
-    jump_reads: int = 4
-    suspect_reads: int = 10
+    grid_m: Optional[int] = None    # grid_from_m 이상의 거리는 grid_m의 배수여야 한다. None이면 검사하지 않는다
+    grid_from_m: int = 100
+    jump_m: int = 50            # 아래 여섯은 카드에서 읽지 않는다(실측으로 정한 판정 규칙)
+    jump_reads: int = 10
+    jump_band_m: int = 25
+    walk_mps: float = 10.0
     near_band_m: int = 100
     near_tol_m: int = 5
 
@@ -71,6 +82,8 @@ class DistParams:
             chars=str(spec.get('chars', d.chars)),
             pattern=str(spec.get('pattern', d.pattern)),
             hz=float(spec.get('hz', d.hz)),
+            grid_m=int(spec['grid_m']) if spec.get('grid_m') is not None else None,
+            grid_from_m=int(spec.get('grid_from_m', d.grid_from_m)),
         )
 
 
@@ -105,24 +118,19 @@ def binarize(crop: np.ndarray, params: DistParams) -> np.ndarray:
     return cv2.copyMakeBorder(b, _BORDER, _BORDER, _BORDER, _BORDER, cv2.BORDER_CONSTANT, value=255)
 
 
-def dropped_digits(raw: str, stable_m: Optional[int]) -> bool:
-    """읽은 숫자가 stable_m 숫자보다 짧고 그 안에 들어 있다(자리가 빠진 꼴: 500 -> '00', '0', '50')."""
-    if stable_m is None:
-        return False
-    digits, ref = re.sub(r'\D', '', str(raw)), str(stable_m)
-    return 0 < len(digits) < len(ref) and digits in ref
-
-
 def parse_dist(text: str, params: DistParams) -> Optional[int]:
-    """공백을 뺀 글자 전체가 pattern과 맞으면 첫 묶음의 정수, 아니면 None."""
+    """공백을 뺀 글자 전체가 pattern과 맞으면 첫 묶음의 정수, 아니면 None. 격자(grid_m) 밖의 값도 None."""
     s = ''.join(str(text).split())
     m = re.match(params.pattern, s)
     if m is None or m.end() != len(s):
         return None
     try:
-        return int(m.group(1))
+        v = int(m.group(1))
     except (IndexError, ValueError):
         return None
+    if params.grid_m and v >= params.grid_from_m and v % params.grid_m:
+        return None
+    return v
 
 
 # ---------------------------------------------------------------- 읽는 스레드
@@ -156,7 +164,9 @@ class MarkerDistReader:
         self._reads = 0
         self._run_m: Optional[int] = None        # 연달아 형식에 맞게 읽힌 같은 값
         self._run_len = 0                         # 그 값이 연달아 읽힌 횟수
-        self._suspect = 0                         # 큰 변화이면서 의심스러운 읽기 수(가장자리·빠진 자리)
+        self._far_m: Optional[int] = None        # 큰 변화 읽기의 마지막 값
+        self._far_len = 0                         # 큰 변화 읽기가 jump_band_m 안에서 이어진 횟수
+        self._off_grid = 0                        # 형식은 맞지만 격자 밖이라 버린 읽기 수
         self._stable_m: Optional[int] = None
         self._stable_t_ns: Optional[int] = None
         self._stop = threading.Event()
@@ -171,6 +181,14 @@ class MarkerDistReader:
             return True
         p = self._params
         return max(m, prev) < p.near_band_m and abs(m - prev) <= p.near_tol_m
+
+    def _far_change(self, m: int, t_ns: int) -> bool:
+        """stable_m에서 jump_m + walk_mps x (stable_t_ns부터 지난 초)보다 크게 바뀐 값이다(짧은 시간에 걸어서 못 가는 변화)."""
+        if self._stable_m is None or self._stable_t_ns is None:
+            return False
+        p = self._params
+        allow = p.jump_m + p.walk_mps * max(0.0, (t_ns - self._stable_t_ns) / 1e9)
+        return abs(m - self._stable_m) > allow
 
     @property
     def available(self) -> bool:
@@ -197,8 +215,7 @@ class MarkerDistReader:
             self._last_frame_id = frame.frame_id
             try:
                 image = np.asarray(frame.image)
-                obs = detect_marker(image, self._marker)
-                crop = label_crop(image, obs, self._params)
+                crop = label_crop(image, detect_marker(image, self._marker), self._params)
                 binary = binarize(crop, self._params) if crop is not None else None
             except Exception as ex:
                 self._fail(ex)
@@ -223,16 +240,22 @@ class MarkerDistReader:
                 self._times.append((self._clock() - began) / 1e6)
                 self._reads += 1
                 m = parse_dist(raw, self._params)
+                if m is None and parse_dist(raw, replace(self._params, grid_m=None)) is not None:
+                    self._off_grid += 1
                 if m is None:
                     self._run_m, self._run_len = None, 0
                 else:
                     self._run_len = self._run_len + 1 if self._agrees(m, self._run_m) else 1
                     self._run_m = m
-                    p = self._params
-                    far = self._stable_m is not None and abs(m - self._stable_m) > p.jump_m
-                    suspect = far and (obs.edge != 'none' or dropped_digits(raw, self._stable_m))
-                    self._suspect += suspect
-                    if self._run_len >= (p.suspect_reads if suspect else p.jump_reads if far else 2):
+                    if self._far_change(m, frame.t_ns):
+                        self._far_len = self._far_len + 1 if (self._far_m is not None and
+                                                              abs(m - self._far_m) <= self._params.jump_band_m) else 1
+                        self._far_m = m
+                        confirm = self._far_len >= self._params.jump_reads
+                    else:
+                        self._far_m, self._far_len = None, 0
+                        confirm = self._run_len >= 2
+                    if confirm:
                         changed = m != self._stable_m
                         self._stable_m = m
                         self._stable_t_ns = frame.t_ns
@@ -284,5 +307,5 @@ class MarkerDistReader:
             p50, p95 = (np.percentile(times, [50, 95]) if times else (0.0, 0.0))
             return {'processed': self._processed, 'errors': self._errors,
                     'last_error': self._last_error, 'available': self._available,
-                    'reads': self._reads, 'stable_m': self._stable_m, 'suspect_reads': self._suspect,
+                    'reads': self._reads, 'stable_m': self._stable_m, 'off_grid_reads': self._off_grid,
                     'ocr_p50_ms': float(p50), 'ocr_p95_ms': float(p95)}

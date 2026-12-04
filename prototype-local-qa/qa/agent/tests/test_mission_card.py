@@ -386,10 +386,18 @@ class MarkerDistCardTest(unittest.TestCase):
             ('pattern not str', {'pattern': 5}, 'pattern'),
             ('hz zero', {'hz': 0}, 'hz'),
             ('ref_width zero', {'ref_width': 0}, 'ref_width'),
+            ('grid zero', {'grid_m': 0}, 'grid_m'),
+            ('grid float', {'grid_m': 2.5}, 'grid_m'),
+            ('grid_from negative', {'grid_from_m': -1}, 'grid_from_m'),
+            ('grid_from str', {'grid_from_m': 'x'}, 'grid_from_m'),
         ]
         for label, change, text in cases:
             with self.subTest(label=label):
                 self.assertProblem(self.dist_card(**change), f'marker_dist.{text}')
+
+    def test_grid_accepted(self):
+        self.assertEqual(validate_card(self.dist_card(grid_m=25, grid_from_m=100)), [])
+        self.assertEqual(validate_card(self.dist_card(grid_m=None)), [])
 
     def test_not_object(self):
         self.assertProblem(card(None, quest_marker=MARKER, marker_dist=[1]), 'perception.marker_dist: 객체가 아님')
