@@ -7,8 +7,8 @@ from agent.bt import default_registry, load_tree, validate_tree
 from agent.contracts import EVENT_DATA, EVENT_KINDS, MAX_MOVE, Observation, Status
 from agent.runtime.leaves import look_units
 from agent.runtime.route_leaves import (END_HOLD_MS, LOOK_SETTLE_MS, MATCH_DEG, MAX_SHIFT_DEG, REANCHOR_DEG,
-                                        RESYNC_MS, SWITCH_N, YAW_MEMORY_MS, FollowMinimapRoute, RouteDetour, RouteSteer, _diff,
-                                        register_route_leaves)
+                                        RESYNC_MS, SWITCH_N, YAW_MEMORY_MS, FollowMinimapRoute, RouteDetour, RouteSteer, StallWatch,
+                                        _diff, register_route_leaves, thumb_diff)
 from agent.tests.simgame import sim_card
 from agent.world.gamecard import GameCard
 
@@ -83,7 +83,7 @@ class Rig:
         self.sent.append(intent)
         return intent.kind not in self.refuse
 
-    def observe(self, bearing=None, state='gameplay', visible=True, dt_ms=100, branches=None) -> None:
+    def observe(self, bearing=None, state='gameplay', visible=True, dt_ms=100, branches=None, thumb=None) -> None:
         self.frame += 1
         self.t_ms += dt_ms
         signals = {'route_visible': visible}
@@ -91,6 +91,8 @@ class Rig:
             signals['route_bearing'] = bearing
         if branches is not None:
             signals['route_branches'] = branches
+        if thumb is not None:
+            signals['route_thumb'] = thumb
         self.snap['obs'] = Observation(int(self.t_ms * MS), self.frame, state, 1.0, signals)
         self.ctx.now_ns = int(self.t_ms * MS)
 
@@ -737,13 +739,17 @@ class RouteDetourTest(unittest.TestCase):
 DETOUR = {'bout_ms': 5000, 'step_deg': 40, 'max_deg': 120, 'flip_deg': 500, 'walk_ms': 1000}
 
 
-def detour_card(jump=False, **over) -> GameCard:
+def detour_card(jump=False, stall=None, detour=True, **over) -> GameCard:
     card = sim_card()
     card['screen'] = {'hud_rois': {'minimap': [0.85, 0.035, 0.969, 0.27]}}
     card['perception'] = {'minimap_route': {
         'arrow': {'hsv_lo': [50, 100, 100], 'hsv_hi': [70, 255, 255], 'area_px': [10, 200]},
         'route': {'hsv_lo': [5, 100, 100], 'hsv_hi': [25, 255, 255], 'min_extent_px': 10, 'min_area_px': 20},
         'look_px': 5, 'seed_slack_px': 12, 'detour': dict(DETOUR, **over)}}
+    if stall is not None:
+        card['perception']['minimap_route']['stall'] = dict(stall)
+    if not detour:
+        del card['perception']['minimap_route']['detour']
     card['controls']['look'] = {'units_per_degree': 20}
     card['controls']['sprint'] = {'key': 'shift'}
     if not jump:
@@ -2153,6 +2159,150 @@ class SingleBranchBiasTest(unittest.TestCase):
         rig.step(4.0, branches=[4.0])                                      # 갈래 하나: 근접으로 잇는다
         self.assertEqual(self.got(rig), [('ok', 0.0)])
         self.assertTrue(_diff(rig.leaf._steer._prev, 4.0) < 1e-9)
+
+
+class ThumbDiffTest(unittest.TestCase):
+    def test_mean_digit_difference(self):
+        self.assertEqual(thumb_diff('a' * 256, 'a' * 256), 0.0)
+        self.assertEqual(thumb_diff('ab', 'ba'), 1.0)
+        self.assertEqual(thumb_diff('00', '0f'), 7.5)
+        self.assertEqual(thumb_diff('aB', 'ab'), 0.0)                      # 대문자도 16진이다
+
+    def test_invalid_inputs_are_none(self):
+        for a, b in ((None, 'aa'), ('aa', None), (1, 1), ('aa', 'aaa'), ('', ''), ('ag', 'aa'), ('aa', 'a-'), (b'aa', b'aa')):
+            with self.subTest(a=a, b=b):
+                self.assertIsNone(thumb_diff(a, b))
+
+
+STALL = {'top_band': 0.1, 'arrow_r_px': 20, 'lag_ms': 500, 'still_max': 0.5, 'stall_ms': 2000}
+THUMB = 'a' * 256
+
+
+def watch(**over) -> StallWatch:
+    sw = StallWatch()
+    sw.configure(**dict({k: STALL[k] for k in ('lag_ms', 'still_max', 'stall_ms')}, **over))
+    return sw
+
+
+def feed(sw, t_ms, thumb=THUMB, walking=True):
+    return sw.update(int(t_ms * MS), thumb, walking)
+
+
+class StallWatchTest(unittest.TestCase):
+    def test_still_for_stall_ms_hits_once_and_resets(self):
+        sw = watch()
+        hits = [(t, feed(sw, t)) for t in range(0, 2100, 100)]
+        self.assertEqual([t for t, h in hits if h], [2000])                # 기준(lag 500 전)은 0부터, 0 + 2000
+        self.assertEqual(dict(hits)[2000], {'ms': 2000, 'diff': 0.0})
+        later = {t: feed(sw, t) for t in range(2100, 4200, 100)}           # 기억을 지웠다: 2100부터 새로 센다
+        self.assertEqual([t for t, h in later.items() if h], [4100])
+        self.assertEqual(later[4100], {'ms': 2000, 'diff': 0.0})
+
+    def test_no_reference_before_the_lag(self):
+        sw = watch(stall_ms=500)
+        self.assertEqual([feed(sw, t) for t in range(0, 500, 100)], [None] * 5)
+        self.assertEqual(feed(sw, 500), {'ms': 500, 'diff': 0.0})
+
+    def test_small_diff_counts_as_still(self):
+        sw = watch()
+        got = [feed(sw, t, THUMB if t % 200 else 'a' * 255 + 'b') for t in range(0, 2100, 100)]
+        self.assertEqual(got[-1], {'ms': 2000, 'diff': 0.004})
+
+    def test_one_changed_frame_resets_the_still_time(self):
+        sw = watch()
+        got = {t: feed(sw, t, 'f' * 256 if t >= 2000 else THUMB) for t in range(0, 5000, 100)}
+        self.assertEqual([t for t, h in got.items() if h], [4000])         # 바뀐 뒤 새 그림이 기준이 되는 2000에서 2000 더
+        self.assertEqual(got[4000], {'ms': 2000, 'diff': 0.0})
+
+    def test_not_walking_resets(self):
+        sw = watch()
+        got = {t: feed(sw, t, walking=t != 1600) for t in range(0, 4000, 100)}
+        self.assertIsNone(got[1600])
+        self.assertEqual([t for t, h in got.items() if h], [3700])         # 1700부터 다시 센다
+
+    def test_invalid_thumb_resets(self):
+        sw = watch()
+        got = {t: feed(sw, t, None if t == 1600 else THUMB) for t in range(0, 4000, 100)}
+        self.assertEqual([t for t, h in got.items() if h], [3700])
+
+    def test_time_going_backward_resets(self):
+        sw = watch()
+        for t in range(0, 1600, 100):
+            self.assertIsNone(feed(sw, t))
+        self.assertIsNone(feed(sw, 1000))                                  # 뒤로 갔다
+        got = {t: feed(sw, t) for t in range(1100, 3500, 100)}
+        self.assertEqual([t for t, h in got.items() if h], [3100])
+
+    def test_unmeasurable_diff_is_not_still(self):
+        sw = watch()
+        got = [feed(sw, t, 'zz' if t >= 1000 else THUMB) for t in range(0, 4000, 100)]
+        self.assertEqual(got, [None] * 40)                                 # 길이가 다른 그림은 잴 수 없다
+
+
+class StallLeafTest(unittest.TestCase):
+    @staticmethod
+    def walk(rig, n, thumb=lambda k: THUMB):
+        for k in range(n):
+            rig.step(0.0, thumb=thumb(k))
+
+    def test_still_thumb_while_walking_starts_a_detour_once(self):
+        rig = detour_rig(detour_card(stall=STALL))
+        self.walk(rig, 21)                                                 # 100 ms 틱: 200부터 걸어 2200에 2000 ms
+        self.assertEqual(kinds(rig, 'route_stall'), [])
+        self.assertEqual(kinds(rig, 'route_detour'), [])
+        status, sent = rig.step(0.0, thumb=THUMB)
+        self.assertEqual(status, R)
+        self.assertEqual(kinds(rig, 'route_stall'), [{'ms': 2000, 'diff': 0.0}])
+        self.assertEqual(len(kinds(rig, 'route_detour')), 1)
+        self.assertEqual(kinds(rig, 'route_detour')[0]['kind'], 'turn')
+        self.assertEqual(sent[:2], [('release', 'w'), ('release', 'shift')])
+        self.walk(rig, 20)                                                 # 돌아가는 동안(턴 2틱 + 걷기 1000 ms)은 새 감지가 없다
+        self.assertEqual(len(kinds(rig, 'route_stall')), 1)
+
+    def test_stall_hits_again_after_the_detour_when_still_stuck(self):
+        rig = detour_rig(detour_card(stall=STALL))
+        self.walk(rig, 22)                                                 # 첫 감지 2200
+        self.walk(rig, 32)                                                 # 걷기가 3300에 끝나고 3400부터 다시 센다: 5400에 둘째 감지
+        self.assertEqual(len(kinds(rig, 'route_stall')), 2)
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_detour_end')], ['walked'])
+        self.assertEqual([(e['step'], e['bout']) for e in kinds(rig, 'route_detour')][:2], [(1, 1), (2, 1)])
+
+    def test_changing_thumbs_do_not_stall(self):
+        rig = detour_rig(detour_card(stall=STALL))
+        self.walk(rig, 80, thumb=lambda k: '0123456789abcdef'[k % 16] * 256)
+        self.assertEqual(kinds(rig, 'route_stall'), [])
+        self.assertEqual(kinds(rig, 'route_detour'), [])
+
+    def test_no_stall_key_or_no_detour_means_no_stall(self):
+        for card in (detour_card(), detour_card(stall=STALL, detour=False)):
+            rig = detour_rig(card)
+            self.walk(rig, 60)
+            self.assertEqual(kinds(rig, 'route_stall'), [])
+            self.assertEqual(kinds(rig, 'route_detour'), [])
+
+    def test_missing_thumb_signal_does_not_stall(self):
+        rig = detour_rig(detour_card(stall=STALL))
+        for _ in range(60):
+            rig.step(0.0)
+        self.assertEqual(kinds(rig, 'route_stall'), [])
+
+    def test_not_walking_is_not_a_stall(self):
+        rig = detour_rig(detour_card(stall=STALL))
+        for _ in range(60):
+            rig.step(0.0, thumb=THUMB, state='paused')                     # gameplay가 아니면 걷지 않고 기억도 쌓지 않는다
+        self.assertEqual(kinds(rig, 'route_stall'), [])
+        rig = detour_rig(detour_card(stall=STALL))
+        self.walk(rig, 15)
+        rig.step(0.0, thumb=THUMB, state='paused')                         # _stop이 기억을 지운다
+        self.walk(rig, 14)                                                 # 지우지 않았다면 2200에 감지된다(새로 세면 3800)
+        self.assertEqual(kinds(rig, 'route_stall'), [])
+
+    def test_halt_resets_the_watch(self):
+        rig = detour_rig(detour_card(stall=STALL))
+        self.walk(rig, 15)
+        rig.halt()
+        self.walk(rig, 15)                                                 # halt 뒤에는 새로 센다(이어 셌다면 여기서 감지된다)
+        self.assertEqual(kinds(rig, 'route_stall'), [])
 
 
 if __name__ == '__main__':

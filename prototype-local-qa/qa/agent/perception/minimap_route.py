@@ -22,6 +22,9 @@
    21번쯤 뒤돌았다). 화살표가 선을 가려 고리가 따로 떨어진 덩어리가 되므로 화살표 근처의 덩어리를 모두 본다. 이 경우
    (경로를 등지고 섰을 때 등)에는 화살표 옆 구역 테두리도 갈래로 낄 수 있다. 그 밖의 경우는 그대로다.
 
+카드에 stall이 있으면 막힘 감지용 신호 route_thumb(미니맵 16x16 4비트 축소 그림, route_thumb)도 낸다. 걸으면 미니맵이 화살표 밑에서
+흐르므로 이 그림이 한동안 안 변하면 벽에 걸린 것이다(화면 움직임은 벽 모서리에서 계속 커서 막힘으로 안 잡혔다).
+
 입력 프레임은 (H, W, 3) uint8 RGB다(harness.capture, contracts.Frame과 같다). roi는 (x0, y0, x1, y1) 프레임 비율.
 params는 detect_route의 필수 키워드 인자다. 호출자가 functools.partial(detect_route, params=...)로 감싸 쓴다.
 
@@ -36,6 +39,7 @@ from typing import Callable, Mapping, Optional, Sequence
 import cv2
 import numpy as np
 
+THUMB_N = 16              # route_thumb 축소 그림의 한 변(칸)
 INNER_BEHIND_DEG = 90.0   # 바깥 원의 유일한 갈래가 이보다 더 뒤(|각도|)를 향할 때만 안쪽 원 갈래를 더한다
 
 @dataclass(frozen=True)
@@ -271,14 +275,38 @@ def detect_route(rgb: np.ndarray, roi: Sequence[float], *, params: RouteParams) 
     return RouteObs(arrow=arrow, visible=True, angle_deg=angle, dist_px=dmin, path_px=len(path), branches=branches)
 
 
+def route_thumb(rgb: np.ndarray, roi: Sequence[float], arrow: Optional[tuple[float, float]], *,
+                top_band: float, bottom_band: float, arrow_r_px: int) -> str:
+    """ROI를 흐린 회색 16x16 4비트(0..15) 그림으로 줄여 256자 소문자 16진 문자열(행 우선)로 낸다. 같은 그림이면 같은 문자열이다.
+    위 top_band 비율(시계)·아래 bottom_band 비율(글자 띠)의 행과 화살표(ROI 픽셀 (x, y), None이면 ROI 가운데) 둘레 반지름
+    arrow_r_px의 원판은 0으로 가린다(걸어도 안 움직이는 부분이라 그림이 늘 같아 보이게 하므로)."""
+    h, w = rgb.shape[:2]
+    x0, y0, x1, y1 = int(roi[0] * w), int(roi[1] * h), int(roi[2] * w), int(roi[3] * h)
+    crop = np.ascontiguousarray(rgb[y0:y1, x0:x1, :3])
+    if crop.size == 0:
+        return '0' * (THUMB_N * THUMB_N)
+    ch, cw = crop.shape[:2]
+    gray = cv2.GaussianBlur(cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY).astype(np.float32), (3, 3), 0)
+    mask = np.ones((ch, cw), np.float32)
+    mask[:int(top_band * ch)] = 0
+    mask[int((1.0 - bottom_band) * ch):] = 0
+    cx, cy = (cw // 2, ch // 2) if arrow is None else (int(round(arrow[0])), int(round(arrow[1])))
+    cv2.circle(mask, (cx, cy), int(arrow_r_px), 0, -1)
+    small = cv2.resize(gray * mask, (THUMB_N, THUMB_N), interpolation=cv2.INTER_AREA)
+    digits = np.clip(small.astype(np.int32) // 16, 0, 15)
+    return ''.join('0123456789abcdef'[v] for v in digits.ravel().tolist())
+
+
 def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
     """카드 perception.minimap_route spec(GameCard.minimap_route())로 프레임 -> 신호 dict 함수를 만든다.
 
     반환 키: route_visible(bool), route_bearing(float 도. 0 정면, + 오른쪽. 경로가 안 보이면 0.0).
     카드에 branch_ring_px(> 0)가 있을 때만 route_branches(list[float] 도. 첫 원소가 route_bearing, 안 보이면 [])를 더한다.
+    카드에 stall이 있을 때만 route_thumb(str 256자 16진. route_thumb 참고)을 더한다. 경로가 안 보이는 프레임에도 낸다.
     """
     roi = tuple(float(v) for v in spec['roi'])
     params = RouteParams.from_spec(spec)
+    stall = spec.get('stall')
 
     def signals(image: np.ndarray) -> dict:
         obs = detect_route(image, roi, params=params)
@@ -288,6 +316,9 @@ def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
         }
         if params.branch_ring_px > 0:
             out['route_branches'] = list(obs.branches) if obs.visible else []
+        if stall:
+            out['route_thumb'] = route_thumb(image, roi, obs.arrow, top_band=float(stall['top_band']),
+                                             bottom_band=params.bottom_band, arrow_r_px=int(stall['arrow_r_px']))
         return out
 
     return signals
