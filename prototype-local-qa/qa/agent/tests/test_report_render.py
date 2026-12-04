@@ -375,7 +375,7 @@ class MappedSessionTest(RenderCase):
         self.assertEqual(table_row(md, '정지')[4], '1')
         self.assertEqual(table_row(md, '프레임 정지')[4], '1')
         self.assertEqual(table_row(md, '크래시·멈춤')[4], '0')                  # 타임라인에 없는 묶음은 세지 않는다
-        self.assertEqual(table_row(md, '메모리 증가')[1:3], ['가동', '3'])
+        self.assertEqual(table_row(md, '메모리 증가')[1:3], ['가동', '6'])   # perf_sys 3 + belief_change 3
         self.assertEqual(table_row(md, '소프트락')[1:3], ['입력 없음', '0'])
         self.assertNotIn('출처: ', md)                                           # 출처는 표의 열이다
         self.assertIn('정지·검은 화면·프레임 정지·스터터는 믿음 부류가 gameplay일 때만 판정한다.', md)

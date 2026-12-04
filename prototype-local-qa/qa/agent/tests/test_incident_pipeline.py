@@ -221,7 +221,7 @@ class DetectorKindsTableTest(unittest.TestCase):
             'ObjectiveBlockedDetector': (('objective_start', 'objective_blocked'), ('objective_blocked',)),
             'FrameHitchDetector': (('session_start', 'belief_change', 'perf_frame'), ('frame_hitch',)),
             'StutterDetector': (('session_start', 'belief_change', 'perf_frame'), ('stutter',)),
-            'MemoryGrowthDetector': (('perf_sys',), ('memory_growth',)),
+            'MemoryGrowthDetector': (('belief_change', 'perf_sys'), ('memory_growth',)),
             'LongLoadingDetector': (('belief_change',), ('long_loading',)),
         }
         got = {type(x).__name__: (x.INPUT_KINDS, x.CANDIDATE_KINDS)
