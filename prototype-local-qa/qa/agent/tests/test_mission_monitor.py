@@ -88,6 +88,18 @@ class QuestTest(unittest.TestCase):
         r.read('Find the terminal in the lab')
         self.assertEqual(r.kinds(), ['objective_start', 'progress'])
 
+    def test_different_garbled_reads_are_not_a_new_objective(self):
+        # main-live 11차 20261205-040056 381.3~382.8초: 밝은 배경에서 OCR 네 번이 서로 다르게 깨졌다.
+        # 'meet wit i'와 'meet wi a'는 0.2쯤 달라 예전(연속 판정 0.25)에는 새 목표로 확정됐다
+        r = quest_rig(stable_reads=2, min_change=0.25)
+        r.read('Meet with Placide’s people.')
+        r.read('Meet with Placide’s people.')
+        for raw in ('meet} ~~“ -', 'meet with plt a.', 'meet wit i"', 'meet wi “a'):
+            r.read(raw)
+        r.read('Meet with Placide’s people.')
+        r.read('Meet with Placide’s people.')
+        self.assertEqual(r.kinds(), ['objective_start', 'progress'])
+
     def test_stable_change_emits_done_then_start_with_paired_ids(self):
         r = quest_rig()
         r.read(A)
