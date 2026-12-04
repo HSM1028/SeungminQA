@@ -22,6 +22,7 @@ from agent.runtime.leaves import register_runtime_leaves
 from agent.runtime.skills import register_skill_leaves
 from agent.runtime.landmark_leaves import register_landmark_leaves
 from agent.runtime.route_leaves import register_route_leaves
+from agent.runtime.mission_combat import register_combat_leaves
 from agent.runtime.mission_leaves import register_mission_leaves
 from agent.runtime.mission_steer import register_marker_leaves
 from agent.runtime.mission_monitor import MissionMonitor
@@ -125,6 +126,7 @@ class Agent:
         register_route_leaves(registry)
         register_mission_leaves(registry)          # 카드에 mission 절이 없으면 조건이 거짓, 행동이 FAILURE다
         register_marker_leaves(registry)
+        register_combat_leaves(registry)           # 카드에 mission.combat·perception.enemy_marker·perception.combat가 없으면 꺼진다
         library = dict(trees.core_library(card))
         self.director = None
         probe_branch = None
@@ -224,13 +226,16 @@ class Agent:
             extra_signals = [minimap_route.make_signals(route_spec), *(extra_signals or [])]
             self.route_stats = {}
         # 미션 단서(목표 마커, 전투 HUD): 카드에 그 절이 있을 때만 신호를 더한다. route처럼 앞에 둔다
-        marker_spec, combat_spec = card.quest_marker(), card.combat_hud()
+        marker_spec, combat_spec, enemy_spec = card.quest_marker(), card.combat_hud(), card.enemy_marker()
         if marker_spec is not None:
             from agent.perception import quest_marker
             extra_signals = [quest_marker.make_signals(marker_spec), *(extra_signals or [])]
         if combat_spec is not None:
             from agent.perception import combat_hud
             extra_signals = [combat_hud.make_signals(combat_spec), *(extra_signals or [])]
+        if enemy_spec is not None:
+            from agent.perception import enemy_marker
+            extra_signals = [enemy_marker.make_signals(enemy_spec), *(extra_signals or [])]
         self.perception = FastPerception(
             source, classifier or build_classifier(card), self._on_observation,
             clock=clock, emit=emit, hz=hz, extra_signals=extra_signals,

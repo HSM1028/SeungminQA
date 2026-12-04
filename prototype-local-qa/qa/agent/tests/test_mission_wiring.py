@@ -8,10 +8,11 @@ import cv2
 import numpy as np
 
 from agent.bt import TickContext, default_registry, load_tree, validate_tree
-from agent.contracts import Blackboard, Status, null_emit
+from agent.contracts import MOUSE_KEYS, Belief, Blackboard, Observation, Status, null_emit
 from agent.runtime import trees
 from agent.runtime.agent import Agent
 from agent.runtime.leaves import register_runtime_leaves
+from agent.runtime.mission_combat import register_combat_leaves
 from agent.runtime.mission_leaves import register_mission_leaves
 from agent.runtime.mission_steer import register_marker_leaves
 from agent.runtime.mission_trees import mission_library
@@ -103,6 +104,15 @@ class CyberpunkWiringTest(unittest.TestCase):
         self.assertEqual(self.trees['tasks'], {'mission': 'task_mission'})
         self.assertEqual(self.agent.bb.get('goal'), {'type': 'mission'})
 
+    def test_task_mission_starts_with_combat(self):
+        self.assertEqual(names(self.agent.library['task_mission']['children'])[0], 'mission_combat')
+
+    def test_no_control_uses_a_mouse_key(self):
+        # 발사 키는 mission.combat.fire_key에만 둔다. controls에 있으면 SLM 행동 목록과 이름으로 누르는 잎에 샌다
+        for name, spec in self.card.data['controls'].items():
+            key = spec.get('key') if isinstance(spec, dict) else None
+            self.assertNotIn(key, MOUSE_KEYS, name)
+
     def test_monitor_and_report(self):
         self.assertIsNotNone(self.agent.mission)
         self.assertIsInstance(self.agent.report()['mission'], dict)
@@ -139,7 +149,7 @@ class MissionLibraryTest(unittest.TestCase):
         cls.cyber = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
         cls.registry = default_registry()
         for register in (register_runtime_leaves, register_skill_leaves, register_route_leaves,
-                         register_mission_leaves, register_marker_leaves):
+                         register_mission_leaves, register_marker_leaves, register_combat_leaves):
             register(cls.registry)
 
     def library(self, **spec) -> dict:
@@ -178,6 +188,15 @@ class MissionLibraryTest(unittest.TestCase):
         self.assertEqual(names(without_prompt['mission_dialog']['children'])[0], 'choice_repeated')
         self.assert_valid(with_prompt)
         self.assert_valid(without_prompt)
+
+    def test_combat_branch_comes_first_and_is_valid(self):
+        lib = self.library(combat={'fire_key': 'mouse_left', 'engage_ms': 1500}, prompt=self.PROMPT, marker=self.MARKER)
+        children = lib['task_mission']['children']
+        self.assertEqual(names(children), ['mission_combat', 'mission_prompt', 'mission_marker'])
+        self.assert_valid(lib)
+        only = self.library(combat={'fire_key': 'mouse_left'})
+        self.assertEqual(names(only['task_mission']['children']), ['mission_combat'])
+        self.assert_valid(only)
 
     def test_quest_only_has_no_branch_and_task_mission_fails_so_route_takes_over(self):
         lib = self.library(quest={'roi': 'quest'})
@@ -232,7 +251,108 @@ class SignalWiringTest(unittest.TestCase):
         signals = self.run_signals(agent, self.blank())
         self.assertIs(signals['marker_seen'], False)
         self.assertIs(signals['combat'], False)
+        self.assertIs(signals['enemy_seen'], False)
 
+    def test_enemy_signal_sees_a_skull_with_a_chevron(self):
+        agent = build_agent('cyberpunk2077')
+        img = np.full((720, 1280, 3), 90, np.uint8)
+        img[294:306, 635:645] = (255, 20, 20)                 # 해골 10x12, 눈구멍 둘(채움 0.8, 카드 fill 0.7~0.92)
+        img[297:300, 636:640] = 0
+        img[297:300, 640:644] = 0
+        for i in range(4):                                     # 갈매기표 'v' 약 8x4, 해골 중심 20 px 아래
+            img[318 + i, 636 + i:638 + i] = (255, 20, 20)
+            img[318 + i, 642 - i:644 - i] = (255, 20, 20)
+        signals = self.run_signals(agent, img)
+        self.assertIs(signals['enemy_seen'], True)
+        self.assertAlmostEqual(signals['enemy_x'], 0.5, delta=0.01)
+
+
+class CombatFireGateTest(unittest.TestCase):
+    """사이버펑크 카드와 Agent가 만든 task_mission을 직접 돌린다. 전투 신호가 꺼져 있으면 적이 조준선 한가운데 있어도 쏘지 않는다."""
+
+    MS = 1_000_000
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.agent = build_agent('cyberpunk2077')
+
+    def run_ticks(self, combat, n=40) -> list:
+        lib, registry = self.agent.library, self.agent.registry
+        node = load_tree(lib['task_mission'], registry, lib)
+        sent = []
+
+        class Act:
+            last_look_ns = None
+
+            def send(self, intent):
+                sent.append(intent)
+                return True
+
+        act = Act()
+        bb = Blackboard({'blocked': False, 'belief': Belief('gameplay', 'gameplay', 0, 1, 1.0)})
+        for i in range(1, n + 1):
+            now = i * 100 * self.MS
+            bb.set('obs', Observation(now, i, 'gameplay', 1.0, {
+                'combat': combat, 'enemy_seen': True, 'enemy_count': 1, 'enemy_x': 0.5, 'enemy_y': 0.45,
+                'enemy_yaw': 0.0, 'enemy_pitch': 0.0, 'route_visible': True, 'marker_seen': False}))
+            node.tick(TickContext(bb, bb.snapshot(), now, act, null_emit, {'card': self.agent.card}))
+        return sent
+
+    def test_no_fire_when_combat_is_off(self):
+        for combat in (False, None, 1, 'True'):
+            sent = self.run_ticks(combat)
+            self.assertEqual([s for s in sent if s.key in MOUSE_KEYS], [], combat)
+
+    def test_fires_when_combat_is_on_and_enemy_is_centred(self):
+        taps = [s for s in self.run_ticks(True) if s.kind == 'tap']
+        self.assertTrue(taps)
+        self.assertTrue(all(s.key == 'mouse_left' and s.tag == 'fire' for s in taps))
+
+
+
+class CombatAgentLoopTest(unittest.TestCase):
+    """Agent.tick 전체(루트의 모든 가지, 가상 게임)로 돈다. 전투·적 신호는 extra_signals로 덮어 넣는다(카드 신호 뒤에 합쳐진다).
+    경로가 안 보이고 마커가 정면이라 쏘지 않을 때는 steer_to_marker가 전진한다."""
+
+    @staticmethod
+    def run_agent(combat, ticks=100) -> list:
+        def fake(image):
+            return {'combat': combat, 'enemy_seen': True, 'enemy_count': 1, 'enemy_x': 0.5, 'enemy_y': 0.45,
+                    'enemy_yaw': 0.0, 'enemy_pitch': 0.0, 'route_visible': False, 'marker_seen': True,
+                    'marker_bearing': 0.0, 'marker_edge': 'none', 'marker_x': 0.5, 'marker_y': 0.4}
+        agent = build_agent('cyberpunk2077', extra_signals=[fake])
+        game, clock = agent.source, agent.clock
+        per_tick = []
+        for _ in range(ticks):
+            n = len(game.intents)
+            agent.tick()
+            clock.advance(100)
+            game.step()
+            per_tick.append(game.intents[n:])
+        return per_tick
+
+    def test_whole_tree_never_uses_a_mouse_key_when_combat_is_off(self):
+        for combat in (False, None, 1, 'True'):
+            sent = [i for tick in self.run_agent(combat) for i in tick]
+            self.assertEqual([i for i in sent if i.key in MOUSE_KEYS], [], combat)
+            self.assertTrue(any(i.key == 'w' for i in sent), combat)          # 쏘지 않고 걷는다
+
+    def test_engagements_yield_to_movement(self):
+        per_tick = self.run_agent(True)
+        fired = [any(i.tag == 'fire' and i.kind == 'tap' for i in tick) for tick in per_tick]
+        walked = [any(i.key == 'w' and i.kind == 'hold' for i in tick) for tick in per_tick]
+        self.assertTrue(all(i.key == 'mouse_left' for tick in per_tick for i in tick if i.key in MOUSE_KEYS))
+        # 10초(100틱) 안에 교전과 이동이 번갈아 온다: 쏜 틱 뒤에 걷는 틱이 오고, 그 뒤에 다시 쏜다
+        first_fire = fired.index(True)
+        first_walk = walked.index(True, first_fire)
+        self.assertIn(True, fired[first_walk:])
+        # 교전은 한 번에 engage_ms(1.5초) + Timeout 여유(0.5초)를 넘지 않는다: 쏘는 틱이 20틱 넘게 이어지지 않는다
+        run = longest = 0
+        for f, w in zip(fired, walked):
+            run = 0 if w else run + f
+            longest = max(longest, run)
+        self.assertLessEqual(longest, 20)
+        self.assertGreaterEqual(sum(walked), 40)                                 # 걷는 시간이 절반 가까이 남는다
 
 if __name__ == '__main__':
     unittest.main()
