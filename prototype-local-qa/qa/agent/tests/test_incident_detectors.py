@@ -189,6 +189,25 @@ class FreezeTest(unittest.TestCase):
         self.assertEqual((out[0]['detail']['evidence'], out[0]['detail']['looks'], out[0]['detail']['keys']),
                          ('look_no_effect', 1, 0))
 
+    # 어두운 벽 앞: 움직임 값은 문턱 아래인데 시점 이동마다 미니맵 경로 방향이 바뀐다(13차 20261205-044402의 오탐).
+    def test_route_bearing_change_counts_as_screen_motion(self):
+        def robs(t, bearing, visible=True):
+            e = obs(t, motion=0.0002)
+            e['data']['signals'].update(route_visible=visible, route_bearing=bearing)
+            return e
+        evs = [belief(0, 'gameplay'), robs(0, -55), look(0.5, dx=1331)] + [robs(t, -136) for t in (1, 2, 3)]
+        evs += [look(3.5, dx=1137)] + [robs(t, 47) for t in (4, 5, 6, 7)]
+        self.assertEqual(feed_all(d.FreezeDetector(), evs), [])
+        # 같은 판독이 이어지면(멈춘 게임은 같은 프레임) 그대로 정지로 낸다
+        evs = [belief(0, 'gameplay'), robs(0, -55), look(0.5, dx=1331)] + [robs(t, -55.5) for t in range(1, 8)]
+        self.assertEqual(len(feed_all(d.FreezeDetector(), evs)), 1)
+        # 경로가 안 보이는 관측의 방향은 보지 않는다(경로 없음일 때 방향은 0.0)
+        evs = [belief(0, 'gameplay'), robs(0, -55), look(0.5, dx=1331)] + [robs(t, 0.0, False) for t in range(1, 8)]
+        self.assertEqual(len(feed_all(d.FreezeDetector(), evs)), 1)
+        # 각도는 ±180도에서 이어진다: 179 → −179는 2도 바뀐 것이다
+        evs = [belief(0, 'gameplay'), robs(0, 179), look(0.5, dx=5)] + [robs(t, -179 if t % 2 else 179) for t in range(1, 8)]
+        self.assertEqual(len(feed_all(d.FreezeDetector(), evs)), 1)
+
     # 시점을 돌린 직후는 화면이 반응할 시간이 없다(exp009/s0의 오탐). 첫 시점 입력 뒤 look_settle_s가 지나야 센다.
     def test_look_is_not_counted_before_settle_time(self):
         det = d.FreezeDetector()
