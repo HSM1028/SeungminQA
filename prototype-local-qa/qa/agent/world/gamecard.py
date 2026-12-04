@@ -251,8 +251,8 @@ def _check_camera(cam: Any, out: list[str]) -> None:
             out.append(f'map.camera.{k}: 양수여야 함')
 
 
-def _check_perception(spec: Any, out: list[str]) -> None:
-    """perception 섹션(선택). 있는 항목만 검사하고, 모르는 키는 무시한다."""
+def _check_perception(spec: Any, out: list[str], screen: Any = None) -> None:
+    """perception 섹션(선택). 있는 항목만 검사하고, 모르는 키는 무시한다. screen은 카드의 screen 섹션(minimap_route의 roi 대체값 검사용)."""
     if not isinstance(spec, dict):
         out.append('perception: 객체가 아님')
         return
@@ -306,6 +306,8 @@ def _check_perception(spec: Any, out: list[str]) -> None:
         _check_motion_roi(spec['motion_roi'], out)
     if spec.get('knn') is not None:
         _check_knn(spec['knn'], out)
+    if spec.get('minimap_route') is not None:
+        _check_minimap_route(spec['minimap_route'], out, screen)
 
 
 DEFAULT_KNN = {'k': 3, 'min_confidence': 0.6}
@@ -380,6 +382,48 @@ def _check_knn(spec: Any, out: list[str]) -> None:
         out.append(f'{w}.k: 1 이상 정수여야 함')
     if 'min_confidence' in spec and (not _num(spec['min_confidence']) or not 0 <= spec['min_confidence'] <= 1):
         out.append(f'{w}.min_confidence: 0..1이어야 함')
+
+
+def _check_minimap_route(spec: Any, out: list[str], screen: Any = None) -> None:
+    """perception.minimap_route: 미니맵 화살표·경로의 색과 ROI 픽셀 문턱. 코어 기본값이 없어 필수 키를 모두 본다."""
+    w = 'perception.minimap_route'
+    if not isinstance(spec, dict):
+        out.append(f'{w}: 객체가 아님')
+        return
+    for name, counts in (('arrow', ()), ('route', ('min_extent_px', 'min_area_px'))):
+        sec = spec.get(name)
+        ws = f'{w}.{name}'
+        if not isinstance(sec, dict):
+            out.append(f'{ws}: 객체여야 함(필수)')
+            continue
+        ok = True
+        for k in ('hsv_lo', 'hsv_hi'):
+            if not _hsv(sec.get(k)):
+                ok = False
+                out.append(f'{ws}.{k}: [H 0..179, S 0..255, V 0..255] 숫자 세 개여야 함')
+        if ok and any(lo > hi for lo, hi in zip(sec['hsv_lo'], sec['hsv_hi'])):
+            out.append(f'{ws}: hsv_lo가 hsv_hi보다 큰 채널이 있음(색상은 돌아 넘지 않는다)')
+        for k in counts:
+            if not _int(sec.get(k)) or sec[k] < 0:
+                out.append(f'{ws}.{k}: 0 이상 정수여야 함')
+    arrow = spec.get('arrow')
+    if isinstance(arrow, dict):
+        a = arrow.get('area_px')
+        if not (isinstance(a, (list, tuple)) and len(a) == 2 and all(_int(c) for c in a) and 0 <= a[0] <= a[1]):
+            out.append(f'{w}.arrow.area_px: 0 <= 최소 <= 최대인 정수 두 개여야 함')
+    if not _int(spec.get('look_px')) or spec['look_px'] < 1:
+        out.append(f'{w}.look_px: 1 이상 정수여야 함')
+    if not _num(spec.get('seed_slack_px')) or spec['seed_slack_px'] < 0:
+        out.append(f'{w}.seed_slack_px: 0 이상이어야 함')
+    if 'bottom_band' in spec and (not _num(spec['bottom_band']) or not 0 <= spec['bottom_band'] < 1):
+        out.append(f'{w}.bottom_band: 0 이상 1 미만이어야 함')
+    if 'roi' in spec:
+        if not _rect(spec['roi']):
+            out.append(f'{w}.roi: 비율 사각형 [x0, y0, x1, y1]이어야 함')
+    else:
+        rois = screen.get('hud_rois') if isinstance(screen, dict) else None
+        if not isinstance(rois, dict) or not _rect(rois.get('minimap')):
+            out.append(f'{w}.roi: 없으면 screen.hud_rois.minimap(비율 사각형)이 필요함')
 
 
 def _check_detect_rule(where: str, rule: Any, out: list[str]) -> None:
@@ -515,7 +559,7 @@ def validate_card(data: Any) -> list[str]:
     if 'map' in data:
         _check_map(data['map'], data.get('controls'), out)
     if 'perception' in data:
-        _check_perception(data['perception'], out)
+        _check_perception(data['perception'], out, data.get('screen'))
     if 'states' in data:
         _check_states(data['states'], out)
     if 'transitions' in data:
@@ -599,6 +643,18 @@ class GameCard:
         out = copy.deepcopy(DEFAULT_KNN)
         out.update({k: copy.deepcopy(v) for k, v in spec.items() if k in ('k', 'min_confidence')})
         out['path'] = self.resolve_path(spec['path'])
+        return out
+
+    def minimap_route(self) -> Optional[dict]:
+        """미니맵 경로 지각 설정. 카드의 perception.minimap_route 깊은 사본에 bottom_band(없으면 0.0)와
+        roi(없으면 screen.hud_rois.minimap의 사본)를 채운다. 없거나 null이면 None(route_visible·route_bearing을 내지 않는다)."""
+        spec = (self.data.get('perception') or {}).get('minimap_route')
+        if spec is None:
+            return None
+        out = copy.deepcopy(spec)
+        out.setdefault('bottom_band', 0.0)
+        if 'roi' not in out:
+            out['roi'] = list(self.data['screen']['hud_rois']['minimap'])
         return out
 
     def launch(self) -> Optional[str]:

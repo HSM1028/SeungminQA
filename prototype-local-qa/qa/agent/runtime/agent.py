@@ -21,6 +21,7 @@ from agent.perception.slow import SlowPerception
 from agent.runtime.leaves import register_runtime_leaves
 from agent.runtime.skills import register_skill_leaves
 from agent.runtime.landmark_leaves import register_landmark_leaves
+from agent.runtime.route_leaves import register_route_leaves
 from agent.runtime.monitors import (
     BumpMonitor, LandmarkMonitor, MapMonitor, ProgressMonitor, RecoveryMonitor, SlmBridge, StuckMonitor,
     TrackingActuator,
@@ -117,6 +118,7 @@ class Agent:
         register_runtime_leaves(registry)
         register_skill_leaves(registry)
         register_landmark_leaves(registry)         # 표지를 쓰지 않는 구성에서는 조건이 거짓이라 그 가지가 돌지 않는다
+        register_route_leaves(registry)
         library = dict(trees.core_library(card))
         self.director = None
         probe_branch = None
@@ -204,6 +206,13 @@ class Agent:
                                              hz=loop_cfg['hz'], clock=clock)
             elif place is not False:
                 self.place = place
+        # 미니맵 경로: 카드에 perception.minimap_route가 있을 때만 신호를 더한다. 앞에 두어 호출자의 신호가 덮어쓸 수 있다
+        route_spec = card.minimap_route()
+        self.route_stats: Optional[dict] = None
+        if route_spec is not None:
+            from agent.perception import minimap_route
+            extra_signals = [minimap_route.make_signals(route_spec), *(extra_signals or [])]
+            self.route_stats = {}
         self.perception = FastPerception(
             source, classifier or build_classifier(card), self._on_observation,
             clock=clock, emit=emit, hz=hz, extra_signals=extra_signals,
@@ -225,6 +234,7 @@ class Agent:
             'view_pending': lambda: (self._depth_started and self.depth is not None
                                      and bool(getattr(self.depth, 'available', False))),
             'plan_choices': sorted(n for n in library if n.startswith('task_')),
+            'route_stats': self.route_stats,
         }
         self.ticks = 0
         self._last_tick_ns: Optional[int] = None
@@ -380,4 +390,5 @@ class Agent:
             'goal': self.bb.get('goal'),
             'bumps': self.bump.count,
             'goal_done': self.bb.get('goal_done'),
+            'route': dict(self.route_stats) if self.route_stats is not None else None,
         }

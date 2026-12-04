@@ -1,9 +1,9 @@
 """벽을 알아채고 피하는 탐색 시험. 앞 막힘 신호(BumpMonitor), 회전 잎(turn_away), 탐색 서브트리(explore_roam)."""
 import unittest
 
-from agent.contracts import Belief, Observation
+from agent.contracts import MAX_MOVE, Belief, Observation
 from agent.runtime.agent import Agent
-from agent.runtime.leaves import TurnAway, look_units
+from agent.runtime.leaves import TurnAway, look, look_units
 from agent.runtime.monitors import BumpMonitor
 from agent.tests.simgame import WALL, FakeClock, SimGame, sim_card
 from agent.timeline.bus import TimelineBus
@@ -112,6 +112,51 @@ class TurnAwayTest(unittest.TestCase):
         card = sim_card()
         card['controls']['look'] = {'units_per_degree': None}
         self.assertEqual(look_units(GameCard.from_dict(card), 45), 200)
+
+
+class BigTurnTest(unittest.TestCase):
+    """1도당 단위가 큰 게임: 큰 회전이 한 번에 보낼 수 있는 크기(MAX_MOVE)를 넘는다. 나눠 보낸다."""
+
+    def setUp(self):
+        card = sim_card()
+        card['controls']['look'] = {'units_per_degree': 18.95}
+        self.card = GameCard.from_dict(card)
+
+    def test_look_splits_a_turn_larger_than_max_move(self):
+        from agent.contracts import Status
+        ctx = Ctx(self.card)
+        dx = look_units(self.card, 180)
+        self.assertGreater(dx, MAX_MOVE)
+        self.assertEqual(look(ctx, dx), Status.SUCCESS)
+        self.assertEqual([i.dx for i in ctx.sent], [MAX_MOVE, dx - MAX_MOVE])
+        self.assertTrue(all(i.problem() is None for i in ctx.sent))
+        ctx = Ctx(self.card)
+        look(ctx, -2 * MAX_MOVE - 5, dy=7)
+        self.assertEqual([(i.dx, i.dy) for i in ctx.sent], [(-MAX_MOVE, 0), (-MAX_MOVE, 0), (-5, 7)])
+
+    def test_look_within_max_move_is_one_intent(self):
+        ctx = Ctx(self.card)
+        look(ctx, MAX_MOVE, dy=3)
+        self.assertEqual([(i.dx, i.dy, i.tag) for i in ctx.sent], [(MAX_MOVE, 3, 'look')])
+
+    def test_turn_away_never_sends_an_invalid_move(self):
+        ctx, node = Ctx(self.card), TurnAway(50, 130)
+        node.start(ctx)
+        totals = []
+        for t in range(0, 400_000, 10_000):
+            ctx.now_ns = t * MS
+            before = len(ctx.sent)
+            node.tick(ctx)
+            totals.append(sum(i.dx for i in ctx.sent[before:]))
+        self.assertTrue(all(i.problem() is None for i in ctx.sent))
+        self.assertTrue(any(abs(v) > MAX_MOVE for v in totals), '130도 가까운 회전은 MAX_MOVE를 넘는다')
+        self.assertTrue(all(look_units(self.card, 50) <= abs(v) <= look_units(self.card, 130) for v in totals))
+
+    def test_split_stops_when_a_move_is_rejected(self):
+        from agent.contracts import Status
+        ctx = Ctx(self.card)
+        ctx.send = lambda intent: False
+        self.assertEqual(look(ctx, 3 * MAX_MOVE), Status.FAILURE)
 
 
 class RoamRig:

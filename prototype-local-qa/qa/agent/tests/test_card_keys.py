@@ -34,7 +34,8 @@ class ThreeGameKeysTest(unittest.TestCase):
         from agent.contracts import CARD_KEYS, SELF_MOTION
         self.assertEqual(SELF_MOTION, 'self_motion')
         for key in ('states.<s>.detect[].template', 'states.<s>.detect[].hsv_frac', 'perception.motion_roi',
-                    'perception.knn', 'build.launch', 'build.window_wait_s', 'screen.ocr_lang'):
+                    'perception.knn', 'perception.minimap_route', 'build.launch', 'build.window_wait_s',
+                    'screen.ocr_lang'):
             with self.subTest(key=key):
                 self.assertIn(key, CARD_KEYS)
 
@@ -123,6 +124,130 @@ class ThreeGameKeysTest(unittest.TestCase):
         for text, spec in cases:
             with self.subTest(text=text, spec=spec):
                 self.assertProblem(self.with_perception(knn=spec), text)
+
+    # ---------------------------------------------------------- minimap_route
+
+    MINIMAP = [0.85, 0.035, 0.969, 0.27]
+
+    @staticmethod
+    def route_spec(**changes):
+        spec = {'arrow': {'hsv_lo': [70, 130, 150], 'hsv_hi': [82, 255, 255], 'area_px': [10, 200]},
+                'route': {'hsv_lo': [10, 100, 150], 'hsv_hi': [30, 255, 255], 'min_extent_px': 14, 'min_area_px': 20},
+                'look_px': 22, 'seed_slack_px': 12}
+        spec.update(copy.deepcopy(changes))
+        return spec
+
+    def route_card(self, spec, minimap=MINIMAP, **screen):
+        d = self.with_perception(minimap_route=spec)
+        if minimap is not None:
+            screen['hud_rois'] = {'minimap': list(minimap)}
+        if screen:
+            d['screen'] = screen
+        return d
+
+    def test_good_minimap_route_passes(self):
+        specs = (
+            self.route_spec(),
+            self.route_spec(bottom_band=0.2, roi=[0.8, 0.0, 1.0, 0.3]),
+            self.route_spec(bottom_band=0, seed_slack_px=0.5),
+            self.route_spec(arrow={'hsv_lo': [0, 0, 0], 'hsv_hi': [179, 255, 255], 'area_px': [0, 0]}),
+        )
+        for spec in specs:
+            with self.subTest(spec=spec):
+                self.assertEqual(validate_card(self.route_card(spec)), [])
+        self.assertEqual(validate_card(self.route_card(self.route_spec(roi=[0.8, 0, 1, 0.3]), minimap=None)), [])
+
+    def test_bad_minimap_route_is_reported(self):
+        w = 'perception.minimap_route'
+        arrow = self.route_spec()['arrow']
+        route = self.route_spec()['route']
+        cases = (
+            (f'{w}: 객체가 아님', []),
+            (f'{w}.arrow', {k: v for k, v in self.route_spec().items() if k != 'arrow'}),
+            (f'{w}.arrow', self.route_spec(arrow=None)),
+            (f'{w}.route', {k: v for k, v in self.route_spec().items() if k != 'route'}),
+            (f'{w}.route', self.route_spec(route=[1])),
+            (f'{w}.arrow.hsv_lo', self.route_spec(arrow=dict(arrow, hsv_lo=[180, 130, 150]))),
+            (f'{w}.arrow.hsv_hi', self.route_spec(arrow=dict(arrow, hsv_hi=[82, 256, 255]))),
+            (f'{w}.arrow.hsv_lo', self.route_spec(arrow=dict(arrow, hsv_lo=[70, -1, 150]))),
+            (f'{w}.arrow.hsv_lo', self.route_spec(arrow=dict(arrow, hsv_lo=[70, 130]))),
+            (f'{w}.arrow.hsv_hi', self.route_spec(arrow={k: v for k, v in arrow.items() if k != 'hsv_hi'})),
+            (f'{w}.arrow: hsv_lo가 hsv_hi보다', self.route_spec(arrow=dict(arrow, hsv_lo=[90, 130, 150]))),
+            (f'{w}.route: hsv_lo가 hsv_hi보다', self.route_spec(route=dict(route, hsv_lo=[10, 100, 151], hsv_hi=[30, 255, 150]))),
+            (f'{w}.route.hsv_lo', self.route_spec(route=dict(route, hsv_lo=[10, True, 150]))),
+            (f'{w}.arrow.area_px', self.route_spec(arrow=dict(arrow, area_px=[200, 10]))),
+            (f'{w}.arrow.area_px', self.route_spec(arrow=dict(arrow, area_px=[10]))),
+            (f'{w}.arrow.area_px', self.route_spec(arrow=dict(arrow, area_px=[-1, 10]))),
+            (f'{w}.arrow.area_px', self.route_spec(arrow=dict(arrow, area_px=[10.5, 200]))),
+            (f'{w}.arrow.area_px', self.route_spec(arrow={k: v for k, v in arrow.items() if k != 'area_px'})),
+            (f'{w}.route.min_extent_px', self.route_spec(route=dict(route, min_extent_px=-1))),
+            (f'{w}.route.min_extent_px', self.route_spec(route=dict(route, min_extent_px=1.5))),
+            (f'{w}.route.min_area_px', self.route_spec(route=dict(route, min_area_px=True))),
+            (f'{w}.route.min_area_px', self.route_spec(route={k: v for k, v in route.items() if k != 'min_area_px'})),
+            (f'{w}.look_px', self.route_spec(look_px=0)),
+            (f'{w}.look_px', self.route_spec(look_px=2.5)),
+            (f'{w}.look_px', {k: v for k, v in self.route_spec().items() if k != 'look_px'}),
+            (f'{w}.seed_slack_px', self.route_spec(seed_slack_px=-1)),
+            (f'{w}.seed_slack_px', self.route_spec(seed_slack_px=True)),
+            (f'{w}.seed_slack_px', {k: v for k, v in self.route_spec().items() if k != 'seed_slack_px'}),
+            (f'{w}.bottom_band', self.route_spec(bottom_band=1)),
+            (f'{w}.bottom_band', self.route_spec(bottom_band=-0.1)),
+            (f'{w}.bottom_band', self.route_spec(bottom_band='0.2')),
+            (f'{w}.roi', self.route_spec(roi=[0.5, 0, 0.4, 1])),
+            (f'{w}.roi', self.route_spec(roi=[0, 0, 1.2, 1])),
+        )
+        for text, spec in cases:
+            with self.subTest(text=text, spec=spec):
+                self.assertProblem(self.route_card(spec), text)
+
+    def test_minimap_route_needs_a_roi(self):
+        spec = self.route_spec()
+        self.assertProblem(self.route_card(spec, minimap=None), 'perception.minimap_route.roi')
+        self.assertProblem(self.route_card(spec, minimap=[0.5, 0, 0.4, 1]), 'perception.minimap_route.roi')
+        self.assertProblem(self.route_card(spec, minimap=None, ocr_lang='eng'), 'perception.minimap_route.roi')
+        bad = self.route_card(spec)
+        bad['screen']['hud_rois'] = []
+        self.assertProblem(bad, 'perception.minimap_route.roi')
+        bad['screen'] = []
+        self.assertProblem(bad, 'perception.minimap_route.roi')
+        bad['screen'] = None
+        self.assertProblem(bad, 'perception.minimap_route.roi')
+        # 그 절이 문제인 카드에서도 예외 없이 문제 목록을 돌려준다
+        for g in (None, 1, 'x', [], {}, {'arrow': None, 'route': 3, 'look_px': [], 'roi': 'x'}):
+            validate_card(self.route_card(g))
+            validate_card(self.route_card(g, minimap=None))
+
+    def test_minimap_route_accessor(self):
+        card = GameCard.from_dict(self.route_card(self.route_spec()))
+        got = card.minimap_route()
+        want = self.route_spec(bottom_band=0.0, roi=self.MINIMAP)
+        self.assertEqual(got, want)
+        self.assertEqual(got['bottom_band'], 0.0)
+        # 명시한 값이 대체값보다 우선한다
+        explicit = self.route_spec(bottom_band=0.2, roi=[0.8, 0.0, 1.0, 0.3])
+        self.assertEqual(GameCard.from_dict(self.route_card(explicit)).minimap_route(), explicit)
+        self.assertEqual(GameCard.from_dict(self.route_card(explicit, minimap=None)).minimap_route(), explicit)
+
+    def test_minimap_route_accessor_returns_a_copy(self):
+        card = GameCard.from_dict(self.route_card(self.route_spec()))
+        got = card.minimap_route()
+        got['arrow']['hsv_lo'][0] = 0
+        got['route']['min_extent_px'] = 99
+        got['roi'][0] = 0.0
+        got['bottom_band'] = 0.5
+        got['look_px'] = 1
+        self.assertEqual(card.minimap_route(), self.route_spec(bottom_band=0.0, roi=self.MINIMAP))
+        self.assertEqual(card.data['screen']['hud_rois']['minimap'], self.MINIMAP)
+        self.assertEqual(card.data['perception']['minimap_route'], self.route_spec())
+
+    def test_minimap_route_absent_or_null_is_none(self):
+        self.assertEqual(validate_card(self.with_perception(minimap_route=None)), [])
+        self.assertIsNone(GameCard.from_dict(self.with_perception(minimap_route=None)).minimap_route())
+        self.assertIsNone(GameCard.from_dict(self.with_perception(knn=None)).minimap_route())
+        self.assertIsNone(GameCard.from_dict(copy.deepcopy(VIRTUAL_CARD)).minimap_route())
+        for game in ('arena', 'stardew'):
+            with self.subTest(game=game):
+                self.assertIsNone(GameCard.load(GAMES / game / 'gamecard.json').minimap_route())
 
     # ---------------------------------------------------------- detect 규칙
 

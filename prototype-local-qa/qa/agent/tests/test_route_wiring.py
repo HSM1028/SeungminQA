@@ -1,0 +1,240 @@
+"""미니맵 경로 따라가기 잎의 조립 시험. 가상 게임 위에서 Agent의 루트 트리·신호·통계가 이어지는지 본다.
+경로 신호는 extra_signals의 가짜로 넣는다(카드 신호를 덮어쓴다). 시험: python -m unittest agent.tests.test_route_wiring"""
+import copy
+import functools
+import json
+import unittest
+from pathlib import Path
+
+from agent.bt import default_registry, validate_tree
+from agent.contracts import Frame
+from agent.perception.minimap_route import RouteParams, detect_route
+from agent.runtime import trees
+from agent.runtime.agent import Agent
+from agent.runtime.landmark_leaves import register_landmark_leaves
+from agent.runtime.leaves import register_runtime_leaves
+from agent.runtime.route_leaves import register_route_leaves
+from agent.runtime.route_slm import RouteSlmAgent
+from agent.runtime.skills import register_skill_leaves
+from agent.tests import test_minimap_route as mr
+from agent.tests.simgame import FakeClock, SimGame, sim_card
+from agent.tests.test_route_slm import route_card as slm_route_card
+from agent.tests.test_runtime_agent import Rig
+from agent.world.gamecard import GameCard
+
+MINIMAP = [0.85, 0.035, 0.969, 0.27]
+CYBERPUNK = Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077'
+
+
+def route_spec() -> dict:
+    return copy.deepcopy(mr.SPEC)
+
+
+def card_with_route() -> dict:
+    card = sim_card()
+    card['screen'] = {'hud_rois': {'minimap': list(MINIMAP)}}
+    card['perception'] = {'minimap_route': route_spec()}
+    return card
+
+
+class FakeRoute:
+    """경로 신호 대역. visible·bearing을 시험이 바꾼다."""
+
+    def __init__(self, visible: bool = True, bearing: float = 30.0) -> None:
+        self.visible = visible
+        self.bearing = bearing
+
+    def __call__(self, image) -> dict:
+        return {'route_visible': self.visible, 'route_bearing': self.bearing}
+
+
+def route_rig(visible: bool = True, bearing: float = 30.0, **kw) -> tuple:
+    fake = FakeRoute(visible, bearing)
+    return Rig(card_with_route(), extra_signals=[fake], **kw), fake
+
+
+def route_moves(intents) -> list:
+    return [i for i in intents if i.kind == 'move' and i.tag == 'route']
+
+
+def root_names(agent) -> list:
+    return [c.get('name') for c in trees.build_root(agent.card, agent.library)['children']]
+
+
+class CardWithoutRouteTest(unittest.TestCase):
+    def test_no_route_branch_no_signal_no_stats(self):
+        rig = Rig()
+        rig.run(10)
+        self.assertNotIn('route', root_names(rig.agent))
+        signals = rig.agent.bb.get('obs').signals
+        self.assertNotIn('route_visible', signals)
+        self.assertNotIn('route_bearing', signals)
+        self.assertIsNone(rig.agent.report()['route'])
+        self.assertIsNone(rig.agent.route_stats)
+        self.assertEqual(route_moves(rig.game.intents), [])
+        self.assertEqual(rig.agent.report()['tree_errors'], 0)
+
+    def test_follow_route_subtree_is_registered_and_valid_anyway(self):
+        rig = Rig()
+        self.assertIn('follow_route', rig.agent.library)
+        spec = trees.build_root(rig.agent.card, rig.agent.library)
+        self.assertEqual(validate_tree(spec, rig.agent.registry, rig.agent.library), [])
+
+
+class CardWithRouteTest(unittest.TestCase):
+    def test_card_signal_comes_first_and_tree_has_the_guard(self):
+        rig = Rig(card_with_route())                      # 가짜를 넣지 않았다: 카드의 신호가 가상 화면에서 경로를 못 찾는다
+        rig.run(5)
+        self.assertIn('route', root_names(rig.agent))
+        signals = rig.agent.bb.get('obs').signals
+        self.assertIs(signals['route_visible'], False)
+        self.assertEqual(signals['route_bearing'], 0.0)
+        self.assertEqual(rig.agent.report()['perception']['errors'], 0)
+        self.assertEqual(rig.agent.report()['route'], {})
+        self.assertEqual(route_moves(rig.game.intents), [])
+
+    def test_caller_signal_overrides_the_card_signal(self):
+        rig, _ = route_rig(True, 30.0)
+        rig.run(3)
+        signals = rig.agent.bb.get('obs').signals
+        self.assertIs(signals['route_visible'], True)
+        self.assertEqual(signals['route_bearing'], 30.0)
+
+    def test_visible_route_sends_route_moves_and_forward(self):
+        rig, _ = route_rig(True, 30.0, x=50.0)
+        rig.run(10)
+        moves = route_moves(rig.game.intents)
+        self.assertTrue(moves)
+        self.assertTrue(all(i.dx > 0 for i in moves))
+        self.assertTrue([i for i in rig.game.intents if i.kind == 'hold' and i.key == 'w' and i.tag == 'forward'])
+        report = rig.agent.report()
+        self.assertGreater(report['route']['moves'], 0)
+        self.assertGreater(report['route']['accepted'], 0)
+        self.assertEqual(report['route']['moves'], len(moves))
+        self.assertEqual((report['tree_errors'], report['monitor_errors']), (0, 0))
+        json.dumps(report['route'])
+
+    def test_report_route_is_a_copy(self):
+        rig, _ = route_rig(True, 30.0, x=50.0)
+        rig.run(5)
+        got = rig.agent.report()['route']
+        got['moves'] = -1
+        self.assertNotEqual(rig.agent.report()['route']['moves'], -1)
+
+    def test_hidden_route_falls_to_the_default_gameplay_subtree_and_comes_back(self):
+        rig, fake = route_rig(True, 30.0, x=50.0)
+        rig.run(10)
+        n_moves = len(route_moves(rig.game.intents))
+        self.assertGreater(n_moves, 0)
+        fake.visible = False
+        rig.run(1)
+        n = len(rig.game.intents)
+        rig.run(40)                                       # 기본 gameplay(explore_forward)가 돈다
+        later = rig.game.intents[n:]
+        self.assertEqual(route_moves(later), [])
+        self.assertTrue([i for i in later if i.kind == 'move' and i.tag == 'look'])
+        fake.visible = True
+        n = len(rig.game.intents)
+        rig.run(5)
+        self.assertTrue(route_moves(rig.game.intents[n:]))
+
+    def test_menu_beats_the_route_branch(self):
+        rig, _ = route_rig(True, 30.0, x=50.0)
+        rig.run(10)
+        self.assertTrue(route_moves(rig.game.intents))
+        rig.game.state = 'paused'
+        rig.game.accept_escape = False                    # 메뉴가 닫히지 않는다: 복귀 가지가 계속 앞선다
+        in_menu = 0
+        for _ in range(15):
+            n = len(rig.game.intents)
+            rig.run(1)
+            if rig.agent.bb.get('belief').state_class == 'menu':
+                in_menu += 1
+                self.assertEqual(route_moves(rig.game.intents[n:]), [])
+        self.assertGreater(in_menu, 5)
+
+    def test_one_route_move_per_frame(self):
+        rig, _ = route_rig(True, 30.0, x=50.0)
+        for _ in range(8):
+            n = len(rig.game.intents)
+            rig.run(1)
+            self.assertLessEqual(len(route_moves(rig.game.intents[n:])), 1)
+        rig.game.freeze_capture()
+        rig.run(1)                                        # 멈춘 프레임이 처음 관측되는 틱
+        n = len(rig.game.intents)
+        rig.run(1)                                        # 같은 frame_id가 이어진다(프레임 나이 200 ms, 눈먼 문턱 안)
+        self.assertEqual(route_moves(rig.game.intents[n:]), [])           # 시점은 한 번만 돌린다(걷기 hold는 틱마다 갱신한다)
+        self.assertEqual(rig.agent.report()['tree_errors'], 0)
+
+    def test_stuck_branch_preempts_the_route_branch(self):
+        rig, fake = route_rig(True, 2.0, x=96.0, trap=True)   # 데드존 안의 각도: 돌지 않고 앞으로만 간다
+        for _ in range(80):
+            rig.run(1)
+            if rig.agent.bb.get('stuck'):
+                break
+        self.assertTrue(rig.agent.bb.get('stuck'))
+        fake.bearing = 30.0                                # 막힌 채 경로가 돌라고 해도
+        n = len(rig.game.intents)
+        rig.run(3)
+        self.assertTrue(rig.agent.bb.get('stuck'))
+        self.assertEqual(route_moves(rig.game.intents[n:]), [])
+        self.assertIn('s', [i.key for i in rig.game.intents if i.kind in ('tap', 'hold')])   # 사다리의 첫 칸: 뒤로
+
+
+class FakeSource:
+    def __init__(self, clock, image) -> None:
+        self.clock = clock
+        self.image = image
+        self.n = 0
+
+    def latest(self):
+        self.n += 1
+        return Frame(self.n, self.clock(), self.image)
+
+
+class RouteSlmDetectorTest(unittest.TestCase):
+    def test_partial_detector_runs_one_tick_without_error(self):
+        card = slm_route_card()
+        card['perception'] = {'minimap_route': route_spec()}
+        card = GameCard.from_dict(card)
+        spec = card.minimap_route()
+        img = mr.blank()
+        mr.draw_arrow(img)
+        mr.draw_line(img, [(80, 88), (130, 38)])
+        clock = FakeClock()
+        game = SimGame(clock)
+        agent = RouteSlmAgent(card, FakeSource(clock, img), game, clock=clock,
+                              detector=functools.partial(detect_route, params=RouteParams.from_spec(spec)))
+        clock.advance(100)
+        agent.tick()
+        moves = [i for i in game.intents if i.kind == 'move']
+        self.assertTrue(moves)
+        self.assertGreater(moves[0].dx, 0)
+        self.assertEqual(agent.ticks, 1)
+
+
+class CyberpunkCardTest(unittest.TestCase):
+    def test_route_guard_sits_right_before_the_default_gameplay_subtree(self):
+        data = json.loads((CYBERPUNK / 'gamecard.json').read_text(encoding='utf-8'))
+        card = GameCard.from_dict(data, CYBERPUNK)
+        self.assertIsNotNone(card.minimap_route())
+        library = trees.core_library(card)
+        spec = trees.build_root(card, library)
+        children = spec['children']
+        names = [c.get('name') for c in children]
+        self.assertEqual(names.count('route'), 1)
+        i = names.index('route')
+        self.assertEqual(i, len(children) - 2)
+        self.assertEqual(children[i + 1], trees.subtree(trees.default_subtree(card, 'gameplay', library)))
+        self.assertEqual(children[i], trees.guard('route', trees.cond('bb_true', path='obs.signals.route_visible'),
+                                                   trees.subtree('follow_route')))
+        registry = default_registry()
+        register_runtime_leaves(registry)
+        register_skill_leaves(registry)
+        register_landmark_leaves(registry)
+        register_route_leaves(registry)
+        self.assertEqual(validate_tree(spec, registry, library), [])
+
+
+if __name__ == '__main__':
+    unittest.main()

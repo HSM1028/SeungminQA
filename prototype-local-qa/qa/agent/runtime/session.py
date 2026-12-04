@@ -583,9 +583,15 @@ def run_session(opt: SessionOptions) -> dict:
                                  model=opt.model, hz=opt.hz,
                                  objective=opt.objective, extra_controls=opt.slm_controls)
         elif opt.driver == 'route_slm':
+            import functools
+            from agent.perception.minimap_route import RouteParams, detect_route
             from agent.runtime.route_slm import RouteSlmAgent
+            route_spec = card.minimap_route()
+            if route_spec is None:
+                raise RuntimeError('route_slm 구동기에는 카드의 perception.minimap_route가 필요합니다')
             agent = RouteSlmAgent(card, capture, actuator, clock=clock, emit=emit, advisor=advisor,
-                                  hz=opt.hz, objective=opt.objective, extra_controls=opt.slm_controls)
+                                  hz=opt.hz, objective=opt.objective, extra_controls=opt.slm_controls,
+                                  detector=functools.partial(detect_route, params=RouteParams.from_spec(route_spec)))
         else:
             trees_path = QA_DIR / 'games' / opt.game / 'trees.json'
             game_trees = json.loads(trees_path.read_text(encoding='utf-8')) \
@@ -720,7 +726,7 @@ def run_session(opt: SessionOptions) -> dict:
         'metrics': continuity.summarize(events),
         'perf': perf_report(events),
         'prior': _prior_summary(opt, agent, saved),
-        'incident_stats': pipeline.stats(),           # R0의 탐지기 가동 표가 읽는다(받은 사건 수, 후보, 억제, 오류)
+        'incident_stats': pipeline.stats(),           # R0의 탐지기 가동 표가 읽는다(받은 사건 수, 판정 수, 후보, 억제, 오류)
     }
     _write_summary(out, summary)
     # R0는 summary.json을 읽어 보고서를 만든다. 그 뒤 결과(또는 실패 까닭)를 더해 summary를 다시 쓴다.

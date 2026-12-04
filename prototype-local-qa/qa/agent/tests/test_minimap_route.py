@@ -1,10 +1,11 @@
 """perception.minimap_route 단위 시험. 1280x720 검은 프레임에 화살표와 경로를 그려 방향을 검증한다."""
+import dataclasses
 import unittest
 
 import cv2
 import numpy as np
 
-from agent.perception.minimap_route import LOOK, detect_route
+from agent.perception.minimap_route import RouteParams, detect_route, make_signals
 
 H, W = 720, 1280
 ROI = (0.85, 0.035, 0.969, 0.27)
@@ -12,6 +13,14 @@ OX, OY = int(ROI[0] * W), int(ROI[1] * H)   # ROI 왼쪽 위의 프레임 좌표
 ARROW_XY = (76, 100)                         # ROI 좌표
 ARROW_HSV = (76, 200, 230)
 ROUTE_HSV = (20, 180, 240)
+PARAMS = RouteParams(                        # 2026-12-04 사이버펑크 2077 카드 값(그때 모듈 상수와 같다)
+    arrow_lo=(70, 130, 150), arrow_hi=(82, 255, 255), arrow_area=(10, 200),
+    route_lo=(10, 100, 150), route_hi=(30, 255, 255), route_min_extent=14, route_min_area=20,
+    bottom_band=0.20, look_px=22, seed_slack_px=12.0)
+SPEC = {'arrow': {'hsv_lo': [70, 130, 150], 'hsv_hi': [82, 255, 255], 'area_px': [10, 200]},
+        'route': {'hsv_lo': [10, 100, 150], 'hsv_hi': [30, 255, 255], 'min_extent_px': 14, 'min_area_px': 20},
+        'bottom_band': 0.20, 'look_px': 22, 'seed_slack_px': 12.0,
+        'roi': [0.85, 0.035, 0.969, 0.27]}
 
 
 def _rgb(hsv):
@@ -42,9 +51,9 @@ class MinimapRouteTest(unittest.TestCase):
         img = blank()
         draw_arrow(img)
         draw_line(img, [(80, 88), (130, 38)])
-        obs = detect_route(img, ROI)
+        obs = detect_route(img, ROI, params=PARAMS)
         self.assertTrue(obs.visible)
-        # 화살표 중심(76, 101.3)에서 선을 따라 LOOK칸 앞인 (102, 66) 쪽을 본다: atan2(26, 35.3) ≈ 36°.
+        # 화살표 중심(76, 101.3)에서 선을 따라 look_px칸 앞인 (102, 66) 쪽을 본다: atan2(26, 35.3) ≈ 36°.
         # 선이 45°로 뻗어도 화살표 중심이 선 시작보다 아래·왼쪽에 있어 각도가 조금 작다.
         self.assertAlmostEqual(obs.angle_deg, 36, delta=8)
         self.assertAlmostEqual(obs.arrow[0], ARROW_XY[0], delta=2)
@@ -53,7 +62,7 @@ class MinimapRouteTest(unittest.TestCase):
         img = blank()
         draw_arrow(img)
         draw_line(img, [(76, 88), (76, 60), (20, 60)])
-        obs = detect_route(img, ROI)
+        obs = detect_route(img, ROI, params=PARAMS)
         self.assertTrue(obs.visible)
         self.assertAlmostEqual(obs.angle_deg, 0, delta=10)
 
@@ -63,7 +72,7 @@ class MinimapRouteTest(unittest.TestCase):
         draw_line(img, [(68, 96), (48, 96), (48, 76), (68, 76), (68, 96)])
         draw_line(img, [(78, 114), (118, 134)])
         draw_arrow(img)
-        obs = detect_route(img, ROI)
+        obs = detect_route(img, ROI, params=PARAMS)
         self.assertTrue(obs.visible)
         self.assertGreater(abs(obs.angle_deg), 90)              # 오른쪽 뒤(네모는 왼쪽 앞)
 
@@ -71,21 +80,21 @@ class MinimapRouteTest(unittest.TestCase):
         img = blank()
         draw_arrow(img)
         draw_line(img, [(76, 112), (76, 130)])
-        obs = detect_route(img, ROI)
+        obs = detect_route(img, ROI, params=PARAMS)
         self.assertTrue(obs.visible)
         self.assertGreater(abs(obs.angle_deg), 90)              # 오른쪽 뒤(네모는 왼쪽 앞)
 
     def test_no_route(self):
         img = blank()
         draw_arrow(img)
-        obs = detect_route(img, ROI)
+        obs = detect_route(img, ROI, params=PARAMS)
         self.assertIsNotNone(obs.arrow)
         self.assertFalse(obs.visible)
 
     def test_no_arrow(self):
         img = blank()
         draw_line(img, [(80, 88), (130, 38)])
-        obs = detect_route(img, ROI)
+        obs = detect_route(img, ROI, params=PARAMS)
         self.assertIsNone(obs.arrow)
         self.assertFalse(obs.visible)
 
@@ -93,9 +102,9 @@ class MinimapRouteTest(unittest.TestCase):
         img = blank()
         draw_arrow(img)
         draw_line(img, [(110, 40), (140, 40)])
-        obs = detect_route(img, ROI)
+        obs = detect_route(img, ROI, params=PARAMS)
         self.assertTrue(obs.visible)
-        self.assertGreater(obs.dist_px, LOOK)
+        self.assertGreater(obs.dist_px, PARAMS.look_px)
         ax, ay = obs.arrow
         expected = float(np.degrees(np.arctan2(110 - ax, -(40 - ay))))   # 가장 가까운 끝점(약 29도)
         self.assertAlmostEqual(obs.angle_deg, expected, delta=5)
@@ -106,7 +115,7 @@ class MinimapRouteTest(unittest.TestCase):
         draw_arrow(img)
         x, y = _pt((100, 50))
         img[y:y + 5, x:x + 5] = _rgb(ROUTE_HSV)
-        obs = detect_route(img, ROI)
+        obs = detect_route(img, ROI, params=PARAMS)
         self.assertIsNotNone(obs.arrow)
         self.assertFalse(obs.visible)
 
@@ -116,13 +125,78 @@ class MinimapRouteTest(unittest.TestCase):
         draw_arrow(img, cx=60, cy=100)
         draw_arrow(img, cx=76, cy=150)                      # 가로 가운데에 더 가깝지만 띠 안
         draw_line(img, [(30, 150), (120, 150)])
-        obs = detect_route(img, ROI)
+        obs = detect_route(img, ROI, params=PARAMS)
         self.assertAlmostEqual(obs.arrow[0], 60, delta=2)
         self.assertFalse(obs.visible)
 
         only_band = blank()
         draw_arrow(only_band, cx=76, cy=150)
-        self.assertIsNone(detect_route(only_band, ROI).arrow)
+        self.assertIsNone(detect_route(only_band, ROI, params=PARAMS).arrow)
+
+    def test_from_spec_maps_every_field(self):
+        spec = {'arrow': {'hsv_lo': [1, 2, 3], 'hsv_hi': [4, 5, 6], 'area_px': [7, 8]},
+                'route': {'hsv_lo': [9, 10, 11], 'hsv_hi': [12, 13, 14], 'min_extent_px': 15, 'min_area_px': 16},
+                'bottom_band': 0.3, 'look_px': 17, 'seed_slack_px': 18.5,
+                'roi': [0.1, 0.2, 0.3, 0.4]}
+        p = RouteParams.from_spec(spec)
+        self.assertEqual(p.arrow_lo, (1, 2, 3))
+        self.assertEqual(p.arrow_hi, (4, 5, 6))
+        self.assertEqual(p.arrow_area, (7, 8))
+        self.assertEqual(p.route_lo, (9, 10, 11))
+        self.assertEqual(p.route_hi, (12, 13, 14))
+        self.assertEqual(p.route_min_extent, 15)
+        self.assertEqual(p.route_min_area, 16)
+        self.assertEqual(p.bottom_band, 0.3)
+        self.assertEqual(p.look_px, 17)
+        self.assertEqual(p.seed_slack_px, 18.5)
+        self.assertEqual(RouteParams.from_spec(SPEC), PARAMS)
+
+    def test_route_color_outside_range_is_not_route(self):
+        img = blank()
+        draw_arrow(img)
+        draw_line(img, [(80, 88), (130, 38)])
+        blue_route = dataclasses.replace(PARAMS, route_lo=(100, 100, 150), route_hi=(120, 255, 255))
+        obs = detect_route(img, ROI, params=blue_route)
+        self.assertIsNotNone(obs.arrow)
+        self.assertFalse(obs.visible)
+
+    def test_arrow_color_outside_range_is_not_arrow(self):
+        img = blank()
+        draw_arrow(img)
+        red_arrow = dataclasses.replace(PARAMS, arrow_lo=(0, 130, 150), arrow_hi=(5, 255, 255))
+        self.assertIsNone(detect_route(img, ROI, params=red_arrow).arrow)
+
+    def test_bottom_band_zero_keeps_bottom_route(self):
+        img = blank()
+        draw_arrow(img, cx=60, cy=100)
+        draw_line(img, [(30, 150), (120, 150)])             # 기본 띠(아래 20%)에서는 무시되는 선
+        self.assertFalse(detect_route(img, ROI, params=PARAMS).visible)
+        obs = detect_route(img, ROI, params=dataclasses.replace(PARAMS, bottom_band=0.0))
+        self.assertTrue(obs.visible)
+
+    def test_make_signals_visible(self):
+        img = blank()
+        draw_arrow(img)
+        draw_line(img, [(80, 88), (130, 38)])
+        out = make_signals(SPEC)(img)
+        self.assertEqual(set(out), {'route_visible', 'route_bearing'})
+        self.assertIs(type(out['route_visible']), bool)
+        self.assertIs(type(out['route_bearing']), float)
+        self.assertTrue(out['route_visible'])
+        self.assertEqual(out['route_bearing'], detect_route(img, ROI, params=PARAMS).angle_deg)
+
+    def test_make_signals_hidden_bearing_is_zero(self):
+        img = blank()
+        draw_arrow(img)                                     # 경로 없음
+        out = make_signals(SPEC)(img)
+        self.assertIs(out['route_visible'], False)
+        self.assertEqual(out['route_bearing'], 0.0)
+        self.assertIs(type(out['route_bearing']), float)
+        self.assertEqual(make_signals(SPEC)(blank()), {'route_visible': False, 'route_bearing': 0.0})  # 화살표도 없음
+
+    def test_params_is_required(self):
+        with self.assertRaises(TypeError):
+            detect_route(blank(), ROI)
 
 
 if __name__ == '__main__':

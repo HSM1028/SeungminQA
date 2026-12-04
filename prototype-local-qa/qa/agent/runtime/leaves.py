@@ -50,9 +50,22 @@ def has_control(ctx, name: str) -> bool:
     return _key(ctx, name) is not None
 
 
+def _send_look(ctx, dx: int, dy: int = 0) -> bool:
+    """시점 이동을 보낸다. 가로가 한 번에 보낼 수 있는 크기(MAX_MOVE)를 넘으면 나눠 보낸다.
+
+    1도당 단위가 큰 게임에서는 180도 같은 큰 회전이 MAX_MOVE를 넘어 통째로 거절된다."""
+    dx = int(dx)
+    while abs(dx) > MAX_MOVE:
+        step = MAX_MOVE if dx > 0 else -MAX_MOVE
+        if not ctx.actuator.send(Intent('move', dx=step, dy=0, tag='look')):
+            return False
+        dx -= step
+    return bool(ctx.actuator.send(Intent('move', dx=dx, dy=int(dy), tag='look')))
+
+
 def look(ctx, dx: int, dy: int = 0) -> Status:
     """시점을 돌린다(마우스 상대 이동)."""
-    return SUCCESS if ctx.actuator.send(Intent('move', dx=int(dx), dy=int(dy), tag='look')) else FAILURE
+    return SUCCESS if _send_look(ctx, dx, dy) else FAILURE
 
 
 def ask_slm(ctx, kind: str) -> Status:
@@ -120,7 +133,7 @@ class TurnAway:
         degrees = self._rng.uniform(self.min_deg, self.max_deg)
         self._last_ns = ctx.now_ns
         dx = self._dir * look_units(ctx.services.get('card'), degrees)
-        return SUCCESS if ctx.actuator.send(Intent('move', dx=dx, dy=0, tag='look')) else FAILURE
+        return SUCCESS if _send_look(ctx, dx) else FAILURE
 
     def halt(self, ctx) -> None:
         pass

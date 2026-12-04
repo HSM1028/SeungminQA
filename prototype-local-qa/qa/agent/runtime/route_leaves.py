@@ -1,0 +1,224 @@
+"""미니맵 경로를 따라가는 BT 잎 follow_minimap_route.
+
+지각이 내는 신호(snap['obs'].signals의 route_visible, route_bearing)를 읽어 시점을 돌리고 앞으로 걷는다.
+조향 규칙은 RouteSteer에 있고(입력을 보내지 않는다), 잎은 그 결과를 입력으로 바꾼다.
+관측 한 장에 한 번만 움직인다(같은 frame_id로는 다시 돌지 않는다). 막힘은 이 잎이 다루지 않고 BT의 stuck 가지가 맡는다.
+서비스(ctx.services): card, route_stats(dict, 없으면 통계를 적지 않는다).
+"""
+from __future__ import annotations
+
+import math
+from numbers import Real
+from typing import NamedTuple, Optional
+
+from agent.bt.registry import HOLD_LEASE_MS, Registry
+from agent.contracts import MAX_MOVE, Intent, Status
+from agent.runtime.leaves import _key, look_units
+
+SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
+
+TURN_DEADZONE_DEG = 4.0
+TURN_GAIN = 0.5
+"""남은 각도의 몇 할을 한 틱에 돌리는가. 캡처 지연 동안 같은 보정을 겹쳐 보내 지나치는 것을 줄인다."""
+MAX_TURN_DEG = 30.0
+BEHIND_DEG = 150.0
+"""이보다 크면 경로가 등 뒤다. +/-180 근처에서 부호가 틀마다 바뀌어 좌우로 흔들리지 않게 직전 회전 방향을 지킨다."""
+JUMP_DEG = 45.0
+"""직전에 따르던 각도(이번에 돌린 만큼 뺀 예상값 포함)와 이보다 크게 다른 판독은 다른 가지로 본다.
+미니맵에 경로와 같은 색의 구역 테두리가 붙으면 탐지기가 두 가지를 번갈아 골라 좌우로 떨었다. 튀는 판독은 따르지 않는다."""
+SWITCH_N = 4
+"""다른 가지가 이만큼 연달아 서로 맞게 나오면 그쪽으로 바꾼다(경로가 정말 바뀐 경우)."""
+RESYNC_MS = 1000.0
+"""따르던 각도를 이보다 오래 받아들이지 못했으면 다음 판독을 그대로 받는다."""
+FORWARD_MAX_DEG = 60.0
+SPRINT_MAX_DEG = 20.0
+
+
+def _diff(a: float, b: float) -> float:
+    """두 각도의 차(0~180). +/-180 근처의 부호 바뀜은 차이로 보지 않는다."""
+    return abs((a - b + 180.0) % 360.0 - 180.0)
+
+
+class Steer(NamedTuple):
+    turn_deg: float      # 이번에 돌릴 각도(오른쪽 +). 0이면 돌지 않는다
+    forward: bool
+    sprint: bool
+
+
+class RouteSteer:
+    """경로 각도 판독을 한 걸음의 조향(Steer)으로 바꾼다. 입력을 보내지 않고 시계도 읽지 않는다(시각은 호출자가 준다).
+
+    튀는 판독은 None이다(이번 관측은 돌지도 걷기를 바꾸지도 않는다). 예상 각도는 돌린 각도(도)를 빼서 센다.
+    """
+
+    def __init__(self) -> None:
+        self._turn_sign = 0                       # 직전 회전 방향(+1 오른쪽, -1 왼쪽)
+        self._track: Optional[float] = None       # 따르는 가지의 각도(이번에 돌린 만큼 뺀 예상값)
+        self._prev: Optional[float] = None        # 직전에 받아들인 판독(캡처 지연으로 돌린 것이 아직 안 보일 때)
+        self._track_ns: Optional[int] = None      # 따르는 가지를 마지막으로 받아들인 시각
+        self._cand: list[float] = []              # 따르는 가지와 다른 판독이 연달아 나온 것
+        self.seen = 0
+        self.accepted = 0
+        self.jumps = 0
+        self.switches = 0
+
+    def step(self, bearing_deg: float, t_ns: int) -> Optional[Steer]:
+        self.seen += 1
+        angle = float(bearing_deg)
+        if not self._accept(angle, t_ns):
+            return None
+        self.accepted += 1
+        if abs(angle) > BEHIND_DEG and self._turn_sign:
+            angle = self._turn_sign * abs(angle)
+        if abs(angle) > TURN_DEADZONE_DEG:
+            turn = max(-MAX_TURN_DEG, min(MAX_TURN_DEG, angle * TURN_GAIN))
+            self._turn_sign = 1 if turn > 0 else -1
+            self._track = angle - turn
+        else:
+            turn = 0.0
+            self._track = angle
+        return Steer(turn, abs(angle) < FORWARD_MAX_DEG, abs(angle) < SPRINT_MAX_DEG)
+
+    def _accept(self, angle: float, t_ns: int) -> bool:
+        """이번 판독을 따르는가. 따르던 가지와 맞거나, 다른 가지가 SWITCH_N번 연달아 서로 맞게 나왔으면 True."""
+        fresh = self._track is None or (t_ns - self._track_ns) / 1e6 > RESYNC_MS
+        near = fresh or any(_diff(angle, ref) <= JUMP_DEG for ref in (self._track, self._prev) if ref is not None)
+        if not near:
+            self.jumps += 1
+            if self._cand and _diff(angle, self._cand[-1]) > JUMP_DEG:
+                self._cand = []
+            self._cand.append(angle)
+            if len(self._cand) < SWITCH_N:
+                return False
+            self.switches += 1
+        self._cand = []
+        self._prev = angle
+        self._track_ns = t_ns
+        return True
+
+
+STAT_KEYS = ('obs', 'accepted', 'jumps', 'switches', 'moves')
+
+
+def _bump(stats, name: str, n: int = 1) -> None:
+    if isinstance(stats, dict):
+        stats[name] = stats.get(name, 0) + n
+
+
+class FollowMinimapRoute:
+    """미니맵 경로를 따라 걷는다. ms가 지나면 SUCCESS(키는 떼지 않는다. 다음 틱에 다시 시작하므로 끊기지 않는다).
+
+    관측은 snap['obs'] 하나만 읽는다. 경로가 안 보이거나 각도가 없거나 전진 조작이 없으면 FAILURE이고 입력은 보내지 않는다
+    (누르고 있던 키를 떼는 것만 한다). 게임 상태가 gameplay가 아닌 관측은 소비만 하고 move·hold 없이 RUNNING이다
+    (누르고 있던 키는 뗀다).
+    같은 관측(frame_id)으로는 시점을 한 번만 돌린다. 걷기 hold는 틱마다 갱신한다: 마지막으로 받아들인 조향의
+    걷기 상태(전진·달리기 누름 여부)를 기억해 두고, 새 조향이 없는 틱(같은 관측, 튀는 판독)에도 그 상태의 hold를
+    다시 보낸다(임대 갱신. 튀는 판독은 걷기 상태를 바꾸지도 release하지도 않는다). 기억은 halt, FAILURE,
+    gameplay가 아닌 관측에서 키를 뗄 때 함께 지우고, 지운 뒤에는 새 조향을 받아들일 때까지 hold를 보내지 않는다.
+    조향 상태와 마지막 관측 기록은 halt를 거쳐도 남긴다(낡은 조향 상태는 RESYNC_MS가 정리한다).
+    보내기가 거절되면 전진·달리기를 떼고 FAILURE.
+    통계(services['route_stats']가 dict일 때): obs(소비한 새 관측 수), accepted, jumps, switches, moves.
+    """
+
+    def __init__(self, ms: float = 20_000) -> None:
+        self.ms = ms
+        self._steer = RouteSteer()
+        self._last_frame_id: Optional[int] = None
+        self._forward: Optional[str] = None
+        self._sprint: Optional[str] = None
+        self._pressed = False                         # 누른 키가 있을 수 있다(release할 때만 지운다)
+        self._walk: Optional[tuple[bool, bool]] = None   # 마지막으로 받아들인 조향의 (전진, 달리기)
+        self._t0 = 0
+
+    def start(self, ctx) -> None:
+        self._forward = _key(ctx, 'forward')
+        self._sprint = _key(ctx, 'sprint')
+        self._t0 = ctx.now_ns
+
+    def tick(self, ctx) -> Status:
+        obs = ctx.snap.get('obs')
+        signals = getattr(obs, 'signals', None) or {}
+        bearing = signals.get('route_bearing')
+        if (not signals.get('route_visible') or isinstance(bearing, bool) or not isinstance(bearing, Real)
+                or not math.isfinite(bearing) or self._forward is None):
+            return self._fail(ctx)
+        stats = ctx.services.get('route_stats')
+        if isinstance(stats, dict):
+            for name in STAT_KEYS:
+                stats.setdefault(name, 0)
+        steer = None
+        if obs.frame_id != self._last_frame_id:
+            self._last_frame_id = obs.frame_id
+            _bump(stats, 'obs')
+            if ctx.services['card'].state_class(obs.state) != 'gameplay':
+                self._stop(ctx)
+                return self._running(ctx)
+            jumps, switches = self._steer.jumps, self._steer.switches
+            steer = self._steer.step(bearing, obs.t_ns)
+            _bump(stats, 'jumps', self._steer.jumps - jumps)
+            _bump(stats, 'switches', self._steer.switches - switches)
+        if steer is not None:
+            _bump(stats, 'accepted')
+            self._walk = (steer.forward, steer.sprint)
+            ok = self._send(ctx, steer, stats)
+        else:
+            ok = self._renew(ctx)
+        if not ok:
+            self._release(ctx)
+            return FAILURE
+        return self._running(ctx)
+
+    def halt(self, ctx) -> None:
+        self._release(ctx)
+
+    def _running(self, ctx) -> Status:
+        return SUCCESS if (ctx.now_ns - self._t0) / 1e6 >= self.ms else RUNNING
+
+    def _send(self, ctx, steer: Steer, stats) -> bool:
+        card = ctx.services['card']
+        if steer.turn_deg:
+            dx = max(-MAX_MOVE, min(MAX_MOVE, look_units(card, steer.turn_deg)))
+            if not ctx.actuator.send(Intent('move', dx=dx, tag='route')):
+                return False
+            _bump(stats, 'moves')
+        return self._walk_inputs(ctx, steer.forward, steer.sprint, True)
+
+    def _renew(self, ctx) -> bool:
+        """새 조향이 없는 틱: 기억한 걷기 상태의 hold만 다시 보낸다. 기억이 없으면 아무것도 보내지 않는다."""
+        if self._walk is None:
+            return True
+        return self._walk_inputs(ctx, *self._walk, False)
+
+    def _walk_inputs(self, ctx, forward: bool, sprint: bool, releases: bool) -> bool:
+        """전진·달리기를 on이면 hold, 아니면(releases일 때만) release한다. hold가 거절되면 False."""
+        for key, on, tag in ((self._forward, forward, 'forward'), (self._sprint, sprint, 'sprint')):
+            if key is None:
+                continue
+            if on:
+                self._pressed = True
+                if not ctx.actuator.send(Intent('hold', key=key, ms=HOLD_LEASE_MS, tag=tag)):
+                    return False
+            elif releases:
+                ctx.actuator.send(Intent('release', key=key, tag=tag))
+        return True
+
+    def _fail(self, ctx) -> Status:
+        self._stop(ctx)
+        return FAILURE
+
+    def _stop(self, ctx) -> None:
+        """누르고 있던 키가 있으면 떼고 걷기 상태 기억을 지운다."""
+        if self._pressed:
+            self._release(ctx)
+        self._walk = None
+
+    def _release(self, ctx) -> None:
+        for key, tag in ((self._forward, 'forward'), (self._sprint, 'sprint')):
+            if key is not None:
+                ctx.actuator.send(Intent('release', key=key, tag=tag))
+        self._pressed = False
+        self._walk = None
+
+
+def register_route_leaves(registry: Registry) -> None:
+    registry.register_action('follow_minimap_route', FollowMinimapRoute)

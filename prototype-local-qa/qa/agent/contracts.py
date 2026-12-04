@@ -256,6 +256,14 @@ CARD_KEYS = {
         '{"path": 라벨 프레임 폴더(<path>/<상태 이름>/*.png|jpg) 또는 ThumbnailKnn.save가 쓴 .npz, '
         '"k"?: 이웃 수(기본 3), "min_confidence"?: 체인에서 규칙 답을 그대로 쓸 문턱(기본 0.6)} '
         '있으면 분류기가 규칙 → kNN 체인이 된다 (knn())',
+    'perception.minimap_route':
+        '{"arrow": {"hsv_lo": [h, s, v], "hsv_hi": [h, s, v], "area_px": [최소, 최대]} 미니맵 속 플레이어 화살표의 색과 넓이, '
+        '"route": {"hsv_lo", "hsv_hi", "min_extent_px": 정수, "min_area_px": 정수} 경로선의 색과 최소 길이·넓이, '
+        '"look_px": 정수 >= 1, "seed_slack_px": 숫자 >= 0, "bottom_band"?: 0 이상 1 미만(기본 0.0, 미니맵 아래에서 뺄 비율), '
+        '"roi"?: 사각형(기본 screen.hud_rois.minimap, 둘 다 없으면 오류)} '
+        '있으면 지각이 신호 route_visible·route_bearing을 내고 BT 가지 follow_route가 켜진다 (minimap_route()). '
+        '픽셀 값은 모두 ROI 안의 픽셀이다. 코어에 기본값이 없어(기본값이 곧 한 게임의 상수가 된다) '
+        'arrow·route·look_px·seed_slack_px는 필수다. 채널마다 lo <= hi, 색상은 돌아 넘지 않는다',
     'build.launch':
         '게임을 띄우는 문자열. "steam://rungameid/<id>" 같은 URI나 실행 파일 경로. 실행을 요청했을 때만 쓴다 (launch())',
     'build.window_wait_s':
@@ -273,7 +281,8 @@ class Observation:
     confidence 0..1.
     signals    숫자·불리언·문자열 신호. 약속된 이름:
                motion(0..1 화면 변화), dark(0..1), letterbox(bool),
-               route_bearing(도, 왼쪽 음수), route_remaining(0..1), prompt(str),
+               route_visible(bool, 카드에 perception.minimap_route가 있을 때만. 미니맵에서 경로를 찾았다),
+               route_bearing(도, 왼쪽 음수. 경로가 안 보이면 0.0), route_remaining(0..1), prompt(str),
                near_wall(0..1, 1이 바로 앞), prompt_on(bool, 안내 상자가 떠 있다),
                door_seen(bool), door_bearing(도, 정면 0·왼쪽 음수), door_width(0..1 화면 폭 비율),
                self_motion(0..1, 카드에 perception.motion_roi가 있을 때만. 미니맵·HUD 같은 가림 영역을 뺀

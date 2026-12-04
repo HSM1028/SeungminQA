@@ -138,6 +138,7 @@ def core_library(card) -> dict[str, dict]:
         'explore_map': timeout(20_000, fallback(
             'explore_map', act('explore_visual' if card.explorer() == 'visual' else 'explore_unvisited', ms=15_000),
             subtree('explore_roam'))),
+        'follow_route': timeout(25_000, act('follow_minimap_route', ms=20_000)),
         'wait_idle': act('noop'),
     }
 
@@ -183,5 +184,7 @@ def build_root(card, library: Mapping[str, dict], probe_branch: Optional[dict] =
         children.append(guard(f'task_{objective_type}',
                               cond('bb_equals', path='goal.type', value=objective_type),
                               subtree(name)))
+    if card.minimap_route() is not None:
+        children.append(guard('route', cond('bb_true', path='obs.signals.route_visible'), subtree('follow_route')))
     children.append(subtree(default_subtree(card, 'gameplay', library)))
     return {'type': 'ReactiveFallback', 'name': 'root', 'children': children}
