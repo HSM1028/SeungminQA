@@ -49,7 +49,7 @@ SPRINT_MAX_DEG = 20.0
 HISTORY_MS = 3000.0
 """잎이 소비한 관측(t_ns, 주 판독, 갈래 묶음)을 이만큼(관측 시각 기준) 기억한다. route_bias를 그 시각의 갈래에 대 보는 데 쓴다."""
 BIAS_MATCH_MS = 150.0
-"""route_bias의 t_ns와 이 안에 있는 관측(갈래 둘 이상)이 있어야 편향을 적용한다."""
+"""route_bias의 t_ns와 이 안에 있는 관측(갈래 하나 이상)을 bias 프레임으로 쓴다. 없으면 look이 없었던 경우에 한해 지금 관측을 쓴다."""
 BIAS_PICK_DEG = 40.0
 """편향 각도와 가장 가까운 갈래가 이보다 멀면 적용하지 않는다."""
 YAW_MEMORY_MS = 10000.0
@@ -370,8 +370,12 @@ class FollowMinimapRoute:
     돌아가는 걸음이 끝나기 전에는 ms가 지나도 SUCCESS로 끝내지 않는다. 기억(RouteDetour)은 halt를 거쳐도 남긴다.
     편향(bb['route_bias'], 읽기만 한다. 없거나 모양이 틀리면 무시하고 동작은 달라지지 않는다): 다른 곳이 낸 '이 출구 쪽' 각도
     {deg, t_ns, until_ns, src, id}를 새 id마다 한 번 다룬다. 잎은 소비한 관측(t_ns, 주 판독, 갈래 묶음)을 약 HISTORY_MS 기억해 두고,
-    t_ns에서 BIAS_MATCH_MS 안인 관측(갈래 둘 이상)의 갈래 중 deg에 가장 가까운 것(BIAS_PICK_DEG 이내)을 고른 뒤, 그 뒤 관측들을
-    갈래 묶음 맞추기로만 이어 지금 관측 직전까지 옮긴다. 한 번이라도 못 맞추면 적용하지 않는다. 옮겨지면 RouteSteer의
+    t_ns에서 BIAS_MATCH_MS 안인 관측(갈래 하나 이상)의 갈래 중 deg에 가장 가까운 것(BIAS_PICK_DEG 이내)을 고른 뒤, 그 뒤 관측들을
+    이어 지금 관측까지 옮긴다: 갈래 묶음 맞추기를 먼저 쓰고, 안 되면(갈래가 하나인 관측 등) 두 관측의 look 카운터 차로 센 지도 회전
+    rot = -(차)/마우스단위/도(카운터가 없으면 0)를 직전 갈래에 더한 기대각에서 JUMP_DEG 안의 가장 가까운 갈래로 잇는다(두 관측 사이가 RESYNC_MS를 넘으면 잇지 않는다.
+    지금 관측은 묶음 맞추기면 맞는지만 보고, 카운터로 이었으면 그 갈래로 씨앗만 심는다).
+    t_ns 근처 관측이 없으면(잎이 멈춘 동안 낸 편향) actuator.last_look_ns가 정수이고 t_ns보다 이전일 때(그 뒤 시점 회전이 없었다) 지금 관측을
+    bias 프레임으로 쓰고(갈래 하나 이상, 이어 옮기기는 없다) 그 밖에는 no_frame이다. 한 번이라도 못 이으면 적용하지 않는다. 옮겨지면 RouteSteer의
     따르는 상태(_prev·_set·_track·_track_ns·_turn_sign)를 그 갈래로 바꾸고 _cand를 비운 뒤 지금 관측은 평소처럼 돌린다
     (막힘 돌아가기의 첫 방향도 그 갈래 쪽이 된다). 사건 bt/route_bias(id, src, applied, reason ok|no_frame|far|lost|expired, deg, pick).
     다시 잡기(actuator.look_dx_total이 정수로 있을 때만. 없으면 동작이 달라지지 않는다): 다른 서브트리가 이 잎을 멈추고 시점을 돌렸다가
@@ -601,7 +605,7 @@ class FollowMinimapRoute:
         deg = float(bias['deg'])
         pick, reason = None, 'expired'
         if ctx.now_ns < bias['until_ns']:
-            pick, reason = self._carry_bias(deg, bias['t_ns'])
+            pick, reason = self._carry_bias(deg, bias['t_ns'], getattr(ctx.actuator, 'last_look_ns', None))
             if reason == 'ok':
                 self._steer.hold_behind_until_ns = bias['until_ns']      # 채택한 동안은 앞에서 뒤로 끝 전환을 하지 않는다
         ctx.emit('bt', 'route_bias', {'id': bias['id'], 'src': bias['src'], 'applied': reason == 'ok', 'reason': reason,
@@ -677,13 +681,18 @@ class FollowMinimapRoute:
         steer._end_episode()
         ctx.emit('bt', 'route_heading_end', {'id': hd['id'], 'reason': reason, 'ms': round((ctx.now_ns - hd['t0_ns']) / 1e6)})
 
-    def _carry_bias(self, deg: float, t_ns) -> tuple[Optional[float], str]:
-        """편향 각도 deg를 t_ns의 관측 갈래에 대고, 지금 관측 직전까지 갈래 묶음 맞추기로 옮겨 RouteSteer에 넘긴다. (고른 갈래, 이유)."""
+    def _carry_bias(self, deg: float, t_ns, last_look_ns=None) -> tuple[Optional[float], str]:
+        """편향 각도 deg를 bias 프레임(t_ns 근처의 갈래가 있는 관측)의 갈래에 대고, 지금 관측까지 옮겨 RouteSteer에 넘긴다. (고른 갈래, 이유).
+        근처 관측이 없으면 last_look_ns가 정수이고 t_ns보다 이전일 때 지금 관측이 bias 프레임이다(이어 옮기기 없음)."""
         hist = list(self._hist)
-        near = [i for i, h in enumerate(hist) if len(h[2]) >= 2 and abs(h[0] - t_ns) / 1e6 <= BIAS_MATCH_MS]
-        if not near:
+        near = [i for i, h in enumerate(hist) if h[2] and abs(h[0] - t_ns) / 1e6 <= BIAS_MATCH_MS]
+        if near:
+            i = min(near, key=lambda k: abs(hist[k][0] - t_ns))
+        elif (hist and hist[-1][2] and isinstance(last_look_ns, int) and not isinstance(last_look_ns, bool)
+                and last_look_ns < t_ns):
+            i = len(hist) - 1
+        else:
             return None, 'no_frame'
-        i = min(near, key=lambda k: abs(hist[k][0] - t_ns))
         pick = min(hist[i][2], key=lambda b: _diff(b, deg))
         if _diff(pick, deg) > BIAS_PICK_DEG:
             return pick, 'far'
@@ -691,16 +700,31 @@ class FollowMinimapRoute:
         temp._prev, temp._set, temp._track, temp._track_ns = pick, hist[i][2], pick, hist[i][0]
         temp._turn_sign = self._steer._turn_sign
         for k in range(i + 1, len(hist)):
-            t, bearing, branches, _ = hist[k]
-            if temp._match_set(t, branches) is None:
+            t, bearing, branches, total = hist[k]
+            last = k == len(hist) - 1
+            if temp._match_set(t, branches) is not None:
+                if not last:                            # 지금 관측은 맞는지만 보고 넣지 않는다(잎이 평소처럼 돌린다)
+                    temp.step(bearing, t, branches)
+                continue
+            if (t - hist[k - 1][0]) / 1e6 > RESYNC_MS:    # 오래 끊긴 사이는 카운터로 잇지 않는다(그동안 걸었을 수 있다)
                 return pick, 'lost'
-            if k < len(hist) - 1:                       # 지금 관측은 맞는지만 보고 넣지 않는다(잎이 평소처럼 돌린다)
-                temp.step(bearing, t, branches)
+            near_pick = self._dead_reckon(temp._prev, hist[k - 1][3], total, branches)
+            if near_pick is None:
+                return pick, 'lost'
+            temp._prev = temp._track = near_pick        # 지금 관측이어도 회전한 각으로 씨앗만 심는다(step은 잎이 평소처럼 한다)
+            temp._set, temp._track_ns = branches, t
         for name in ('_prev', '_set', '_track', '_track_ns', '_turn_sign'):
             setattr(self._steer, name, getattr(temp, name))
         self._steer._cand = []
         self._steer._end_episode()
         return pick, 'ok'
+
+    def _dead_reckon(self, prev: float, before: Optional[int], after: Optional[int], branches: tuple[float, ...]) -> Optional[float]:
+        """갈래 묶음을 못 맞출 때: 직전 갈래 prev를 두 관측 사이 look 카운터 차가 돌린 만큼(없으면 0) 옮긴 기대각에 JUMP_DEG 안으로 가까운 갈래."""
+        rot = -(after - before) / self._upd if before is not None and after is not None else 0.0
+        expected = _wrap(prev + rot)
+        pick = min(branches, key=lambda b: _diff(b, expected), default=None)
+        return pick if pick is not None and _diff(pick, expected) <= JUMP_DEG else None
 
     def _running(self, ctx) -> Status:
         if self._dt_phase is not None:
