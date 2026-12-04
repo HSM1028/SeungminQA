@@ -53,6 +53,7 @@ class TrackingActuator:
 
     on_intent(now_ns, data)가 있으면 안쪽이 받아들인 의도마다 부른다(기한만 늘린 hold도).
     훅이 던진 예외는 삼키고 hook_errors로 센다. 훅은 나중에 바꿔 끼울 수 있다.
+    look_dx_total은 안쪽이 받아들인 move 의도의 dx 누적합이다(마우스 단위, 거절된 move는 세지 않는다).
     """
 
     def __init__(self, inner: Actuator, emit: Emit, clock, on_intent=None) -> None:
@@ -64,8 +65,13 @@ class TrackingActuator:
         self._held: dict[str, int] = {}          # key -> 기한(ns)
         self._last_sent: dict[str, int] = {}     # key -> 마지막으로 누른 시각(ns)
         self.last_look_ns = -10**18
+        self._look_dx_total = 0
         self.sent = 0
         self.refused = 0
+
+    @property
+    def look_dx_total(self) -> int:
+        return self._look_dx_total
 
     def send(self, intent: Intent) -> bool:
         now = self._clock()
@@ -87,6 +93,7 @@ class TrackingActuator:
             self._held.clear()
         elif intent.kind == 'move':
             self.last_look_ns = now
+            self._look_dx_total += intent.dx
         data = {'kind': intent.kind, 'key': intent.key, 'ms': intent.ms, 'dx': intent.dx,
                 'dy': intent.dy, 'x': intent.x, 'y': intent.y, 'tag': intent.tag}
         if fresh:                                # 기한만 늘리는 hold는 다시 적지 않는다

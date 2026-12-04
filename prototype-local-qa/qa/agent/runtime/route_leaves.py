@@ -17,7 +17,7 @@ from typing import NamedTuple, Optional
 
 from agent.bt.registry import HOLD_LEASE_MS, Registry
 from agent.contracts import MAX_MOVE, Intent, Status
-from agent.runtime.leaves import DEFAULT_TAP_MS, _key, look_units
+from agent.runtime.leaves import DEFAULT_LOOK, DEFAULT_TAP_MS, _key, look_units
 
 SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
 
@@ -49,6 +49,12 @@ BIAS_MATCH_MS = 150.0
 """route_bias의 t_ns와 이 안에 있는 관측(갈래 둘 이상)이 있어야 편향을 적용한다."""
 BIAS_PICK_DEG = 40.0
 """편향 각도와 가장 가까운 갈래가 이보다 멀면 적용하지 않는다."""
+YAW_MEMORY_MS = 10000.0
+"""따르던 갈래를 마지막으로 받아들인 지 이보다 오래면 돌린 각도로 다시 잡지 않는다(주 판독으로 시작한다)."""
+REANCHOR_DEG = JUMP_DEG
+"""다시 잡을 때 돌린 기대각과 가장 가까운 갈래가 이 안이어야 잡는다. 밖이면 기억을 놓는다."""
+LOOK_SETTLE_MS = 100.0
+"""남이 보낸 마지막 look(actuator.last_look_ns)이 관측 시각에서 이 안이면 그 화면은 아직 안 돌았다(캡처 지연). 다시 잡기를 다음 관측으로 미룬다."""
 
 
 def _diff(a: float, b: float) -> float:
@@ -106,6 +112,27 @@ class RouteSteer:
         self.accepted += 1
         self._set = tuple(branches)
         return self._steer_to(angle)
+
+    def reanchor(self, rot_deg: float, t_ns: int, branches: tuple[float, ...]) -> Optional[float]:
+        """남이 시점을 돌린 뒤 따르던 갈래를 다시 잡는다. rot_deg는 그 때문에 갈래가 미니맵에서 돈 각도다(오른쪽 +).
+        기억(_track)이 없거나 YAW_MEMORY_MS보다 오래면 아무것도 하지 않고 None. 아니면 기대각(_track + rot_deg)에 가장 가까운 갈래가
+        REANCHOR_DEG 안일 때 그 갈래를 따르는 갈래로 삼아 돌려준다(_turn_sign과 카운터는 건드리지 않는다).
+        갈래가 없거나 밖이면 기억을 놓고(다음 step은 주 판독으로 시작한다) None이다."""
+        if self._track is None or self._track_ns is None or (t_ns - self._track_ns) / 1e6 > YAW_MEMORY_MS:
+            return None
+        expected = (self._track + rot_deg + 180.0) % 360.0 - 180.0
+        pick = min(branches, key=lambda x: _diff(x, expected)) if branches else None
+        if pick is None or _diff(pick, expected) > REANCHOR_DEG:
+            self._track = None
+            self._prev = None
+            self._set = ()
+            self._cand = []
+            return None
+        self._prev = self._track = pick
+        self._track_ns = t_ns
+        self._set = tuple(branches)
+        self._cand = []
+        return pick
 
     def _match_set(self, t_ns: int, branches: tuple[float, ...]) -> Optional[float]:
         """직전 묶음과 이번 묶음을 맞춰 지도 회전을 추정하고, 따르던 갈래가 이번 묶음 어디 있는지 돌려준다. 못 맞추면 None."""
@@ -268,7 +295,7 @@ class FollowMinimapRoute:
     걷기 상태(전진·달리기 누름 여부)를 기억해 두고, 새 조향이 없는 틱(같은 관측, 튀는 판독)에도 그 상태의 hold를
     다시 보낸다(임대 갱신. 튀는 판독은 걷기 상태를 바꾸지도 release하지도 않는다). 기억은 halt, FAILURE,
     gameplay가 아닌 관측에서 키를 뗄 때 함께 지우고, 지운 뒤에는 새 조향을 받아들일 때까지 hold를 보내지 않는다.
-    조향 상태와 마지막 관측 기록은 halt를 거쳐도 남긴다(낡은 조향 상태는 RESYNC_MS가 정리한다).
+    조향 상태와 마지막 관측 기록은 halt를 거쳐도 남긴다(낡은 조향 상태는 RESYNC_MS가 정리한다. 카운터 look_dx_total이 있으면 YAW_MEMORY_MS까지는 정리하는 대신 돌린 각도로 따르던 갈래를 다시 잡는다).
     보내기가 거절되면 전진·달리기를 떼고 FAILURE.
     신호 combat이 True(bool)인 관측에서 받아들인 조향이 전진이면 각도와 무관하게 달리기도 누른다(전투 지역을 달려서 지나간다).
     갈래 신호 route_branches가 list나 tuple이면 숫자(bool 아님, 유한)인 원소만 갈래 묶음으로 쓴다. 그 밖의 값은 묶음 없음이고
@@ -290,6 +317,15 @@ class FollowMinimapRoute:
     갈래 묶음 맞추기로만 이어 지금 관측 직전까지 옮긴다. 한 번이라도 못 맞추면 적용하지 않는다. 옮겨지면 RouteSteer의
     따르는 상태(_prev·_set·_track·_track_ns·_turn_sign)를 그 갈래로 바꾸고 _cand를 비운 뒤 지금 관측은 평소처럼 돌린다
     (막힘 돌아가기의 첫 방향도 그 갈래 쪽이 된다). 사건 bt/route_bias(id, src, applied, reason ok|no_frame|far|lost|expired, deg, pick).
+    다시 잡기(actuator.look_dx_total이 정수로 있을 때만. 없으면 동작이 달라지지 않는다): 다른 서브트리가 이 잎을 멈추고 시점을 돌렸다가
+    잎이 재개하면 미니맵이 그만큼 돌아 있는데 RESYNC_MS가 지나 있어 주 판독(뒤쪽 선일 수 있다)으로 떨어지고 뒤돌았다. 잎은 틱이 끝날 때마다
+    보낸 look 입력 누적값을 _yaw_ref에 두어 자기 회전을 흡수하고, 새 gameplay 관측에서 total - _yaw_ref(남이 보낸 look. 잎이 멈춘 동안 것)가
+    0이 아니거나(재개한 잎이 기억이 RESYNC_MS보다 오래다면 0이어도) 기억한 갈래 각을 -ext/units_per_degree도(카메라가 오른쪽으로 돌면
+    갈래는 왼쪽에 보인다)만큼 돌려 기대각으로 삼고, 그에 가장 가까운 갈래(REANCHOR_DEG 이내)를 따르는 갈래로 다시 잡는다
+    (RouteSteer.reanchor. 기억이 YAW_MEMORY_MS보다 오래면 하지 않는다. 맞는 갈래가 없으면 기억을 놓고 주 판독으로 간다).
+    회전 없이 RESYNC_MS 안에 재개하면 평소 step이 한다. 남의 look(actuator.last_look_ns)이 LOOK_SETTLE_MS 안이면 화면이 아직 안 돌았으므로
+    그 관측은 RouteSteer.step을 하지 않고(걷기 hold만 갱신) 다음 관측으로 미룬다(기준을 옮기지 않아 남의 회전이 남는다).
+    사건 bt/route_reanchor(rot_deg, expected, pick, ok, age_ms)는 다시 잡기를 한 때만 난다.
     """
 
     def __init__(self, ms: float = 20_000) -> None:
@@ -307,6 +343,10 @@ class FollowMinimapRoute:
         self._last_frame_id: Optional[int] = None
         self._hist: deque = deque()                   # 소비한 관측 (t_ns, 주 판독, 갈래 묶음)
         self._bias_id = None                          # 마지막으로 다룬 route_bias의 id
+        self._yaw_ref: Optional[int] = None           # 잎 자신의 회전을 흡수한 look_dx_total(남이 보낸 look만 그 뒤에 남는다)
+        self._resumed = False                         # start·halt 뒤 첫 gameplay 관측을 기다린다
+        self._yaw_ext = False                         # 이번 틱에서 남의 look(ext)을 재서 썼다
+        self._upd = DEFAULT_LOOK / 45                 # 마우스 단위/도
         self._forward: Optional[str] = None
         self._sprint: Optional[str] = None
         self._pressed = False                         # 누른 키가 있을 수 있다(release할 때만 지운다)
@@ -326,9 +366,30 @@ class FollowMinimapRoute:
             self._jump = _key(ctx, 'jump')
             jump_spec = ctx.services['card'].control('jump') or {}
             self._jump_ms = int(jump_spec.get('ms', DEFAULT_TAP_MS))
+        look = ctx.services['card'].control('look') or {}
+        self._upd = look.get('units_per_degree') or DEFAULT_LOOK / 45
+        self._resumed = True
         self._t0 = ctx.now_ns
 
+    @staticmethod
+    def _yaw_total(ctx) -> Optional[int]:
+        """actuator.look_dx_total. 없거나 bool·정수가 아니면 None(다시 잡기를 하지 않는다)."""
+        total = getattr(ctx.actuator, 'look_dx_total', None)
+        return total if isinstance(total, int) and not isinstance(total, bool) else None
+
     def tick(self, ctx) -> Status:
+        before = self._yaw_total(ctx)
+        self._yaw_ext = False
+        status = self._tick(ctx, before)
+        after = self._yaw_total(ctx)
+        if after is not None:
+            if self._yaw_ext or self._yaw_ref is None or before is None:
+                self._yaw_ref = after                    # 남의 look을 이번 관측에서 썼다: 기준을 지금으로
+            else:
+                self._yaw_ref += after - before          # 이번 틱에 잎이 보낸 look만 흡수한다(남의 look은 다음 새 관측까지 남는다)
+        return status
+
+    def _tick(self, ctx, yaw_total: Optional[int]) -> Status:
         obs = ctx.snap.get('obs')
         signals = getattr(obs, 'signals', None) or {}
         bearing = signals.get('route_bearing')
@@ -353,12 +414,14 @@ class FollowMinimapRoute:
             self._hist.append((obs.t_ns, float(bearing), branches))
             while (obs.t_ns - self._hist[0][0]) / 1e6 > HISTORY_MS:
                 self._hist.popleft()
+            deferred = self._reanchor(ctx, obs.t_ns, branches, yaw_total)
             self._apply_bias(ctx)
-            jumps, switches, alt = self._steer.jumps, self._steer.switches, self._steer.alt
-            steer = self._steer.step(bearing, obs.t_ns, branches)
-            _bump(stats, 'jumps', self._steer.jumps - jumps)
-            _bump(stats, 'switches', self._steer.switches - switches)
-            _bump(stats, 'alt', self._steer.alt - alt)
+            if not deferred:                                     # 미룬 관측은 회전 전 화면이라 조향하지 않고 걷기만 갱신한다
+                jumps, switches, alt = self._steer.jumps, self._steer.switches, self._steer.alt
+                steer = self._steer.step(bearing, obs.t_ns, branches)
+                _bump(stats, 'jumps', self._steer.jumps - jumps)
+                _bump(stats, 'switches', self._steer.switches - switches)
+                _bump(stats, 'alt', self._steer.alt - alt)
         ok = self._detour_tick(ctx, new_frame) if self._dt_on else None     # 조향은 버리고 돌아가는 걸음을 한다
         if ok is None and steer is not None:
             _bump(stats, 'accepted')
@@ -377,6 +440,36 @@ class FollowMinimapRoute:
     def halt(self, ctx) -> None:
         self._detour_end(ctx, 'halted')
         self._release(ctx)
+        self._resumed = True
+
+    def _reanchor(self, ctx, t_ns: int, branches: tuple[float, ...], total: Optional[int]) -> bool:
+        """멈춰 있는 동안 남이 돌린 시점(total - _yaw_ref)만큼 따르던 갈래 각을 돌려 다시 잡는다. 지금 관측은 아직 RouteSteer에 안 넣었다.
+        다시 잡는 때: 남이 돌렸다(ext != 0), 또는 재개했고 기억이 RESYNC_MS보다 오래다(회전이 없어도 주 판독으로 떨어질 참이다).
+        그 밖에는 평소 step에 맡긴다. 남의 look이 LOOK_SETTLE_MS 안이면 화면이 아직 안 돌았으니 True를 돌려 이번 관측의 step을 미룬다."""
+        if total is None:
+            return False
+        if self._yaw_ref is None:
+            self._resumed = False
+            return False
+        ext_px = total - self._yaw_ref
+        steer = self._steer
+        age_ms = (t_ns - steer._track_ns) / 1e6 if steer._track is not None and steer._track_ns is not None else None
+        remembered = age_ms is not None and age_ms <= YAW_MEMORY_MS
+        if ext_px != 0 or (self._resumed and age_ms is not None and age_ms > RESYNC_MS):
+            last = getattr(ctx.actuator, 'last_look_ns', None)
+            if (remembered and isinstance(last, int) and not isinstance(last, bool)
+                    and last + LOOK_SETTLE_MS * 1e6 > t_ns):
+                return True                              # 기준·재개 표시를 그대로 둔다(남의 회전을 흡수하지 않는다)
+            self._yaw_ext = True
+            track = steer._track
+            rot_deg = -ext_px / self._upd
+            pick = steer.reanchor(rot_deg, t_ns, branches)
+            if remembered:
+                ctx.emit('bt', 'route_reanchor', {
+                    'rot_deg': round(rot_deg, 1), 'expected': round((track + rot_deg + 180.0) % 360.0 - 180.0, 1),
+                    'pick': None if pick is None else round(pick, 1), 'ok': pick is not None, 'age_ms': round(age_ms)})
+        self._resumed = False
+        return False
 
     def _apply_bias(self, ctx) -> None:
         """새 route_bias가 있으면 한 번 다룬다(적용 못 해도 id는 기억한다). 지금 관측은 _hist의 마지막이고 아직 RouteSteer에 안 넣었다."""
