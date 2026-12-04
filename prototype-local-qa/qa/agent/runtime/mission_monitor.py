@@ -4,6 +4,11 @@
 입력 형식이 이상하면(snap·글자 기록·신호 값) 그 부분을 무시하고 예외를 던지지 않는다.
 
 퀘스트: snap['text'][roi] = {'text', 'raw', 't_ns'}(느린 지각이 쓴다). t_ns가 바뀐 기록만 '새 읽기'로 센다.
+- 믿음 부류(snap['belief'].state_class)가 gameplay가 아니거나, 읽은 프레임이 지금 gameplay 믿음이 시작되기 전
+  것이면(belief.since_ns > 읽기 t_ns) 그 읽기는 버리고(not_gameplay_reads) 연속 수를 끊는다. 메뉴·스플래시로 믿는
+  동안의 글자 영역은 퀘스트 문구로 쓰지 않는다(main-live 16차 20261205-054241 258~487초에 분류기가 intro_splash로
+  믿는 동안 'BL Withiblocide's pEOpIE ay' 같은 읽기가 목표 바뀜 여러 번으로 잡혔다). dialog·cutscene 동안의 바뀜은
+  gameplay로 돌아온 뒤 잡힌다(늦어질 뿐 놓치지 않는다).
 - 정규화: 소문자, 글자·숫자·공백만 남기고 공백은 하나로(str.isalnum이라 한글도 남는다). 정규화한 글자 수 < min_chars면
   무시한다(ignored_reads). 후보와 확정 상태는 건드리지 않는다.
 - 편집거리 비율 = 레벤슈타인 거리 / 두 글자 중 긴 쪽 길이 (0이면 같음, 1이면 완전히 다름).
@@ -11,6 +16,16 @@
   닿고, 확정 글자가 없거나 확정 글자와의 비율 > min_change면 목표가 바뀐 것이다(한 번 튄 오독은 연속 수가 닿기 전에 끊긴다).
   연속 판정을 min_change보다 좁히는 이유: 밝은 배경에서 깨진 읽기들('meet wit i', 'meet wi a')은 서로 0.2쯤 달라
   0.25 문턱이면 같은 새 문구로 이어져 목표가 바뀐 것으로 잡혔다(main-live 11차 20261205-040056 382.8초).
+- 잘린 문구: 연속 수가 닿은 글자가 확정 글자보다 짧고 확정 글자 안에 들어 있으면(부분 비율 <= STABLE_JITTER) 같은
+  목표다(partial_reads). 퀘스트 칸의 앞이나 뒤가 빠진 읽기다(16차 528·675·700초 'placide’s people.'·'with placide’s
+  people.'이, 12차 20261205-041231 474초 'meet with plac'이 'meet with placide’s people.'을 두 번씩 바꿨다).
+  대가: 새 목표가 이전 목표의 부분 문자열이면('talk to jackie' <- 'talk to jackie optional') 바뀜을 놓친다.
+  거꾸로 확정 글자가 새 글자 안에 들어 있고 확정 뒤 받아들인 읽기가 GROW_READS 안이면(확정 때
+  잘려 읽혔다) 사건 없이 확정 글자만 긴 쪽으로 바꾼다(id·t_ns는 그대로). 이 검사는 같은 글자 판정(min_change)보다
+  먼저 한다: 조금 잘린 확정('with placide’s people.')도 고쳐 두어야 반대쪽이 잘린 읽기('meet with plac')가 걸린다.
+  GROW_READS가 지난 뒤면 바뀜으로 센다: 잘린 확정 뒤 그 글자를 품은 다음 목표('placide’s people.' -> 'follow
+  placide’s people.', 'get in the car' -> 'get in the car with jackie')를 놓치지 않게.
+- 부분 비율 = 짧은 글자와 긴 글자의 어느 연속 부분 사이 편집거리의 최솟값 / 짧은 글자 길이.
 - 바뀌면 이전 목표가 있을 때 objective_done(id, ok=True, ms) -> objective_start(id='quest:<n>', type='quest', text)
   -> progress(signal='objective', value=n) 순으로 src 'mission' 사건을 내고 bb.objective를 쓴다.
   사건 data 키는 agent.contracts.EVENT_DATA를 따른다(progress는 signal, value라 id는 value 자리의 n으로 대신한다).
@@ -31,6 +46,9 @@ _DEFAULT_MIN_CHANGE = 0.25
 _DEFAULT_MIN_CHARS = 6
 STABLE_JITTER = 0.1
 """연달은 두 읽기를 같은 글자로 보는 편집거리 비율 상한. 같은 문구를 다시 읽은 OCR 흔들림은 이 안이다."""
+GROW_READS = 10
+"""잘려 확정된 글자를 사건 없이 긴 글자로 바꿀 수 있는, 확정 뒤 받아들인 읽기 수(2 Hz에서 5초쯤). 시간이 아니라 읽기로 재야
+gameplay가 아니어서 버린 동안 창이 닳지 않는다. 16차에서 잘린 읽기는 1~2초 안에 온전한 읽기로 돌아왔다."""
 
 
 def _normalize(text: Any) -> str:
@@ -53,6 +71,19 @@ def edit_ratio(a: str, b: str) -> float:
             cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
         prev = cur
     return prev[-1] / n
+
+
+def partial_ratio(short: str, long: str) -> float:
+    """short와 long의 어느 연속 부분 사이 편집거리의 최솟값 / short 길이. short가 비면 0.0."""
+    if not short:
+        return 0.0
+    prev = [0] * (len(long) + 1)                 # long의 어디서 시작해도 비용 0
+    for i, cs in enumerate(short, 1):
+        cur = [i]
+        for j, cl in enumerate(long, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (cs != cl)))
+        prev = cur
+    return min(prev) / len(short)                # long의 어디서 끝나도 된다
 
 
 def _num(value: Any, default: float, low: float) -> float:
@@ -85,6 +116,9 @@ class MissionMonitor:
         self._last_text = ''
         self._quest_reads = 0
         self._ignored = 0
+        self._not_gameplay = 0
+        self._partial = 0
+        self._reads_since_confirm = 0              # 확정 뒤 받아들인(gameplay, min_chars 넘는) 읽기 수
         self._in_combat = False
         self._combat_t_ns = 0
         self._combat_episodes = 0
@@ -127,10 +161,17 @@ class MissionMonitor:
             return
         self._last_t = t_ns
         self._quest_reads += 1
+        belief = snap.get('belief')
+        since = getattr(belief, 'since_ns', None)
+        if getattr(belief, 'state_class', None) != 'gameplay' or (isinstance(since, int) and since > t_ns):
+            self._not_gameplay += 1
+            self._run = 0
+            return
         norm = _normalize(raw)
         if len(norm) < q['min_chars'] or not norm:
             self._ignored += 1
             return
+        self._reads_since_confirm += 1
         if self._run > 0 and edit_ratio(norm, self._cand) <= min(q['change'], STABLE_JITTER):
             self._run += 1
         else:
@@ -138,9 +179,24 @@ class MissionMonitor:
         self._cand = norm
         if self._run < q['stable']:
             return
-        if self._confirmed is not None and edit_ratio(norm, self._confirmed) <= q['change']:
-            return
-        self._confirm(norm, ' '.join(raw.split()), now_ns, bb)
+        text = ' '.join(raw.split())
+        confirmed = self._confirmed
+        if confirmed is not None:
+            ratio = edit_ratio(norm, confirmed)
+            # 늘리기를 같은 글자 판정보다 먼저 본다: 조금 잘린 확정 글자(비율 <= min_change)도 온전한 글자로 고쳐야
+            # 반대쪽이 잘린 다음 읽기가 부분 문자열로 걸린다
+            if len(confirmed) < len(norm) and self._reads_since_confirm <= GROW_READS \
+                    and partial_ratio(confirmed, norm) <= STABLE_JITTER:
+                self._partial += 1
+                self._confirmed, self._last_text = norm, text
+                bb.set('objective', {'id': self._cur['id'], 'type': 'quest', 'text': text, 't_ns': self._cur['t_ns']})
+                return
+            if ratio <= q['change']:
+                return
+            if len(norm) < len(confirmed) and partial_ratio(norm, confirmed) <= STABLE_JITTER:
+                self._partial += 1
+                return
+        self._confirm(norm, text, now_ns, bb)
 
     def _confirm(self, norm: str, text: str, now_ns: int, bb) -> None:
         if self._cur is not None:
@@ -148,6 +204,7 @@ class MissionMonitor:
                                                'ms': (now_ns - self._cur['t_ns']) / 1e6})
         self._n += 1
         oid = f'quest:{self._n}'
+        self._reads_since_confirm = 0
         self._confirmed = norm
         self._cur = {'id': oid, 't_ns': now_ns}
         self._last_text = text
@@ -177,4 +234,5 @@ class MissionMonitor:
     def stats(self) -> dict:
         return {'objectives': self._n, 'last_objective': self._last_text,
                 'combat_episodes': self._combat_episodes, 'combat_ms': self._combat_ms,
-                'quest_reads': self._quest_reads, 'ignored_reads': self._ignored}
+                'quest_reads': self._quest_reads, 'ignored_reads': self._ignored,
+                'not_gameplay_reads': self._not_gameplay, 'partial_reads': self._partial}
