@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import math
+from collections import deque
 from numbers import Real
 from typing import NamedTuple, Optional
 
@@ -42,6 +43,12 @@ MAX_SHIFT_DEG = 45.0
 """두 관측 사이 지도 회전으로 볼 최대 각도. 이보다 크게 돈 것으로 맞추는 가설은 세우지 않는다."""
 FORWARD_MAX_DEG = 60.0
 SPRINT_MAX_DEG = 20.0
+HISTORY_MS = 3000.0
+"""잎이 소비한 관측(t_ns, 주 판독, 갈래 묶음)을 이만큼(관측 시각 기준) 기억한다. route_bias를 그 시각의 갈래에 대 보는 데 쓴다."""
+BIAS_MATCH_MS = 150.0
+"""route_bias의 t_ns와 이 안에 있는 관측(갈래 둘 이상)이 있어야 편향을 적용한다."""
+BIAS_PICK_DEG = 40.0
+"""편향 각도와 가장 가까운 갈래가 이보다 멀면 적용하지 않는다."""
 
 
 def _diff(a: float, b: float) -> float:
@@ -228,6 +235,29 @@ def _branches(raw) -> tuple[float, ...]:
     return tuple(float(x) for x in raw if not isinstance(x, bool) and isinstance(x, Real) and math.isfinite(x))
 
 
+def _bias(raw) -> Optional[dict]:
+    """bb['route_bias']를 거른다. deg·t_ns·until_ns가 bool이 아닌 유한한 숫자, src가 문자열, id가 None이 아니고 hashable하며
+    자기 자신과 같은(NaN이 아닌) 값인 dict만 받는다(id는 숫자·문자열·UUID 모두 된다). 아니면 None."""
+    if not isinstance(raw, dict):
+        return None
+    for key in ('deg', 't_ns', 'until_ns'):
+        v = raw.get(key)
+        if isinstance(v, bool) or not isinstance(v, Real) or not math.isfinite(v):
+            return None
+    if not isinstance(raw.get('src'), str):
+        return None
+    bid = raw.get('id')
+    if bid is None:
+        return None
+    try:
+        hash(bid)
+        if not bid == bid:
+            return None
+    except TypeError:
+        return None
+    return raw
+
+
 class FollowMinimapRoute:
     """미니맵 경로를 따라 걷는다. ms가 지나면 SUCCESS(키는 떼지 않는다. 다음 틱에 다시 시작하므로 끊기지 않는다).
 
@@ -254,6 +284,12 @@ class FollowMinimapRoute:
     돌아가는 동안에도 RouteSteer는 관측마다 돌려 경로를 놓치지 않지만 그 조향은 쓰지 않는다. 사건 bt/route_detour
     (kind jump|turn, bout, step, turn이면 side·turn_deg·flip), bt/route_detour_end(reason walked|blocked|aborted|halted, ms).
     돌아가는 걸음이 끝나기 전에는 ms가 지나도 SUCCESS로 끝내지 않는다. 기억(RouteDetour)은 halt를 거쳐도 남긴다.
+    편향(bb['route_bias'], 읽기만 한다. 없거나 모양이 틀리면 무시하고 동작은 달라지지 않는다): 다른 곳이 낸 '이 출구 쪽' 각도
+    {deg, t_ns, until_ns, src, id}를 새 id마다 한 번 다룬다. 잎은 소비한 관측(t_ns, 주 판독, 갈래 묶음)을 약 HISTORY_MS 기억해 두고,
+    t_ns에서 BIAS_MATCH_MS 안인 관측(갈래 둘 이상)의 갈래 중 deg에 가장 가까운 것(BIAS_PICK_DEG 이내)을 고른 뒤, 그 뒤 관측들을
+    갈래 묶음 맞추기로만 이어 지금 관측 직전까지 옮긴다. 한 번이라도 못 맞추면 적용하지 않는다. 옮겨지면 RouteSteer의
+    따르는 상태(_prev·_set·_track·_track_ns·_turn_sign)를 그 갈래로 바꾸고 _cand를 비운 뒤 지금 관측은 평소처럼 돌린다
+    (막힘 돌아가기의 첫 방향도 그 갈래 쪽이 된다). 사건 bt/route_bias(id, src, applied, reason ok|no_frame|far|lost|expired, deg, pick).
     """
 
     def __init__(self, ms: float = 20_000) -> None:
@@ -269,6 +305,8 @@ class FollowMinimapRoute:
         self._jump: Optional[str] = None
         self._jump_ms = DEFAULT_TAP_MS
         self._last_frame_id: Optional[int] = None
+        self._hist: deque = deque()                   # 소비한 관측 (t_ns, 주 판독, 갈래 묶음)
+        self._bias_id = None                          # 마지막으로 다룬 route_bias의 id
         self._forward: Optional[str] = None
         self._sprint: Optional[str] = None
         self._pressed = False                         # 누른 키가 있을 수 있다(release할 때만 지운다)
@@ -309,8 +347,15 @@ class FollowMinimapRoute:
             if ctx.services['card'].state_class(obs.state) != 'gameplay':
                 self._stop(ctx)
                 return self._running(ctx)
+            branches = _branches(signals.get('route_branches'))
+            if self._hist and obs.t_ns < self._hist[-1][0]:      # 관측 시각이 뒤로 갔다(새 녹화·시계 되돌림): 기억을 새로 쌓는다
+                self._hist.clear()
+            self._hist.append((obs.t_ns, float(bearing), branches))
+            while (obs.t_ns - self._hist[0][0]) / 1e6 > HISTORY_MS:
+                self._hist.popleft()
+            self._apply_bias(ctx)
             jumps, switches, alt = self._steer.jumps, self._steer.switches, self._steer.alt
-            steer = self._steer.step(bearing, obs.t_ns, _branches(signals.get('route_branches')))
+            steer = self._steer.step(bearing, obs.t_ns, branches)
             _bump(stats, 'jumps', self._steer.jumps - jumps)
             _bump(stats, 'switches', self._steer.switches - switches)
             _bump(stats, 'alt', self._steer.alt - alt)
@@ -332,6 +377,44 @@ class FollowMinimapRoute:
     def halt(self, ctx) -> None:
         self._detour_end(ctx, 'halted')
         self._release(ctx)
+
+    def _apply_bias(self, ctx) -> None:
+        """새 route_bias가 있으면 한 번 다룬다(적용 못 해도 id는 기억한다). 지금 관측은 _hist의 마지막이고 아직 RouteSteer에 안 넣었다."""
+        bb = getattr(ctx, 'bb', None)
+        bias = _bias(bb.get('route_bias')) if bb is not None else None
+        if bias is None or bias['id'] == self._bias_id:
+            return
+        self._bias_id = bias['id']
+        deg = float(bias['deg'])
+        pick, reason = None, 'expired'
+        if ctx.now_ns < bias['until_ns']:
+            pick, reason = self._carry_bias(deg, bias['t_ns'])
+        ctx.emit('bt', 'route_bias', {'id': bias['id'], 'src': bias['src'], 'applied': reason == 'ok', 'reason': reason,
+                                      'deg': deg, 'pick': pick})
+
+    def _carry_bias(self, deg: float, t_ns) -> tuple[Optional[float], str]:
+        """편향 각도 deg를 t_ns의 관측 갈래에 대고, 지금 관측 직전까지 갈래 묶음 맞추기로 옮겨 RouteSteer에 넘긴다. (고른 갈래, 이유)."""
+        hist = list(self._hist)
+        near = [i for i, h in enumerate(hist) if len(h[2]) >= 2 and abs(h[0] - t_ns) / 1e6 <= BIAS_MATCH_MS]
+        if not near:
+            return None, 'no_frame'
+        i = min(near, key=lambda k: abs(hist[k][0] - t_ns))
+        pick = min(hist[i][2], key=lambda b: _diff(b, deg))
+        if _diff(pick, deg) > BIAS_PICK_DEG:
+            return pick, 'far'
+        temp = RouteSteer(self._steer.deadzone_deg)
+        temp._prev, temp._set, temp._track, temp._track_ns = pick, hist[i][2], pick, hist[i][0]
+        temp._turn_sign = self._steer._turn_sign
+        for k in range(i + 1, len(hist)):
+            t, bearing, branches = hist[k]
+            if temp._match_set(t, branches) is None:
+                return pick, 'lost'
+            if k < len(hist) - 1:                       # 지금 관측은 맞는지만 보고 넣지 않는다(잎이 평소처럼 돌린다)
+                temp.step(bearing, t, branches)
+        for name in ('_prev', '_set', '_track', '_track_ns', '_turn_sign'):
+            setattr(self._steer, name, getattr(temp, name))
+        self._steer._cand = []
+        return pick, 'ok'
 
     def _running(self, ctx) -> Status:
         if self._dt_phase is not None:

@@ -66,7 +66,8 @@ class Rig:
         services = {'card': card or make_card()}
         if stats:
             services['route_stats'] = self.stats
-        self.ctx = SimpleNamespace(now_ns=0, snap=self.snap, services=services, actuator=self,
+        self.bb = {}
+        self.ctx = SimpleNamespace(now_ns=0, snap=self.snap, services=services, actuator=self, bb=self.bb,
                                    emit=lambda src, kind, data: None)
         self.leaf.start(self.ctx)
 
@@ -947,6 +948,220 @@ class DetourLeafTest(unittest.TestCase):
         self.assertEqual(tags(rig)[0], ('move', 'route'))
         self.assertNotIn(('release', 'w'), sent)           # 돌아가기 없이 경로 조향이 이어진다
         self.assertEqual(rig.events, [])
+
+
+TWO = (-25.0, 60.0)                          # 편향 시험의 두 갈래(첫 원소가 주 판독)
+FAR_FUTURE = 10_000 * MS
+
+
+def two(rot: float, main: int = 0) -> list:
+    ring = [wrap(b + rot) for b in TWO]
+    return [ring[main], ring[1 - main]]
+
+
+def bias_of(deg=58.0, t_ms=100, id=1, until_ns=FAR_FUTURE, src='test') -> dict:
+    return {'deg': deg, 't_ns': int(t_ms * MS), 'until_ns': until_ns, 'src': src, 'id': id}
+
+
+def bias_events(rig) -> list:
+    return kinds(rig, 'route_bias')
+
+
+class RouteBiasTest(unittest.TestCase):
+    def start(self, card=None) -> Rig:
+        rig = detour_rig(card or make_card())
+        rig.step(TWO[0], branches=list(TWO))             # 100ms: 주 판독은 -25, 갈래는 -25와 60
+        return rig
+
+    def test_no_bias_gives_identical_intents_with_empty_bb_or_without_bb(self):
+        seqs = []
+        for mode in ('empty', 'none', 'absent'):
+            rig = Rig(stats=True)
+            if mode == 'none':
+                rig.bb['route_bias'] = None
+            elif mode == 'absent':
+                del rig.ctx.bb
+            out = []
+            for k in range(12):
+                br = rotated_set(swing(k), k)
+                out.append(rig.step(br[0], branches=list(br)))
+            seqs.append((out, dict(rig.stats), rig.leaf._steer._prev))
+        self.assertEqual(seqs[0], seqs[1])
+        self.assertEqual(seqs[0], seqs[2])
+
+    def test_bias_adopts_the_branch_and_keeps_following_it_through_rotations(self):
+        ref = self.start()
+        _, sent = ref.step(wrap(TWO[0] - 30), branches=two(-30))   # 편향 없이: 지도가 -30도 돌면 주 판독 쪽을 따른다
+        self.assertLess(dxs(sent)[0], 0)
+        rig = self.start()
+        rig.bb['route_bias'] = bias_of(deg=58.0, t_ms=100)
+        _, sent = rig.step(wrap(TWO[0] - 30), branches=two(-30))
+        self.assertGreater(dxs(sent)[0], 0)                          # 60도 갈래(지금 30도)로 오른쪽
+        self.assertEqual(bias_events(rig), [{'id': 1, 'src': 'test', 'applied': True, 'reason': 'ok', 'deg': 58.0, 'pick': 60.0}])
+        rot = -30.0
+        for step_rot in (35.0, -40.0, 45.0, -20.0):                  # 관측마다 45도 이하로 돌고 주 판독은 낡은 갈래다
+            rot += step_rot
+            _, sent = rig.step(two(rot, main=1)[0], branches=two(rot, main=1))
+            self.assertTrue(_diff(rig.leaf._steer._prev, wrap(60.0 + rot)) < 1e-9)
+        self.assertEqual(len(bias_events(rig)), 1)                   # 같은 id는 다시 다루지 않는다
+
+    def test_bias_on_the_current_observation_itself(self):
+        rig = detour_rig(make_card())
+        rig.bb['route_bias'] = bias_of(deg=60.0, t_ms=100)
+        rig.step(TWO[0], branches=list(TWO))
+        self.assertEqual([(e['applied'], e['reason']) for e in bias_events(rig)], [(True, 'ok')])
+        self.assertTrue(_diff(rig.leaf._steer._prev, 60.0) < 1e-9)
+
+    def test_far_when_no_branch_is_within_40_degrees(self):
+        rig = self.start()
+        rig.bb['route_bias'] = bias_of(deg=-170.0)
+        rig.step(TWO[0], branches=list(TWO))
+        got = bias_events(rig)
+        self.assertEqual([(e['applied'], e['reason']) for e in got], [(False, 'far')])
+        self.assertEqual(got[0]['deg'], -170.0)
+        self.assertTrue(_diff(rig.leaf._steer._prev, TWO[0]) < 1e-9)
+        rig.step(TWO[0], branches=list(TWO))
+        self.assertEqual(len(bias_events(rig)), 1)                   # 같은 id는 한 번만
+        rig.bb['route_bias'] = bias_of(deg=60.0 - 40.0 - 1.0, id=2)  # 가장 가까운 갈래가 41도 밖
+        rig.step(TWO[0], branches=list(TWO))
+        self.assertEqual([e['reason'] for e in bias_events(rig)], ['far', 'far'])
+        rig.bb['route_bias'] = bias_of(deg=60.0 - 39.0, id=3)        # 39도는 안
+        rig.step(TWO[0], branches=list(TWO))
+        self.assertEqual([e['reason'] for e in bias_events(rig)][-1], 'ok')
+
+    def test_no_frame_when_no_history_entry_is_within_150ms_or_it_has_one_branch(self):
+        rig = self.start()
+        rig.bb['route_bias'] = bias_of(t_ms=100 - 151)              # 가장 가까운 관측이 151ms 밖
+        rig.step(TWO[0], branches=list(TWO))
+        self.assertEqual([(e['applied'], e['reason'], e['pick']) for e in bias_events(rig)], [(False, 'no_frame', None)])
+        rig.step(TWO[0], branches=list(TWO))
+        self.assertEqual(len(bias_events(rig)), 1)
+        rig = detour_rig(make_card())
+        rig.step(TWO[0], branches=[TWO[0]])                          # 100ms 관측은 갈래 하나
+        rig.bb['route_bias'] = bias_of(t_ms=40)                      # 가까운 100ms는 갈래 하나, 200ms는 160ms 밖
+        rig.step(TWO[0], branches=list(TWO))
+        self.assertEqual([e['reason'] for e in bias_events(rig)], ['no_frame'])
+        rig = detour_rig(make_card())
+        rig.bb['route_bias'] = bias_of(t_ms=150)                     # 100ms 관측이 50ms 안이면 맞는다
+        rig.step(TWO[0], branches=list(TWO))
+        self.assertEqual([e['reason'] for e in bias_events(rig)], ['ok'])
+
+    def test_lost_when_a_later_entry_has_a_single_branch_or_fails_to_match(self):
+        rig = self.start()
+        rig.step(TWO[0], branches=[TWO[0]])                          # 200ms: 갈래 하나
+        rig.bb['route_bias'] = bias_of(t_ms=100)
+        rig.step(TWO[0], branches=list(TWO))
+        self.assertEqual([(e['applied'], e['reason'], e['pick']) for e in bias_events(rig)], [(False, 'lost', 60.0)])
+        rig.step(TWO[0], branches=list(TWO))
+        self.assertEqual(len(bias_events(rig)), 1)
+        rig = self.start()
+        rig.step(wrap(TWO[0] + 100), branches=two(100))              # 200ms: 100도 돌았다(MAX_SHIFT_DEG 밖)
+        rig.bb['route_bias'] = bias_of(t_ms=100)
+        rig.step(wrap(TWO[0] + 100), branches=two(100))
+        self.assertEqual([e['reason'] for e in bias_events(rig)], ['lost'])
+
+    def test_expired_is_reported_once_at_first_sight(self):
+        rig = self.start()
+        rig.bb['route_bias'] = bias_of(until_ns=200 * MS)           # 다음 관측(200ms)이 until_ns와 같다
+        rig.step(TWO[0], branches=list(TWO))
+        self.assertEqual([(e['applied'], e['reason'], e['pick']) for e in bias_events(rig)], [(False, 'expired', None)])
+        self.assertTrue(_diff(rig.leaf._steer._prev, TWO[0]) < 1e-9)
+        rig.step(TWO[0], branches=list(TWO))
+        self.assertEqual(len(bias_events(rig)), 1)
+
+    def test_a_new_id_applies_again(self):
+        rig = self.start()
+        rig.bb['route_bias'] = bias_of(deg=-170.0, id=1)
+        rig.step(TWO[0], branches=list(TWO))
+        rig.bb['route_bias'] = bias_of(deg=58.0, t_ms=200, id=2)
+        rig.step(TWO[0], branches=list(TWO))
+        self.assertEqual([(e['id'], e['reason']) for e in bias_events(rig)], [(1, 'far'), (2, 'ok')])
+        self.assertTrue(_diff(rig.leaf._steer._prev, 60.0) < 1e-9)
+        rig.bb['route_bias'] = bias_of(deg=-20.0, t_ms=300, id=3)
+        rig.step(TWO[0], branches=list(TWO))
+        self.assertEqual([(e['id'], e['reason']) for e in bias_events(rig)][-1], (3, 'ok'))
+        self.assertTrue(_diff(rig.leaf._steer._prev, TWO[0]) < 1e-9)
+
+    def test_malformed_bias_is_ignored_without_event_or_change(self):
+        good = bias_of()
+        bad = [
+            [], 'x', 5, {k: v for k, v in good.items() if k != 'id'}, {k: v for k, v in good.items() if k != 'deg'},
+            {k: v for k, v in good.items() if k != 't_ns'}, {k: v for k, v in good.items() if k != 'until_ns'},
+            {k: v for k, v in good.items() if k != 'src'}, dict(good, deg=True), dict(good, deg=float('nan')),
+            dict(good, deg=float('inf')), dict(good, deg='58'), dict(good, id=[1]), dict(good, id=float('nan')), dict(good, id=None),
+            dict(good, t_ns=True), dict(good, t_ns=float('nan')), dict(good, until_ns=float('nan')),
+            dict(good, until_ns=False), dict(good, src=None)]
+        ref = self.start()
+        want = ref.step(wrap(TWO[0] - 30), branches=two(-30))
+        for raw in bad:
+            rig = self.start()
+            rig.bb['route_bias'] = raw
+            self.assertEqual(rig.step(wrap(TWO[0] - 30), branches=two(-30)), want, raw)
+            self.assertEqual(bias_events(rig), [], raw)
+            self.assertEqual((rig.leaf._steer._prev, rig.leaf._steer._track), (ref.leaf._steer._prev, ref.leaf._steer._track), raw)
+
+    def test_detour_after_an_adopted_bias_turns_to_the_bias_branch_side(self):
+        for biased, side in ((False, -1), (True, 1)):
+            rig = self.start(detour_card())
+            if biased:
+                rig.bb['route_bias'] = bias_of(deg=58.0, t_ms=100)
+            rig.step(wrap(TWO[0] - 30), branches=two(-30))           # 갈래는 -55와 30
+            rig.snap['blocked'] = True
+            rig.step(wrap(TWO[0] - 30), branches=two(-30))
+            rig.snap['blocked'] = False
+            got = kinds(rig, 'route_detour')
+            self.assertEqual([(e['kind'], e['side']) for e in got], [('turn', side)], biased)
+            self.assertEqual([e['applied'] for e in bias_events(rig)], [True] if biased else [])
+
+    def test_string_id_applies_and_is_handled_once(self):
+        rig = self.start()
+        rig.bb['route_bias'] = bias_of(deg=58.0, t_ms=100, id='a1b2')
+        for _ in range(3):
+            rig.step(TWO[0], branches=list(TWO))
+        self.assertEqual([(e['id'], e['reason']) for e in bias_events(rig)], [('a1b2', 'ok')])
+        rig.bb['route_bias'] = bias_of(deg=-20.0, t_ms=400, id='c3d4')
+        rig.step(TWO[0], branches=list(TWO))
+        self.assertEqual([(e['id'], e['reason']) for e in bias_events(rig)], [('a1b2', 'ok'), ('c3d4', 'ok')])
+
+    def test_time_going_backwards_clears_the_history(self):
+        rig = self.start()
+        rig.step(TWO[0], branches=list(TWO))                          # 200ms
+        self.assertEqual(len(rig.leaf._hist), 2)
+        rig.bb['route_bias'] = bias_of(t_ms=200)
+        rig.step(TWO[0], branches=list(TWO), dt_ms=-250)              # -50ms: 시각이 뒤로 갔다
+        self.assertEqual([t for t, _, _ in rig.leaf._hist], [-50 * MS])
+        self.assertEqual([(e['applied'], e['reason']) for e in bias_events(rig)], [(False, 'no_frame')])
+
+    def test_turn_sign_is_carried_into_the_temporary_steer(self):
+        rig = self.start()
+        rig.step(TWO[0], branches=list(TWO))
+        self.assertEqual(rig.leaf._steer._turn_sign, -1)              # -25도로 왼쪽으로 돌았다
+        self.assertEqual(rig.leaf._carry_bias(60.0, 100 * MS), (60.0, 'ok'))
+        self.assertEqual(rig.leaf._steer._turn_sign, -1)
+
+    def test_carry_through_intermediate_observations_moves_the_pick_by_the_cumulative_rotation(self):
+        rig = self.start()
+        rot = 0.0
+        for step_rot in (20.0, -15.0, 30.0, 10.0):                    # 중간 관측 넷(주 판독은 따르던 -25 갈래)
+            rot += step_rot
+            rig.step(two(rot)[0], branches=two(rot))
+        self.assertTrue(_diff(rig.leaf._steer._prev, wrap(TWO[0] + rot)) < 1e-9)
+        rig.bb['route_bias'] = bias_of(deg=58.0, t_ms=100)
+        rot += 20.0                                                   # 누적 65도: 이어 옮기지 않으면 한 번에 맞출 수 없다
+        rig.step(two(rot)[0], branches=two(rot))
+        self.assertEqual([(e['applied'], e['reason'], e['pick']) for e in bias_events(rig)], [(True, 'ok', 60.0)])
+        self.assertTrue(_diff(rig.leaf._steer._prev, wrap(60.0 + rot)) < 1e-9)
+
+    def test_boundaries_are_inclusive(self):
+        for kw, reason in ((dict(t_ms=100 - 150), 'ok'),               # 정확히 150ms
+                           (dict(t_ms=100 - 150, deg=20.0), 'ok'),     # 정확히 40도 (60과)
+                           (dict(until_ns=200 * MS + 1), 'ok'),        # 지금(200ms)이 until_ns - 1
+                           (dict(t_ms=100 - 150 - 0.001), 'no_frame'),
+                           (dict(until_ns=200 * MS), 'expired')):
+            rig = self.start()
+            rig.bb['route_bias'] = bias_of(**kw)
+            rig.step(TWO[0], branches=list(TWO))
+            self.assertEqual([e['reason'] for e in bias_events(rig)], [reason], kw)
 
 
 if __name__ == '__main__':
