@@ -333,7 +333,7 @@ CARD_KEYS = {
         '"loop_window_ms"?: 기본 180000, "heading_ms"?: 기본 25000, "step_m"?: 기본 25, "fail_hold_ms"?: 기본 3000, "fresh_ms"?: 기본 5000, '
         '"settle_ms"?: 기본 100, "max_resend"?: 정수 기본 5, "far_m"?: 기본 75, "min_walk_ms"?: 기본 10000, "max_interrupts"?: 정수 기본 5, "seek_deg"?: 기본 60, '
         '"seek_behind_deg"?: 기본 150, "seek_ms"?: 기본 2000, "seek_turn_max_deg"?: 기본 360, "seek_max_sends"?: 정수 기본 12, '
-        '"exhausted_reset_ms"?: 기본 120000, "exhausted_reset_ends"?: 정수 기본 4} route 잎이 남기는 bb.route_end가 거리 진전 없이 loop_window_ms 안에 loops번 늘면 '
+        '"exhausted_reset_ms"?: 기본 120000, "exhausted_reset_ends"?: 정수 기본 4, "objective_reset_m"?: 기본 100} route 잎이 남기는 bb.route_end가 거리 진전 없이 loop_window_ms 안에 loops번 늘면 '
         '마커 방위 + offsets_deg 방향의 heading 편향(bb.route_bias mode heading)을 차례로 낸다(LoopHeading)} '
         '일곱 절 가운데 하나 이상 있어야 하고, 절이 없으면 그 기능은 꺼진다. 숫자는 모두 양수다(pitch_scale은 0만 아니면 된다). '
         'marker는 perception.quest_marker가, combat은 perception.enemy_marker와 perception.combat이, dist_bias는 perception.marker_dist가, '

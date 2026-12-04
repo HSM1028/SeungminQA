@@ -799,13 +799,61 @@ class HeadingTest(unittest.TestCase):
         self.walk(objective='q1')
         self.tick(500, end=True, objective='q1')           # 실패 -> exhausted
         self.assertEqual(self.state(), 'exhausted')
-        self.tick(500, objective='q2')
+        self.tick(1200, objective='q2')                     # 문구 바뀜 + 확정 거리 큰 변화
         self.assertEqual((self.state(), self.h.stats()['tried']), ('idle', []))
-        self.ends(1, objective='q2', seen=False)           # 이전 목표의 끝은 세지 않았다
+        self.ends(1, 1200, objective='q2', seen=False)     # 이전 목표의 끝은 세지 않았다
         self.assertEqual(self.state(), 'idle')
-        self.ends(1, objective='q2')
+        self.ends(1, 1200, objective='q2')
         self.assertEqual(self.bias()['id'], 'heading:2')
         self.assertEqual(self.events[-1][2]['offset'], -20.0)
+        self.assertEqual((self.h.stats()['objective_changes'], self.h.stats()['objective_resets']), (2, 2))
+
+    def test_text_only_objective_change_keeps_loop_counting(self):
+        # 21차(20261205-070830): 239초 route_end 바로 뒤 240.8초 깨진 읽기의 가짜 바뀜, 244초 원문으로 또 바뀜 -> 고리 세기가 지워졌다
+        self.tick(500, objective='quest:1')
+        self.ends(1, objective='quest:1')
+        self.hold(500, 1_000, objective='quest:2')         # 'MeeEWitiiPiGcde's People)'
+        self.hold(500, 1_000, objective='quest:3')         # 원문으로 돌아왔다(새 id)
+        self.ends(1, objective='quest:3')
+        self.assertEqual(self.state(), 'sent')             # 고리로 셌다
+        self.assertEqual((self.h.stats()['objective_changes'], self.h.stats()['objective_resets']), (3, 1))
+
+    def test_text_only_change_keeps_failure_memory_and_episode_min(self):
+        self.make({'offsets_deg': [-20, 20]})
+        self.tick(500, objective='q1')
+        self.trying(500)
+        self.walk()
+        self.tick(500, end=True)                           # -20 실패
+        self.tick(500, objective='q2')
+        self.assertEqual((self.h.stats()['tried'], self.h._ep_min), ([-20.0], 500))
+
+    def test_distance_jump_after_the_text_change_resets_within_the_window(self):
+        self.tick(500, objective='q1')
+        self.ends(1, objective='q1')
+        self.hold(500, 5_000, objective='q2')              # 문구가 먼저, 새 거리는 몇 초 뒤 확정
+        self.assertEqual(len(self.h._ends), 1)
+        self.tick(1200, objective='q2')
+        self.assertEqual((len(self.h._ends), self.h.stats()['objective_resets']), (0, 2))
+
+    def test_distance_jump_before_the_text_change_counts_within_the_window(self):
+        self.tick(500, objective='q1')
+        self.hold(1200, 10_000, objective='q1')            # 거리가 먼저 뛰었다
+        self.ends(1, 1200, objective='q1')
+        self.tick(1200, objective='q2')
+        self.assertEqual((len(self.h._ends), self.h.stats()['objective_resets']), (0, 2))
+
+    def test_old_distance_jump_does_not_make_a_text_change_real(self):
+        self.tick(500, objective='q1')
+        self.hold(1200, 31_000, objective='q1')            # 30초 넘게 전에 뛰었다
+        self.ends(1, 1200, objective='q1')
+        self.tick(1200, objective='q2')
+        self.assertEqual((len(self.h._ends), self.h.stats()['objective_resets']), (1, 1))
+
+    def test_without_any_distance_a_text_change_resets(self):
+        self.tick(None, objective='q1')
+        self.ends(1, None, objective='q1')
+        self.tick(None, objective='q2')
+        self.assertEqual((len(self.h._ends), self.h.stats()['objective_resets']), (0, 2))
 
     # ---------------------------------------------------------- 문
 
@@ -878,8 +926,8 @@ class HeadingTest(unittest.TestCase):
         self.ack(False)
         self.tick(500)
         self.tick(500, dt_ms=1000)
-        self.tick(500, objective='q9')
-        self.ends(2, objective='q9')
+        self.tick(1200, objective='q9')
+        self.ends(2, 1200, objective='q9')
         ids = [e[2]['id'] for e in self.events if e[1] == 'loop_heading_set']
         self.assertEqual(ids, ['heading:1', 'heading:2', 'heading:3'])
 
