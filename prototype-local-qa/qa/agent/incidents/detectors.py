@@ -29,6 +29,9 @@ class Detector:
     # 사건으로 규칙을 실제로 평가한 횟수. 사건 종류가 맞아도 게이트(화면 상태, 자료 부족, 창 안 참)에서
     # 건너뛴 것은 세지 않는다. 후보를 냈는지와는 상관없다. 하위 클래스는 평가하는 지점에서 += 1 한다.
     judged: int = 0
+    # 탐지기가 스스로 걸러 내 내지 않은 후보 수(예: 검은 화면을 HUD가 보여 세지 않음). 파이프라인이
+    # 탐지기별 suppressed(중복·상한으로 버린 후보)에 더한다. 거르는 규칙이 있는 탐지기만 += 1 한다.
+    suppressed: int = 0
 
     def feed(self, event: dict) -> list[Candidate]:
         raise NotImplementedError
@@ -237,6 +240,8 @@ class BlackScreenDetector(Detector):
     아니다. HUD가 보이는 채 어두운 벽을 보는 게임 화면이 그렇다(실측: dark 값만으로는 못 가른다).
     분류기 쪽 카드의 loading 규칙이 "미니맵 자리도 어둡다"를 요구하는 것과 같은 뜻이며,
     지각이 미니맵 자리 어두움을 신호로 내지 않아 route_visible을 쓴다. 없거나 False면 어두움만 본다.
+    이렇게 걸러 낸 것이 조용히 사라지지 않게, route_visible을 보지 않았다면 냈을 후보를 suppressed로 센다
+    (HUD는 보이는데 월드만 검게 그려지는 결함은 이 수로만 보인다).
     """
 
     INPUT_KINDS: tuple[str, ...] = ('belief_change', 'observation')
@@ -247,11 +252,14 @@ class BlackScreenDetector(Detector):
         self._belief = _BeliefClass()
         self._dark_ns: Optional[int] = None
         self._fired = False
+        self._raw_ns: Optional[int] = None   # route_visible을 보지 않은 어두움 구간
+        self._raw_fired = False
 
     def feed(self, event: dict) -> list[Candidate]:
         if self._belief.update(event):
             if self._belief.state_class != 'gameplay':
                 self._dark_ns, self._fired = None, False
+                self._raw_ns, self._raw_fired = None, False
             return []
         if event.get('kind') != 'observation':
             return []
@@ -261,13 +269,23 @@ class BlackScreenDetector(Detector):
             return []
         if self._belief.state_class == 'gameplay':
             self.judged += 1   # 게이트(gameplay)를 통과한 어두움 관측만 평가로 센다
-        if dark <= _DARK_LIMIT or self._belief.state_class != 'gameplay' or signals.get('route_visible') is True:
+        if dark <= _DARK_LIMIT or self._belief.state_class != 'gameplay':
             self._dark_ns, self._fired = None, False
+            self._raw_ns, self._raw_fired = None, False
             return []
         t = event['t_ns']
-        if self._dark_ns is None:
+        if self._raw_ns is None:
+            self._raw_ns = t
+        if signals.get('route_visible') is True:
+            self._dark_ns, self._fired = None, False
+        elif self._dark_ns is None:
             self._dark_ns = t
-        if self._fired or t - self._dark_ns <= self._limit_ns:
+        fire = self._dark_ns is not None and not self._fired and t - self._dark_ns > self._limit_ns
+        if not self._raw_fired and t - self._raw_ns > self._limit_ns:
+            self._raw_fired = True
+            if not fire:
+                self.suppressed += 1   # route_visible이 구간을 끊어 내지 않았다
+        if not fire:
             return []
         self._fired = True
         return [_cand('black_screen', 'S3', self._dark_ns, t, dark=dark,

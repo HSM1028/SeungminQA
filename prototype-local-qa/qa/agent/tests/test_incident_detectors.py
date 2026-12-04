@@ -485,6 +485,29 @@ class BlackScreenTest(unittest.TestCase):
         self.assertEqual(feed_all(det, evs), [])                            # 5초부터 다시 세어 7초에는 2초뿐
         self.assertEqual(len(feed_all(det, [dark_obs(8.5, 0.99)])), 1)       # 5초에서 3.5초 지나 낸다
 
+    def test_route_visible_filtered_run_is_counted_as_suppressed(self):
+        det = d.BlackScreenDetector()
+        det.feed(belief(0, 'gameplay'))
+        self.assertEqual(feed_all(det, [dark_obs(t, 0.975, True) for t in range(1, 11)]), [])
+        self.assertEqual(det.suppressed, 1)                                 # 한 어두움 구간은 한 번만 센다
+        feed_all(det, [dark_obs(11, 0.5), dark_obs(12, 0.5)])               # 밝아지면 구간이 끝난다
+        feed_all(det, [dark_obs(t, 0.975, True) for t in range(13, 18)])
+        self.assertEqual(det.suppressed, 2)
+        feed_all(det, [dark_obs(t, 0.975, True) for t in range(18, 20)])
+        feed_all(det, [belief(20, 'menu'), belief(21, 'gameplay')])
+        feed_all(det, [dark_obs(t, 0.975, True) for t in range(22, 25)])    # 3초가 안 되면 세지 않는다
+        self.assertEqual(det.suppressed, 2)
+
+    def test_emitted_or_short_runs_are_not_suppressed(self):
+        det = d.BlackScreenDetector()
+        det.feed(belief(0, 'gameplay'))
+        self.assertEqual(len(feed_all(det, [dark_obs(t, 0.975, False) for t in range(1, 6)])), 1)
+        self.assertEqual(det.suppressed, 0)                                 # 후보로 나간 구간은 억제가 아니다
+        det = d.BlackScreenDetector()
+        det.feed(belief(0, 'gameplay'))
+        feed_all(det, [obs(t, dark=0.99) for t in range(1, 6)])
+        self.assertEqual(det.suppressed, 0)                                 # route_visible이 없는 게임
+
 
 class SimpleDetectorsTest(unittest.TestCase):
     def test_crash_and_hang(self):
