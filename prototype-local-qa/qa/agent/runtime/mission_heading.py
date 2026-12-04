@@ -36,6 +36,10 @@ ack(sent): 내 id의 ack가 applied True면 그 오프셋을 쓴 것으로 기�
   정체 시간은 이 생산자가 보는 시간(게임 화면·비전투)만 센다. 최저가 내려가면(성공 포함) 시계를 0으로 돌리고, 에피소드가
   끝날 때(성공·포기·다시 무장)도 0으로 돌린다. 확정 거리를 한 번도 못 봤으면 발동하지 않는다. 시작할 때 start_m은 지금 거리(낡았으면
   stall_min), ep_min은 stall_min이다(성공은 그보다 step_m 작아질 때). 소진·다시 무장 규칙은 고리 에피소드와 같다.
+  가까움 가드: 마지막으로 본 신선한 확정 거리가 stall_near_m(100) 이하인 동안은 정체 시계를 0에 묶고 발동하지 않는다.
+  24차(20261205-080558): 315초에 목표가 'Talk to Placide's people.'로 바뀐 뒤 NPC 앞 70·60·50 M에서 서 있거나 대화를 기다린다.
+  여기서 75초가 차 heading을 내면 NPC에게서 떼어 놓는다. 대화 겹침 화면이 gameplay로 읽혀도, 마커가 가려져 거리가 낡아도
+  마지막 값이 가까우면 같은 가드에 든다. 멀어지면(마지막 값 > stall_near_m) 그때부터 stall_ms를 새로 잰다.
 낼 때(want): 게임 화면이고 마커가 보이고(marker_seen) obs.t_ns > last_look_ns + settle_ms이고 확정 거리가 신선해야 한다.
   오프셋은 offsets_deg에서 아직 안 쓴 첫 값이다. 다 썼으면 exhausted 사건을 한 번만 낸다.
   오프셋 heading은 marker_edge가 'none'(화면 안 방위)일 때만 낸다. 가장자리에 붙은 마커의 방위(left -90, right +90, behind ±180)는
@@ -76,7 +80,7 @@ loop_heading_exhausted, loop_heading_rearm, loop_heading_stall. 키는 contracts
 카드 mission.loop_heading(모두 선택): offsets_deg [-20, 20, -60, 60, -100, 100], loops 2, loop_window_ms 180000, heading_ms 25000,
 step_m 25, far_m 75, fail_hold_ms 3000, fresh_ms 5000, settle_ms 100, max_resend 5, min_walk_ms 10000, max_interrupts 5,
 seek_deg 60, seek_behind_deg 150, seek_ms 2000, seek_turn_max_deg 360, seek_max_sends 12,
-exhausted_reset_ms 120000, exhausted_reset_ends 4, objective_reset_m 100, stall_ms 75000.
+exhausted_reset_ms 120000, exhausted_reset_ends 4, objective_reset_m 100, stall_ms 75000, stall_near_m 100.
 perception.marker_dist와 perception.quest_marker가 있어야 켜진다(loop_heading_enabled).
 """
 from __future__ import annotations
@@ -92,11 +96,11 @@ HEADING_DEFAULTS = {'offsets_deg': [-20, 20, -60, 60, -100, 100], 'loops': 2, 'l
                     'settle_ms': 100, 'max_resend': 5, 'resend_ms': 1000, 'min_walk_ms': 10000, 'max_interrupts': 5,
                     'seek_deg': 60, 'seek_behind_deg': 150, 'seek_ms': 2000, 'seek_turn_max_deg': 360, 'seek_max_sends': 12,
                     'exhausted_reset_ms': 120000, 'exhausted_reset_ends': 4, 'objective_reset_m': 100,
-                    'stall_ms': 75000}
+                    'stall_ms': 75000, 'stall_near_m': 100}
 """mission.loop_heading에서 적지 않은(또는 쓸 수 없는) 값."""
 _POSITIVE = ('loop_window_ms', 'heading_ms', 'step_m', 'far_m', 'fail_hold_ms', 'fresh_ms', 'settle_ms', 'resend_ms',
              'min_walk_ms', 'seek_deg', 'seek_behind_deg', 'seek_ms', 'seek_turn_max_deg', 'exhausted_reset_ms',
-             'objective_reset_m', 'stall_ms')
+             'objective_reset_m', 'stall_ms', 'stall_near_m')
 OBJ_JUMP_WINDOW_MS = 60000
 """목표 문구 바뀜과 확정 거리의 큰 변화를 같은 바뀜으로 보는 앞뒤 시간. 새 목표의 거리는 문구보다 늦거나 이르게 확정된다(사람 녹화 801초 바뀜: 큰 거리 변화는 10번 이어져야 해 824초에 확정)."""
 _EDGES = ('left', 'right', 'behind')
@@ -185,6 +189,7 @@ class LoopHeading:
         self._stall_min: Optional[int] = None           # 이 목표에서 본 가장 작은 신선한 확정 거리
         self._stall_ms = 0.0                            # 그 최저가 내려가지 않고(게임 화면·비전투로) 지난 시간
         self._stall_last_ns: Optional[int] = None
+        self._stall_last_m: Optional[int] = None        # 마지막으로 본 신선한 확정 거리(가까움 가드)
 
     def _see_min(self, m: Optional[int]) -> None:
         if m is not None and (self._ep_min is None or m < self._ep_min):
@@ -317,9 +322,13 @@ class LoopHeading:
 
     def _stall_tick(self, now_ns: int, m: Optional[int]) -> None:
         """정체 시계를 올리고, idle·done에서 stall_ms가 지나면 에피소드를 시작한다(고리 조건과 별개)."""
+        if m is not None:
+            self._stall_last_m = m
         if m is not None and (self._stall_min is None or m < self._stall_min):
             self._stall_min = m
             self._stall_ms = 0.0
+        elif self._stall_last_m is not None and self._stall_last_m <= self._p['stall_near_m']:
+            self._stall_ms = 0.0                        # 목표 가까이(NPC 앞, 대화 기다림)에서는 재지 않는다
         elif self._stall_min is not None and self._stall_last_ns is not None:
             self._stall_ms += (now_ns - self._stall_last_ns) / 1e6
         self._stall_last_ns = now_ns

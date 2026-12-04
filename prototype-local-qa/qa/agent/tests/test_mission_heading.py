@@ -534,6 +534,27 @@ class HeadingTest(unittest.TestCase):
         self.tick(500)
         self.assertEqual([s['stall_ms'] for s in self.stalls()], [5000])
 
+    def test_no_stall_near_the_target(self):
+        # 24차(20261205-080558) 315초 뒤: NPC 앞 70·60·50 M에서 서서 대화를 기다린다. heading이 NPC에게서 떼어 놓으면 안 된다
+        self.hold(70, 1_000)
+        self.hold(50, 200_000)
+        self.hold(50, 100_000, age_ms=6000)                # 대화 겹침 화면에서 마커가 가려져 거리가 낡아도 마지막 값이 가깝다
+        self.hold(None, 100_000)
+        self.assertEqual((self.state(), self.stalls(), self.h.stats()['stall_ms']), ('idle', [], 0))
+
+    def test_moving_away_from_near_starts_a_fresh_stall(self):
+        self.hold(60, 100_000)
+        self.hold(300, 74_900)                             # 100 M 넘게 멀어졌다: 여기서부터 75초
+        self.assertEqual((self.state(), self.stalls()), ('idle', []))
+        self.tick(300)
+        self.assertEqual(self.stalls(), [{'stall_ms': 75000, 'min_m': 60, 'm': 300}])
+
+    def test_stall_near_m_from_card(self):
+        self.make({'stall_near_m': 40})
+        self.hold(50, 75_000)
+        self.tick(50)
+        self.assertEqual([s['min_m'] for s in self.stalls()], [50])
+
     def test_objective_change_restarts_the_stall_clock(self):
         self.hold(500, 60_000, objective='a')
         self.tick(900, objective='b')                      # 문구가 바뀌고 거리가 크게 뛰었다: 새 목표
