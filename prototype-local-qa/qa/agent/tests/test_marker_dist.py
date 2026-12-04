@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 from agent.contracts import Blackboard, Frame
-from agent.perception.marker_dist import DistParams, MarkerDistReader, binarize, label_crop, parse_dist
+from agent.perception.marker_dist import DistParams, MarkerDistReader, binarize, dropped_digits, label_crop, parse_dist
 from agent.perception.ocr import OcrUnavailable, TesseractOcr
 from agent.perception.quest_marker import MarkerObs, MarkerParams
 from agent.tests.test_ocr import FakeRun
@@ -270,6 +270,33 @@ class ReaderTest(unittest.TestCase):
         rig.step(t_ns=0); rig.step(t_ns=500_000_000)
         rig.step(t_ns=13_000_000_000)                            # 12.5초 뒤: 여유 175 M -> 걸어서 갈 수 있다
         self.assertEqual(rig.step(t_ns=13_500_000_000)['stable_m'], 475)
+
+    def test_zero_or_dropped_digits_always_need_ten_reads_even_when_stale(self):
+        # 시간 여유는 확정값이 묵으면 느슨해진다(45초면 500 -> 0도 두 번). '500M' -> '0M'·'00M'·'50M'은 항상 10번이다
+        for texts in (['0M', '00M'] * 5, ['50M'] * 10):
+            with self.subTest(texts=texts[:2]):
+                rig = Rig(['500M', '500M'] + texts)
+                rig.step(t_ns=0); rig.step(t_ns=500_000_000)
+                outs = [rig.step(t_ns=45_000_000_000 + i * 500_000_000)['stable_m'] for i in range(10)]
+                self.assertEqual(outs, [500] * 9 + [texts[-1] and int(texts[-1][:-1])])
+                self.assertEqual(rig.reader.stats()['suspect_reads'], 10)
+
+    def test_stale_other_values_still_use_the_time_allowance(self):
+        rig = Rig(['500M', '500M', '300M', '300M'])
+        rig.step(t_ns=0); rig.step(t_ns=500_000_000)
+        rig.step(t_ns=45_000_000_000)
+        self.assertEqual(rig.step(t_ns=45_500_000_000)['stable_m'], 300)   # 45초면 여유 500 M
+        self.assertEqual(rig.reader.stats()['suspect_reads'], 0)
+
+    def test_dropped_digits(self):
+        for m, stable, want in ((0, 500, True), (50, 500, True), (5, 15, True), (0, 60, True), (300, 500, False),
+                                (1200, 500, False), (60, 500, False), (500, 500, False), (0, None, False), (0, 0, False)):
+            with self.subTest(m=m, stable=stable):
+                self.assertEqual(dropped_digits(m, stable), want)
+
+    def test_near_drop_is_not_held(self):
+        rig = Rig(['15M', '15M', '5M', '5M'])                   # 10 M 변화는 jump_m 안이라 두 번이면 된다
+        self.assertEqual([rig.step()['stable_m'] for _ in range(4)], [None, 15, 15, 5])
 
     def test_far_run_continues_within_one_grid_step_and_skips_invalid_reads(self):
         # 사람 녹화 801초 뒤: 가장자리 마커가 500·550을 오가고 '500'·'560M' 같은 오독이 섞이며 실제로 줄었다
