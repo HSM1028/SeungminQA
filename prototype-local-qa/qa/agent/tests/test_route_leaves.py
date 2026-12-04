@@ -1901,6 +1901,28 @@ class HeadingTest(unittest.TestCase):
         self.assertEqual(kinds(rig, 'route_heading_end'), [])
         self.assertIsNotNone(rig.leaf._hd)
 
+    def test_every_end_writes_route_heading_end_to_the_blackboard(self):
+        def check(rig, reason):
+            ev = kinds(rig, 'route_heading_end')
+            self.assertEqual([e['reason'] for e in ev], [reason])
+            self.assertEqual(rig.bb['route_heading_end'], dict(ev[0], t_ns=rig.ctx.now_ns))
+        rig = self.running()
+        self.assertNotIn('route_heading_end', rig.bb)                      # 진행 중에는 쓰지 않는다
+        rig.halt()
+        check(rig, 'halted')
+        rig = self.running(until_ns=400 * MS)
+        rig.step(-120.0, branches=[-120.0])
+        rig.step(-120.0, branches=[-120.0])                                # 400 ms
+        check(rig, 'until')
+        rig = self.running()
+        rig.bb['route_bias'] = heading_of(deg=-90.0, t_ms=300, id=3)
+        rig.step(0.0, branches=[0.0, 170.0])
+        check(rig, 'new_bias')
+        rig = self.running()
+        rig.look_dx_total = 90.0
+        rig.step(-120.0, branches=[-120.0])
+        check(rig, 'lost')
+
     def test_a_counter_that_disappears_ends_it_as_lost(self):
         rig = self.running()
         rig.look_dx_total = 90.0                                           # 정수가 아니면 카운터가 없는 것으로 본다

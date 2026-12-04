@@ -464,6 +464,8 @@ class Blackboard:
                                    LoopHeading이 읽어 같은 거리에서 되풀이되는 끝(고리)을 센다
       route_bias_ack dict | None   route 잎이 편향(갈래·heading 모두)을 다룰 때마다 쓴다 {'id', 'applied': bool, 'reason': str, 't_ns': 잎의 now_ns}.
                                    잎이 멈춰 있으면 다루지 않아 ack가 없다(다시 켜지면 다루고 until이 지났으면 expired). LoopHeading이 읽는다
+      route_heading_end dict | None route 잎이 heading을 끝낼 때마다(halt 포함) 쓴다 {'id', 'reason': until|new_bias|halted|released|lost,
+                                   'ms': 시작부터 걸린 시간, 't_ns': 잎의 now_ns}. bt/route_heading_end와 같은 값. LoopHeading이 읽는다
       target         dict | None   SLM이 답한 대상의 방향 {'target', 'where', 't_ns'}
       target_doubt   dict | None   그 답을 믿지 않는 기간 {'objective', 'fails', 'until_ns'}. doubt_target이 쓴다
       view           dict | None   깊이 지각이 쓰는 최신 깊이 {'t_ns', 'frame_id', 'strips': [float × 16], 'hfov_deg'}.
