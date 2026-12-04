@@ -59,13 +59,18 @@ ack(sent): 내 id의 ack가 applied True면 그 오프셋을 쓴 것으로 기�
   exhausted_reset_ends(4)번 늘면 실패 기억(쓴 오프셋·보낸 수·중단 수)을 비우고 idle에서 새 에피소드로 끝을 센다(loop_heading_rearm).
   시작 자리나 시점이 달라지면 같은 오프셋도 다른 길이다(20차 20261205-065130: 157초에 여섯 오프셋이 모두 timeout으로 소진된 뒤
   남은 740초 동안 heading이 한 번도 안 나왔다). 다시 무장하게 한 끝은 새 에피소드의 첫 끝으로 센다. 소진 횟수는 stats exhausted로 남는다.
-목표(bb.objective.id)가 바뀌면 센 끝, 쓴 오프셋, 상태를 모두 새로 잡는다(누적 통계 issued·ok·failed·loops_seen은 남는다).
+목표 바뀜: bb.objective.id가 바뀌고 확정 거리도 크게 뛰었을 때만(연달은 두 확정값의 차이가 objective_reset_m(100) 이상인 일이
+  문구 바뀜 전후 OBJ_JUMP_WINDOW_MS(30초) 안에 있었다) 센 끝, 쓴 오프셋, 에피소드 최저, 상태를 모두 새로 잡는다(누적 통계
+  issued·ok·failed·loops_seen은 남는다). 지금까지 확정 거리를 한 번도 못 봤으면 문구 바뀜만으로 새로 잡는다(판단할 근거가 없다).
+  문구만 바뀐 것은 무시한다: 21차(20261205-070830) 베이지 벽 위에서 추적 문구가 통째로 깨져 읽힌 가짜 바뀜 14건('Mast with
+  Placidas dseglae' -> 곧바로 원문)이 239·390초 route_end 바로 뒤마다 고리 세기를 지워 LoopHeading이 한 번도 안 나왔다.
+  같은 자리의 진짜 새 목표는 놓치지만 실패 기억은 exhausted_reset_ms로 풀린다.
 사건(src mission): loop_heading_set, loop_heading_result, loop_heading_retry, loop_heading_seek, loop_heading_unseen,
 loop_heading_exhausted, loop_heading_rearm. 키는 contracts.EVENT_DATA 참고.
 카드 mission.loop_heading(모두 선택): offsets_deg [-20, 20, -60, 60, -100, 100], loops 2, loop_window_ms 180000, heading_ms 25000,
 step_m 25, far_m 75, fail_hold_ms 3000, fresh_ms 5000, settle_ms 100, max_resend 5, min_walk_ms 10000, max_interrupts 5,
 seek_deg 60, seek_behind_deg 150, seek_ms 2000, seek_turn_max_deg 360, seek_max_sends 12,
-exhausted_reset_ms 120000, exhausted_reset_ends 4.
+exhausted_reset_ms 120000, exhausted_reset_ends 4, objective_reset_m 100.
 perception.marker_dist와 perception.quest_marker가 있어야 켜진다(loop_heading_enabled).
 """
 from __future__ import annotations
@@ -80,10 +85,13 @@ HEADING_DEFAULTS = {'offsets_deg': [-20, 20, -60, 60, -100, 100], 'loops': 2, 'l
                     'heading_ms': 25000, 'step_m': 25, 'far_m': 75, 'fail_hold_ms': 3000, 'fresh_ms': 5000,
                     'settle_ms': 100, 'max_resend': 5, 'resend_ms': 1000, 'min_walk_ms': 10000, 'max_interrupts': 5,
                     'seek_deg': 60, 'seek_behind_deg': 150, 'seek_ms': 2000, 'seek_turn_max_deg': 360, 'seek_max_sends': 12,
-                    'exhausted_reset_ms': 120000, 'exhausted_reset_ends': 4}
+                    'exhausted_reset_ms': 120000, 'exhausted_reset_ends': 4, 'objective_reset_m': 100}
 """mission.loop_heading에서 적지 않은(또는 쓸 수 없는) 값."""
 _POSITIVE = ('loop_window_ms', 'heading_ms', 'step_m', 'far_m', 'fail_hold_ms', 'fresh_ms', 'settle_ms', 'resend_ms',
-             'min_walk_ms', 'seek_deg', 'seek_behind_deg', 'seek_ms', 'seek_turn_max_deg', 'exhausted_reset_ms')
+             'min_walk_ms', 'seek_deg', 'seek_behind_deg', 'seek_ms', 'seek_turn_max_deg', 'exhausted_reset_ms',
+             'objective_reset_m')
+OBJ_JUMP_WINDOW_MS = 30000
+"""목표 문구 바뀜과 확정 거리의 큰 변화를 같은 바뀜으로 보는 앞뒤 시간. 새 목표의 거리는 문구보다 몇 초 늦거나 이르게 확정된다."""
 _EDGES = ('left', 'right', 'behind')
 """찾기를 낼 marker_edge 값. 'none'은 화면 안이고, 그 밖의 값은 무시한다."""
 _NORMAL_ENDS = ('until', 'released')
@@ -126,7 +134,13 @@ class LoopHeading:
         p['seek_behind_deg'] = min(p['seek_behind_deg'], 180.0)
         # 늦은 ack도 heading_ms의 절반은 남기고 받는다. 걸은 시간 문턱이 그보다 크면 모든 timeout이 '짧은 걸음'이 된다
         self._min_walk_ms = min(p['min_walk_ms'], p['heading_ms'] * 0.5)
-        self._objective: Any = None
+        self._objective: Any = None                     # 지금 판정 상태가 속한 목표 id
+        self._seen_oid: Any = None                      # 마지막으로 본 목표 id
+        self._oid_change_ns: Optional[int] = None       # _objective와 다른 id를 처음 본 시각
+        self._prev_m: Optional[int] = None              # 마지막 신선한 확정 거리
+        self._jump_ns: Optional[int] = None             # 확정 거리가 objective_reset_m 넘게 뛴 마지막 시각
+        self._obj_changes = 0                           # 본 목표 id 바뀜 수
+        self._obj_resets = 0                            # 그 가운데 판정 상태를 새로 잡은 수
         self._last_n = 0                                # 마지막으로 본 route_end.n
         self._issued = 0
         self._ok = 0
@@ -173,12 +187,13 @@ class LoopHeading:
             return
         oid = self._objective_id(snap, bb)
         end = self._read_end(snap, bb)
-        if oid != self._objective:
+        m = self._stable_m(snap, now_ns)
+        if self._objective_changed(oid, m, now_ns):
             self._objective = oid
+            self._obj_resets += 1
             self._reset()
             self._last_n = end[0] if end is not None else 0       # 이전 목표의 끝은 세지 않는다
             end = None
-        m = self._stable_m(snap, now_ns)
         new_end_t = None
         if end is not None:
             n, t = end
@@ -220,6 +235,27 @@ class LoopHeading:
         if signals.get('combat') is True:
             return None
         return obs
+
+    def _objective_changed(self, oid: Any, m: Optional[int], now_ns: int) -> bool:
+        """판정 상태를 새로 잡을 목표 바뀜인가. id가 다르고, 확정 거리를 본 적이 없거나 문구 바뀜 앞뒤 OBJ_JUMP_WINDOW_MS 안에
+        확정 거리가 objective_reset_m 넘게 뛰었을 때만 True. 문구만 바뀐 것(깨진 읽기의 가짜 바뀜)은 False."""
+        if oid != self._seen_oid:
+            self._seen_oid = oid
+            self._obj_changes += 1
+        seen_m = self._prev_m is not None               # 이 틱 전에 확정 거리를 본 적이 있다
+        if m is not None:
+            if seen_m and abs(m - self._prev_m) >= self._p['objective_reset_m']:
+                self._jump_ns = now_ns
+            self._prev_m = m
+        if oid == self._objective:
+            self._oid_change_ns = None
+            return False
+        if self._oid_change_ns is None:
+            self._oid_change_ns = now_ns
+        if not seen_m:
+            return True                                # 거리를 본 적이 없다: 문구 바뀜만으로 판단한다
+        window_ns = int(OBJ_JUMP_WINDOW_MS * 1e6)
+        return self._jump_ns is not None and self._jump_ns >= self._oid_change_ns - window_ns
 
     @staticmethod
     def _objective_id(snap: Mapping[str, Any], bb) -> Any:
@@ -496,4 +532,5 @@ class LoopHeading:
 
     def stats(self) -> dict:
         return {'issued': self._issued, 'ok': self._ok, 'failed': self._failed, 'retries': self._retries,
-                'unseen': self._unseen, 'exhausted': self._exhausted, 'state': self._state, 'tried': list(self._tried), 'loops_seen': self._loops_seen, 'ep_min_m': self._ep_min}
+                'unseen': self._unseen, 'exhausted': self._exhausted, 'objective_changes': self._obj_changes,
+                'objective_resets': self._obj_resets, 'state': self._state, 'tried': list(self._tried), 'loops_seen': self._loops_seen, 'ep_min_m': self._ep_min}
