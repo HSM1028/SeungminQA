@@ -114,6 +114,17 @@ class CardWithRouteTest(unittest.TestCase):
         self.assertEqual((report['tree_errors'], report['monitor_errors']), (0, 0))
         json.dumps(report['route'])
 
+    def test_branch_signal_reaches_the_leaf(self):
+        branches = {'route_branches': [30.0, -40.0, 150.0]}
+        rig = Rig(card_with_route(), extra_signals=[FakeRoute(True, 30.0), lambda image: dict(branches)], x=50.0)
+        rig.run(10)
+        self.assertEqual(rig.agent.bb.get('obs').signals['route_branches'], [30.0, -40.0, 150.0])
+        report = rig.agent.report()
+        self.assertIn('alt', report['route'])
+        self.assertGreater(report['route']['accepted'], 0)
+        self.assertTrue(route_moves(rig.game.intents))
+        self.assertEqual((report['tree_errors'], report['monitor_errors']), (0, 0))
+
     def test_report_route_is_a_copy(self):
         rig, _ = route_rig(True, 30.0, x=50.0)
         rig.run(5)

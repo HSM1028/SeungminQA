@@ -262,6 +262,7 @@ CARD_KEYS = {
         '"route": {"hsv_lo", "hsv_hi", "min_extent_px": 정수, "min_area_px": 정수, "close_px"?: 0..31 정수(아이콘에 가려 '
         '끊긴 경로를 잇는 닫기 연산의 지름, 없거나 0이면 잇지 않는다)} 경로선의 색과 최소 길이·넓이, '
         '"look_px": 정수 >= 1, "seed_slack_px": 숫자 >= 0, "bottom_band"?: 0 이상 1 미만(기본 0.0, 미니맵 아래에서 뺄 비율), '
+        '"branch_ring_px"?: 정수 0..200(화살표 둘레 이 반지름의 원과 만나는 갈래를 신호 route_branches로 낸다, 없거나 0이면 내지 않는다), '
         '"roi"?: 사각형(기본 screen.hud_rois.minimap, 둘 다 없으면 오류)} '
         '있으면 지각이 신호 route_visible·route_bearing을 내고 BT 가지 follow_route가 켜진다 (minimap_route()). '
         '픽셀 값은 모두 ROI 안의 픽셀이다. 코어에 기본값이 없어(기본값이 곧 한 게임의 상수가 된다) '
@@ -285,6 +286,7 @@ class Observation:
                motion(0..1 화면 변화), dark(0..1), letterbox(bool),
                route_visible(bool, 카드에 perception.minimap_route가 있을 때만. 미니맵에서 경로를 찾았다),
                route_bearing(도, 왼쪽 음수. 경로가 안 보이면 0.0), route_remaining(0..1), prompt(str),
+               route_branches(list[도], 카드에 branch_ring_px가 있을 때만. 첫 원소가 route_bearing, 안 보이면 []),
                near_wall(0..1, 1이 바로 앞), prompt_on(bool, 안내 상자가 떠 있다),
                door_seen(bool), door_bearing(도, 정면 0·왼쪽 음수), door_width(0..1 화면 폭 비율),
                self_motion(0..1, 카드에 perception.motion_roi가 있을 때만. 미니맵·HUD 같은 가림 영역을 뺀
