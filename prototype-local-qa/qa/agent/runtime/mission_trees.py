@@ -1,6 +1,7 @@
 """미션 서브트리. 카드의 mission 절로 만든다(core_library와 같은 방식).
 
 task_mission: 과제 가지(bb.goal.type == 'mission')의 본문. 할 일이 없으면 FAILURE라 루트가 route·기본 진행으로 넘어간다.
+  - 교전이 못 되돌린 세로 회전이 남았고 지금 되돌려도 되면(pitch_restore_pending) 되돌린다(restore_pitch). 전투 가지보다 앞이다.
   - 전투 신호가 켜져 있고 적 해골 표시가 보이면(enemy_engageable) 잠깐 서서 겨누고 쏜다(engage_enemy, 최대 engage_ms).
     끝나면 yield_ms 동안 조건이 거짓이라 이동(prompt·마커·route)이 돈다. 발사는 이 가지에서만 나온다.
   - 게임 중 상호작용 안내가 쓸 만하면(prompt_usable) 멈춰서 누른다(press_prompt).
@@ -30,6 +31,7 @@ def mission_library(card) -> dict[str, dict]:
         return {}
     branches = []
     if 'combat' in spec:
+        branches.append(guard('mission_pitch', cond('pitch_restore_pending'), act('restore_pitch')))
         engage_ms = spec['combat'].get('engage_ms', COMBAT_ENGAGE_MS)
         branches.append(guard('mission_combat', cond('enemy_engageable'),
                               timeout(engage_ms + 500, act('engage_enemy'))))

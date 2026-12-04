@@ -104,8 +104,8 @@ class CyberpunkWiringTest(unittest.TestCase):
         self.assertEqual(self.trees['tasks'], {'mission': 'task_mission'})
         self.assertEqual(self.agent.bb.get('goal'), {'type': 'mission'})
 
-    def test_task_mission_starts_with_combat(self):
-        self.assertEqual(names(self.agent.library['task_mission']['children'])[0], 'mission_combat')
+    def test_task_mission_starts_with_pitch_restore_then_combat(self):
+        self.assertEqual(names(self.agent.library['task_mission']['children'])[:2], ['mission_pitch', 'mission_combat'])
 
     def test_no_control_uses_a_mouse_key(self):
         # 발사 키는 mission.combat.fire_key에만 둔다. controls에 있으면 SLM 행동 목록과 이름으로 누르는 잎에 샌다
@@ -192,10 +192,12 @@ class MissionLibraryTest(unittest.TestCase):
     def test_combat_branch_comes_first_and_is_valid(self):
         lib = self.library(combat={'fire_key': 'mouse_left', 'engage_ms': 1500}, prompt=self.PROMPT, marker=self.MARKER)
         children = lib['task_mission']['children']
-        self.assertEqual(names(children), ['mission_combat', 'mission_prompt', 'mission_marker'])
+        self.assertEqual(names(children), ['mission_pitch', 'mission_combat', 'mission_prompt', 'mission_marker'])
+        self.assertEqual(children[0], trees.guard('mission_pitch', trees.cond('pitch_restore_pending'),
+                                                  trees.act('restore_pitch')))
         self.assert_valid(lib)
         only = self.library(combat={'fire_key': 'mouse_left'})
-        self.assertEqual(names(only['task_mission']['children']), ['mission_combat'])
+        self.assertEqual(names(only['task_mission']['children']), ['mission_pitch', 'mission_combat'])
         self.assert_valid(only)
 
     def test_quest_only_has_no_branch_and_task_mission_fails_so_route_takes_over(self):
@@ -307,6 +309,41 @@ class CombatFireGateTest(unittest.TestCase):
         taps = [s for s in self.run_ticks(True) if s.kind == 'tap']
         self.assertTrue(taps)
         self.assertTrue(all(s.key == 'mouse_left' and s.tag == 'fire' for s in taps))
+
+    def pending_tick(self, age, state='gameplay', pending=35):
+        """못 되돌린 세로 회전이 남은 bb로 task_mission을 한 틱 돌린다. 전투 신호는 꺼져 있다."""
+        lib, registry = self.agent.library, self.agent.registry
+        node = load_tree(lib['task_mission'], registry, lib)
+        sent = []
+
+        class Act:
+            last_look_ns = None
+
+            def send(self, intent):
+                sent.append(intent)
+                return True
+
+        now = 100 * self.MS
+        bb = Blackboard({'blocked': False, 'belief': Belief(state, state, 0, 1, 1.0), 'frame_age_ms': age,
+                         'combat_engage': {'last_seen_ns': None, 'yield_until_ns': None, 'shots': 0, 'reason': 'combat_off',
+                                           'pitch_pending_units': pending}})
+        bb.set('obs', Observation(now, 1, state, 1.0, {'combat': False, 'enemy_seen': False, 'route_visible': True,
+                                                         'marker_seen': False}))
+        status = node.tick(TickContext(bb, bb.snapshot(), now, Act(), null_emit, {'card': self.agent.card}))
+        return status, sent, bb.get('combat_engage')
+
+    def test_task_mission_restores_pending_pitch_first_with_no_mouse_key(self):
+        status, sent, state = self.pending_tick(age=0)
+        self.assertIs(status, Status.SUCCESS)
+        self.assertEqual([(s.kind, s.dx, s.dy) for s in sent], [('move', 0, -35)])
+        self.assertEqual([s for s in sent if s.key in MOUSE_KEYS], [])
+        self.assertEqual(state['pitch_pending_units'], 0)
+
+    def test_task_mission_does_not_restore_when_blind_or_outside_gameplay(self):
+        for age, state in ((500, 'gameplay'), (None, 'gameplay'), (0, 'menu')):
+            status, sent, bb_state = self.pending_tick(age=age, state=state)
+            self.assertEqual(sent, [], (age, state))
+            self.assertEqual(bb_state['pitch_pending_units'], 35, (age, state))
 
 
 
