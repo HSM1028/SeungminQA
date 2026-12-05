@@ -199,6 +199,66 @@ class CombatCardTest(unittest.TestCase):
             with self.subTest(label=label):
                 self.assertProblem(self.with_enemy(lone_chevron=value), text)
 
+    def test_crosshair_accepted_and_rejections(self):
+        # 12-05 Head U5: 조준선 색·명중 X(카드 값은 40~42차 저장 프레임 실측)
+        xh = {'tick_half_px': 5, 'tick_dx_px': [6, 44], 'min_px': 5, 'mark_d_px': [6, 17], 'mark_min': 3, 'mark_quads': 3,
+              'red': [60, 45, 40], 'cyan': [90, 90, 40, 70]}
+        self.assertEqual(validate_card(self.with_enemy(crosshair=xh)), [])
+        cases = [('not object', [1], 'crosshair: 객체가 아님'), ('tick_half_px zero', dict(xh, tick_half_px=0), 'crosshair.tick_half_px'),
+                 ('min_px text', dict(xh, min_px='5'), 'crosshair.min_px'),
+                 ('tick_dx reversed', dict(xh, tick_dx_px=[44, 6]), 'crosshair.tick_dx_px'),
+                 ('mark_d zero', dict(xh, mark_d_px=[0, 17]), 'crosshair.mark_d_px'),
+                 ('mark_min float', dict(xh, mark_min=2.5), 'crosshair.mark_min'),
+                 ('mark_quads 5', dict(xh, mark_quads=5), 'crosshair.mark_quads'),
+                 ('mark_quads 0', dict(xh, mark_quads=0), 'crosshair.mark_quads'),
+                 ('red two values', dict(xh, red=[60, 45]), 'crosshair.red'),
+                 ('cyan over 255', dict(xh, cyan=[90, 90, 40, 300]), 'crosshair.cyan'),
+                 ('cyan three values', dict(xh, cyan=[90, 90, 40]), 'crosshair.cyan')]
+        for k in xh:
+            cases.append((f'missing {k}', {kk: v for kk, v in xh.items() if kk != k}, f'crosshair.{k}'))
+        for label, value, text in cases:
+            with self.subTest(label=label):
+                self.assertProblem(self.with_enemy(crosshair=value), text)
+
+    def test_cyan_grace_and_relocate_accepted_and_rejections(self):
+        import json
+        base = json.loads((GAMES / 'cyberpunk2077' / 'gamecard.json').read_text(encoding='utf-8'))
+        self.assertEqual(validate_card(base), [])
+        self.assertEqual(base['mission']['combat']['cyan_grace_ms'], 2500)
+        rl = base['mission']['retreat']['relocate']
+        self.assertEqual({k: rl[k] for k in ('stall_ms', 'strafe_ms', 'advance_ms')},
+                         {'stall_ms': 3000, 'strafe_ms': 1000, 'advance_ms': 2000})
+        for label, path, value, text in (
+                ('grace zero', ('combat', 'cyan_grace_ms'), 0, 'combat.cyan_grace_ms'),
+                ('grace text', ('combat', 'cyan_grace_ms'), '2500', 'combat.cyan_grace_ms'),
+                ('relocate not object', ('retreat', 'relocate'), [1], 'retreat.relocate: 객체여야 함'),
+                ('stall zero', ('retreat', 'relocate', 'stall_ms'), 0, 'retreat.relocate.stall_ms'),
+                ('strafe negative', ('retreat', 'relocate', 'strafe_ms'), -1, 'retreat.relocate.strafe_ms'),
+                ('advance text', ('retreat', 'relocate', 'advance_ms'), '2000', 'retreat.relocate.advance_ms')):
+            with self.subTest(label=label):
+                d = copy.deepcopy(base)
+                node = d['mission']
+                for k in path[:-1]:
+                    node = node[k]
+                node[path[-1]] = value
+                self.assertProblem(d, text)
+        for k in ('stall_ms', 'strafe_ms', 'advance_ms'):
+            with self.subTest(missing=k):
+                d = copy.deepcopy(base)
+                del d['mission']['retreat']['relocate'][k]
+                self.assertProblem(d, f'retreat.relocate.{k}')
+        for c in ('left', 'right', 'forward'):                                 # 리뷰 P3: 옆걸음·전진 키
+            with self.subTest(control=c):
+                d = copy.deepcopy(base)
+                d['controls'][c] = None
+                self.assertProblem(d, f'retreat.relocate: controls.{c}.key')
+
+    def test_relocate_events_registered(self):
+        for kind, keys in (('relocate_start', 'n, kind, key, bearing'), ('relocate_end', 'reason, ms, flipped')):
+            with self.subTest(kind=kind):
+                self.assertIn(kind, EVENT_KINDS)
+                self.assertEqual(EVENT_DATA[kind], keys)
+
     def test_fire_chevron_event_registered(self):
         self.assertIn('fire_chevron', EVENT_KINDS)
         self.assertEqual(EVENT_DATA['fire_chevron'], 'x, y, w, h, ring, yaw, pitch')

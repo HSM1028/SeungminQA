@@ -5,7 +5,8 @@ import unittest
 import cv2
 import numpy as np
 
-from agent.perception.enemy_marker import EnemyParams, detect_enemy, find_cover, find_enemies, find_lone_chevrons, make_signals
+from agent.perception.enemy_marker import (EnemyParams, detect_enemy, find_cover, find_crosshair, find_enemies, find_lone_chevrons,
+                                           make_signals)
 
 RED = (255, 0, 0)           # RGB. HSV(OpenCV)는 H 0, S 255, V 255
 RED_H175 = (255, 0, 43)     # H 175 (두 번째 범위 [172, 179])
@@ -340,6 +341,117 @@ def thick_chevron_patch() -> np.ndarray:
         p[row, left:left + 2] = 1
         p[row, 8 - left - 2:8 - left] = 1
     return p
+
+
+XH = {'tick_half_px': 5, 'tick_dx_px': [6, 44], 'min_px': 5, 'mark_d_px': [6, 17], 'mark_min': 3, 'mark_quads': 3,
+      'red': [60, 45, 40], 'cyan': [90, 90, 40, 70]}
+CYAN_TICK = (60, 200, 200)          # 40~42차 엄폐물 위 조준선(RGB)
+RED_TICK = (230, 70, 55)
+DARK_RED_TICK = (80, 12, 10)        # 40차 어두운 근접 적 위
+
+
+def ticks(img, color, sides=('L', 'R'), scale=1.0, dy=0):
+    """화면 중심 좌우 가로 눈금(중심에서 18~30 px, 두께 2 px)."""
+    h, w = img.shape[:2]
+    cx, cy = w // 2, h // 2
+    a, b, t = round(18 * scale), round(30 * scale), max(1, round(2 * scale))
+    for side in sides:
+        x0, x1 = (cx - b, cx - a) if side == 'L' else (cx + a, cx + b)
+        img[cy + dy:cy + dy + t, x0:x1 + 1] = color
+    return img
+
+
+def xmark(img, color=(200, 40, 40), quads=4, scale=1.0):
+    h, w = img.shape[:2]
+    cx, cy = w // 2, h // 2
+    for q, (sx, sy) in enumerate(((-1, -1), (1, -1), (-1, 1), (1, 1))):
+        if q >= quads:
+            break
+        for d in range(round(8 * scale), round(14 * scale) + 1):
+            img[cy + sy * d, cx + sx * d] = color
+    return img
+
+
+class CrosshairTest(unittest.TestCase):
+    """12-05 Head U5: 조준선 색(적대 대상 위 빨강, 아니면 청록)과 명중 X 표시."""
+
+    def p(self):
+        return params(crosshair=XH)
+
+    def test_colors(self):
+        for name, img, want in (('cyan', ticks(blank(), CYAN_TICK), 'cyan'), ('red', ticks(blank(), RED_TICK), 'red'),
+                                ('dark red', ticks(blank(), DARK_RED_TICK), 'red'), ('none', blank(), 'unknown'),
+                                ('one side only', ticks(blank(), CYAN_TICK, sides=('L',)), 'unknown'),
+                                ('white', ticks(blank(), (230, 230, 230)), 'unknown'),
+                                ('outside the tick rows', ticks(blank(), CYAN_TICK, dy=12), 'unknown')):
+            with self.subTest(name):
+                self.assertEqual(find_crosshair(img, self.p()), (want, False))
+
+    def test_red_background_reads_neither_red_nor_hit(self):
+        # 리뷰 P2: 빨간 차체·주황 불길·빨간 네온이 눈금 칸을 덮으면 가장 많은 줄이 빨강이라 'red'·명중이 되어 청록 문이 늘 열렸다
+        for name, bg, x_on_it in (('red car', (180, 20, 20), False), ('orange fire', (255, 140, 0), True),
+                                  ('dark red', DARK_RED_TICK, False), ('beige wall', (245, 190, 146), True)):
+            with self.subTest(name):
+                img = blank()
+                img[:] = bg
+                self.assertEqual(find_crosshair(img, self.p()), ('unknown', False))
+                self.assertEqual(find_crosshair(ticks(img.copy(), CYAN_TICK), self.p()), ('cyan', False))
+                # 빨간 면 위 X는 면과 구별이 안 된다. 주황·베이지(빨강 아님) 위 빨간 X는 명중이다
+                self.assertEqual(find_crosshair(xmark(ticks(img.copy(), CYAN_TICK)), self.p()), ('cyan', x_on_it))
+        img = blank()
+        cx, cy = img.shape[1] // 2, img.shape[0] // 2
+        img[cy:cy + 30, cx + 16:cx + 80] = (230, 60, 60)                        # X 옆 명중 피해 숫자('24 CRITICAL'): X는 본다
+        self.assertEqual(find_crosshair(xmark(ticks(img, CYAN_TICK)), self.p())[1], True)
+        img = blank()
+        for y in range(0, img.shape[0], 6):                                      # 죽는 화면 가로 빨간 줄무늬
+            img[y:y + 2] = (230, 60, 60)
+        self.assertEqual(find_crosshair(img, self.p())[1], False)
+
+    def test_more_red_than_cyan_wins_and_ties_are_unknown(self):
+        img = ticks(blank(), CYAN_TICK)
+        ticks(img, RED_TICK, dy=3)
+        self.assertEqual(find_crosshair(img, self.p())[0], 'unknown')        # 같은 길이: 모름
+        img = ticks(blank(), CYAN_TICK)
+        h, w = img.shape[:2]
+        img[h // 2 + 3, w // 2 - 40:w // 2 - 7] = RED_TICK                   # 빨강이 더 길다
+        img[h // 2 + 3, w // 2 + 7:w // 2 + 40] = RED_TICK
+        self.assertEqual(find_crosshair(img, self.p())[0], 'red')
+
+    def test_hit_marker_needs_three_diagonals(self):
+        for quads, want in ((4, True), (3, True), (2, False), (0, False)):
+            with self.subTest(quads=quads):
+                img = xmark(ticks(blank(), CYAN_TICK), quads=quads)
+                self.assertEqual(find_crosshair(img, self.p()), ('cyan', want))  # 청록인데 맞은 발사(41차 178초)
+
+    def test_scales_with_frame_width(self):
+        img = xmark(ticks(blank(2560, 1440), CYAN_TICK, scale=2.0), scale=2.0)
+        self.assertEqual(find_crosshair(img, self.p()), ('cyan', True))
+        self.assertIsNone(find_crosshair(blank(1280, 20), self.p()))          # 눈금 자리가 프레임 밖(낮은 프레임)
+        self.assertIsNone(find_crosshair(ticks(blank(), CYAN_TICK), params()))   # crosshair 절 없음
+
+    def test_reach_includes_the_hit_marker_side_samples(self):
+        # P3: X 대각선 끝 화소의 가로 양옆 표본(±MARK_SIDE_PX)이 검사 영역 반경에 안 들어가 가장자리 프레임에서 인덱스가 밖을 보았다
+        small = lambda w: params(ref_width=w, crosshair={**XH, 'tick_dx_px': [6, 10]})   # 프레임 폭 = ref_width라 배율 1
+        self.assertIsNone(find_crosshair(blank(40, 40), small(40)))           # 반경 19로는 통과해 IndexError였다
+        self.assertEqual(find_crosshair(blank(50, 50), small(50)), ('unknown', False))   # 양옆 표본까지 들어가는 크기는 읽는다
+
+    def test_signals_only_with_the_spec(self):
+        sig = make_signals({**SPEC, 'crosshair': XH})
+        out = sig(xmark(ticks(blank(), RED_TICK)))
+        self.assertEqual((out['reticle_state'], out['hit_confirm']), ('red', True))
+        self.assertEqual((sig(blank())['reticle_state'], sig(blank())['hit_confirm']), ('unknown', False))
+        self.assertEqual((sig(blank(64, 36))['reticle_state'], sig(blank(64, 36))['hit_confirm']), ('unknown', False))
+        plain = make_signals(SPEC)(ticks(blank(), RED_TICK))
+        self.assertNotIn('reticle_state', plain)
+        self.assertNotIn('hit_confirm', plain)
+
+    def test_card_values(self):
+        from pathlib import Path
+        from agent.world.gamecard import GameCard
+        card = GameCard.load(Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json')
+        p = EnemyParams.from_spec(card.enemy_marker())
+        self.assertEqual(find_crosshair(ticks(blank(), CYAN_TICK), p), ('cyan', False))
+        self.assertEqual(find_crosshair(xmark(ticks(blank(), DARK_RED_TICK)), p), ('red', True))
 
 
 if __name__ == '__main__':
