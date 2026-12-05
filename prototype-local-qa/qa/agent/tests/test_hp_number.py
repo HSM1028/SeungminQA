@@ -8,6 +8,7 @@ import numpy as np
 
 from agent.perception.hp_number import (HpStabilizer, LEFT_MAX, NARROW, WIDE, crop_hp, load_digits, make_signals,
                                         read_number, width_splits)
+from agent.perception import hp_number
 
 GAME = Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077'
 DIGITS = load_digits('templates/hp_digits.png', GAME)
@@ -55,6 +56,25 @@ class ReadTest(unittest.TestCase):
         for x in (9, 11, LEFT_MAX):                                            # 왼쪽 정렬 자리(9~11 px)는 읽는다
             with self.subTest(x=x):
                 self.assertEqual(read_number(hud('0', x=x), DIGITS, 0.6, 0.75)[0], 0)
+
+    def test_a_zero_with_a_faint_middle_bar_is_a_faded_eight(self):
+        # 40차 20261205-181721 53.2초: 밝은 하늘 앞 화면 186의 가운데 8 가로획이 문턱 아래로 흐려 106으로 읽혔다
+        h = DIGITS.shape[1]
+        hole = DIGITS[0][int(h * 0.4):int(h * 0.6) + 1, 3:6] <= 0.5
+        self.assertTrue(hole.all())                             # 템플릿 '0'의 가운데는 비어 있다
+        # 밝힘(R - G/2) 108은 편 값 약 0.52(문턱 0.6 아래), 65는 약 0.28이다. 바탕 15, 글자 195
+        self.assertLess((65 - 15) / 180, hp_number.ZERO_CENTER_MAX)
+        self.assertLess(hp_number.ZERO_CENTER_MAX, (108 - 15) / 180)
+        for gap in (1, 0):                                      # gap 0: 글자가 붙어 한 덩어리로 나뉠 때
+            with self.subTest(gap=gap):
+                img = hud('106', gap=gap)
+                self.assertEqual(read_number(img, DIGITS, 0.6, 0.75)[:2], (106, '106'))
+                x = 10 + NARROW + gap                           # '0' 글자의 왼쪽 끝
+                rows, cols = slice(7 + int(h * 0.4), 7 + int(h * 0.6) + 1), slice(x + 3, x + 6)
+                img[rows, cols] = (130, 45, 45)
+                self.assertEqual(read_number(img, DIGITS, 0.6, 0.75)[:2], (None, '106'))
+                img[rows, cols] = (80, 30, 30)                  # 가운데가 어두우면 진짜 0으로 읽는다
+                self.assertEqual(read_number(img, DIGITS, 0.6, 0.75)[:2], (106, '106'))
 
     def test_no_text_or_low_contrast_is_none(self):
         self.assertEqual(read_number(np.full((29, 64, 3), 30, np.uint8), DIGITS, 0.6, 0.75)[0], None)
