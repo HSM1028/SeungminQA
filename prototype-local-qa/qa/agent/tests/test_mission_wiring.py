@@ -167,6 +167,65 @@ class TalkHoldAgentLoopTest(unittest.TestCase):
         self.assertEqual(agent.report()['talk_hold'], {'starts': 1, 'ends': {'idle': 1}, 'active': False})
 
 
+class DamageAgentLoopTest(unittest.TestCase):
+    """Agent.tick 전체로 돈다. 전투 신호가 꺼진 gameplay에서 화상 아이콘이 뜨면 뒤로 물러나고(s) 돌아서서(look) 걷는다(w).
+    24차(20261205-080558) 577~676초: 불타는 밴 문틀에 붙어 서서 체력이 198에서 79로 줄었다."""
+
+    def run_case(self, combat=False, press=False):
+        state = {'burn': False}
+
+        def fake(image):
+            return {'combat': combat, 'route_visible': False, 'marker_seen': True, 'marker_bearing': 0.0,
+                    'marker_edge': 'none', 'marker_x': 0.5, 'marker_y': 0.4, 'burn_cue': state['burn'], 'hp_bar': False,
+                    'enemy_seen': False}
+        agent = build_agent('cyberpunk2077', extra_signals=[fake])
+        self.assertIsNotNone(agent.damage_reflex)
+        game, clock = agent.source, agent.clock
+
+        def run(ticks) -> list:
+            out = []
+            for _ in range(ticks):
+                n = len(game.intents)
+                agent.tick()
+                clock.advance(100)
+                game.step()
+                out.append(game.intents[n:])
+            return out
+
+        run(30)
+        if press:
+            agent.bb.set('talk_pressed_ns', clock())
+            run(5)
+        state['burn'] = True
+        first = run(3)
+        state['burn'] = False
+        return agent, first + run(60)
+
+    @staticmethod
+    def held(per_tick, key) -> list:
+        return [any(i.key == key and i.kind == 'hold' for i in tick) for tick in per_tick]
+
+    def test_burn_backs_off_turns_and_walks_away(self):
+        agent, per_tick = self.run_case()
+        back, fwd = self.held(per_tick, 's'), self.held(per_tick, 'w')
+        self.assertTrue(any(back[:5]))                                 # 곧바로 뒤로 물러난다
+        first_back = back.index(True)
+        self.assertFalse(any(fwd[first_back:first_back + 14]))           # 물러나는 1.5초 동안 앞으로 가지 않는다
+        self.assertTrue(any(i.kind == 'move' and i.tag == 'look' for tick in per_tick[first_back:first_back + 20] for i in tick))   # 돌아선다
+        self.assertTrue(any(fwd[first_back + 15:first_back + 50]))        # 그쪽으로 걷는다
+        self.assertEqual(agent.report()['damage_reflex'], {'starts': {'burn': 1}, 'ends': {'done': 1}, 'active': False})
+
+    def test_combat_keeps_the_combat_branch_and_no_reflex(self):
+        agent, per_tick = self.run_case(combat=True)
+        self.assertFalse(any(self.held(per_tick, 's')))
+        self.assertEqual(agent.report()['damage_reflex'], {'starts': {}, 'ends': {}, 'active': False})
+
+    def test_reflex_wins_over_the_talk_hold(self):
+        agent, per_tick = self.run_case(press=True)
+        self.assertTrue(agent.bb.get('talk_hold')['active'])
+        self.assertTrue(any(self.held(per_tick, 's')))
+
+
 class OtherCardsTest(unittest.TestCase):
     def check(self, name: str) -> None:
         card, game_trees = game_files(name)
@@ -185,6 +244,8 @@ class OtherCardsTest(unittest.TestCase):
         self.assertIsNone(agent.report()['loop_heading'])
         self.assertIsNone(agent.talk_hold)
         self.assertIsNone(agent.report()['talk_hold'])
+        self.assertIsNone(agent.damage_reflex)
+        self.assertIsNone(agent.report()['damage_reflex'])
         self.assertEqual(mission_library(card), {})
 
     def test_arena(self):
@@ -252,6 +313,18 @@ class MissionLibraryTest(unittest.TestCase):
                                                   trees.act('noop')))
         self.assert_valid(lib)
         self.assertEqual(names(self.library(talk_hold={})['task_mission']['children']), ['mission_talk_hold'])
+
+    def test_damage_branch_follows_combat_and_precedes_prompt_and_talk_hold(self):
+        dmg = {'back_ms': 1500, 'forward_ms': 2500, 'refractory_ms': 6000}
+        lib = self.library(combat={'fire_key': 'mouse_left'}, prompt=self.PROMPT, talk_hold={'idle_ms': 20000}, damage=dmg)
+        children = lib['task_mission']['children']
+        self.assertEqual(names(children), ['mission_pitch', 'mission_combat', 'mission_damage', 'mission_prompt',
+                                           'mission_talk_hold'])
+        self.assertEqual(children[2], trees.guard('mission_damage', trees.cond('bb_true', path='damage_reflex.active'), trees.timeout(
+            5500, trees.seq('damage_reflex', trees.act('hold_control', name='back', ms=1500),
+                            trees.act('turn_away', min_deg=150, max_deg=180), trees.act('wait', ms=1000),
+                            trees.act('hold_control', name='forward', ms=2500)))))
+        self.assert_valid(lib)
 
     def test_choice_adds_mission_dialog_and_denied_branch_needs_prompt(self):
         with_prompt = self.library(prompt=self.PROMPT, choice=self.CHOICE)
@@ -353,6 +426,20 @@ class SignalWiringTest(unittest.TestCase):
         only_cyan[655:672, 550:760] = (40, 220, 230)          # 청록 연석 줄무늬 같은 것만으로는 아니다
         agent2 = build_agent('cyberpunk2077')
         self.assertEqual([self.run_signals(agent2, only_cyan)['talk_sub'] for _ in range(4)], [False] * 4)
+
+    def test_hp_bar_signal_needs_three_red_frames(self):
+        agent = build_agent('cyberpunk2077')
+        img = self.blank()
+        img[34:47, 66:240] = (230, 30, 30)                    # 왼쪽 위 체력 막대
+        self.assertEqual([self.run_signals(agent, img)['hp_bar'] for _ in range(3)], [False, False, True])
+
+    def test_burn_cue_signal_sees_the_flame_icon(self):
+        agent = build_agent('cyberpunk2077')
+        self.assertIs(self.run_signals(agent, self.blank())['burn_cue'], False)
+        icon = cv2.cvtColor(cv2.imread(str(GAMES / 'cyberpunk2077' / 'templates' / 'burn_status.png')), cv2.COLOR_BGR2RGB)
+        img = self.blank()
+        img[40:40 + icon.shape[0], 300:300 + icon.shape[1]] = icon
+        self.assertIs(self.run_signals(agent, img)['burn_cue'], True)
 
     def test_enemy_signal_sees_a_skull_with_a_chevron(self):
         agent = build_agent('cyberpunk2077')

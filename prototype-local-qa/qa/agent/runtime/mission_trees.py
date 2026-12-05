@@ -4,6 +4,9 @@ task_mission: 과제 가지(bb.goal.type == 'mission')의 본문. 할 일이 없
   - 교전이 못 되돌린 세로 회전이 남았고 지금 되돌려도 되면(pitch_restore_pending) 되돌린다(restore_pitch). 전투 가지보다 앞이다.
   - 전투 신호가 켜져 있고 적 해골 표시가 보이면(enemy_engageable) 잠깐 서서 겨누고 쏜다(engage_enemy, 최대 engage_ms).
     끝나면 yield_ms 동안 조건이 거짓이라 이동(prompt·마커·route)이 돈다. 발사는 이 가지에서만 나온다.
+  - 카드 mission.damage가 있으면 피해 반사(bb.damage_reflex.active, mission_damage.DamageReflex) 동안 뒤로 물러나(back_ms)
+    150~180도 돌아서고 잠깐 선 뒤 걷는다(forward_ms). 반사는 전투 신호가 꺼졌을 때만 켜지니 전투 가지와 겹치지 않는다.
+    안내·대화 유지 가지보다 앞이라 대화 유지 중에 불이 붙어도 반사가 이긴다.
   - 게임 중 상호작용 안내가 쓸 만하면(prompt_usable) 멈춰서 누른다(press_prompt).
   - 카드 mission.prompt.cue_m이 있으면 안내 키 상자가 보이고 목표가 cue_m 안일 때(prompt_cue_near) 글자 없이 누른다(press_prompt_cue).
     이 가지가 이기면 이동·시점 회전이 멎어 마주 볼 때만 뜨는 안내가 화면에 남는다.
@@ -17,6 +20,7 @@ mission_dialog: dialog 부류의 기본 행동(카드 default_actions.dialog). �
 """
 from __future__ import annotations
 
+from agent.runtime.mission_damage import TURN_MS, window_ms
 from agent.runtime.trees import ROUTE_DETOUR_MS, act, cond, cooldown, guard, seq, subtree, timeout
 
 PROMPT_MS = 5000
@@ -40,6 +44,12 @@ def mission_library(card) -> dict[str, dict]:
         engage_ms = spec['combat'].get('engage_ms', COMBAT_ENGAGE_MS)
         branches.append(guard('mission_combat', cond('enemy_engageable'),
                               timeout(engage_ms + 500, act('engage_enemy'))))
+    if 'damage' in spec:
+        # 뒤로 → 돌아서기 → TURN_MS 서기 → 걷기. 합이 DamageReflex 창과 같아 창이 끝나기 전에 순서가 다시 돌지 않는다
+        dmg = spec['damage']
+        branches.append(guard('mission_damage', cond('bb_true', path='damage_reflex.active'), timeout(window_ms(dmg) + 500, seq(
+            'damage_reflex', act('hold_control', name='back', ms=dmg['back_ms']), act('turn_away', min_deg=150, max_deg=180),
+            act('wait', ms=TURN_MS), act('hold_control', name='forward', ms=dmg['forward_ms'])))))
     if 'prompt' in spec:
         branches.append(guard('mission_prompt', cond('prompt_usable'), timeout(PROMPT_MS, act('press_prompt'))))
         if spec['prompt'].get('cue_m') is not None:

@@ -523,6 +523,54 @@ class MarkerDistCardTest(unittest.TestCase):
         self.assertTrue((c.base_dir / c.talk_cue()['template']).is_file())
         self.assertEqual([chk['gt'] for chk in c.talk_sub()['checks']], [0.01, 0.002])
 
+    # ---------------------------------------------------------- damage, hp_bar, burn_cue
+
+    HP = {'checks': [{'rect': [0.05, 0.045, 0.195, 0.068], 'ranges': [[[0, 120, 150], [10, 255, 255]]], 'gt': 0.2}]}
+
+    def test_damage_events_and_keys_registered(self):
+        for kind, keys in (('damage_reflex_start', 'cause'), ('damage_reflex_end', 'reason, ms')):
+            with self.subTest(kind=kind):
+                self.assertIn(kind, EVENT_KINDS)
+                self.assertEqual(EVENT_DATA[kind], keys)
+        for key in ('perception.hp_bar', 'perception.burn_cue'):
+            self.assertIn(key, CARD_KEYS)
+        self.assertIn('damage', CARD_KEYS['mission'])
+
+    def test_damage_passes_with_combat_and_one_damage_sign_and_takes_defaults(self):
+        for sign in ({'hp_bar': self.HP}, {'burn_cue': self.CUE}, {'hp_bar': self.HP, 'burn_cue': self.CUE}):
+            with self.subTest(sign=list(sign)):
+                d = card({'damage': {}}, combat=COMBAT, **sign)
+                self.assertEqual(validate_card(d), [])
+                self.assertEqual(GameCard.from_dict(d).mission(),
+                                 {'damage': {'back_ms': 1500, 'forward_ms': 2500, 'refractory_ms': 6000}})
+
+    def test_damage_needs_the_combat_signal_and_a_damage_sign(self):
+        # 전투 신호가 없으면 전투 중 피해에도 반사가 돌아 전투 가지와 겹친다
+        self.assertProblem(card({'damage': {}}, hp_bar=self.HP), 'mission.damage: perception.combat이 필요함')
+        self.assertProblem(card({'damage': {}}, combat=COMBAT), 'mission.damage: perception.hp_bar·burn_cue 중 하나 이상이 필요함')
+
+    def test_damage_rejections(self):
+        for key, bad in (('back_ms', 0), ('forward_ms', 'x'), ('refractory_ms', -1), ('back_ms', True)):
+            with self.subTest(key=key, bad=bad):
+                self.assertProblem(card({'damage': {key: bad}}, combat=COMBAT, hp_bar=self.HP), f'mission.damage.{key}')
+
+    def test_hp_bar_and_burn_cue_use_the_combat_and_prompt_cue_checks(self):
+        self.assertEqual(GameCard.from_dict(card(None, hp_bar=self.HP)).hp_bar(), dict(self.HP, on_frames=3, off_frames=10))
+        self.assertEqual(GameCard.from_dict(card(None, burn_cue=self.CUE)).burn_cue(),
+                         dict(self.CUE, gt=0.7, ref_width=1280, deny_gt=0.1))
+        self.assertIsNone(GameCard.from_dict(card(None)).hp_bar())
+        self.assertIsNone(GameCard.from_dict(card(None)).burn_cue())
+        self.assertProblem(card(None, hp_bar={}), 'perception.hp_bar.checks')
+        self.assertProblem(card(None, burn_cue={'rect': self.CUE['rect']}), 'perception.burn_cue.template')
+
+    def test_cyberpunk_card_backs_off_from_fire(self):
+        # 24차(20261205-080558) 577~676초: 불타는 밴 문틀에 붙어 서서 체력 198→79
+        c = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
+        self.assertEqual(c.mission()['damage'], {'back_ms': 1500, 'forward_ms': 2500, 'refractory_ms': 6000})
+        self.assertTrue((c.base_dir / c.burn_cue()['template']).is_file())
+        self.assertEqual((c.burn_cue()['gt'], c.hp_bar()['checks'][0]['gt']), (0.8, 0.2))
+        self.assertIsNotNone(c.combat_hud())
+
     def test_cue_m_needs_prompt_cue_and_a_positive_number(self):
         self.assertProblem(card({'prompt': {'roi': 'prompt', 'control': 'interact', 'cue_m': 50}}),
                            'mission.prompt.cue_m: perception.prompt_cue가 필요함')

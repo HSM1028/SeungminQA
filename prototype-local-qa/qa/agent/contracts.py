@@ -66,7 +66,7 @@ EVENT_KINDS = frozenset({
     'route_heading', 'route_heading_end', 'route_stall',
     # 미션 행동(안내 누르기, 전투 감시, 전투 대응)
     'prompt_pressed', 'prompt_blocked', 'combat_start', 'combat_end', 'engage_start', 'engage_end',
-    'talk_hold_start', 'talk_hold_end',
+    'talk_hold_start', 'talk_hold_end', 'damage_reflex_start', 'damage_reflex_end',
     # 거리 변화로 낸 route 편향(DistBias), 경로 끝 고리에서 낸 heading 편향(LoopHeading)
     'route_bias_set', 'loop_heading_set', 'loop_heading_result', 'loop_heading_retry', 'loop_heading_seek', 'loop_heading_unseen',
     'loop_heading_exhausted', 'loop_heading_rearm', 'loop_heading_stall',
@@ -137,6 +137,8 @@ EVENT_DATA = {
     'loop_heading_rearm': 'cause, after_ms, ends, tried, exhausted',  # 소진 뒤 exhausted_reset_ms가 지났거나(cause time) route_end가 exhausted_reset_ends번 늘어(ends) 실패 기억을 비우고 새 에피소드로 끝을 센다. exhausted는 누적 소진 수
     'talk_hold_start': 'cause, objective',                 # TalkHold(src mission)가 대화 유지를 시작했다. cause press(안내·선택 F)|dialog(선택지 화면), objective는 그때 bb.objective.id
     'talk_hold_end': 'reason, ms',                         # 대화 유지를 풀었다. reason objective(목표 바뀜)|combat|idle(대화 표시 없이 idle_ms)|max(max_ms 상한)
+    'damage_reflex_start': 'cause',                        # DamageReflex(src mission)가 피해 반사를 시작했다. cause burn(화상 아이콘)|hp_bar(체력 막대가 새로 떴다)
+    'damage_reflex_end': 'reason, ms',                     # 피해 반사를 풀었다. reason done(창 끝)|combat(전투 신호)|left(gameplay가 아님)
     'loop_heading_stall': 'stall_ms, min_m, m',            # 확정 거리 최저(min_m)가 stall_ms 넘게 안 내려가 route_end 수와 상관없이 에피소드를 시작했다. m은 지금 확정 거리(낡았으면 None)
     'cutscene_skip_ineffective': 'skips, handover_ms',     # 건너뛰기를 skips번 눌러도 믿음이 cutscene이다(src bt). 분류 의심. handover_ms 동안 gameplay 가지를 돈다
     'slm_request': 'id, kind, belief_version',
@@ -352,10 +354,14 @@ CARD_KEYS = {
         '확정 거리 최저가 stall_ms 넘게 안 내려가면(둘 다 마지막 확정 거리가 stall_near_m 이하면 시작하지 않는다) 마커 방위 + offsets_deg 방향의 heading 편향(bb.route_bias mode heading)을 차례로 낸다(LoopHeading), '
         '"talk_hold"?: {"idle_ms"?: 기본 20000, "max_ms"?: 기본 180000} 안내·선택 키를 누르거나 선택지 화면이 보이면 대화 유지(bb.talk_hold)를 켜고 '
         '목표가 바뀌거나, 전투 신호가 켜지거나, 대화 표시(선택지 화면·누름·신호 talk_cue·talk_sub) 없이 gameplay로 idle_ms가 지나거나, max_ms가 지나면 푼다. '
-        '유지 동안 task_mission이 제자리에 선다(TalkHold)} '
-        '여덟 절 가운데 하나 이상 있어야 하고, 절이 없으면 그 기능은 꺼진다. 숫자는 모두 양수다(pitch_scale은 0만 아니면 된다). '
+        '유지 동안 task_mission이 제자리에 선다(TalkHold), '
+        '"damage"?: {"back_ms"?: 기본 1500, "forward_ms"?: 기본 2500, "refractory_ms"?: 기본 6000} 전투 신호가 꺼진 gameplay에서 신호 burn_cue가 참이거나 '
+        'hp_bar가 거짓에서 참으로 바뀌면 피해 반사(bb.damage_reflex)를 back_ms + 1000 + forward_ms 동안 켜고, 그동안 task_mission이 뒤로 물러나 '
+        '150~180도 돌아서 걷는다. 전투 신호가 켜지면 풀고, 끝나면 refractory_ms 동안 다시 켜지 않는다(DamageReflex)} '
+        '아홉 절 가운데 하나 이상 있어야 하고, 절이 없으면 그 기능은 꺼진다. 숫자는 모두 양수다(pitch_scale은 0만 아니면 된다). '
         'marker는 perception.quest_marker가, combat은 perception.enemy_marker와 perception.combat이, dist_bias는 perception.marker_dist가, '
-        'loop_heading은 perception.marker_dist와 perception.quest_marker가 있어야 한다 (mission())',
+        'loop_heading은 perception.marker_dist와 perception.quest_marker가, damage는 perception.combat과 perception.hp_bar·burn_cue 중 하나 이상이 '
+        '있어야 한다 (mission())',
     'perception.quest_marker':
         '{"hsv_lo": [h, s, v], "hsv_hi": [h, s, v], "size_px": [최소, 최대] 연결 성분의 너비·높이 범위(ref_width 폭 기준 px), '
         '"hfov_deg": 화면 안 마커의 방위 = (x-0.5)*hfov_deg, "ref_width"?: 기본 1280, "aspect"?: [최소, 최대] w/h 기본 [0.75, 1.33], '
@@ -388,6 +394,12 @@ CARD_KEYS = {
     'perception.talk_sub':
         'perception.combat과 같은 꼴(checks·on_frames·off_frames). 대사 자막 띠의 색(사이버펑크: 빨간 화자 이름과 청록 글자)으로 신호 talk_sub·'
         'talk_sub_frac을 낸다 (talk_sub()). mission.talk_hold가 유지를 이어 가는 근거로 쓴다(시작하지는 않는다)',
+    'perception.hp_bar':
+        'perception.combat과 같은 꼴. 체력이 닳았을 때만 뜨는 체력 막대의 색(사이버펑크: 왼쪽 위 빨강)으로 신호 hp_bar·hp_bar_frac을 낸다 '
+        '(hp_bar()). mission.damage가 막대가 새로 뜬 것(거짓에서 참)을 피해 근거로 쓴다',
+    'perception.burn_cue':
+        'perception.prompt_cue와 같은 꼴. 화상 상태 아이콘(사이버펑크: 체력 막대 오른쪽 청록 불꽃)을 찾아 신호 burn_cue·burn_cue_score·'
+        'burn_cue_deny를 낸다 (burn_cue()). mission.damage가 피해 근거로 쓴다',
     'perception.enemy_marker':
         '{"ranges": [[[h, s, v], [h, s, v]], ...] 색 범위 목록(합집합, 1개 이상), "w_px": [최소, 최대] 해골 성분 너비, "h_px": [최소, 최대] 높이'
         '(ref_width 폭 기준 px), "hfov_deg": 0 초과 180 미만(핀홀 가로 시야각), "ref_width"?: 기본 1280, "aspect"?: [최소, 최대] w/h 기본 [0.5, 1.5], '
@@ -425,6 +437,8 @@ class Observation:
                있을 때만. 거를 색이 아닌 상호작용 안내 키 상자가 보인다,
                talk_cue(bool)·talk_cue_score·talk_cue_deny  카드에 perception.talk_cue가 있을 때만. 대사 중 HUD 안내가 보인다,
                talk_sub(bool, 히스테리시스)·talk_sub_frac  카드에 perception.talk_sub가 있을 때만. 대사 자막이 떠 있다,
+               hp_bar(bool, 히스테리시스)·hp_bar_frac  카드에 perception.hp_bar가 있을 때만. 체력 막대가 떠 있다(체력이 닳았다),
+               burn_cue(bool)·burn_cue_score·burn_cue_deny  카드에 perception.burn_cue가 있을 때만. 화상 아이콘이 보인다,
                self_motion(0..1, 카드에 perception.motion_roi가 있을 때만. 미니맵·HUD 같은 가림 영역을 뺀
                화면 변화다. 막힘·부딪힘·진행 판정은 이 값이 있으면 motion보다 먼저 쓴다).
     landmarks  {kind: {'u','v','area','width'}}. 화면에서 찾은 색 단서. u는 오른쪽이 +, v는 아래가 +(-1..1),
