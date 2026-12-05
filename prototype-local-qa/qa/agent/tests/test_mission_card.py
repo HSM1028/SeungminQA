@@ -560,6 +560,18 @@ class MarkerDistCardTest(unittest.TestCase):
             with self.subTest(key=key, bad=bad):
                 self.assertProblem(card({'damage': {key: bad}}, combat=COMBAT, hp_bar=self.HP), f'mission.damage.{key}')
 
+    def test_hp_number_section(self):
+        spec = {'rect': [0.192, 0.045, 0.24, 0.085], 'template': 'templates/hp_digits.png', 'max_hp': 200}
+        self.assertIn('perception.hp_number', CARD_KEYS)
+        self.assertEqual(validate_card(card(None, hp_number=spec)), [])
+        self.assertEqual(GameCard.from_dict(card(None, hp_number=spec)).hp_number(),
+                         dict(spec, ref_width=1280, level=0.6, match_min=0.75, tol=3, stale_reads=20))
+        self.assertIsNone(GameCard.from_dict(card(None)).hp_number())
+        for key, bad in (('rect', [0, 0, 2, 1]), ('template', ''), ('max_hp', 0), ('max_hp', 1.5), ('level', 1),
+                         ('match_min', 0), ('tol', -1), ('stale_reads', 0), ('ref_width', 0)):
+            with self.subTest(key=key, bad=bad):
+                self.assertProblem(card(None, hp_number=dict(spec, **{key: bad})), f'perception.hp_number.{key}')
+
     def test_hp_bar_and_burn_cue_use_the_combat_and_prompt_cue_checks(self):
         self.assertEqual(GameCard.from_dict(card(None, hp_bar=self.HP)).hp_bar(), dict(self.HP, on_frames=3, off_frames=10))
         self.assertEqual(GameCard.from_dict(card(None, burn_cue=self.CUE)).burn_cue(),
@@ -618,6 +630,17 @@ class MarkerDistCardTest(unittest.TestCase):
             with self.subTest(at_ms=bad):
                 self.assertProblem(card({**base, 'retreat': {'heal': {'key': 'x', 'at_ms': bad}}}, combat=COMBAT,
                                         enemy_marker=ENEMY_MARKER), 'mission.retreat.heal.at_ms')
+        ok = card({**base, 'retreat': {'heal': {'key': 'x', 'hp_frac': 0.6, 'min_gap_ms': 2000}}}, combat=COMBAT,
+                  enemy_marker=ENEMY_MARKER)
+        self.assertEqual(validate_card(ok), [])
+        for bad in (0, 1, 1.5, 'x', True):
+            with self.subTest(hp_frac=bad):
+                self.assertProblem(card({**base, 'retreat': {'heal': {'key': 'x', 'hp_frac': bad}}}, combat=COMBAT,
+                                        enemy_marker=ENEMY_MARKER), 'mission.retreat.heal.hp_frac')
+        for bad in (0, -1, 'x'):
+            with self.subTest(min_gap_ms=bad):
+                self.assertProblem(card({**base, 'retreat': {'heal': {'key': 'x', 'min_gap_ms': bad}}}, combat=COMBAT,
+                                        enemy_marker=ENEMY_MARKER), 'mission.retreat.heal.min_gap_ms')
         for bad in (0, -5, 'x'):
             with self.subTest(tap_ms=bad):
                 self.assertProblem(card({**base, 'retreat': {'heal': {'key': 'x', 'tap_ms': bad}}}, combat=COMBAT,
@@ -630,6 +653,10 @@ class MarkerDistCardTest(unittest.TestCase):
         retreat.pop('note')
         self.assertEqual(retreat, {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000})
         self.assertEqual((heal['key'], heal['max_taps'], heal['at_ms'], heal['tap_ms']), ('x', 2, [1500, 3000], 150))
+        self.assertEqual((heal['hp_frac'], heal['min_gap_ms']), (0.6, 2000))
+        hpn = c.hp_number()
+        self.assertEqual((hpn['max_hp'], hpn['rect'], hpn['template']), (200, [0.192, 0.045, 0.24, 0.085], 'templates/hp_digits.png'))
+        self.assertTrue((GAMES / 'cyberpunk2077' / hpn['template']).is_file())
         self.assertEqual(c.mission()['combat']['align_deg'], 5)                 # 12-05 2→5: 32차 교전 4번 사격 0발
         self.assertIsNone(c.control('heal'))                                    # SLM 기준선 행동 목록에 끼지 않는다
         self.assertEqual(c.mission()['combat']['yield_ms'], 800)

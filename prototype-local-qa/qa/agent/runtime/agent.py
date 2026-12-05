@@ -269,6 +269,10 @@ class Agent:
         if burn_spec is not None:
             from agent.perception import prompt_cue
             extra_signals = [prompt_cue.make_signals(burn_spec, card.base_dir, name='burn_cue'), *(extra_signals or [])]
+        hpn_spec = card.hp_number() if hasattr(card, 'hp_number') else None
+        if hpn_spec is not None:
+            from agent.perception import hp_number
+            extra_signals = [hp_number.make_signals(hpn_spec, card.base_dir), *(extra_signals or [])]
         self.perception = FastPerception(
             source, classifier or build_classifier(card), self._on_observation,
             clock=clock, emit=emit, hz=hz, extra_signals=extra_signals,

@@ -508,6 +508,23 @@ class SignalWiringTest(unittest.TestCase):
         self.assertAlmostEqual(signals['marker_x'], 0.5, delta=0.01)
         self.assertAlmostEqual(signals['marker_y'], 500 / 720, delta=0.01)
 
+    def test_hp_number_signal_reads_the_hud_digits(self):
+        # 12-05(F): 체력 막대 오른쪽 빨간 숫자(1280 기준 x 254부터, y 39)를 카드의 숫자 템플릿으로 읽는다
+        from agent.perception.hp_number import NARROW, WIDE, load_digits
+        agent = build_agent('cyberpunk2077')
+        digits = load_digits(agent.card.hp_number()['template'], agent.card.base_dir)
+        img = self.blank()
+        x = 254
+        for ch in '78':
+            w = NARROW if ch == '1' else WIDE
+            m = digits[int(ch)][:, :w] > 0.5
+            img[39:39 + m.shape[0], x:x + w][m] = (235, 80, 80)
+            x += w + 1
+        first, second = self.run_signals(agent, img), self.run_signals(agent, img)
+        self.assertEqual((first['hp_read'], first['hp']), (78, None))
+        self.assertEqual((second['hp'], second['hp_frac']), (78, 0.39))
+        self.assertIsNone(self.run_signals(agent, self.blank())['hp_read'])
+
     def test_combat_signal_needs_three_red_frames(self):
         agent = build_agent('cyberpunk2077')
         img = self.blank()

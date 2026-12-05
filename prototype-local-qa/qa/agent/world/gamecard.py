@@ -338,6 +338,8 @@ def _check_perception(spec: Any, out: list[str], screen: Any = None, states: Any
         _check_prompt_cue(spec['talk_cue'], out, 'perception.talk_cue')
     if spec.get('burn_cue') is not None:
         _check_prompt_cue(spec['burn_cue'], out, 'perception.burn_cue')
+    if spec.get('hp_number') is not None:
+        _check_hp_number(spec['hp_number'], out)
 
 
 DEFAULT_KNN = {'k': 3, 'min_confidence': 0.6}
@@ -531,6 +533,9 @@ DEFAULT_MARKER_DIST = {'box_px': [-24, 10, 24, 27], 'ref_width': 1280, 'scale': 
                        'chars': '0123456789M', 'pattern': r'^(\d{1,4})M$', 'hz': 2.0}
 """perception.marker_dist에서 적지 않은 값."""
 
+DEFAULT_HP_NUMBER = {'ref_width': 1280, 'level': 0.6, 'match_min': 0.75, 'tol': 3, 'stale_reads': 20}
+"""perception.hp_number에서 적지 않은 값."""
+
 DEFAULT_COMBAT = {'on_frames': 3, 'off_frames': 10}
 """perception.combat에서 적지 않은 값."""
 
@@ -663,6 +668,29 @@ def _check_combat(spec: Any, out: list[str], w: str = 'perception.combat') -> No
     for k in DEFAULT_COMBAT:
         if k in spec and (not _int(spec[k]) or spec[k] < 1):
             out.append(f'{w}.{k}: 1 이상 정수여야 함')
+
+
+def _check_hp_number(spec: Any, out: list[str]) -> None:
+    """perception.hp_number: 체력 숫자를 숫자 템플릿으로 읽는 영역과 판정 값. template·rect·max_hp는 필수."""
+    w = 'perception.hp_number'
+    if not isinstance(spec, dict):
+        out.append(f'{w}: 객체가 아님')
+        return
+    if not _text(spec.get('template')):
+        out.append(f'{w}.template: 숫자 템플릿 그림 경로(비어 있지 않은 문자열)여야 함(필수)')
+    if not _rect(spec.get('rect')):
+        out.append(f'{w}.rect: 비율 사각형 [x0, y0, x1, y1]이어야 함(필수)')
+    if not _int(spec.get('max_hp')) or spec['max_hp'] < 1:
+        out.append(f'{w}.max_hp: 1 이상 정수여야 함(필수)')
+    if 'ref_width' in spec and (not _int(spec['ref_width']) or spec['ref_width'] < 1):
+        out.append(f'{w}.ref_width: 1 이상 정수여야 함')
+    for k in ('level', 'match_min'):
+        if k in spec and (not _num(spec[k]) or not 0 < spec[k] < 1):
+            out.append(f'{w}.{k}: 0 초과 1 미만이어야 함')
+    if 'tol' in spec and (not _int(spec['tol']) or spec['tol'] < 0):
+        out.append(f'{w}.tol: 0 이상 정수여야 함')
+    if 'stale_reads' in spec and (not _int(spec['stale_reads']) or spec['stale_reads'] < 1):
+        out.append(f'{w}.stale_reads: 1 이상 정수여야 함')
 
 
 def _check_prompt_cue(spec: Any, out: list[str], w: str = 'perception.prompt_cue') -> None:
@@ -827,6 +855,11 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                     pos('retreat.heal', heal, 'max_taps', True)
                 if isinstance(heal, dict) and 'tap_ms' in heal:
                     pos('retreat.heal', heal, 'tap_ms', False)
+                if isinstance(heal, dict) and 'min_gap_ms' in heal:
+                    pos('retreat.heal', heal, 'min_gap_ms', False)
+                if isinstance(heal, dict) and 'hp_frac' in heal and (not _num(heal['hp_frac'])
+                                                                    or not 0 < heal['hp_frac'] < 1):
+                    out.append(f'{w}.retreat.heal.hp_frac: 0 초과 1 미만이어야 함(체력 숫자 기준 회복 문턱)')
                 at = heal.get('at_ms') if isinstance(heal, dict) else None
                 if isinstance(heal, dict) and 'at_ms' in heal and (
                         not isinstance(at, list) or not at
@@ -1215,6 +1248,16 @@ class GameCard:
         if spec is None:
             return None
         out = copy.deepcopy(DEFAULT_COMBAT)
+        out.update(copy.deepcopy(spec))
+        return out
+
+    def hp_number(self) -> Optional[dict]:
+        """체력 숫자 지각 설정. perception.hp_number 깊은 사본에 적지 않은 값을 DEFAULT_HP_NUMBER로 채운다.
+        없거나 null이면 None(hp_read·hp·hp_frac 신호를 내지 않는다)."""
+        spec = (self.data.get('perception') or {}).get('hp_number')
+        if spec is None:
+            return None
+        out = copy.deepcopy(DEFAULT_HP_NUMBER)
         out.update(copy.deepcopy(spec))
         return out
 
