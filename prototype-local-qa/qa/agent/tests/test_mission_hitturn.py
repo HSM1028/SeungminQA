@@ -731,11 +731,13 @@ class TreeOrderTest(unittest.TestCase):
         card = hcard()
         card._mission['retreat']['breakaway'] = {'run_ms': 3000}
         rig = self.make(retreats_used=True, card=card)
-        rig.bb.set('breakaway', {'active': True, 'deaths': 2, 'objective': None})
-        self.go(rig, 0)                                                    # 빠져나가기가 시작한다
+        rig.bb.set('breakaway', {'active': False, 'deaths': 2, 'objective': None, 'objective_deaths': 2})
+        rig.bb.set('objective_dist', {'stable_m': 10, 'stable_t_ns': 0})
+        route = {'route_visible': True, 'route_bearing': 0.0}
+        self.go(rig, 0, **route)                                           # 경로 쪽 돌파(R15)가 시작한다
         self.assertEqual(len(rig.kinds('breakaway_start')), 1)
         for _ in range(5):                                                 # 호가 등 뒤에 떠 있어도 끊지 않는다
-            self.go(rig, 100, deg=-118.0)
+            self.go(rig, 100, deg=-118.0, **route)
         self.assertEqual(rig.kinds('hit_turn'), [])
         self.assertEqual([d for d in rig.kinds('breakaway_end') if d.get('reason') == 'halted'], [])
         self.assertTrue(rig.bb.get('combat_breakaway')['running'])

@@ -109,7 +109,7 @@ class CyberpunkWiringTest(unittest.TestCase):
         # 27차(20261205-091606): 무기를 꺼내고(mission_draw), 겨눌 적이 없으면 물러나고(mission_retreat), 그 밖의 전투 중에는 선다
         # 12-05: 회복(mission_heal)은 전투 시작 뒤 at_ms에 탭하고 늘 FAILURE라 뒤 가지를 끊지 않는다
         # 12-05 Head(G): 빠져나가기(mission_breakaway)는 교전 앞이다(달리는 동안 해골이 보여도 서지 않는다)
-        # 12-05 Head: 35차 생존 0으로 카드에서 breakaway를 뺐다. 감시자는 mission.retreat으로 만들어 combat_death만 낸다
+        # R15: 카드 breakaway는 미니맵 경로 쪽 돌파다. deaths 키가 없어 감시자(mission.retreat으로 만든다)는 combat_death만 낸다
         # 12-05 Head(H): 웅크리기(mission_crouch)는 맨 앞 곁가지다(늘 FAILURE). mission.stealth도 DeathStreak를 쓴다
         self.assertIsNotNone(self.agent.death_streak)
         self.assertIsNotNone(self.agent.stealth)
@@ -119,9 +119,9 @@ class CyberpunkWiringTest(unittest.TestCase):
         # 12-05 Head U6: 무기 바꾸기(mission_weapon_switch)와 재장전(mission_reload)은 무기 꺼내기 뒤, 회복·교전 앞이다(늘 FAILURE)
         # 12-05 Head U8a: 전투 중 웅크리기(mission_combat_posture)는 무기 가지 뒤, 회복 앞이다(늘 FAILURE)
         # 12-06 Head U10: 발사 누름 감시(mission_fire_hold)는 맨 앞 곁가지다(늘 FAILURE)
-        self.assertEqual(names(self.agent.library['task_mission']['children'])[:17],
+        self.assertEqual(names(self.agent.library['task_mission']['children'])[:18],
                          ['mission_fire_hold', 'mission_crouch', 'mission_pitch', 'mission_draw', 'mission_weapon_switch', 'mission_reload',
-                          'mission_combat_posture', 'mission_heal', 'mission_combat',
+                          'mission_combat_posture', 'mission_heal', 'mission_breakaway', 'mission_combat',
                           'mission_chevron', 'mission_reticle_red', 'mission_hit_turn', 'mission_hit_hold', 'mission_cover',
                           'mission_retreat', 'mission_relocate', 'mission_combat_hold'])
 
