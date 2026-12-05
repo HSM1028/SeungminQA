@@ -725,7 +725,7 @@ class ChevronAgentLoopTest(unittest.TestCase):
         self.assertEqual({(i.key, i.tag) for i in sent if i.key in MOUSE_KEYS}, {('mouse_left', 'draw'), ('mouse_left', 'fire')})
         fired = [d for s, k, d in self.events if k == 'fire_chevron']
         self.assertEqual(len(fired), len(self.shots(sent)))                     # 쏠 때마다 하나씩, 셀 수 있게
-        self.assertEqual(fired[0], {'x': 0.5, 'y': 0.36, 'w': 8, 'h': 5, 'ring': 0.0, 'yaw': 0.0, 'pitch': 0.0})
+        self.assertEqual(fired[0], {'x': 0.5, 'y': 0.36, 'w': 8, 'h': 5, 'ring': 0.0, 'yaw': 0.0, 'pitch': 0.0, 'reticle': 'unknown'})
         self.assertFalse(any(k == 'retreat_start' for s, k, d in self.events))   # 갈매기표가 보이면 등을 돌리지 않는다
 
     def test_cyan_crosshair_blocks_fire_and_relocates_instead_of_standing(self):

@@ -886,6 +886,93 @@ class ReticleRedStreakTest(unittest.TestCase):
         self.assertEqual(self.streak()['n'], 0)
 
 
+class ReticleLastTest(unittest.TestCase):
+    """12-05 Head U5d: 57차 20261205-224529는 조준선 청록이 프레임마다 깜박였다(243.10 청록, 243.20~243.53 모름, 243.63 청록, 243.73 모름).
+    bb.reticle_last는 마지막 청록·빨강 판독 {'state', 'frame_id', 't_ns'}이다. 모름·신호 없음은 앞 값을 두고, gameplay 밖·나쁜 frame_id는 지운다."""
+
+    NEW, ABSENT = object(), object()
+
+    def setUp(self):
+        self.r = Rig(FakeCard(combat={'checks': []}))
+        self.frame = 0
+
+    def feed(self, state='cyan', belief='gameplay', frame=NEW, obs_t=NEW, **sig):
+        """관측 하나(frame을 주지 않으면 새 frame_id, state가 ABSENT면 reticle_state 신호 없음, obs_t는 obs.t_ns로 쓸 값)."""
+        self.r.t += 100 * MS
+        if frame is self.NEW:
+            self.frame += 1
+            frame = self.frame
+        signals = dict(sig)
+        if state is not self.ABSENT:
+            signals['reticle_state'] = state
+        obs = Observation(self.r.t if obs_t is self.NEW else obs_t, frame, 's', 1.0, signals)
+        self.r.mon.update({'obs': obs, 'belief': Belief('s', belief, 0, 1, 1.0)}, self.r.t, self.r.bb)
+
+    def last(self):
+        return self.r.bb.get('reticle_last')
+
+    def test_cyan_and_red_write_state_frame_and_observation_time(self):
+        for state in ('cyan', 'red'):
+            with self.subTest(state=state):
+                self.feed(state=state)
+                self.assertEqual(self.last(), {'state': state, 'frame_id': self.frame, 't_ns': self.r.t})
+
+    def test_combat_signal_does_not_matter(self):
+        for combat in (True, False, None):
+            with self.subTest(combat=combat):
+                self.feed(state='cyan', combat=combat)
+                self.assertEqual(self.last()['state'], 'cyan')
+
+    def test_observation_time_is_obs_t_ns_or_now_when_not_a_finite_number(self):
+        self.feed(obs_t=12345)
+        self.assertEqual(self.last()['t_ns'], 12345)
+        for bad in (None, float('nan'), float('inf'), True, 'x'):
+            with self.subTest(obs_t=bad):
+                self.feed(obs_t=bad)
+                self.assertEqual(self.last()['t_ns'], self.r.t)
+
+    def test_unknown_or_missing_signal_keeps_the_previous_value(self):
+        self.feed(state='cyan')
+        kept = dict(self.last())
+        for other in ('unknown', None, 'x', self.ABSENT):
+            with self.subTest(state=other):
+                self.feed(state=other)
+                self.assertEqual(self.last(), kept)
+        self.feed(state='red')                                             # 청록-모름-청록 깜박임 사이에 빨강이 오면 바뀐다
+        self.assertEqual(self.last()['state'], 'red')
+
+    def test_not_gameplay_belief_clears(self):
+        for cls in ('dead', 'menu', 'dialog', 'forbidden', 'unknown'):
+            with self.subTest(belief=cls):
+                self.feed(state='cyan')
+                self.assertIsNotNone(self.last())
+                self.feed(state='cyan', belief=cls)                         # 죽음·메뉴에서는 앞 판독이 남지 않는다
+                self.assertIsNone(self.last())
+                self.feed(state='unknown', belief=cls)
+                self.assertIsNone(self.last())
+
+    def test_bad_frame_ids_clear(self):
+        for bad in (None, True, 'a', 1.5):
+            with self.subTest(frame=bad):
+                self.feed(state='red')
+                self.assertIsNotNone(self.last())
+                self.feed(state='red', frame=bad)
+                self.assertIsNone(self.last())
+
+    def test_the_same_frame_is_counted_once(self):
+        self.feed(state='cyan')
+        first = dict(self.last())
+        self.feed(state='red', frame=self.frame)                           # 같은 frame_id를 틱마다 다시 먹여도 다시 세지 않는다
+        self.assertEqual(self.last(), first)
+
+    def test_no_reticle_signal_ever_writes_nothing(self):
+        for _ in range(3):
+            self.feed(state=self.ABSENT)
+        self.assertNotIn('reticle_last', self.r.bb.snapshot())
+        self.feed(state='cyan')                                             # 신호가 한 번 오면 그 뒤로는 쓴다
+        self.assertEqual(self.last()['state'], 'cyan')
+
+
 class HitAndChevronTest(unittest.TestCase):
     """12-05 Head U3: mission_combat의 chevron_engageable이 쓰는 bb.hit_ns(체력이 줄어든 시각)·bb.chevron_track(같은 자리 연속 관측 수)."""
 

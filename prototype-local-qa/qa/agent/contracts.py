@@ -165,7 +165,7 @@ EVENT_DATA = {
     'stealth_on': 'deaths, objective',                     # StealthMode(src mission): 같은 목표에서 진 전투가 deaths번 이어져 다음 목숨부터 bb.stealth를 켰다(deaths 0이면 첫 틱)
     'stealth_off': 'reason, lives',                        # 은신을 풀었다. reason objective(목표 바뀜, objective_done과 함께, deaths 0이면 없음). lives는 은신 중 목숨 수
     'crouch_tap': 'life, ms, objective, reason, stance',   # tap_crouch(src bt)가 mission.stealth.key를 탭했다. reason first(목숨의 첫 탭)|restore(서기가 이어져 복구), stance는 그때 확정 자세. life는 은신 중 몇 번째 목숨, ms는 그 목숨 gameplay 시작부터
-    'fire_chevron': 'x, y, w, h, ring, yaw, pitch',       # engage_chevron(src bt)이 고립 갈매기표를 보고 쐈다. x·y 0..1, w·h px, ring 고리 빨강 비율
+    'fire_chevron': 'x, y, w, h, ring, yaw, pitch, reticle',       # engage_chevron(src bt)이 고립 갈매기표를 보고 쐈다. x·y 0..1, w·h px, ring 고리 빨강 비율, reticle 발사 틱의 조준선 색(없으면 'none')
     'fire_reticle_red': 'streak',                          # fire_reticle_red(src bt)가 조준선 빨강 연속 streak관측으로 쐈다(해골·갈매기표 없이도, 청록이면 쏘지 않는다). streak은 그때 빨강 연속 관측 수
     'weapon_switch': 'from, to, mag, reserve',             # switch_weapon(src bt)가 탄약 없음(0, 0) 확정 + 전투 중에 다음 슬롯 키를 탭했다(mission.weapon.switch). from·to는 키 이름("1"·"2"·"3"), mag·reserve는 그때 확정 탄약
     'reload': 'mag, reserve',                              # tap_reload(src bt)가 탄창 0·예비 > 0이고 게임 자동 재장전 대기가 지난 gameplay에서 mission.weapon.reload.key(r)를 탭했다. mag·reserve는 그때 확정 탄약

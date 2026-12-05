@@ -267,7 +267,7 @@ class CombatCardTest(unittest.TestCase):
 
     def test_fire_chevron_event_registered(self):
         self.assertIn('fire_chevron', EVENT_KINDS)
-        self.assertEqual(EVENT_DATA['fire_chevron'], 'x, y, w, h, ring, yaw, pitch')
+        self.assertEqual(EVENT_DATA['fire_chevron'], 'x, y, w, h, ring, yaw, pitch, reticle')
 
     def test_fire_reticle_red_event_and_card_key_registered(self):
         # 12-05 Head U5c: 조준선 빨강 발사

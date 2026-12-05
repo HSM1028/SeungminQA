@@ -93,6 +93,10 @@ ammo_reload_until_ns는 None) 죽어 있는 동안 읽기를 받지 않는다: �
 올리고, 빨강이 아니거나(청록·모름·없음) gameplay 밖이거나 combat이 True가 아니거나 frame_id가 정수가 아니면 n을 0으로 쓴다(끊긴 관측을 건너 이어 세지 않는다).
 mission_combat의 reticle_red_ready가 n이 카드 streak 이상이고 frame_id가 지금 관측일 때만 쏘게 한다. 전투 신호·체력·탄약 문은 그쪽이 본다.
 reticle_state 신호가 한 번도 없는 카드는 bb 키를 쓰지 않는다.
+마지막 청록·빨강 판독(12-05 Head U5d, 같은 신호·같은 가드): 새로 센 프레임이 gameplay이고 frame_id가 정수이고 reticle_state가 'cyan' 또는 'red'이면
+bb.reticle_last {'state', 'frame_id', 't_ns'(obs.t_ns가 유한한 숫자면 그것, 아니면 지금 시각)}을 쓴다. 'unknown'이거나 신호가 없으면 앞 값을 그대로 두고,
+gameplay가 아니거나 frame_id가 정수가 아니면 None을 쓴다(죽음·메뉴에서 지워진다). combat 신호와 상관없다. 57차 20261205-224529는 청록이 프레임마다
+깜박여(243.10 청록, 243.20~243.53 모름, 243.63 청록) 모름 틱에 쏘았으므로, mission_combat이 마지막 판독이 청록이면 잠깐 붙들어 쏘지 않는 데 쓴다.
 피격 방향 연속 관측(12-05 Head U4b, 카드에 mission.combat.hit_turn이 있을 때만. 45차 20261205-201459: 호가 등 뒤에 계속 떴는데 돌지 않아 발사 0):
 관측마다(같은 frame_id는 한 번만) 믿음 부류가 gameplay이고 전투 신호 combat이 True 그 자체이고 hit_direction_deg가 유한하고 절대값이 min_deg(카드 hit_turn.min_deg,
 기본 60)를 넘으면 앞 값과 부호가 같을 때 bb.hit_dir_streak {'n', 'sign', 'deg'(마지막 값), 'frame_id', 't0_ns'(연속을 시작한 관측 시각), 't_ns'(이 관측 시각), 'recent_ns'(현재 연속의 최근 유효 관측 시각 최대 HIT_RECENT_KEEP개, 오래된 것부터, 연속이 새로 시작되면 비운다)}의 n을 하나
@@ -488,6 +492,13 @@ class MissionMonitor:
         red = valid and gameplay and signals.get('combat') is True and signals.get('reticle_state') == 'red'
         self._red_n = self._red_n + 1 if red else 0
         bb.set('reticle_red_streak', {'n': self._red_n, 'frame_id': frame_id, 't_ns': now_ns})
+        state = signals.get('reticle_state')
+        if not (valid and gameplay):                  # 죽음·메뉴·나쁜 frame_id: 앞 판독을 지운다
+            bb.set('reticle_last', None)
+        elif state in ('cyan', 'red'):                # 'unknown'·없음은 앞 값을 그대로 둔다(청록이 프레임마다 깜박인다, 모듈 설명 U5d)
+            obs_ns = getattr(obs, 't_ns', None)
+            t_ns = obs_ns if isinstance(obs_ns, (int, float)) and not isinstance(obs_ns, bool) and math.isfinite(obs_ns) else now_ns
+            bb.set('reticle_last', {'state': state, 'frame_id': frame_id, 't_ns': t_ns})
 
     def _update_hit_dir(self, snap: Mapping[str, Any], obs, signals: Mapping, now_ns: int, bb) -> None:
         """피격 방향 호 연속 관측(모듈 설명 U4b). 카드에 mission.combat.hit_turn이 없으면 bb 키를 건드리지 않는다."""
