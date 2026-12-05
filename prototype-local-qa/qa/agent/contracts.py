@@ -505,7 +505,8 @@ CARD_KEYS = {
         '{"hsv_lo": [h, s, v], "hsv_hi": [h, s, v], "size_px": [최소, 최대] 연결 성분의 너비·높이 범위(ref_width 폭 기준 px), '
         '"hfov_deg": 화면 안 마커의 방위 = (x-0.5)*hfov_deg, "ref_width"?: 기본 1280, "aspect"?: [최소, 최대] w/h 기본 [0.75, 1.33], '
         '"min_fill"?: 0..1 기본 0.6, "min_hole"?: 0..1 기본 0(끔, "!" 구멍 비율 하한), "exclude"?: 사각형 목록 기본 [](HUD), '
-        '"edge_margin"?: 0..0.5 기본 0.035, "behind_y"?: 0..1 기본 0.9} '
+        '"edge_margin"?: 0..0.5 기본 0.035, "behind_y"?: 0..1 기본 0.9, '
+        '"ring"?: {"template": 카드 폴더 기준 경로, "hsv_lo", "hsv_hi", "gt": 0..1} 채운 마커가 없을 때만 찾는 고리 아이콘 템플릿} '
         '있으면 지각이 신호 marker_seen·marker_x·marker_y·marker_bearing·marker_edge를 낸다 (quest_marker()). '
         '채널마다 lo <= hi, 색상은 돌아 넘지 않는다',
     'perception.marker_dist':
