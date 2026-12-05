@@ -63,7 +63,7 @@ EVENT_KINDS = frozenset({
     'route', 'route_stuck', 'route_action', 'action_blocked',
     # 미니맵 경로 잎(follow_minimap_route)
     'route_detour', 'route_detour_end', 'route_bias', 'route_reanchor', 'route_end', 'route_end_switch',
-    'route_heading', 'route_heading_end', 'route_stall',
+    'route_heading', 'route_heading_end', 'route_stall', 'route_detour_marker',
     # 미션 행동(안내 누르기, 전투 감시, 전투 대응)
     'prompt_pressed', 'prompt_blocked', 'combat_start', 'combat_end', 'engage_start', 'engage_end',
     'talk_hold_start', 'talk_hold_end', 'damage_reflex_start', 'damage_reflex_end', 'weapon_draw', 'retreat_start', 'retreat_end', 'combat_hold_timeout', 'heal_tap',
@@ -116,6 +116,7 @@ EVENT_DATA = {
     'action_blocked': 'action, ms, repeats',
     'route_detour': 'kind, bout, step, side, turn_deg, flip',  # 경로 잎의 막힘 돌아가기 걸음(src bt). kind jump|turn. side·turn_deg·flip은 turn일 때만
     'route_detour_end': 'reason, ms',                      # reason: walked|blocked|aborted|halted
+    'route_detour_marker': 'marker, route',               # 돌아가는 걸음을 마커 쪽으로 더 걷기 시작했다(마커 정면, 경로가 마커와 크게 갈린다)
     'route_bias': 'id, src, applied, reason, deg, pick',   # bb route_bias를 다뤘다. reason: ok|no_frame|far|lost|expired
     'route_reanchor': 'rot_deg, expected, pick, ok, age_ms',   # 재개 때 보낸 look 누적값으로 따르던 갈래를 다시 잡았다(pick None이면 못 잡음)
     'route_end': 'track, angle, branches, hold_ms, blocked_by_bias',   # 앞 갈래가 사라지고 뒤 판독만 남아 전환을 보류하기 시작했다
