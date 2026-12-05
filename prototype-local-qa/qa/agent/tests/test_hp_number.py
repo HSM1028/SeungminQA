@@ -6,8 +6,8 @@ from pathlib import Path
 
 import numpy as np
 
-from agent.perception.hp_number import (HpStabilizer, NARROW, WIDE, crop_hp, load_digits, make_signals, read_number,
-                                        width_splits)
+from agent.perception.hp_number import (HpStabilizer, LEFT_MAX, NARROW, WIDE, crop_hp, load_digits, make_signals,
+                                        read_number, width_splits)
 
 GAME = Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077'
 DIGITS = load_digits('templates/hp_digits.png', GAME)
@@ -15,11 +15,10 @@ SPEC = {'template': 'templates/hp_digits.png', 'rect': [0.0, 0.0, 1.0, 1.0], 're
         'match_min': 0.75, 'max_hp': 200, 'tol': 3, 'stale_reads': 3}
 
 
-def hud(text: str, gap: int = 1, bg=(20, 10, 10), fg=(235, 80, 80)) -> np.ndarray:
-    """64x29 RGB 상자: 템플릿 숫자를 x 10부터 gap px 띄워 그린다. 왼쪽 가장자리에 삼각형 덩어리를 붙인다."""
+def hud(text: str, gap: int = 1, bg=(20, 10, 10), fg=(235, 80, 80), x: int = 10) -> np.ndarray:
+    """64x29 RGB 상자: 템플릿 숫자를 x(기본 10)부터 gap px 띄워 그린다. 왼쪽 가장자리에 삼각형 덩어리를 붙인다."""
     img = np.zeros((29, 64, 3), np.uint8)
     img[:] = bg
-    x = 10
     for ch in text:
         d = int(ch)
         w = NARROW if d == 1 else WIDE
@@ -47,6 +46,15 @@ class ReadTest(unittest.TestCase):
         for text in ('200', '86', '104'):
             with self.subTest(text=text):
                 self.assertEqual(read_number(hud(text, gap=0), DIGITS, 0.6, 0.75)[0], int(text))
+
+    def test_a_number_starting_right_of_the_left_edge_lost_its_leading_digits(self):
+        # 39차 20261205-165235 밝은 하늘 앞: 실제 172~200에서 앞자리가 묻혀 '4'·'0'만 26~30 px에서 읽혔다
+        for text, x in (('0', 28), ('4', 26), ('3', 22), ('96', 19)):
+            with self.subTest(text=text, x=x):
+                self.assertEqual(read_number(hud(text, x=x), DIGITS, 0.6, 0.75)[:2], (None, text))
+        for x in (9, 11, LEFT_MAX):                                            # 왼쪽 정렬 자리(9~11 px)는 읽는다
+            with self.subTest(x=x):
+                self.assertEqual(read_number(hud('0', x=x), DIGITS, 0.6, 0.75)[0], 0)
 
     def test_no_text_or_low_contrast_is_none(self):
         self.assertEqual(read_number(np.full((29, 64, 3), 30, np.uint8), DIGITS, 0.6, 0.75)[0], None)
