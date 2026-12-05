@@ -83,10 +83,13 @@ class Rig:
         self.sent.append(intent)
         return intent.kind not in self.refuse
 
-    def observe(self, bearing=None, state='gameplay', visible=True, dt_ms=100, branches=None, thumb=None) -> None:
+    def observe(self, bearing=None, state='gameplay', visible=True, dt_ms=100, branches=None, thumb=None,
+                marker=None) -> None:
         self.frame += 1
         self.t_ms += dt_ms
         signals = {'route_visible': visible}
+        if marker is not None:                     # 화면 목표 마커 (marker_seen, marker_bearing)
+            signals['marker_seen'], signals['marker_bearing'] = marker
         if bearing is not None:
             signals['route_bearing'] = bearing
         if branches is not None:
@@ -962,6 +965,47 @@ class DetourLeafTest(unittest.TestCase):
         self.assertEqual(tags(rig)[0], ('move', 'route'))
         self.assertNotIn(('release', 'w'), sent)           # 돌아가기 없이 경로 조향이 이어진다
         self.assertEqual(rig.events, [])
+
+    def first_side(self, track, marker, deadzone=None):
+        rig = detour_rig(detour_card())
+        if deadzone is not None:
+            rig.leaf._steer.deadzone_deg = deadzone        # 카드 turn_deadzone_deg를 start가 넣은 것과 같다
+        rig.step(track, marker=marker)
+        rig.snap['blocked'] = True
+        rig.step(track, marker=marker)
+        return kinds(rig, 'route_detour')[0]['side']
+
+    def test_near_straight_track_turns_toward_the_screen_marker(self):
+        # 36차 20261205-155347 278초: 경로 +2(정면)인데 오른쪽 벽으로 돌았다. 마커는 왼쪽 -20이었다
+        for track, marker, side in ((2.0, (True, -20.0), -1), (-2.0, (True, 20.0), 1), (0.0, (True, -90.0), -1),
+                                    (4.0, (True, -20.0), -1)):    # 4.0은 기본 deadzone과 같다(이하)
+            with self.subTest(track=track, marker=marker):
+                self.assertEqual(self.first_side(track, marker), side)
+
+    def test_clear_track_or_no_usable_marker_keeps_the_track_sign(self):
+        # _track은 이번 조향 뒤 남은 각(9도면 4.5도를 돌아 4.5가 남아 deadzone 4 위다)
+        for track, marker, side in ((20.0, (True, -20.0), 1), (-20.0, (True, 20.0), -1), (9.0, (True, -20.0), 1),
+                                    (2.0, None, 1), (-2.0, None, -1), (2.0, (False, -20.0), 1), (2.0, (True, 0.0), 1),
+                                    (2.0, (True, float('nan')), 1), (2.0, (True, True), 1), (2.0, (True, '-20'), 1)):
+            with self.subTest(track=track, marker=marker):
+                self.assertEqual(self.first_side(track, marker), side)
+
+    def test_card_deadzone_sets_the_bound(self):
+        # 사이버펑크 카드는 8: 6도는 돌지 않아 6이 남고 마커 쪽, 20도는 10도를 돌아 10이 남아 경로 쪽이다
+        self.assertEqual(self.first_side(6.0, (True, -20.0), deadzone=8.0), -1)
+        self.assertEqual(self.first_side(20.0, (True, -20.0), deadzone=8.0), 1)
+
+    def test_marker_side_only_picks_the_first_side_of_a_new_bout(self):
+        rig = detour_rig(detour_card())
+        rig.step(2.0, marker=(True, -20.0))
+        rig.snap['blocked'] = True
+        rig.step(2.0, marker=(True, -20.0))
+        rig.snap['blocked'] = False
+        for _ in range(12):
+            rig.step(2.0, marker=(True, 20.0))             # 마커가 반대로 가도 같은 묶음의 쪽은 그대로다
+        rig.snap['blocked'] = True
+        rig.step(2.0, marker=(True, 20.0))
+        self.assertEqual([(e['side'], e['bout']) for e in kinds(rig, 'route_detour')], [(-1, 1), (-1, 1)])
 
 
 TWO = (-25.0, 60.0)                          # 편향 시험의 두 갈래(첫 원소가 주 판독)

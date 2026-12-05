@@ -2,6 +2,7 @@
 
 TrackingActuator  보낸 의도를 기록하고 무엇이 눌려 있는지 안다.
 StuckMonitor      움직이려는데 화면이 안 변하면(카드에 place_stuck이 있으면 장면 해시가 그대로여도) bb.stuck을 세운다.
+BumpMonitor       움직이려는데 화면이 잠깐 안 변하면 bb.blocked를 세운다. 전투 밖 은신(bb.stealth.active) 중에는 둘 다 화면 변화로 보지 않는다.
 RecoveryMonitor   끼어드는 상태와 막힘의 시작·끝을 사건으로 남기고 예산 초과를 본다.
 ProgressMonitor   진행 사건을 낸다.
 MapMonitor        화면이 멈췄는지로 자세 추정을 굴리고, 지도를 갱신하고, 지도 사건을 낸다.
@@ -168,6 +169,21 @@ def _self_limits(card) -> Optional[tuple[float, float]]:
     return (float(spec['low']), float(spec['ok'])) if spec else None
 
 
+def _stealth(snap: Mapping[str, Any]) -> bool:
+    """은신 중이고 전투 밖인가(bb.stealth.active가 참이고, 신호 combat이 True가 아니고 bb.combat_since_ns가 유한한 수가 아니다.
+    mission_stealth의 전투 밖과 같은 뜻). 웅크려 걸으면 화면 변화가 느려 37차 20261205-160311 부두에서 앞으로 걷는 관측의 81%가
+    self_motion low 아래였다. 그동안 화면 변화로는 막힘·부딪힘을 보지 않는다. 은신은 목표가 바뀔 때만 풀리고 전투 중에는
+    달리기를 막지 않으므로(물러나기·빠져나가기는 서서 달린다) 전투 중에는 예전처럼 본다."""
+    stealth = snap.get('stealth')
+    if not (isinstance(stealth, Mapping) and stealth.get('active') is True):
+        return False
+    obs = snap.get('obs')
+    if obs is not None and obs.signals.get('combat') is True:
+        return False
+    since = snap.get('combat_since_ns')
+    return not (isinstance(since, (int, float)) and not isinstance(since, bool) and np.isfinite(since))
+
+
 def _place_limits(card) -> Optional[tuple[int, float]]:
     """카드 perception.place_stuck의 (max_bits, after_ms). 없으면 None(place 해시로는 막힘을 보지 않는다)."""
     getter = getattr(card, 'place_stuck', None)
@@ -192,6 +208,8 @@ class StuckMonitor:
     (장면 해시)가 창 시작 해시에서 max_bits 이하로 after_ms 이어지면 화면 변화와 상관없이 막힘이다(벽 앞에서 그림자·빛이 움직여
     화면 변화가 문턱을 넘는 경우. 12-05 실행 072549에서 564초 동안 막힘이 안 났다). 이렇게 선 막힘은 화면 변화로 풀지 않고
     place가 창 시작 해시에서 max_bits보다 멀어지면 푼다. 시점을 돌리면 해시가 바뀌어 창이 새로 시작한다.
+    전투 밖 은신(bb.stealth.active, _stealth) 중에는 화면 변화로 막힘을 세우지 않고(화면 변화로 선 막힘도 내린다) place 뒷받침만 본다.
+    웅크린 걸음은 느려 화면 변화가 문턱 아래로 떨어진다(37차 은신 목숨에서 막힘 회복 13번이 다 이 경로였다).
     """
 
     def __init__(self, card, stuck_after_ms: float = 3000, motion_low: float = 0.01,
@@ -258,6 +276,10 @@ class StuckMonitor:
         self._place_update(snap, tracker, now_ns)
         if self.by_place:
             return self.stuck                     # place로 선 막힘은 place로만 푼다
+        if _stealth(snap):
+            self._low_since = None                # 은신 중에는 화면 변화로 막힘을 보지 않는다(place 뒷받침은 위에서 돈다)
+            self.stuck = False
+            return self.stuck
         if (now_ns - tracker.last_look_ns) / 1e6 < self.look_grace_ms:
             return self.stuck                     # 방금 시점을 돌렸다. 이 표본으로는 판단하지 않는다
         moving = tracker.active_recently(self._keys, now_ns)
@@ -280,6 +302,7 @@ class BumpMonitor:
 
     StuckMonitor(3초)보다 먼저 서서 탐색이 방향을 바꾸게 한다. 시점을 돌리면 처음부터 다시 센다.
     돌려도 계속 막혀 있으면 StuckMonitor가 막힘으로 보고 사다리를 꺼낸다(그쪽은 시점 회전으로 풀리지 않는다).
+    전투 밖 은신(bb.stealth.active, _stealth) 중에는 세우지 않는다. 웅크린 걸음이 느려 36·37차 은신 목숨의 경로 우회 걸음 대부분이 이 거짓 막힘에서 났다.
     """
 
     def __init__(self, card, after_ms: float = 700, motion_low: float = 0.01, look_grace_ms: float = 400) -> None:
@@ -296,7 +319,7 @@ class BumpMonitor:
         belief: Belief = snap.get('belief')
         name, motion = _motion_signal(snap.get('obs'))
         low = self._self[0] if name == SELF_MOTION and self._self else self.motion_low
-        judged = belief is not None and belief.state_class == 'gameplay' and motion is not None             and snap.get('mode') != 'probe'             and (now_ns - tracker.last_look_ns) / 1e6 >= self.look_grace_ms             and tracker.active_recently(self._keys, now_ns) and motion < low
+        judged = belief is not None and belief.state_class == 'gameplay' and motion is not None             and snap.get('mode') != 'probe'             and (now_ns - tracker.last_look_ns) / 1e6 >= self.look_grace_ms             and tracker.active_recently(self._keys, now_ns) and motion < low and not _stealth(snap)
         if not judged:
             self._low_since = None
             self.blocked = False
