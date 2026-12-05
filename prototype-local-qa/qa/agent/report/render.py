@@ -49,6 +49,9 @@ DETECTORS = [
      ('objective_blocked',)),
     ('DeathLoopDetector', '사망 반복', 'bug', ('belief_change', 'objective_start', 'objective_done', 'observation'),
      ('death_loop',)),
+    ('PositionStuckDetector', '자리 끼임', 'bug',
+     ('belief_change', 'objective_start', 'objective_done', 'observation', 'input_sent', 'input_released',
+      'recovery_start'), ('position_stuck',)),
     ('FrameHitchDetector', '프레임 정지', 'perf', ('session_start', 'belief_change', 'perf_frame'),
      ('frame_hitch',)),
     ('StutterDetector', '스터터', 'perf', ('session_start', 'belief_change', 'perf_frame'), ('stutter',)),
@@ -617,6 +620,9 @@ def _evidence(kind, d: dict) -> str | None:
         'objective_blocked': lambda: f"목표 {f('objective')} 막힘: {f('reason')}",
         'death_loop': lambda: (f"목표 {f('objective_text')}({f('objective')})에서 사망 {f('deaths')}번, "
                                f"첫 사망부터 {f('span_s')}초(창 {f('window_s')}초)"),
+        'position_stuck': lambda: (f"{f('still_s')}초 동안 새 장면 {f('new_scenes')}/{f('observations')}"
+                                   f"(비율 {f('new_scene_frac')}), 이동 키를 누른 비율 {f('move_frac')}, "
+                                   f"끼임 복구 {f('stuck_recoveries')}회, 목표 {f('objective_text')}"),
     }
     return lines[kind]() if isinstance(kind, str) and kind in lines else None
 

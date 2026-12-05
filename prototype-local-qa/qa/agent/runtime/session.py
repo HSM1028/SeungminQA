@@ -463,7 +463,7 @@ def run_session(opt: SessionOptions) -> dict:
     # 늦게 구독하면 실행 중의 후보와 재생의 후보가 어긋난다
     from agent.incidents.detectors import default_detectors
     from agent.incidents.perf_detectors import default_perf_detectors
-    detectors = default_detectors() + (default_perf_detectors() if opt.perf else [])
+    detectors = default_detectors(card.position_stuck()) + (default_perf_detectors() if opt.perf else [])
     pipeline = IncidentPipeline(emit, detectors=detectors)
     incident_sub = bus.subscribe('incidents', maxsize=200_000)
     incidents_stop = threading.Event()
