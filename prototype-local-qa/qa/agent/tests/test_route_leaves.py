@@ -1,4 +1,5 @@
 """follow_minimap_route 잎과 RouteSteer 시험. ctx는 SimpleNamespace, 입력은 가짜 Actuator로 받는다."""
+import copy
 import random
 import unittest
 from types import SimpleNamespace
@@ -3865,6 +3866,677 @@ class WatchModeTest(unittest.TestCase):
     def test_event_kinds_and_fields_are_documented(self):
         for kind, keys in (('route_watch_start', {'bearing', 'dist', 'alert'}),
                            ('route_watch_end', {'reason', 'ms', 'turns'})):
+            self.assertIn(kind, EVENT_KINDS)
+            self.assertEqual({k.strip() for k in EVENT_DATA[kind].split(',')}, keys)
+
+
+SCAN_CFG = {'near_m': 15, 'marker_deg': 20, 'offsets_deg': [45, 90, 135], 'walk_ms': 2500, 'max_ms': 30000}
+UNREAD = {'valid': False}                                    # 목표가 멀어도 '멀다는 유효한 읽기'를 남기지 않는 읽기(far 기억과 무관한 시험용)
+AUTO = object()                                              # sview()의 marker 인자: 월드 마커 yaw에서 방위를 계산한다
+
+
+def scan_card(scan=True, stall=None, **over) -> GameCard:
+    """detour_card(점프 없음)에 perception.minimap_route.scan(SCAN_CFG)을 더한 카드. stall이 있으면 stall도 단다."""
+    d = copy.deepcopy(detour_card(stall=stall).data)
+    if scan:
+        d['perception']['minimap_route']['scan'] = dict(SCAN_CFG, **over)
+    return GameCard.from_dict(d)
+
+
+def scan_threat_card(stall=None, **over) -> GameCard:
+    """threat_card(watch 포함)에 scan(SCAN_CFG)을 더한 카드."""
+    d = copy.deepcopy(threat_card(stall=stall, watch=dict(WATCH_CFG)).data)
+    d['perception']['minimap_route']['scan'] = dict(SCAN_CFG, **over)
+    return GameCard.from_dict(d)
+
+
+def scan_rig(card=None, yaw=True) -> Rig:
+    """yaw=True면 look_dx_total·last_look_ns를 가진 YawRig, 아니면 카운터가 없는 Rig."""
+    card = card or scan_card()
+    return YawRig(card) if yaw else detour_rig(card)
+
+
+def sview(rig, world_marker=0.0, marker=AUTO, bearing=0.0, dist=10, stable_age_ms=0, raw=None, raw_age_ms=0, no_dist=False,
+          depth=True, front=False, left=0.5, right=0.5, blocked=None, dt_ms=100, combat=False, thumb=None, icon=None):
+    """관측 한 장을 올리고 한 틱 돈다. 마커는 월드 yaw world_marker를 지금 시점(카운터/20)에서 본 방위(|방위| <= 60이면 보임)이고,
+    marker가 None이면 안 보이고 수면 그 방위로 보인다. objective_dist(m=dist, stable_m=dist)·깊이 view·blocked를 snap에 단다."""
+    yaw = getattr(rig, 'look_dx_total', 0) / 20.0
+    b = wrap(world_marker - yaw)
+    if marker is AUTO:
+        mk = (True, b) if abs(b) <= 60 else (False, 0.0)
+    else:
+        mk = None if marker is None else (True, float(marker))
+    rig.observe(bearing, dt_ms=dt_ms, marker=mk, thumb=thumb)
+    signals = rig.snap['obs'].signals
+    if combat:
+        signals['combat'] = True
+    if icon is not None:                                         # 위협 아이콘 (방위, 거리)
+        signals['threat_icon_bearing_deg'], signals['threat_icon_dist'] = icon
+    now = rig.ctx.now_ns
+    if no_dist:
+        rig.snap.pop('objective_dist', None)
+    else:
+        od = {'m': dist, 'valid': True, 't_ns': now, 'stable_m': dist, 'stable_t_ns': now - int(stable_age_ms * MS)}
+        if raw:
+            od.update(raw)
+            if 't_ns' not in raw:
+                od['t_ns'] = now - int(raw_age_ms * MS)
+        rig.snap['objective_dist'] = od
+    if depth:
+        set_depth(rig, left, right, front=front)
+    else:
+        rig.snap.pop('view', None)
+    rig.snap['blocked'] = blocked
+    return rig.tick()
+
+
+def begin_scan(rig, **kw):
+    """한 걸음 걷고(100 ms) 200 ms에 막혀(깊이 왼쪽이 트임: side -1) 벽 훑기를 시작하는 틱의 (status, sent)."""
+    sview(rig)
+    return sview(rig, **dict(dict(blocked=True, left=0.8, right=0.2), **kw))
+
+
+def drive(rig, until, limit=80, **kw) -> list:
+    """until(rig)가 참이 될 때까지 sview를 반복한다(참이 된 틱까지의 (status, sent) 목록)."""
+    out = []
+    for _ in range(limit):
+        out.append(sview(rig, **kw))
+        if until(rig):
+            return out
+    raise AssertionError(f'{limit}틱 안에 조건이 안 섰다(phase={rig.leaf._sc_phase})')
+
+
+def phase_is(name):
+    return lambda rig: rig.leaf._sc_phase == name
+
+
+class WallScanTest(unittest.TestCase):
+    """카드 perception.minimap_route.scan이 있으면 목표 근처 막힘에서 돌아가기 걸음 대신 벽 훑기(R9)를 한다."""
+
+    # ---- 카드가 없거나 시작 조건이 안 서면 돌아가기 그대로
+
+    def test_a_card_without_scan_behaves_exactly_like_before(self):
+        def scenario(rig, view):
+            if view:
+                sview(rig, bearing=30.0)
+                out = sview(rig, bearing=30.0, blocked=True)
+            else:
+                rig.step(30.0)
+                rig.snap['blocked'] = True
+                out = rig.step(30.0)
+            return out, list(rig.events), set(rig.bb)
+
+        plain = scenario(detour_rig(detour_card()), False)
+        near = scenario(scan_rig(scan_card(scan=False)), True)         # 목표 근처·마커 정면·깊이 있음
+        self.assertEqual(near, plain)
+        self.assertIn('route_detour', [k for k, _ in near[1]])
+        self.assertEqual(near[2], set())
+
+    def test_a_failed_start_condition_runs_the_detour_and_writes_nothing(self):
+        cases = {
+            'no dist': dict(no_dist=True), 'stale stable dist': dict(stable_age_ms=6000), 'far stable dist': dict(dist=16),
+            'no marker': dict(marker=None), 'marker too wide': dict(marker=25.0), 'no depth': dict(depth=False),
+            'fresh far raw read': dict(raw={'m': 125}),
+        }
+        for name, kw in cases.items():
+            with self.subTest(name):
+                rig = scan_rig()
+                sview(rig)
+                sview(rig, blocked=True, **kw)
+                self.assertEqual(kinds(rig, 'route_scan_start'), [])
+                self.assertEqual(len(kinds(rig, 'route_detour')), 1)
+                self.assertNotIn('route_scan_active', rig.bb)
+                self.assertNotIn(('move', 'scan'), tags(rig))
+        rig = scan_rig(yaw=False)                                   # 카운터가 없다
+        sview(rig)
+        sview(rig, blocked=True)
+        self.assertEqual(kinds(rig, 'route_scan_start'), [])
+        self.assertEqual(len(kinds(rig, 'route_detour')), 1)
+
+    def test_boundary_values_and_unusable_far_reads_still_start(self):
+        cases = {'dist at near_m': dict(dist=15), 'marker at marker_deg': dict(marker=20.0, dist=10),
+                 'invalid far read': dict(raw={'m': 125, 'valid': False}), 'far read without m': dict(raw={'m': None}),
+                 'bool far read': dict(raw={'m': True}), 'stale far read': dict(raw={'m': 125}, raw_age_ms=6000),
+                 'near raw read': dict(raw={'m': 20})}
+        for name, kw in cases.items():
+            with self.subTest(name):
+                rig = scan_rig()
+                sview(rig)
+                sview(rig, blocked=True, left=0.8, right=0.2, **kw)
+                self.assertEqual(len(kinds(rig, 'route_scan_start')), 1)
+                self.assertEqual(kinds(rig, 'route_detour'), [])
+
+    # ---- 시작과 돌기
+
+    def test_start_emits_event_writes_bb_and_turns_toward_the_depth_side_in_chunks(self):
+        rig = scan_rig()
+        status, sent = begin_scan(rig)
+        self.assertEqual(status, R)
+        self.assertEqual(kinds(rig, 'route_scan_start'), [{'dist': 10, 'marker': 0.0, 'side': -1}])
+        self.assertIs(rig.bb['route_scan_active'], True)
+        self.assertEqual(rig.bb['route_scan_until_ns'], 200 * MS + 30000 * MS)
+        self.assertEqual(sent, [('release', 'w'), ('release', 'shift'), ('move', None, -600)])        # 왼쪽 45도의 첫 30도
+        self.assertEqual(tags(rig)[2], ('move', 'scan'))
+        self.assertEqual(rig.leaf._sc_phase, 'turn')
+        self.assertEqual(rig.leaf._sc_target, -45.0)
+        self.assertEqual(kinds(rig, 'route_detour'), [])
+        _, sent = sview(rig, blocked=True)                          # 다음 관측: 남은 15도
+        self.assertEqual(dxs(sent), [-300])
+        sview(rig, blocked=True)                                    # 겨눴다: 돌지 않고 앞을 본다
+        self.assertEqual(rig.leaf._sc_phase, 'look')
+
+    def test_marker_sign_decides_the_side_when_depth_has_no_preference(self):
+        rig = scan_rig()
+        sview(rig)
+        sview(rig, marker=-10.0, blocked=True)                      # 깊이 차이 없음: 마커가 왼쪽이면 -1
+        self.assertEqual(kinds(rig, 'route_scan_start')[0]['side'], -1)
+        rig = scan_rig()
+        sview(rig)
+        sview(rig, marker=10.0, blocked=True)
+        self.assertEqual(kinds(rig, 'route_scan_start')[0]['side'], 1)
+        self.assertEqual(rig.leaf._sc_target, 55.0)                 # 마커 월드 yaw 10 + 45
+
+    # ---- 보기
+
+    def test_blocked_look_remembers_and_tries_the_other_side_without_walking(self):
+        rig = scan_rig()
+        begin_scan(rig, front=True)
+        drive(rig, lambda r: kinds(r, 'route_scan_try'), front=True, left=0.8, right=0.2)
+        self.assertEqual(kinds(rig, 'route_scan_try'), [{'off': -45.0, 'yaw': -45.0, 'result': 'blocked'}])
+        self.assertEqual(rig.leaf._sc['tried'], [-45.0])
+        self.assertEqual(rig.leaf._sc['tries'], 1)
+        sent = sig(rig.sent)
+        self.assertEqual(sent, [('release', 'w'), ('release', 'shift'), ('move', None, 600)])        # 같은 틱에 +45 쪽으로
+        self.assertEqual(rig.leaf._sc_target, 45.0)
+        self.assertNotIn('hold', [s[0] for s in sent])
+
+    def test_tried_directions_within_20_degrees_are_skipped(self):
+        rig = scan_rig()
+        sview(rig)
+        rig.leaf._sc = {'t0_ns': rig.ctx.now_ns, 'marker_yaw': 0.0, 'tried': [-50.0], 'last_side': None, 'steps': 0, 'tries': 0}
+        sview(rig, blocked=True, left=0.8, right=0.2)               # 이어가는 세션: 시작 사건 없이 -45(시도한 -50 안)는 건너뛴다
+        self.assertEqual(kinds(rig, 'route_scan_start'), [])
+        self.assertEqual(rig.leaf._sc_target, 45.0)
+        rig.leaf._sc['tried'] = [-50.0, 45.0 + 19.0, 45.0 - 21.0]   # 64: +45는 19 차이, 24: 21 차이
+        drive(rig, phase_is('look'), left=0.8, right=0.2, front=True)
+        drive(rig, lambda r: kinds(r, 'route_scan_try'), left=0.8, right=0.2, front=True)
+        self.assertEqual(rig.leaf._sc_target, -90.0)                # +45 시도하고 -45는 건너뛰고 -90
+
+    def test_open_look_walks_without_sprint_then_faces_the_marker_and_steers_again(self):
+        rig = scan_rig()
+        begin_scan(rig)
+        drive(rig, phase_is('walk'))
+        self.assertEqual(kinds(rig, 'route_scan_try'), [{'off': -45.0, 'yaw': -45.0, 'result': 'open'}])
+        self.assertEqual(sig(rig.sent), [('hold', 'w')])
+        walked = drive(rig, phase_is('face'))
+        for _, sent in walked[:-1]:
+            self.assertEqual(sent, [('hold', 'w')])                 # 달리기 없이 앞만 누른다
+        walk = kinds(rig, 'route_scan_walk')
+        self.assertEqual(walk, [{'off': -45.0, 'ms': 2500, 'reason': 'walked'}])
+        self.assertEqual(rig.leaf._sc['last_side'], -1)
+        self.assertEqual(rig.leaf._sc['steps'], 1)
+        self.assertIn(('release', 'w'), sig(rig.sent))              # 마커를 다시 향하는 동안 앞은 뗀다
+        self.assertEqual(dxs(sig(rig.sent)), [600])                 # -45에서 마커(0)로: 첫 30도
+        drive(rig, lambda r: r.leaf._sc_phase is None)              # 마커 쪽 앞이 트였다: 한 걸음이 끝난다
+        self.assertIs(rig.bb['route_scan_active'], True)            # 세션은 남는다
+        self.assertIsNotNone(rig.leaf._sc)
+        self.assertEqual(kinds(rig, 'route_scan_end'), [])
+        _, sent = sview(rig)
+        self.assertIn(('hold', 'w'), sent)                          # 평소 조향이 이어 걷는다
+        self.assertEqual(kinds(rig, 'route_detour'), [])
+
+    def test_a_blocked_marker_direction_after_the_walk_starts_the_next_candidate_at_once(self):
+        rig = scan_rig()
+        begin_scan(rig)
+        drive(rig, phase_is('walk'))
+        drive(rig, phase_is('face'))
+        drive(rig, lambda r: r.leaf._sc_look_t0 is not None and r.leaf._sc_phase == 'face')
+        sview(rig, front=True)
+        _, sent = sview(rig, front=True)                            # 마커 쪽 앞이 막혔다
+        self.assertEqual(rig.leaf._sc_phase, 'turn')
+        self.assertIn(('release', 'w'), sent)
+        self.assertEqual(len(dxs(sent)), 1)
+        self.assertEqual(rig.leaf._sc['last_side'], -1)
+
+    def test_walk_ends_early_when_newly_blocked_and_remembers_the_direction(self):
+        rig = scan_rig()
+        begin_scan(rig)
+        drive(rig, phase_is('walk'))
+        sview(rig, blocked=False)
+        sview(rig, blocked=True)
+        self.assertEqual(rig.leaf._sc_phase, 'face')
+        self.assertEqual(kinds(rig, 'route_scan_walk'), [{'off': -45.0, 'ms': 200, 'reason': 'blocked'}])
+        self.assertEqual(rig.leaf._sc['tried'], [-45.0])
+        self.assertIsNone(rig.leaf._sc['last_side'])                # 걸은 시간이 walk_ms의 절반 미만
+
+    def test_walk_ends_early_on_a_fresh_blocked_depth_after_500_ms(self):
+        rig = scan_rig()
+        begin_scan(rig)
+        drive(rig, phase_is('walk'))
+        for _ in range(4):
+            sview(rig)
+        self.assertEqual(kinds(rig, 'route_scan_walk'), [])
+        sview(rig, front=True)                                      # 걷기 시작 500 ms
+        self.assertEqual(kinds(rig, 'route_scan_walk'), [{'off': -45.0, 'ms': 500, 'reason': 'blocked'}])
+        self.assertEqual(rig.leaf._sc['tried'], [-45.0])
+
+    def test_no_depth_view_after_the_wait_walks_with_result_nodepth(self):
+        rig = scan_rig()
+        begin_scan(rig)
+        drive(rig, phase_is('walk'), depth=False)
+        self.assertEqual(kinds(rig, 'route_scan_try'), [{'off': -45.0, 'yaw': -45.0, 'result': 'nodepth'}])
+
+    def test_running_even_past_ms_while_a_scan_step_is_pending(self):
+        rig = scan_rig()
+        begin_scan(rig)
+        rig.leaf.ms = 1.0
+        for _ in range(3):
+            status, _ = sview(rig, blocked=True)
+            self.assertEqual(status, R)
+        drive(rig, phase_is('walk'))
+        status, _ = sview(rig)
+        self.assertEqual(status, R)
+
+    # ---- halt·start를 거쳐도 이어간다
+
+    def test_halt_during_a_walk_then_an_external_turn_re_aims_at_the_same_world_yaw(self):
+        rig = scan_rig()
+        begin_scan(rig, front=True)
+        drive(rig, lambda r: kinds(r, 'route_scan_try'), front=True)            # -45는 막혔다
+        drive(rig, phase_is('walk'))                                            # +45는 트였다
+        self.assertEqual(rig.leaf._sc_target, 45.0)
+        sview(rig)
+        self.assertEqual(rig.halt(), [('release', 'w'), ('release', 'shift')])
+        self.assertEqual(rig.leaf._sc_phase, 'turn')
+        self.assertIs(rig.bb['route_scan_active'], True)
+        rig.other_look(150.0)                                                   # 다른 서브트리의 hit_turn
+        rig.leaf.start(rig.ctx)
+        _, sent = sview(rig)
+        self.assertEqual(dxs(sent), [-600])                                     # 목표까지 -150도: 한 번에 30도
+        self.assertEqual(rig.leaf._sc_target, 45.0)
+        self.assertEqual(rig.leaf._sc['tried'], [-45.0])
+        self.assertEqual(len(kinds(rig, 'route_scan_start')), 1)
+        drive(rig, phase_is('look'))
+        self.assertLessEqual(abs(wrap(rig.look_dx_total / 20.0 - 45.0)), 5.0)
+        self.assertEqual(kinds(rig, 'route_scan_end'), [])
+
+    def test_halt_during_face_keeps_face_and_re_aims_the_marker(self):
+        rig = scan_rig()
+        begin_scan(rig)
+        drive(rig, phase_is('walk'))
+        drive(rig, phase_is('face'))
+        rig.halt()
+        self.assertEqual(rig.leaf._sc_phase, 'face')
+        self.assertIsNone(rig.leaf._sc_look_t0)
+        rig.other_look(-100.0)
+        rig.leaf.start(rig.ctx)
+        _, sent = sview(rig)
+        self.assertEqual(dxs(sent), [600])                                      # 시점이 -115도로 돌아갔다: 마커(월드 0)까지 +115도 중 30도
+        self.assertEqual(len(kinds(rig, 'route_scan_start')), 1)
+
+    def test_a_non_gameplay_observation_pauses_but_keeps_the_session(self):
+        rig = scan_rig()
+        begin_scan(rig)
+        drive(rig, phase_is('walk'))
+        rig.observe(0.0, state='paused')
+        rig.tick()
+        self.assertEqual(rig.leaf._sc_phase, 'turn')
+        self.assertIsNotNone(rig.leaf._sc)
+        self.assertEqual(kinds(rig, 'route_scan_end'), [])
+
+    def test_a_refused_input_fails_the_leaf_but_keeps_the_session(self):
+        rig = scan_rig()
+        begin_scan(rig)
+        drive(rig, phase_is('walk'))
+        rig.refuse.add('hold')
+        status, _ = sview(rig)
+        self.assertEqual(status, F)
+        self.assertEqual(rig.leaf._sc_phase, 'turn')
+        self.assertIsNotNone(rig.leaf._sc)
+        self.assertIs(rig.bb['route_scan_active'], True)
+
+    # ---- 세션 끝
+
+    def test_session_ends_at_max_ms_and_the_detour_runs_on_the_next_block(self):
+        rig = scan_rig()
+        begin_scan(rig)
+        sview(rig, dt_ms=31000, blocked=True, left=0.8, right=0.2)
+        self.assertEqual(kinds(rig, 'route_scan_end'), [{'reason': 'max', 'ms': 31000, 'steps': 0, 'tries': 0}])
+        self.assertIs(rig.bb['route_scan_active'], False)
+        self.assertIsNone(rig.bb['route_scan_until_ns'])
+        self.assertIsNone(rig.leaf._sc)
+        self.assertEqual(len(kinds(rig, 'route_detour')), 1)                    # 같은 틱에 평소 돌아가기
+        self.assertEqual(len(kinds(rig, 'route_scan_start')), 1)
+        drive(rig, lambda r: r.leaf._dt_phase is None)
+        sview(rig, blocked=True)                                                # 쿨다운(30초) 안: 또 막혀도 돌아가기
+        self.assertEqual(len(kinds(rig, 'route_scan_start')), 1)
+        self.assertEqual(len(kinds(rig, 'route_detour')), 2)
+        drive(rig, lambda r: r.leaf._dt_phase is None)
+        sview(rig, dt_ms=31000)
+        sview(rig, blocked=True, left=0.8, right=0.2, marker=0.0)               # 쿨다운이 지나면 새 세션(돌아가기가 시점을 돌려 마커는 정면으로 둔다)
+        self.assertEqual(len(kinds(rig, 'route_scan_start')), 2)
+
+    def test_a_clock_going_backwards_ends_the_session_as_max(self):
+        rig = scan_rig()
+        begin_scan(rig)
+        sview(rig, dt_ms=-1000)
+        self.assertEqual(kinds(rig, 'route_scan_end'), [{'reason': 'max', 'ms': -1000, 'steps': 0, 'tries': 0}])
+        self.assertIsNone(rig.leaf._sc)
+        self.assertIsNone(rig.leaf._sc_phase)
+
+    def test_max_is_checked_at_the_next_tick_after_a_halt(self):
+        rig = scan_rig()
+        begin_scan(rig)
+        rig.halt()
+        self.assertEqual(kinds(rig, 'route_scan_end'), [])
+        rig.leaf.start(rig.ctx)
+        sview(rig, dt_ms=31000)
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_scan_end')], ['max'])
+
+    def test_exhausted_ends_the_session_and_the_detour_starts_the_same_tick(self):
+        rig = scan_rig(scan_card(offsets_deg=[45]))
+        begin_scan(rig, front=True)
+        drive(rig, lambda r: kinds(r, 'route_scan_end'), front=True, left=0.8, right=0.2)
+        self.assertEqual([(e['off'], e['result']) for e in kinds(rig, 'route_scan_try')], [(-45.0, 'blocked'), (45.0, 'blocked')])
+        end = kinds(rig, 'route_scan_end')
+        self.assertEqual([(e['reason'], e['steps'], e['tries']) for e in end], [('exhausted', 0, 2)])
+        self.assertEqual(len(kinds(rig, 'route_detour')), 1)                    # 같은 틱
+        self.assertIs(rig.bb['route_scan_active'], False)
+        self.assertIsNone(rig.bb['route_scan_until_ns'])
+        self.assertIsNone(rig.leaf._sc_phase)
+
+    def test_far_stable_distance_ends_the_session(self):
+        rig = scan_rig()
+        begin_scan(rig)
+        sview(rig, dist=21, blocked=True)
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_scan_end')], ['far'])
+        self.assertEqual(len(kinds(rig, 'route_detour')), 1)                    # 시작 조건도 안 서니 돌아가기
+        rig = scan_rig()
+        begin_scan(rig)
+        sview(rig, dist=20)                                                     # near_m + 5 = 20은 아직 안 먼 것이다
+        self.assertEqual(kinds(rig, 'route_scan_end'), [])
+
+    def test_a_fresh_far_raw_read_blocks_the_start_and_ends_an_active_session(self):
+        rig = scan_rig()                                                        # stable_m은 10인데 방금 읽은 값이 125 m
+        sview(rig)
+        sview(rig, blocked=True, left=0.8, right=0.2, raw={'m': 125})
+        self.assertEqual(kinds(rig, 'route_scan_start'), [])
+        self.assertEqual(len(kinds(rig, 'route_detour')), 1)
+        rig = scan_rig()
+        begin_scan(rig)
+        sview(rig, blocked=True, raw={'m': 125})
+        end = kinds(rig, 'route_scan_end')
+        self.assertEqual([(e['reason'], e['steps'], e['tries']) for e in end], [('far', 0, 0)])
+        self.assertIs(rig.bb['route_scan_active'], False)
+        self.assertEqual(len(kinds(rig, 'route_detour')), 1)                    # 같은 틱에 돌아가기
+        rig = scan_rig()                                                        # 없음·무효·낡은 읽기는 세션을 끝내지 않는다
+        begin_scan(rig)
+        for raw, age in (({'m': None}, 0), ({'m': 125, 'valid': False}, 0), ({'m': 125}, 6000)):
+            sview(rig, blocked=True, raw=raw, raw_age_ms=age)
+        self.assertEqual(kinds(rig, 'route_scan_end'), [])
+
+    def test_off_when_the_yaw_counter_disappears(self):
+        rig = scan_rig()
+        begin_scan(rig)
+        del rig.look_dx_total
+        sview(rig)
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_scan_end')], ['off'])
+        self.assertIsNone(rig.leaf._sc_phase)
+
+    def test_scan_does_not_feed_stall_watch_or_front_stall(self):
+        rig = scan_rig()
+        begin_scan(rig)
+        drive(rig, phase_is('walk'))
+        self.assertIsNone(rig.leaf._fs_first)
+        sview(rig, front=True)
+        self.assertIsNone(rig.leaf._fs_first)
+
+    # ---- 돌아가기를 다시 시작하는 자리에서도 벽 훑기 조건을 본다
+
+    def test_a_detour_walk_newly_blocked_after_the_scan_conditions_became_true_restarts_as_a_scan(self):
+        rig = scan_rig()
+        sview(rig, dist=50, raw=UNREAD)
+        sview(rig, dist=50, raw=UNREAD, blocked=True, depth=False)                          # 목표에서 멀다: 평소 돌아가기
+        self.assertEqual(len(kinds(rig, 'route_detour')), 1)
+        drive(rig, lambda r: r.leaf._dt_phase == 'walk', dist=50, raw=UNREAD, depth=False)
+        self.assertEqual(kinds(rig, 'route_scan_start'), [])
+        sview(rig, dist=10, marker=0.0, blocked=True, left=0.8, right=0.2)      # 걷는 중 새로 막혔는데 이제 근처·마커 정면
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_detour_end')], ['blocked'])
+        self.assertEqual(len(kinds(rig, 'route_scan_start')), 1)
+        self.assertEqual(len(kinds(rig, 'route_detour')), 1)                    # 돌아가기 돌기가 아니라 훑기
+        self.assertIsNone(rig.leaf._dt_phase)
+        self.assertEqual(rig.leaf._sc_phase, 'turn')
+        self.assertIn(('move', 'scan'), tags(rig))
+
+    def test_a_detour_look_ending_still_blocked_with_the_scan_conditions_true_restarts_as_a_scan(self):
+        rig = scan_rig()
+        sview(rig, dist=50, raw=UNREAD)
+        sview(rig, dist=50, raw=UNREAD, blocked=True)
+        drive(rig, lambda r: r.leaf._dt_phase == 'look', dist=50, raw=UNREAD)               # 돌고 앞을 본다
+        self.assertEqual(len(kinds(rig, 'route_detour')), 1)
+        drive(rig, lambda r: kinds(r, 'route_detour_end'), dist=10, marker=0.0, front=True)
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_detour_end')], ['still_blocked'])
+        self.assertEqual(len(kinds(rig, 'route_scan_start')), 1)
+        self.assertEqual(len(kinds(rig, 'route_detour')), 1)
+        self.assertEqual(rig.leaf._sc_phase, 'turn')
+        self.assertIn(('move', 'scan'), tags(rig))
+
+    def test_a_detour_restart_far_from_the_objective_stays_a_detour(self):
+        rig = scan_rig()
+        sview(rig, dist=50)
+        sview(rig, dist=50, blocked=True)
+        drive(rig, lambda r: r.leaf._dt_phase == 'look', dist=50)
+        drive(rig, lambda r: kinds(r, 'route_detour_end'), dist=50, marker=0.0, front=True)
+        self.assertEqual(kinds(rig, 'route_scan_start'), [])
+        self.assertEqual(len(kinds(rig, 'route_detour')), 2)                    # still_blocked 뒤 같은 묶음의 다음 걸음
+
+    # ---- heading 중에는 새 세션을 열지 않는다
+
+    @staticmethod
+    def heading_rig():
+        rig = scan_rig()
+        sview(rig)
+        rig.bb['route_bias'] = heading_of(deg=0.0, t_ms=200)
+        sview(rig)                                                              # 200 ms: heading 시작
+        assert rig.leaf._hd is not None
+        return rig
+
+    def test_heading_with_scan_conditions_runs_the_detour_and_opens_no_session(self):
+        rig = self.heading_rig()
+        sview(rig, blocked=True, left=0.8, right=0.2)
+        self.assertIsNotNone(rig.leaf._hd)                                      # 그 틱에도 heading 중이었다
+        self.assertEqual(kinds(rig, 'route_scan_start'), [])
+        self.assertEqual(len(kinds(rig, 'route_detour')), 1)
+        self.assertNotIn('route_scan_active', rig.bb)
+        self.assertNotIn(('move', 'scan'), tags(rig))
+
+    def test_an_already_active_session_continues_during_heading(self):
+        rig = scan_rig()
+        sview(rig)
+        rig.leaf._sc = {'t0_ns': rig.ctx.now_ns, 'marker_yaw': 0.0, 'tried': [], 'last_side': None, 'steps': 0, 'tries': 0}
+        rig.bb['route_bias'] = heading_of(deg=0.0, t_ms=200)
+        sview(rig)
+        self.assertIsNotNone(rig.leaf._hd)
+        sview(rig, blocked=True, left=0.8, right=0.2)                           # 이어가는 세션: 훑기 걸음을 시작한다
+        self.assertEqual(kinds(rig, 'route_scan_start'), [])
+        self.assertEqual(kinds(rig, 'route_detour'), [])
+        self.assertEqual(rig.leaf._sc_phase, 'turn')
+        self.assertIn(('move', 'scan'), tags(rig))
+        self.assertEqual(kinds(rig, 'route_scan_end'), [])
+
+    # ---- 멀다는 읽기 기억(마커 거리 글자는 사이사이 ''·'M' 같은 무효 읽기가 낀다)
+
+    def test_a_valid_far_read_is_remembered_for_five_seconds_even_if_the_latest_read_is_invalid(self):
+        for gap_ms, starts in ((1000, False), (4900, False), (6000, True)):
+            with self.subTest(gap_ms=gap_ms):
+                rig = scan_rig()
+                sview(rig)
+                sview(rig, raw={'m': 125})                                       # 유효한 125 m 읽기 (200 ms)
+                sview(rig, dt_ms=gap_ms, blocked=True, left=0.8, right=0.2, raw={'valid': False, 'm': None})
+                self.assertEqual(len(kinds(rig, 'route_scan_start')), int(starts))
+                self.assertEqual(len(kinds(rig, 'route_detour')), int(not starts))
+        rig = scan_rig()                                                         # start·halt를 거쳐도 남는다
+        sview(rig)
+        sview(rig, raw={'m': 125})
+        rig.halt()
+        rig.leaf.start(rig.ctx)
+        sview(rig, dt_ms=1000, blocked=True, left=0.8, right=0.2, raw={'valid': False})
+        self.assertEqual(kinds(rig, 'route_scan_start'), [])
+
+    def test_far_memory_is_also_noted_while_not_blocked_and_ignores_near_or_invalid_reads(self):
+        rig = scan_rig()
+        sview(rig)
+        sview(rig, raw={'m': 20})                                                # near_m + 5 = 20: 멀지 않다
+        sview(rig, raw={'m': 125, 'valid': False})
+        sview(rig, raw={'m': True})
+        self.assertIsNone(rig.leaf._sc_far_ns)
+        sview(rig, raw={'m': 21})
+        self.assertEqual(rig.leaf._sc_far_ns, rig.ctx.now_ns)
+
+    # ---- 시작 직후 화면이 아직 안 돌았으면 settle
+
+    def test_a_start_inside_the_look_settle_window_waits_without_sending_then_uses_the_settled_marker(self):
+        rig = scan_rig()
+        sview(rig)                                                               # 100 ms
+        rig.other_look(5.0)                                                      # 남이 100 ms에 시점을 5도 돌렸다
+        status, sent = sview(rig, dt_ms=50, marker=0.0, blocked=True, left=0.8, right=0.2)   # 150 ms: 화면은 아직 안 돌았다(마커 방위 0)
+        self.assertEqual(status, R)
+        self.assertEqual(sent, [])
+        self.assertEqual(rig.leaf._sc_phase, 'settle')
+        self.assertEqual(len(kinds(rig, 'route_scan_start')), 1)
+        self.assertIs(rig.bb['route_scan_active'], True)
+        self.assertEqual(rig.leaf._sc['marker_yaw'], 5.0)                        # 시작 화면 값(틀렸다)
+        status, sent = sview(rig, blocked=True, left=0.8, right=0.2)             # 250 ms: 돈 화면에서 마커는 -5도
+        self.assertEqual(rig.leaf._sc['marker_yaw'], 0.0)
+        self.assertEqual(rig.leaf._sc_phase, 'turn')
+        self.assertEqual(rig.leaf._sc_target, -45.0)
+        self.assertEqual(sent, [('release', 'w'), ('release', 'shift'), ('move', None, -600)])                # -50도 중 첫 30도
+        self.assertEqual(len(kinds(rig, 'route_scan_start')), 1)
+
+    def test_settle_gives_up_after_look_wait_and_uses_the_start_frame_value(self):
+        rig = scan_rig()
+        sview(rig)
+        rig.other_look(5.0)
+        sview(rig, dt_ms=50, marker=0.0, blocked=True, left=0.8, right=0.2)
+        for _ in range(6):                                                       # 마커가 안 보인다: 700 ms가 안 됐다
+            _, sent = sview(rig, marker=None, blocked=True, left=0.8, right=0.2)
+            self.assertEqual(sent, [])
+            self.assertEqual(rig.leaf._sc_phase, 'settle')
+        _, sent = sview(rig, marker=None, blocked=True, left=0.8, right=0.2)     # 150 + 700 = 850 ms
+        self.assertEqual(rig.leaf._sc_phase, 'turn')
+        self.assertEqual(rig.leaf._sc_target, 5.0 - 45.0)
+        self.assertEqual(len(dxs(sent)), 1)
+
+    def test_halt_during_settle_keeps_settle_and_waits_again(self):
+        rig = scan_rig()
+        sview(rig)
+        rig.other_look(5.0)
+        sview(rig, dt_ms=50, marker=0.0, blocked=True, left=0.8, right=0.2)
+        rig.halt()
+        self.assertEqual(rig.leaf._sc_phase, 'settle')
+        rig.leaf.start(rig.ctx)
+        _, sent = sview(rig, dt_ms=5000, marker=None)                            # 한참 뒤 첫 관측: 기다린 시간을 새로 센다
+        self.assertEqual((rig.leaf._sc_phase, sent), ('settle', []))
+        sview(rig)
+        self.assertEqual(rig.leaf._sc_phase, 'turn')
+        self.assertEqual(len(kinds(rig, 'route_scan_start')), 1)
+
+    # ---- 동치와 기존 기능과의 만남
+
+    def test_a_failing_start_condition_gives_the_same_inputs_and_events_as_a_card_without_scan(self):
+        cases = {
+            'no dist': dict(no_dist=True), 'stale stable dist': dict(stable_age_ms=6000), 'far stable dist': dict(dist=16),
+            'no marker': dict(marker=None), 'marker too wide': dict(marker=25.0), 'no depth': dict(depth=False),
+            'fresh far raw read': dict(raw={'m': 125}), 'combat and no depth': dict(combat=True, depth=False),
+        }
+
+        def record(card, kw, yaw=True):
+            rig = scan_rig(card, yaw=yaw)
+            out = [sview(rig, **kw)]
+            for blocked in [True] * 6 + [None] * 10 + [True] * 6:
+                out.append(sview(rig, blocked=blocked, left=0.8, right=0.2, **kw))
+            return out, list(rig.events), set(rig.bb)
+
+        for name, kw in cases.items():
+            with self.subTest(name):
+                got = record(scan_card(), kw)
+                self.assertEqual(got, record(scan_card(scan=False), kw))
+                self.assertNotIn('route_scan_start', [k for k, _ in got[1]])
+                self.assertIn('route_detour', [k for k, _ in got[1]])
+        with self.subTest('no yaw counter'):
+            got = record(scan_card(), {}, yaw=False)
+            self.assertEqual(got, record(scan_card(scan=False), {}, yaw=False))
+            self.assertIn('route_detour', [k for k, _ in got[1]])
+
+    def test_scan_probes_depth_and_walks_without_sprint_during_combat(self):
+        rig = scan_rig()
+        begin_scan(rig, combat=True)
+        self.assertEqual(len(kinds(rig, 'route_scan_start')), 1)
+        drive(rig, phase_is('walk'), combat=True)
+        self.assertEqual(kinds(rig, 'route_scan_try'), [{'off': -45.0, 'yaw': -45.0, 'result': 'open'}])
+        self.assertEqual(sig(rig.sent), [('hold', 'w')])
+        for _ in range(5):
+            _, sent = sview(rig, combat=True)
+            self.assertEqual(sent, [('hold', 'w')])                              # 전투 중에도 달리기 없이 앞만
+        rig = scan_rig()                                                         # 전투 중 막힌 look도 깊이로 본다
+        begin_scan(rig, combat=True, front=True)
+        drive(rig, lambda r: kinds(r, 'route_scan_try'), combat=True, front=True, left=0.8, right=0.2)
+        self.assertEqual(kinds(rig, 'route_scan_try')[0]['result'], 'blocked')
+
+    def test_a_thumb_stall_near_the_objective_starts_a_scan_and_stallwatch_stays_off_during_the_walk(self):
+        rig = scan_rig(scan_card(stall=STALL))
+        for _ in range(21):
+            sview(rig, thumb=THUMB)                                              # 200부터 걸어 2200에 2000 ms
+        self.assertEqual(kinds(rig, 'route_stall'), [])
+        sview(rig, thumb=THUMB)
+        self.assertEqual(kinds(rig, 'route_stall'), [{'ms': 2000, 'diff': 0.0, 'src': 'thumb'}])
+        self.assertEqual(len(kinds(rig, 'route_scan_start')), 1)
+        self.assertEqual(kinds(rig, 'route_detour'), [])
+        self.assertIn(('move', 'scan'), tags(rig))
+        drive(rig, phase_is('walk'), thumb=THUMB)
+        drive(rig, phase_is('face'), thumb=THUMB)                                # 2500 ms를 그림 한 장 안 변한 채 걸었다
+        self.assertEqual(len(kinds(rig, 'route_stall')), 1)                      # 걷는 동안은 세지 않는다
+        self.assertEqual(kinds(rig, 'route_detour'), [])
+
+    def test_a_watch_ending_with_a_stall_near_the_objective_leads_into_a_scan(self):
+        rig = scan_rig(scan_threat_card(stall=STALL))
+        sview(rig, thumb=THUMB)                                                  # 100 ms: 걷기 시작
+        sview(rig, icon=(0.0, 40.0), thumb=THUMB)                                # 200 ms: 위협 멈춤
+        while rig.t_ms < 8100:
+            sview(rig, icon=(0.0, 40.0), thumb=THUMB)
+        sview(rig, icon=(0.0, 40.0), thumb=THUMB)                                # 8200: 멈춤이 시간으로 끝나 지켜보기
+        self.assertIsNotNone(rig.leaf._wt)
+        drive(rig, lambda r: kinds(r, 'route_watch_end'), icon=(0.0, 40.0), thumb=THUMB)
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_watch_end')], ['stall'])
+        self.assertEqual(len(kinds(rig, 'route_scan_start')), 1)                # 같은 틱에 훑기
+        self.assertEqual(kinds(rig, 'route_detour'), [])
+        self.assertIn(('move', 'scan'), tags(rig))
+        self.assertIsNotNone(rig.leaf._sc_phase)
+
+    def test_a_threat_hold_does_not_start_while_a_scan_step_is_pending_even_after_a_halt(self):
+        rig = scan_rig(scan_threat_card())
+        begin_scan(rig)
+        icon = (0.0, 30.0)                                                       # 앞쪽 hold_px 안
+        sview(rig, icon=icon, blocked=True, left=0.8, right=0.2)
+        self.assertEqual(kinds(rig, 'route_threat_hold'), [])
+        self.assertIn(rig.leaf._sc_phase, ('turn', 'look'))
+        drive(rig, phase_is('walk'), icon=icon)
+        self.assertEqual(kinds(rig, 'route_threat_hold'), [])
+        rig.halt()
+        self.assertEqual(rig.leaf._sc_phase, 'turn')
+        rig.leaf.start(rig.ctx)
+        sview(rig, icon=icon)
+        self.assertEqual(kinds(rig, 'route_threat_hold'), [])
+        self.assertIsNone(rig.leaf._th_hold)
+        self.assertIsNotNone(rig.leaf._sc_phase)
+        drive(rig, lambda r: r.leaf._sc_phase is None, icon=icon)                # 걸음이 끝난 뒤에는 평소대로 멈출 수 있다
+        sview(rig, icon=icon)
+        self.assertEqual(len(kinds(rig, 'route_threat_hold')), 1)
+
+    def test_event_kinds_and_fields_are_documented(self):
+        for kind, keys in (('route_scan_start', {'dist', 'marker', 'side'}), ('route_scan_try', {'off', 'yaw', 'result'}),
+                           ('route_scan_walk', {'off', 'ms', 'reason'}),
+                           ('route_scan_end', {'reason', 'ms', 'steps', 'tries'})):
             self.assertIn(kind, EVENT_KINDS)
             self.assertEqual({k.strip() for k in EVENT_DATA[kind].split(',')}, keys)
 

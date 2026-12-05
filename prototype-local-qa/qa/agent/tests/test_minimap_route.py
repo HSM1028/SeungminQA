@@ -1059,6 +1059,53 @@ class ThreatAlertTest(unittest.TestCase):
         self.assertEqual(len(problems(alert=[1])), 1)
         self.assertEqual(len(problems(watch=[1])), 1)
 
+    def test_card_check_for_scan(self):
+        good = {'near_m': 15, 'marker_deg': 20, 'offsets_deg': [45, 90, 135], 'walk_ms': 2500, 'max_ms': 30000}
+        detour = {'bout_ms': 5000, 'step_deg': 40, 'max_deg': 120, 'flip_deg': 500, 'walk_ms': 1000}
+
+        def problems(with_detour=True, **over):
+            d = copy.deepcopy(VIRTUAL_CARD)
+            scan = {k: v for k, v in dict(good, **over).items() if v is not _MISSING}
+            spec = dict(copy.deepcopy(SPEC), scan=scan)
+            if with_detour:
+                spec['detour'] = dict(detour)
+            d['perception'] = {'minimap_route': spec}
+            return [p for p in validate_card(d) if 'perception.minimap_route.scan' in p]
+
+        self.assertEqual(problems(), [])
+        self.assertEqual(problems(near_m=0.5, marker_deg=90, offsets_deg=[0.5], walk_ms=200, max_ms=1000), [])
+        self.assertEqual(problems(marker_deg=0.5, offsets_deg=[179.5, 1], walk_ms=200.5, max_ms=1000.5), [])
+        for key in good:                                           # 키가 하나 없으면 오류 하나
+            with self.subTest(missing=key):
+                self.assertEqual(len(problems(**{key: _MISSING})), 1)
+        bad_values = (
+            dict(near_m=0), dict(near_m=-1), dict(near_m=True), dict(near_m='15'), dict(near_m=float('nan')),
+            dict(marker_deg=0), dict(marker_deg=91), dict(marker_deg=True), dict(marker_deg='20'),
+            dict(offsets_deg=[]), dict(offsets_deg='45'), dict(offsets_deg=[0]), dict(offsets_deg=[180]),
+            dict(offsets_deg=[45, 180]), dict(offsets_deg=[45, -45]), dict(offsets_deg=[True]), dict(offsets_deg=['45']),
+            dict(offsets_deg=[float('inf')]), dict(offsets_deg=None),
+            dict(walk_ms=199), dict(walk_ms=True), dict(walk_ms='2500'),
+            dict(max_ms=999), dict(max_ms=True), dict(max_ms='30000'), dict(max_ms=float('inf')),
+        )
+        for bad in bad_values:
+            with self.subTest(bad=bad):
+                self.assertTrue(problems(**bad), bad)
+        got = problems(with_detour=False)                          # detour 없이 scan만 있으면 오류
+        self.assertEqual(len(got), 1, got)
+        self.assertIn('detour', got[0])
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['perception'] = {'minimap_route': dict(copy.deepcopy(SPEC), detour=dict(detour), scan=[1])}
+        self.assertEqual(len([p for p in validate_card(d) if 'minimap_route.scan' in p]), 1)
+
+    def test_real_cyberpunk_card_scan_is_valid_and_documented(self):
+        path = Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json'
+        data = json.loads(path.read_text(encoding='utf-8'))
+        sc = data['perception']['minimap_route']['scan']
+        self.assertEqual({k: v for k, v in sc.items() if k != 'note'},
+                         {'near_m': 15, 'marker_deg': 20, 'offsets_deg': [45, 90, 135], 'walk_ms': 2500, 'max_ms': 30000})
+        self.assertIn('20261205-215246', sc['note'])
+        self.assertEqual([p for p in validate_card(data) if 'minimap_route' in p], [])
+
     def test_card_check_watch_needs_the_wasd_controls(self):
         def problems(drop=(), **ctl):
             d = copy.deepcopy(VIRTUAL_CARD)

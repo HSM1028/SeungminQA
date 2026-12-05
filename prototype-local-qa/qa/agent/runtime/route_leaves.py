@@ -93,6 +93,18 @@ FAST_WINDOW_MS = 15000.0
 FAST_MAX = 2
 """(a) 빠른 막힘이 최근 FAST_WINDOW_MS(관측 시각) 안에 이미 FAST_MAX번 났으면 (a)는 더 내지 않는다(깊이 오탐이 이어져도 영원히 돌기만 하지 않게. 썸네일 막힘은 그대로).
 기록은 start를 거쳐도 남기고(start는 20초쯤마다 다시 불린다) halt에서 지운다."""
+SCAN_DIST_FRESH_MS = 5000.0
+"""벽 훑기(R9)가 목표 거리 읽기(bb objective_dist의 stable_t_ns·t_ns)를 믿는 최대 나이(관측 시각 기준)."""
+SCAN_FAR_MARGIN_M = 5
+"""벽 훑기 중 확정 거리나 최근 읽기가 near_m + 이만큼보다 멀면 세션을 끝낸다(reason far)."""
+SCAN_TRIED_DEG = 20.0
+"""벽 훑기에서 막힌 것으로 기억한 월드 yaw와 이 안인 후보는 건너뛴다."""
+SCAN_AIM_DEG = 5.0
+"""벽 훑기에서 목표 월드 yaw까지 남은 각이 이 이하면 다 돌았다."""
+SCAN_BLOCKED_MIN_MS = 500.0
+"""벽 훑기 걸음에서 깊이 front_blocked로 일찍 끝내려면 이만큼은 걸어야 한다."""
+SCAN_COOLDOWN_MS = 30000.0
+"""벽 훑기 세션이 max·exhausted로 끝난 뒤 이 시간(관측 시각) 동안은 새 세션을 열지 않고 평소 돌아가기를 한다."""
 
 
 def _diff(a: float, b: float) -> float:
@@ -103,6 +115,11 @@ def _diff(a: float, b: float) -> float:
 def _wrap(a: float) -> float:
     """각도를 [-180, 180)으로 접는다."""
     return (a + 180.0) % 360.0 - 180.0
+
+
+def _is_int(v) -> bool:
+    """bool이 아닌 int."""
+    return isinstance(v, int) and not isinstance(v, bool)
 
 
 class Steer(NamedTuple):
@@ -557,6 +574,22 @@ class FollowMinimapRoute:
     지켜보는 중 막힘: 깊이 빠른 막힘·깊이 거르기는 끄고, 썸네일 StallWatch만 걷는 키가 하나라도 눌려 있을 때 돈다. 막힘이 나면 reason stall로 끝내고 평소 돌아가기를 시작한다.
     같은 관측의 틱은 눌린 키를 hold만 갱신한다. 끝(사건 bt/route_watch_end(reason, ms, turns). reason: combat|gone|far|max|stall|halted): 키를 모두 떼고,
     R7 쿨다운을 끝난 시각부터 다시 세고, RouteSteer 기억을 놓는다. halt·_stop·입력 거절은 halted. 지켜보는 동안에는 SUCCESS로 끝내지 않는다(RUNNING).
+    벽 훑기(R9. 카드 perception.minimap_route.scan {near_m, marker_deg, offsets_deg, walk_ms, max_ms}가 있고 detour도 있을 때만. 없으면 동작·사건·bb 쓰기가 그대로다):
+    목표 근처에서 마커가 정면인데 벽에 막히면(돌아가기를 시작할 자리) 돌아가기 걸음 대신 입구를 찾는다(54차 20261205-215246 256–298초: 목표 10 m, 마커 정면 벽 뒤,
+    입구는 왼쪽 30~45도. 돌아가기가 되풀이해 실패했고 다른 서브트리의 hit_turn이 이 잎을 멈추고 시점을 돌렸다). 시작 조건(모두): 카드에 scan, look 카운터가 정수,
+    objective_dist의 stable_m <= near_m(stable_t_ns가 SCAN_DIST_FRESH_MS 안), 최근 읽기(valid True인 m)가 신선하게 near_m + SCAN_FAR_MARGIN_M보다 멀지 않다(목표가 멀리 바뀌는 5초 동안 stable_m이 낡은 값으로 남는다. 읽기 사이에 ''·'M' 같은 무효 읽기가 끼므로
+    잎은 새 gameplay 관측마다 멀다는 유효한 읽기의 t_ns를 기억해 SCAN_DIST_FRESH_MS 동안 같게 본다. 20261205-165235 48.9초: 125 m 읽기가 47.9초였다),
+    화면 마커 |방위| <= marker_deg, 깊이 front_blocked가 신선하다(전투 중에도 쓴다). 세션(_sc)이 이미 있으면 scan과 카운터만 있으면 이어간다.
+    시작 관측이 마지막 look에서 LOOK_SETTLE_MS 안이면(화면이 아직 안 돌았다) 세션은 열되 단계 'settle'로 아무것도 보내지 않고 안정된 새 화면에서 마커가 보여 마커 월드 yaw를 고치면
+    (LOOK_WAIT_MS가 지나면 시작 관측 값 그대로) 첫 후보를 시작한다.
+    세션은 시도한 방향을 월드 yaw(카운터 / 마우스단위/도)로 기억해 남이 시점을 돌려도 지워지지 않고, halt·start·_stop·입력 거절을 거쳐도 이어진다(끝나지 않은 걸음은 재개한 첫 새 관측에서 다시 겨눈다).
+    한 걸음 = 후보(마커 월드 yaw + s*offset. s는 깊이 트인 쪽, 없으면 마지막으로 걸은 쪽, 없으면 마커 부호. offsets마다 [s, -s] 순서, 시도한 yaw의 SCAN_TRIED_DEG 안이면 건너뜀)를
+    제자리에서 돌아(turn, 새 관측마다 30도 이하, tag 'scan') 앞을 보고(look. 막혔으면 기억하고 바로 다음 후보, 트였거나 깊이가 없으면 걷는다), 달리지 않고 walk_ms 걷고(걷는 중 새로 막히면 일찍 끝냄),
+    마커를 다시 향해(face) 앞을 본다(막혔으면 바로 다음 후보, 아니면 한 걸음이 끝나 평소 조향으로 돌아간다). 걷는 동안 StallWatch·빠른 막힘은 세지 않고 RouteSteer는 돌리되 조향은 버리며 SUCCESS로 끝내지 않는다.
+    세션 끝(사건 bt/route_scan_end(reason, ms, steps, tries)): max(max_ms 초과·시계 되돌림), far(확정 거리나 신선한 최근 읽기가 near_m + SCAN_FAR_MARGIN_M보다 멂),
+    exhausted(남은 후보가 없다. 같은 틱에 평소 돌아가기를 시작한다), off(look 카운터가 사라졌다). max·exhausted 뒤에는 SCAN_COOLDOWN_MS 동안 새 세션을 열지 않는다.
+    사건 bt/route_scan_start(dist, marker, side), bt/route_scan_try(off, yaw, result blocked|open|nodepth), bt/route_scan_walk(off, ms, reason walked|blocked).
+    bb route_scan_active(시작 True, 끝 False)와 route_scan_until_ns(시작 t0 + max_ms, 끝 None)를 쓴다.
     """
 
     def __init__(self, ms: float = 20_000) -> None:
@@ -594,6 +627,16 @@ class FollowMinimapRoute:
         self._wt: Optional[dict] = None               # 진행 중인 지켜보기(t0_ns, turns, missing_ns)
         self._wt_keys: dict[str, str] = {}            # 지켜보기가 눌러 둔 키(tag -> key)
         self._wk: dict[str, Optional[str]] = {}       # 지켜보기가 쓰는 카드 조작 키(forward·back·left·right. start가 채운다)
+        self._sc_cfg: Optional[dict] = None           # 카드 scan(없거나 detour가 없으면 None: 벽 훑기를 하지 않는다)
+        self._sc: Optional[dict] = None               # 벽 훑기 세션(t0_ns, marker_yaw, tried, last_side, steps, tries. halt·start를 거쳐도 남긴다)
+        self._sc_phase: Optional[str] = None          # 벽 훑기 걸음의 단계: None, 'settle'(시작 직후 화면이 돌기를 기다림), 'turn', 'look', 'walk', 'face'
+        self._sc_target = 0.0                         # 돌아 겨눌 월드 yaw(도)
+        self._sc_cand = 0.0                           # 지금 후보의 마커 기준 각(도, 부호 있음)
+        self._sc_look_t0: Optional[int] = None        # 'look'(face의 마커 확인 포함) 시작 시각. face에서 아직 도는 중이면 None
+        self._sc_walk_t0 = 0                          # 걷기 시작 시각
+        self._sc_clear = False                        # 걷기 시작 뒤 막힘 신호가 한 번이라도 False였다
+        self._sc_cool_ns: Optional[int] = None        # 세션이 max·exhausted로 끝난 관측 시각(새 세션 쿨다운)
+        self._sc_far_ns: Optional[int] = None         # 마지막으로 본 '멀다'는 유효한 읽기(m > near_m + SCAN_FAR_MARGIN_M)의 t_ns(start·halt를 거쳐도 남긴다)
         self._yaw_ref: Optional[int] = None           # 잎 자신의 회전을 흡수한 look_dx_total(남이 보낸 look만 그 뒤에 남는다)
         self._resumed = False                         # start·halt 뒤 첫 gameplay 관측을 기다린다
         self._yaw_ext = False                         # 이번 틱에서 남의 look(ext)을 재서 썼다
@@ -629,6 +672,10 @@ class FollowMinimapRoute:
         watch = threat.get('watch') if threat else None
         self._th_watch = {k: float(watch[k]) for k in ('face_deg', 'exit_px', 'max_ms')} if watch else None
         self._wk = {tag: _key(ctx, tag) for tag in ('forward', 'back', 'left', 'right')} if self._th_watch else {}
+        scan = spec.get('scan')
+        self._sc_cfg = ({'near_m': float(scan['near_m']), 'marker_deg': float(scan['marker_deg']),
+                         'offsets': tuple(float(o) for o in scan['offsets_deg']), 'walk_ms': float(scan['walk_ms']),
+                         'max_ms': float(scan['max_ms'])} if scan and self._dt_on else None)
         look = ctx.services['card'].control('look') or {}
         self._upd = look.get('units_per_degree') or DEFAULT_LOOK / 45
         self._resumed = True
@@ -671,6 +718,8 @@ class FollowMinimapRoute:
             if ctx.services['card'].state_class(obs.state) != 'gameplay':
                 self._stop(ctx)
                 return self._running(ctx)
+            if self._sc_cfg is not None:
+                self._scan_note_far(ctx)
             branches = _branches(signals.get('route_branches'))
             if self._hist and obs.t_ns < self._hist[-1][0]:      # 관측 시각이 뒤로 갔다(새 녹화·시계 되돌림): 기억을 새로 쌓는다
                 self._hist.clear()
@@ -689,7 +738,7 @@ class FollowMinimapRoute:
                 if status is not None:
                     return status
             if self._sw_on:
-                walking = self._walk is not None and self._walk[0] and self._dt_phase is None
+                walking = self._walk is not None and self._walk[0] and self._dt_phase is None and self._sc_phase is None
                 hit = self._sw.update(obs.t_ns, signals.get('route_thumb'), walking)
                 if hit is not None:
                     front = depth_cues(ctx.snap, ctx.now_ns)['front'] if self._depth_on(ctx) else None
@@ -749,6 +798,7 @@ class FollowMinimapRoute:
             ok = self._renew(ctx)
         if not ok:
             self._detour_end(ctx, 'aborted')
+            self._scan_pause()
             self._release(ctx)
             return FAILURE
         return self._running(ctx)
@@ -758,6 +808,7 @@ class FollowMinimapRoute:
         self._fs_reset()
         self._fs_fires.clear()
         self._detour_end(ctx, 'halted')
+        self._scan_pause()
         self._heading_end(ctx, 'halted')
         self._threat_end(ctx, 'halted', ctx.now_ns)
         self._watch_end(ctx, 'halted', ctx.now_ns)
@@ -944,7 +995,7 @@ class FollowMinimapRoute:
         return pick if pick is not None and _diff(pick, expected) <= JUMP_DEG else None
 
     def _running(self, ctx) -> Status:
-        if self._dt_phase is not None or self._th_hold is not None or self._wt is not None:
+        if self._dt_phase is not None or self._sc_phase is not None or self._th_hold is not None or self._wt is not None:
             return RUNNING
         return SUCCESS if (ctx.now_ns - self._t0) / 1e6 >= self.ms else RUNNING
 
@@ -974,7 +1025,7 @@ class FollowMinimapRoute:
                 return False
             return True
         icon = self._threat_icon(signals)
-        if combat or self._hd is not None or self._dt_phase is not None or icon is None:
+        if combat or self._hd is not None or self._dt_phase is not None or self._sc_phase is not None or icon is None:
             return False
         if self._th_cool_ns is not None and 0 <= t - self._th_cool_ns < th['cooldown_ms'] * 1e6:
             return False
@@ -1151,14 +1202,20 @@ class FollowMinimapRoute:
         """돌아가는 걸음이 이번 틱을 맡으면 보내기 성공 여부를, 아니면(막히지 않았고 걸음도 없다) None을 돌려준다."""
         blocked = ctx.snap.get('blocked') is True
         stalled, self._stall = self._stall, False
+        if self._sc is not None:
+            self._scan_check(ctx)                      # max·far·off로 세션이 끝났으면 걸음도 끝난다
+        if self._sc_phase is not None:
+            return self._scan_tick(ctx, new_frame)
         if self._dt_phase is None:
-            return self._detour_begin(ctx, new_frame) if (blocked or stalled) else None
+            if not (blocked or stalled):
+                return None
+            return self._detour_or_scan(ctx, new_frame)
         if self._dt_phase == 'walk':
             if not blocked:
                 self._dt_clear = True
             elif self._dt_clear:                       # 걷는 중 새로 막혔다(점프는 시점을 안 돌려 막힘 신호가 그대로 남는다)
                 self._detour_end(ctx, 'blocked')
-                return self._detour_begin(ctx, new_frame)
+                return self._detour_or_scan(ctx, new_frame)
             ok = self._walk_inputs(ctx, True, False, False)
             walked_ms = (ctx.now_ns - self._dt_walk_t0) / 1e6
             if ok and walked_ms >= self._dt.walk_ms and not (     # 막힘이 안 풀린 채면 더 걷지 않는다(점프 걸음 등)
@@ -1168,6 +1225,276 @@ class FollowMinimapRoute:
         if self._dt_phase == 'look':
             return self._detour_look(ctx, new_frame)
         return self._detour_turn(ctx, new_frame)
+
+    def _detour_or_scan(self, ctx, new_frame: bool) -> bool:
+        """돌아가는 걸음을 새로 시작할 자리(막힘·갇힘, 걷다 새로 막힘, still_blocked)에서 벽 훑기 조건이 서면 훑기를, 아니면 평소 돌아가기를 시작한다."""
+        if self._scan_wanted(ctx):
+            return self._scan_begin(ctx, new_frame)
+        return self._detour_begin(ctx, new_frame)
+
+    def _scan_yaw(self, ctx) -> Optional[float]:
+        """월드 yaw(도, 오른쪽 +) = look 카운터 / 마우스단위/도. 카운터가 없으면 None."""
+        total = self._yaw_total(ctx)
+        return None if total is None else total / self._upd
+
+    @staticmethod
+    def _scan_stable_m(ctx) -> Optional[int]:
+        """bb objective_dist의 확정 거리 stable_m. int(bool 아님)이고 stable_t_ns가 관측 시각에서 SCAN_DIST_FRESH_MS 안일 때만, 아니면 None."""
+        od, obs = ctx.snap.get('objective_dist'), ctx.snap.get('obs')
+        if not isinstance(od, dict) or obs is None:
+            return None
+        m, t = od.get('stable_m'), od.get('stable_t_ns')
+        if not _is_int(m) or not _is_int(t):
+            return None
+        return m if 0 <= obs.t_ns - t <= SCAN_DIST_FRESH_MS * 1e6 else None
+
+    def _scan_far_t(self, ctx) -> Optional[int]:
+        """bb objective_dist의 가장 최근 읽기가 valid True이고 m이 near_m + SCAN_FAR_MARGIN_M보다 멀면 그 t_ns, 아니면 None."""
+        od = ctx.snap.get('objective_dist')
+        if not isinstance(od, dict) or od.get('valid') is not True:
+            return None
+        m, t = od.get('m'), od.get('t_ns')
+        if not _is_int(m) or not _is_int(t) or m <= self._sc_cfg['near_m'] + SCAN_FAR_MARGIN_M:
+            return None
+        return t
+
+    def _scan_note_far(self, ctx) -> None:
+        """새 gameplay 관측마다(훑기 중이 아니어도) 멀다는 유효한 읽기가 있으면 그 시각을 기억한다. 마커 거리 글자는 '', 'M' 같은 읽기가 사이사이 끼어 최근 읽기만으로는 놓친다."""
+        t = self._scan_far_t(ctx)
+        if t is not None:
+            self._sc_far_ns = t
+
+    def _scan_far_read(self, ctx) -> bool:
+        """가장 최근 읽기(valid True인 m)가 신선하게 near_m + SCAN_FAR_MARGIN_M보다 멀거나, 기억한 멀다는 읽기가 신선하다(목표가 멀리 바뀌는 중이라 stable_m은 아직 낡은 값)."""
+        obs = ctx.snap.get('obs')
+        if obs is None:
+            return False
+        t = self._scan_far_t(ctx)
+        if t is not None and 0 <= obs.t_ns - t <= SCAN_DIST_FRESH_MS * 1e6:
+            return True
+        far = self._sc_far_ns
+        return far is not None and 0 <= obs.t_ns - far <= SCAN_DIST_FRESH_MS * 1e6
+
+    def _scan_wanted(self, ctx) -> bool:
+        """돌아가기를 시작할 자리에서 벽 훑기를 할까. 세션이 있으면 scan 설정과 카운터만 보고, 없으면 시작 조건 전부를 본다."""
+        cfg = self._sc_cfg
+        if cfg is None or self._yaw_total(ctx) is None:
+            return False
+        if self._sc is not None:
+            return True
+        if self._hd is not None:                     # heading 중에는 새 세션을 열지 않는다(목표 카운터와 겨누기가 서로 당긴다)
+            return False
+        t = ctx.snap['obs'].t_ns
+        if self._sc_cool_ns is not None and 0 <= t - self._sc_cool_ns < SCAN_COOLDOWN_MS * 1e6:
+            return False
+        dist = self._scan_stable_m(ctx)
+        if dist is None or dist > cfg['near_m'] or self._scan_far_read(ctx):
+            return False
+        marker = self._marker(ctx)
+        if marker is None or abs(marker) > cfg['marker_deg']:
+            return False
+        return depth_cues(ctx.snap, ctx.now_ns)['front_blocked'] is not None     # 전투 중에도 깊이를 쓴다
+
+    def _scan_check(self, ctx) -> None:
+        """세션이 max·far·off로 끝났는지 본다(걸음이 있으면 함께 끝난다). exhausted는 다음 후보를 고를 때 난다."""
+        sc, cfg = self._sc, self._sc_cfg
+        age = ctx.snap['obs'].t_ns - sc['t0_ns']
+        if cfg is not None and not 0 <= age <= cfg['max_ms'] * 1e6:     # 시계가 거꾸로 가도 끝낸다
+            self._scan_end(ctx, 'max')
+        elif cfg is None or self._yaw_total(ctx) is None:
+            self._scan_end(ctx, 'off')
+        else:
+            dist = self._scan_stable_m(ctx)
+            if (dist is not None and dist > cfg['near_m'] + SCAN_FAR_MARGIN_M) or self._scan_far_read(ctx):
+                self._scan_end(ctx, 'far')
+
+    def _scan_end(self, ctx, reason: str) -> None:
+        """세션이 있으면 끝낸다(키는 건드리지 않는다). max·exhausted면 새 세션 쿨다운을 시작한다."""
+        sc = self._sc
+        if sc is None:
+            return
+        t = ctx.snap['obs'].t_ns
+        self._sc = None
+        self._sc_phase = None
+        self._sc_look_t0 = None
+        if reason in ('max', 'exhausted'):
+            self._sc_cool_ns = t
+        ctx.emit('bt', 'route_scan_end', {'reason': reason, 'ms': round((t - sc['t0_ns']) / 1e6), 'steps': sc['steps'],
+                                          'tries': sc['tries']})
+        self._write_bb(ctx, 'route_scan_active', False)
+        self._write_bb(ctx, 'route_scan_until_ns', None)
+
+    def _scan_pause(self) -> None:
+        """halt·_stop·입력 거절: 세션과 목표 월드 yaw는 두고 걸음만 멈춘다. 걷던 중·보던 중이면 다시 겨누는 데서 이어가고, face는 마커 확인을 다시 한다.
+        settle은 그대로 두되 기다린 시간은 다시 센다."""
+        if self._sc_phase in ('walk', 'look'):
+            self._sc_phase = 'turn'
+            self._sc_look_t0 = None
+        elif self._sc_phase in ('face', 'settle'):
+            self._sc_look_t0 = None
+
+    def _scan_side(self, ctx) -> int:
+        """후보를 먼저 보는 쪽: 깊이 트인 쪽, 없으면 마지막으로 걸은 쪽, 없으면 마커 쪽(마커가 안 보이면 기억한 마커 월드 yaw 쪽)."""
+        side = self._depth_side(ctx)
+        if side is not None:
+            return side
+        sc = self._sc
+        if sc['last_side'] is not None:
+            return sc['last_side']
+        marker = self._marker(ctx)
+        if marker is None:
+            marker = _wrap(sc['marker_yaw'] - self._scan_yaw(ctx))
+        return -1 if marker < 0 else 1
+
+    @staticmethod
+    def _look_settled(ctx) -> bool:
+        """이번 관측 화면이 마지막 look(actuator.last_look_ns)을 반영했다(LOOK_SETTLE_MS가 지났거나 look 기록이 없다)."""
+        last = getattr(ctx.actuator, 'last_look_ns', None)
+        return not (_is_int(last) and last + LOOK_SETTLE_MS * 1e6 > ctx.snap['obs'].t_ns)
+
+    def _scan_track_marker(self, ctx) -> bool:
+        """새 관측에서 마커가 보이면 마커 월드 yaw를 고치고 True. 남(또는 이 잎)의 look이 LOOK_SETTLE_MS 안이면 그 화면은 아직 안 돌았으니 건너뛴다(False)."""
+        marker, yaw = self._marker(ctx), self._scan_yaw(ctx)
+        if marker is None or yaw is None or not self._look_settled(ctx):
+            return False
+        self._sc['marker_yaw'] = yaw + marker
+        return True
+
+    def _scan_begin(self, ctx, new_frame: bool) -> bool:
+        """세션이 없으면 열고(사건·bb) 다음 후보를 시작한다."""
+        if self._sc is None:
+            cfg, obs, marker = self._sc_cfg, ctx.snap['obs'], self._marker(ctx)
+            self._sc = {'t0_ns': obs.t_ns, 'marker_yaw': self._scan_yaw(ctx) + marker, 'tried': [], 'last_side': None,
+                        'steps': 0, 'tries': 0}
+            ctx.emit('bt', 'route_scan_start', {'dist': self._scan_stable_m(ctx), 'marker': round(marker, 1),
+                                                'side': self._scan_side(ctx)})
+            self._write_bb(ctx, 'route_scan_active', True)
+            self._write_bb(ctx, 'route_scan_until_ns', obs.t_ns + int(cfg['max_ms'] * 1e6))
+            if not self._look_settled(ctx):                         # 시작 화면이 아직 안 돌았다: 마커 yaw가 어긋났을 수 있으니 안정된 화면을 기다린다
+                self._sc_phase, self._sc_look_t0 = 'settle', ctx.now_ns
+                return True
+        return self._scan_next(ctx, new_frame)
+
+    def _scan_settle(self, ctx, new_frame: bool, updated: bool) -> bool:
+        """'settle': 아무것도 보내지 않고 키도 누르지 않는다. 안정된 새 화면에서 마커가 보여 마커 월드 yaw를 고쳤거나(updated) LOOK_WAIT_MS가 지나면
+        (시작 화면 값 그대로) 첫 후보를 시작한다."""
+        if self._sc_look_t0 is None:
+            self._sc_look_t0 = ctx.now_ns
+        if updated or (ctx.now_ns - self._sc_look_t0) / 1e6 >= LOOK_WAIT_MS:
+            return self._scan_next(ctx, new_frame)
+        return True
+
+    def _scan_next(self, ctx, new_frame: bool) -> bool:
+        """시도하지 않은 다음 후보로 돈다. 없으면 세션을 exhausted로 끝내고 같은 틱에 평소 돌아가기를 시작한다."""
+        sc = self._sc
+        side = self._scan_side(ctx)
+        for off in self._sc_cfg['offsets']:
+            for cand in (side * off, -side * off):
+                world = sc['marker_yaw'] + cand
+                if any(_diff(world, t) <= SCAN_TRIED_DEG for t in sc['tried']):
+                    continue
+                self._sc_cand, self._sc_target = cand, world
+                self._release(ctx)                                  # 앞·달리기를 떼고 제자리에서 돈다
+                self._sc_phase, self._sc_look_t0 = 'turn', None
+                return self._scan_turn(ctx, new_frame)
+        self._scan_end(ctx, 'exhausted')
+        return self._detour_begin(ctx, new_frame)
+
+    def _scan_tick(self, ctx, new_frame: bool) -> Optional[bool]:
+        """벽 훑기 걸음이 이번 틱을 맡는다. 걸음이 끝나 평소 조향으로 돌아가면 None."""
+        updated = self._scan_track_marker(ctx) if new_frame else False
+        if self._sc_phase == 'settle':
+            return self._scan_settle(ctx, new_frame, updated)
+        if self._sc_phase == 'walk':
+            return self._scan_walk(ctx, new_frame)
+        if self._sc_phase == 'look':
+            return self._scan_look(ctx, new_frame)
+        if self._sc_phase == 'face':
+            return self._scan_face(ctx, new_frame)
+        return self._scan_turn(ctx, new_frame)
+
+    def _scan_aim(self, ctx, new_frame: bool) -> Optional[bool]:
+        """목표 월드 yaw를 향해 관측 한 장에 한 번만 돈다(한 번에 MAX_TURN_DEG 이하, tag 'scan'). 다 돌았으면 None, 아니면 보내기 성공 여부."""
+        if not new_frame:
+            return True
+        rem = _wrap(self._sc_target - self._scan_yaw(ctx))
+        if abs(rem) <= SCAN_AIM_DEG:
+            return None
+        dx = max(-MAX_MOVE, min(MAX_MOVE, look_units(ctx.services['card'], max(-MAX_TURN_DEG, min(MAX_TURN_DEG, rem)))))
+        return ctx.actuator.send(Intent('move', dx=dx, tag='scan'))
+
+    def _scan_turn(self, ctx, new_frame: bool) -> bool:
+        ok = self._scan_aim(ctx, new_frame)
+        if ok is not None:
+            return ok
+        self._sc_phase, self._sc_look_t0 = 'look', ctx.now_ns
+        return True
+
+    def _scan_probe(self, ctx) -> Optional[str]:
+        """돈 끝 + DEPTH_SETTLE_MS보다 뒤 view의 front_blocked로 'blocked'|'open'. 기다리는 중이면 None, LOOK_WAIT_MS가 지나도 없으면 'nodepth'."""
+        blocked = depth_cues(ctx.snap, ctx.now_ns)['front_blocked']
+        if blocked is not None and ctx.snap['view']['t_ns'] > self._sc_look_t0 + int(DEPTH_SETTLE_MS * 1e6):
+            return 'blocked' if blocked else 'open'
+        return None if (ctx.now_ns - self._sc_look_t0) / 1e6 < LOOK_WAIT_MS else 'nodepth'
+
+    def _scan_look(self, ctx, new_frame: bool) -> bool:
+        result = self._scan_probe(ctx)
+        if result is None:
+            return True
+        sc = self._sc
+        if result == 'blocked':
+            sc['tried'].append(self._sc_target)
+            sc['tries'] += 1
+        ctx.emit('bt', 'route_scan_try', {'off': round(self._sc_cand, 1), 'yaw': round(_wrap(self._sc_target), 1), 'result': result})
+        if result == 'blocked':
+            return self._scan_next(ctx, new_frame)
+        self._sc_phase = 'walk'
+        self._sc_walk_t0 = ctx.now_ns
+        self._sc_clear = ctx.snap.get('blocked') is not True
+        self._walk = (True, False)
+        return self._walk_inputs(ctx, True, False, False)
+
+    def _scan_walk(self, ctx, new_frame: bool) -> bool:
+        """달리지 않고 walk_ms 걷는다. 걷는 중 새로 막히거나(blocked가 한 번 False였다 True) SCAN_BLOCKED_MIN_MS 뒤 깊이가 앞이 막혔다고 하면 일찍 끝내고 이 방향을 막힌 것으로 기억한다."""
+        blocked = ctx.snap.get('blocked') is True
+        walked_ms = (ctx.now_ns - self._sc_walk_t0) / 1e6
+        reason = None
+        if not blocked:
+            self._sc_clear = True
+        if (blocked and self._sc_clear) or (walked_ms >= SCAN_BLOCKED_MIN_MS
+                                            and depth_cues(ctx.snap, ctx.now_ns)['front_blocked'] is True):
+            reason = 'blocked'
+        elif walked_ms >= self._sc_cfg['walk_ms']:
+            reason = 'walked'
+        if reason is None:
+            return self._walk_inputs(ctx, True, False, False)
+        sc, cand = self._sc, self._sc_cand
+        if reason == 'blocked':
+            sc['tried'].append(self._sc_target)
+        if walked_ms >= self._sc_cfg['walk_ms'] * 0.5:
+            sc['last_side'] = 1 if cand > 0 else -1
+        sc['steps'] += 1
+        ctx.emit('bt', 'route_scan_walk', {'off': round(cand, 1), 'ms': round(walked_ms), 'reason': reason})
+        self._release(ctx)                                          # 마커를 다시 향하는 동안 앞은 뗀다
+        self._sc_phase, self._sc_look_t0 = 'face', None
+        return self._scan_face(ctx, new_frame)
+
+    def _scan_face(self, ctx, new_frame: bool) -> Optional[bool]:
+        """마커 월드 yaw를 다시 향한 뒤 그 방향 앞을 본다. 막혔으면 바로 다음 후보, 아니면 한 걸음이 끝나 None(평소 조향)."""
+        if self._sc_look_t0 is None:
+            self._sc_target = self._sc['marker_yaw']
+            ok = self._scan_aim(ctx, new_frame)
+            if ok is not None:
+                return ok
+            self._sc_look_t0 = ctx.now_ns
+            return True
+        result = self._scan_probe(ctx)
+        if result is None:
+            return True
+        if result == 'blocked':
+            return self._scan_next(ctx, new_frame)
+        self._sc_phase, self._sc_look_t0 = None, None
+        return None
 
     def _depth_on(self, ctx) -> bool:
         """깊이 보태기((a)(b)(c))를 쓸 수 있는 상태: 이번 관측의 신호 combat이 True가 아니고 heading 중이 아니다."""
@@ -1180,7 +1507,7 @@ class FollowMinimapRoute:
 
     def _front_stall(self, ctx) -> None:
         """(a) 빠른 막힘. 걷는 중 새 관측마다 신선한 front_blocked view가 FRONT_STALL_MS 이어지는지 본다."""
-        walking = self._walk is not None and self._walk[0] and self._dt_phase is None
+        walking = self._walk is not None and self._walk[0] and self._dt_phase is None and self._sc_phase is None
         cues = depth_cues(ctx.snap, ctx.now_ns) if walking and self._depth_on(ctx) else None
         if cues is None or cues['front_blocked'] is not True:
             self._fs_reset()
@@ -1210,7 +1537,7 @@ class FollowMinimapRoute:
                 if cues['front_blocked']:
                     self._still_n += 1
                     self._detour_end(ctx, 'still_blocked')
-                    return self._detour_begin(ctx, new_frame)
+                    return self._detour_or_scan(ctx, new_frame)
             elif (ctx.now_ns - self._dt_look_t0) / 1e6 < LOOK_WAIT_MS:
                 return True
         self._detour_walk(ctx)
@@ -1376,6 +1703,7 @@ class FollowMinimapRoute:
         self._sw.reset()
         self._fs_reset()
         self._detour_end(ctx, 'aborted')
+        self._scan_pause()
         self._threat_end(ctx, 'halted', ctx.now_ns)
         self._watch_end(ctx, 'halted', ctx.now_ns)
         if self._pressed:
