@@ -1,4 +1,5 @@
 """perception.detector 단위 시험. torch·GPU 없이 돈다. 가짜 모델·가짜 소스·가짜 시계로 step()을 직접 부른다."""
+import json
 import math
 import subprocess
 import sys
@@ -10,16 +11,18 @@ from pathlib import Path
 import numpy as np
 
 from agent.contracts import Blackboard, Frame
+from agent.world.gamecard import GameCard
 try:
     import torch
 except ImportError:
     torch = None
 
-from agent.perception.detector import (DetectorModel, DetectorParams, DetectorPerception, DetectorUnavailable, check, make_signals,
-                                       targets_from)
+from agent.perception.detector import (DetectorModel, DetectorParams, DetectorPerception, DetectorUnavailable, card_evidence, check,
+                                       link_targets, make_signals, targets_from)
 
 H, W = 720, 1280
 SPEC = {'model_dir': 'm', 'hfov_deg': 80}
+CARD = Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077'
 
 
 def det(score, x1, y1, x2, y2, label='person'):
@@ -220,6 +223,70 @@ class SignalsTest(unittest.TestCase):
         card = type('C', (), {'camera': lambda self: {'hfov_deg': 70}})()
         fn = make_signals({'model_dir': 'm'}, card, model=FakeModel(), start=False)
         self.assertEqual(fn.perception.params.hfov_deg, 70)
+
+
+class LinkTest(unittest.TestCase):
+    def items(self, *boxes):
+        return targets_from([det(0.9 - 0.1 * i, *b) for i, b in enumerate(boxes)], W, H, DetectorParams.from_spec(SPEC))
+
+    def why(self, items, markers=(), reticle=None, hits=()):
+        return [t['link'] for t in link_targets(items, W, H, list(markers), reticle, list(hits))]
+
+    def test_marker_above_or_inside_box(self):
+        items = self.items((100, 300, 200, 500), (800, 300, 900, 500))
+        self.assertEqual(self.why(items, markers=[(210, 220)]), [['marker'], []])      # 좌우 20, 위 100 안
+        self.assertEqual(self.why(items, markers=[(150, 190)]), [[], []])              # 위 110
+        self.assertEqual(self.why(items, markers=[(850, 400)]), [[], ['marker']])
+
+    def test_red_reticle_needs_center_in_box(self):
+        items = self.items((600, 300, 700, 500), (100, 300, 200, 500))
+        self.assertEqual(self.why(items, reticle='red'), [['reticle'], []])
+        self.assertEqual(self.why(items, reticle='cyan'), [[], []])
+
+    def test_hit_arc_side(self):
+        items = self.items((960, 300, 1040, 500), (200, 300, 280, 500))             # 방위 약 +23, -26도
+        self.assertEqual(self.why(items, hits=[60.0]), [['hit'], []])
+        self.assertEqual(self.why(items, hits=[150.0]), [[], []])                    # 뒤쪽 호
+
+    def test_unlinked_targets_are_unconfirmed(self):
+        clock = FakeClock()
+        seen = {'markers': [], 'hit': 60.0}
+        model = FakeModel([det(0.95, 600, 300, 680, 500), det(0.6, 100, 200, 180, 500)])
+        fn = make_signals({**SPEC, 'link': True}, model=model, clock=clock, start=False,
+                          evidence=lambda image: (seen['markers'], 'cyan', seen['hit']))
+        image = np.zeros((H, W, 3), dtype=np.uint8)
+        fn(image)
+        fn.perception.step()
+        s = fn(image)
+        self.assertEqual((s['target_count'], len(s['targets']['items'])), (1, 2))    # 호 쪽(가운데) 박스만 후보
+        self.assertEqual([t['link'] for t in s['targets']['items']], [['hit'], []])
+        seen.update(markers=[(140, 180)], hit=None)
+        clock.now_ms = 3000                                                          # 호 기억 2초가 지났다
+        fn(image)
+        fn.perception.step()
+        s = fn(image)
+        self.assertEqual([t['link'] for t in s['targets']['items']], [[], ['marker']])
+        self.assertLess(s['target_x'], 0.2)
+
+    def test_no_candidate_means_not_seen(self):
+        fn = make_signals({**SPEC, 'link': True}, model=FakeModel([det(0.9, 600, 300, 680, 500)]), clock=FakeClock(),
+                          start=False, evidence=lambda image: ([], None, None))
+        image = np.zeros((H, W, 3), dtype=np.uint8)
+        fn(image)
+        fn.perception.step()
+        s = fn(image)
+        self.assertEqual((s['target_seen'], s['target_count'], len(s['targets']['items'])), (False, 0, 1))
+
+    def test_link_needs_card(self):
+        with self.assertRaises(ValueError):
+            make_signals({**SPEC, 'link': True}, model=FakeModel(), start=False)
+        with self.assertRaises(ValueError):
+            DetectorParams.from_spec({**SPEC, 'link': 1})
+
+    def test_card_evidence_runs_on_cyberpunk_card(self):
+        card = GameCard.from_dict(json.loads((CARD / 'gamecard.json').read_text(encoding='utf-8')), CARD)
+        markers, _, hit = card_evidence(card)(np.zeros((H, W, 3), dtype=np.uint8))
+        self.assertEqual((markers, hit), ([], None))
 
 
 @unittest.skipIf(torch is None, 'torch 없음')

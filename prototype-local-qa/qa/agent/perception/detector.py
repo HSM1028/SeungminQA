@@ -15,7 +15,11 @@ target_seen·target_count·target_x·target_y·target_yaw·target_pitch(표준 �
 
 설정(spec) 키: max_age_ms(make_signals만), model_dir(필수, 환경 변수를 펼친다), hfov_deg(필수), threshold, classes, hz, input [높이, 너비], max_targets,
 aim_y, exclude [[x0, y0, x1, y1] 비율: 박스 중심이 안에 들면 버린다], viewmodel {top, bottom: 아래 변이 bottom 이상이고 위 변이
-top 이상인 박스는 플레이어 자신의 손으로 보고 버린다}, fp16, cuda_graph. 어느 게임의 어느 절에서 읽는지는 호출자가 정한다.
+top 이상인 박스는 플레이어 자신의 손으로 보고 버린다}, fp16, cuda_graph, link. 어느 게임의 어느 절에서 읽는지는 호출자가 정한다.
+
+link가 True이면 조준 후보를 게임 신호와 연관된 박스로 좁힌다. 같은 프레임에서 읽어 items에 'link': ['marker'|'reticle'|'hit', ...]를 붙이고
+target_* 묶음은 link가 빈 목록이 아닌 것만 센다(빈 것은 '미확인'으로 targets에 남는다). marker = 적 표시(해골·마름모·갈매기표)가 박스
+머리 위나 안, reticle = 조준선이 빨강이고 화면 중심이 박스 안, hit = 최근 HIT_MS 안의 피격 방향 호 쪽. 게임 카드의 enemy_marker·hit_direction을 쓴다.
 
 torch와 transformers는 DetectorModel 안에서만 늦게 가져온다. 이 모듈을 가져오는 것만으로는 올라오지 않는다.
 시험: python -m unittest agent.tests.test_detector
@@ -42,6 +46,12 @@ MAX_TARGETS = 8
 AIM_Y = 0.25
 EVENT_KIND = 'detect'
 _WINDOW = 600
+# link(조준 후보) 규칙. px는 1280x720 기준
+LINK_X_PX = 20          # 표시·조준선과 박스 좌우의 여유
+LINK_ABOVE_PX = 100     # 표시는 박스 위 이 거리부터 박스 아래 변 사이
+HIT_MS = 2000
+HIT_FRONT_DEG = 90      # 이보다 뒤쪽 호는 화면 안 박스와 잇지 않는다
+HIT_TOL_DEG = 30        # 방위(호 각의 절반: 카드 hit_turn 메모, 호는 실제 방위의 약 2배)와 박스 방위의 차
 
 
 class DetectorUnavailable(RuntimeError):
@@ -77,6 +87,7 @@ class DetectorParams:
     viewmodel: Optional[tuple[float, float]] = None     # (top, bottom)
     fp16: bool = True
     cuda_graph: bool = True
+    link: bool = False
 
     @classmethod
     def from_spec(cls, spec: Mapping) -> 'DetectorParams':
@@ -110,8 +121,8 @@ class DetectorParams:
                 raise ValueError('viewmodel은 {top, bottom}이어야 한다')
             vm = (_number(vm['top'], 'viewmodel.top', 0.0, 1.0), _number(vm['bottom'], 'viewmodel.bottom', 0.0, 1.0))
         flags = {}
-        for key in ('fp16', 'cuda_graph'):
-            flags[key] = spec.get(key, True)
+        for key, default in (('fp16', True), ('cuda_graph', True), ('link', False)):
+            flags[key] = spec.get(key, default)
             if not isinstance(flags[key], bool):
                 raise ValueError(f'{key}는 bool이어야 한다')
         return cls(model_dir=os.path.expandvars(model_dir), hfov_deg=hfov,
@@ -148,6 +159,52 @@ def targets_from(dets: list, width: int, height: int, params: DetectorParams) ->
         if len(out) >= params.max_targets:
             break
     return out
+
+
+def link_targets(items: list, width: int, height: int, markers: list, reticle: Optional[str], hits: list) -> list[dict]:
+    """items에 'link'(게임 신호와의 연관 이유 목록, 없으면 [])를 붙인 새 목록. markers는 적 표시 중심 [(x, y) 프레임 px],
+    reticle은 조준선 색, hits는 최근 피격 방향 호 각[도]."""
+    sx, sy = width / 1280.0, height / 720.0
+    out = []
+    for item in items:
+        x1, y1, x2, y2 = item['box']
+        x1, x2, y1, y2 = x1 * width - LINK_X_PX * sx, x2 * width + LINK_X_PX * sx, y1 * height, y2 * height
+        why = []
+        if any(x1 <= mx <= x2 and y1 - LINK_ABOVE_PX * sy <= my <= y2 for mx, my in markers):
+            why.append('marker')
+        if reticle == 'red' and x1 <= width / 2.0 <= x2 and y1 - LINK_X_PX * sy <= height / 2.0 <= y2 + LINK_X_PX * sy:
+            why.append('reticle')
+        if any(abs(h) <= HIT_FRONT_DEG and abs(item['yaw_deg'] - h / 2.0) <= HIT_TOL_DEG for h in hits):
+            why.append('hit')
+        out.append({**item, 'link': why})
+    return out
+
+
+def card_evidence(card: Any) -> Callable[[np.ndarray], tuple]:
+    """게임 카드의 적 표시·피격 방향 설정으로 image -> (표시 중심 목록, 조준선 색 또는 None, 호 각 또는 None) 함수를 만든다.
+    카드에 enemy_marker가 없으면 ValueError(연관 지을 신호가 없다)."""
+    from agent.perception import enemy_marker as em
+    spec = card.enemy_marker()
+    if spec is None:
+        raise ValueError('link에는 카드의 enemy_marker가 필요하다')
+    params = em.EnemyParams.from_spec(spec)
+    hit_spec = card.hit_direction()
+    hit_fn = None
+    if hit_spec is not None:
+        from agent.perception import hit_direction
+        hit_fn = hit_direction.make_signals(hit_spec)
+
+    def evidence(image: np.ndarray) -> tuple:
+        found = list(em.find_enemies(image, params))
+        if params.cover is not None:
+            found += em.find_cover(image, params)
+        if params.lone_chevron is not None:
+            found += em.find_lone_chevrons(image, params)
+        xh = em.find_crosshair(image, params) if params.crosshair is not None else None
+        hit = hit_fn(image).get('hit_direction_deg') if hit_fn is not None else None
+        return [(c.cx, c.cy) for c in found], xh[0] if xh else None, hit
+
+    return evidence
 
 
 class DetectorModel:
@@ -281,10 +338,15 @@ class DetectorPerception:
     """
 
     def __init__(self, source: FrameSource, bb: Blackboard, spec: Mapping, model: Any = None,
-                 clock: Clock = default_clock, emit: Emit = null_emit, event_hz: float = 2.0) -> None:
+                 clock: Clock = default_clock, emit: Emit = null_emit, event_hz: float = 2.0,
+                 evidence: Optional[Callable[[np.ndarray], tuple]] = None) -> None:
         if event_hz <= 0:
             raise ValueError('event_hz는 0보다 커야 한다')
         self.params = DetectorParams.from_spec(spec)
+        if self.params.link and evidence is None:
+            raise ValueError('link에는 evidence(card_evidence)가 필요하다')
+        self._evidence = evidence
+        self._hits: deque = deque()                    # (t_ns, 호 각)
         self._source = source
         self._bb = bb
         self._model = model if model is not None else DetectorModel(self.params)
@@ -326,6 +388,8 @@ class DetectorPerception:
                 dets = self._model.infer(image)
                 now = self._clock()
                 items = targets_from(dets, image.shape[1], image.shape[0], self.params)
+                if self.params.link:
+                    items = self._link(items, image, int(frame.t_ns))
             except DetectorUnavailable as ex:
                 self._available = False
                 self._last_error = f'{type(ex).__name__}: {ex}'
@@ -346,6 +410,14 @@ class DetectorPerception:
                 except Exception as ex:
                     self._fail(ex)
             return value
+
+    def _link(self, items: list, image: np.ndarray, t_ns: int) -> list[dict]:
+        markers, reticle, hit = self._evidence(image)  # 호는 박스가 없는 프레임에서도 기억한다
+        if hit is not None:
+            self._hits.append((t_ns, float(hit)))
+        while self._hits and t_ns - self._hits[0][0] > HIT_MS * 1e6:
+            self._hits.popleft()
+        return link_targets(items, image.shape[1], image.shape[0], markers, reticle, [h for _, h in self._hits])
 
     def start(self) -> None:
         if not self._available:
@@ -409,8 +481,9 @@ def check(spec: Mapping) -> list[str]:
 
 def target_signals(value: Mapping) -> dict:
     """targets 값을 표준 대상 묶음(agent.perception.vocab의 target_*, 통째로)과 'targets'로 만든다.
-    대상은 조준점이 화면 중심에 가장 가까운 것(yaw^2 + pitch^2 최소)이다. target_x·y는 박스 중심, target_yaw·pitch는 조준점 방위다. 발사 근거가 아니다(조준 전용, 민간인 포함)."""
-    items = value['items']
+    대상은 조준 후보 가운데 조준점이 화면 중심에 가장 가까운 것(yaw^2 + pitch^2 최소)이다. 후보는 전부이고, items에 'link'가 있으면
+    link가 비지 않은 것뿐이다(미확인도 'targets'에는 남는다). target_x·y는 박스 중심, target_yaw·pitch는 조준점 방위다. 발사 근거가 아니다(조준 전용, 민간인 포함)."""
+    items = [t for t in value['items'] if t.get('link', True)]
     best = min(items, key=lambda t: t['yaw_deg'] ** 2 + t['pitch_deg'] ** 2) if items else None
     return {'target_seen': best is not None, 'target_count': len(items),
             'target_x': (best['box'][0] + best['box'][2]) / 2.0 if best else -1.0,
@@ -435,7 +508,7 @@ class _Latest:
 
 
 def make_signals(spec: Mapping, card: Any = None, model: Any = None, clock: Clock = default_clock,
-                 start: bool = True) -> Callable[[np.ndarray], dict]:
+                 start: bool = True, evidence: Optional[Callable[[np.ndarray], tuple]] = None) -> Callable[[np.ndarray], dict]:
     """image -> 신호 dict. 추론은 따로 도는 DetectorPerception 스레드가 하고, 함수는 영상을 건넨 뒤 마지막 결과를 낸다(막히지 않는다).
 
     결과가 아직 없거나 max_age_ms보다 낡았으면 {}. 탐지기를 쓸 수 없으면(GPU·가중치) {'detector_error': 이유}.
@@ -448,8 +521,12 @@ def make_signals(spec: Mapping, card: Any = None, model: Any = None, clock: Cloc
         if card is None:
             raise ValueError('hfov_deg가 필요하다')
         rest['hfov_deg'] = card.camera()['hfov_deg']
+    if rest.get('link') and evidence is None:
+        if card is None:
+            raise ValueError('link에는 카드가 필요하다')
+        evidence = card_evidence(card)
     source, bb = _Latest(), Blackboard()
-    perception = DetectorPerception(source, bb, rest, model=model, clock=clock)
+    perception = DetectorPerception(source, bb, rest, model=model, clock=clock, evidence=evidence)
 
     def signals(image: np.ndarray) -> dict:
         source.put(image, clock())
