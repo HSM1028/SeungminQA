@@ -1,0 +1,225 @@
+"""perception.detector 단위 시험. torch·GPU 없이 돈다. 가짜 모델·가짜 소스·가짜 시계로 step()을 직접 부른다."""
+import math
+import subprocess
+import sys
+import time
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from agent.contracts import Blackboard, Frame
+from agent.perception.detector import (DetectorParams, DetectorPerception, DetectorUnavailable, check, make_signals,
+                                       targets_from)
+
+H, W = 720, 1280
+SPEC = {'model_dir': 'm', 'hfov_deg': 80}
+
+
+def det(score, x1, y1, x2, y2, label='person'):
+    return (score, x1, y1, x2, y2, label)
+
+
+class FakeClock:
+    def __init__(self):
+        self.now_ms = 0
+
+    def __call__(self):
+        return int(self.now_ms * 1_000_000)
+
+
+class FakeSource:
+    def __init__(self):
+        self.frame = None
+
+    def put(self, frame_id, t_ns=0):
+        self.frame = Frame(frame_id, t_ns, np.zeros((H, W, 3), dtype=np.uint8))
+
+    def latest(self):
+        return self.frame
+
+
+class FakeModel:
+    def __init__(self, result=(), error=None):
+        self.result = list(result)
+        self.error = error
+        self.calls = 0
+
+    def infer(self, image):
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+class ParamsTest(unittest.TestCase):
+    def test_defaults(self):
+        p = DetectorParams.from_spec(SPEC)
+        self.assertEqual((p.classes, p.input, p.hz), (('person',), (640, 640), 10.0))
+        self.assertIsNone(p.viewmodel)
+
+    def test_rejects_bad_specs(self):
+        bad = [{'hfov_deg': 80}, {'model_dir': 'm'}, {**SPEC, 'nope': 1}, {**SPEC, 'threshold': 1.5},
+               {**SPEC, 'classes': []}, {**SPEC, 'input': [640, 650]}, {**SPEC, 'max_targets': 0},
+               {**SPEC, 'exclude': [[0.5, 0, 0.4, 1]]}, {**SPEC, 'viewmodel': {'top': 0.5}},
+               {**SPEC, 'fp16': 'yes'}, {**SPEC, 'hz': True}]
+        for spec in bad:
+            with self.subTest(spec=spec), self.assertRaises(ValueError):
+                DetectorParams.from_spec(spec)
+
+
+class TargetsTest(unittest.TestCase):
+    def test_angles_and_normalized_box(self):
+        p = DetectorParams.from_spec({**SPEC, 'aim_y': 0.25})
+        (t,) = targets_from([det(0.9, 960, 360, 1280, 720)], W, H, p)
+        self.assertEqual(t['box'], [0.75, 0.5, 1.0, 1.0])
+        f = (W / 2) / math.tan(math.radians(40))
+        self.assertAlmostEqual(t['yaw_deg'], math.degrees(math.atan((1120 - 640) / f)))
+        self.assertAlmostEqual(t['pitch_deg'], math.degrees(math.atan((450 - 360) / f)))
+        self.assertEqual(t['label'], 'person')
+
+    def test_left_is_negative_yaw(self):
+        p = DetectorParams.from_spec(SPEC)
+        (t,) = targets_from([det(0.9, 0, 100, 100, 300)], W, H, p)
+        self.assertLess(t['yaw_deg'], 0)
+
+    def test_threshold_sort_limit_and_clip(self):
+        p = DetectorParams.from_spec({**SPEC, 'threshold': 0.5, 'max_targets': 2})
+        out = targets_from([det(0.4, 0, 0, 10, 100), det(0.6, -50, 0, 100, 100), det(0.9, 200, 0, 300, 100),
+                            det(0.7, 400, 0, 500, 100)], W, H, p)
+        self.assertEqual([t['score'] for t in out], [0.9, 0.7])
+        (clipped,) = targets_from([det(0.6, -50, 0, 100, 100)], W, H, p)
+        self.assertEqual(clipped['box'][0], 0.0)
+
+    def test_drops_empty_box_exclude_and_viewmodel(self):
+        p = DetectorParams.from_spec({**SPEC, 'exclude': [[0.8, 0.0, 1.0, 0.4]],
+                                      'viewmodel': {'top': 0.5, 'bottom': 0.95}})
+        self.assertEqual(targets_from([det(0.9, 100, 100, 100, 300)], W, H, p), [])
+        self.assertEqual(targets_from([det(0.9, 1100, 50, 1200, 200)], W, H, p), [])      # 중심이 exclude 안
+        self.assertEqual(targets_from([det(0.9, 200, 450, 500, 720)], W, H, p), [])       # 아래에서 올라온 손
+        self.assertEqual(len(targets_from([det(0.9, 200, 100, 500, 720)], W, H, p)), 1)   # 가까운 적은 위가 높다
+
+    def test_nan_score_is_dropped(self):
+        p = DetectorParams.from_spec(SPEC)
+        self.assertEqual(targets_from([det(float('nan'), 0, 0, 100, 100)], W, H, p), [])
+
+
+class PerceptionTest(unittest.TestCase):
+    def make(self, model, **spec):
+        self.clock, self.source, self.bb, self.events = FakeClock(), FakeSource(), Blackboard(), []
+        return DetectorPerception(self.source, self.bb, {**SPEC, **spec}, model=model, clock=self.clock,
+                                  emit=lambda *a: self.events.append(a))
+
+    def test_step_writes_targets(self):
+        d = self.make(FakeModel([det(0.9, 100, 100, 200, 400)]))
+        self.assertIsNone(d.step())
+        self.source.put(7, t_ns=123)
+        value = d.step()
+        self.assertEqual(self.bb.get('targets'), value)
+        self.assertEqual((value['frame_id'], value['t_ns'], value['hfov_deg']), (7, 123, 80.0))
+        self.assertEqual(len(value['items']), 1)
+        self.assertEqual(self.events[0][:2], ('perception', 'detect'))
+
+    def test_same_frame_is_skipped_and_empty_result_is_written(self):
+        model = FakeModel([])
+        d = self.make(model)
+        self.source.put(1)
+        self.assertEqual(d.step()['items'], [])
+        self.assertIsNone(d.step())
+        self.assertEqual(model.calls, 1)
+
+    def test_events_are_rate_limited(self):
+        d = self.make(FakeModel([]))
+        for i, ms in enumerate((0, 100, 600)):
+            self.clock.now_ms = ms
+            self.source.put(i)
+            d.step()
+        self.assertEqual(len(self.events), 2)
+
+    def test_error_keeps_previous_value_and_thread_survives(self):
+        model = FakeModel([det(0.9, 100, 100, 200, 400)])
+        d = self.make(model)
+        self.source.put(1)
+        first = d.step()
+        model.error = RuntimeError('boom')
+        self.source.put(2)
+        self.assertIsNone(d.step())
+        self.assertEqual(self.bb.get('targets'), first)
+        self.assertEqual((d.stats()['errors'], d.available), (1, True))
+
+    def test_unavailable_stops(self):
+        d = self.make(FakeModel(error=DetectorUnavailable('no gpu')))
+        self.source.put(1)
+        self.assertIsNone(d.step())
+        self.assertFalse(d.available)
+        d.start()
+        self.assertIsNone(d._thread)
+
+    def test_start_stop_thread(self):
+        source, bb = FakeSource(), Blackboard()
+        source.put(1)
+        d = DetectorPerception(source, bb, {**SPEC, 'hz': 50}, model=FakeModel([]))
+        d.start()
+        until = time.time() + 5
+        while bb.get('targets') is None and time.time() < until:
+            time.sleep(0.01)
+        d.stop()
+        self.assertEqual(bb.get('targets')['frame_id'], 1)
+        self.assertFalse(d._thread.is_alive())
+
+
+class SignalsTest(unittest.TestCase):
+    def make(self, model, **spec):
+        self.clock = FakeClock()
+        fn = make_signals({**SPEC, **spec}, model=model, clock=self.clock, start=False)
+        return fn, np.zeros((H, W, 3), dtype=np.uint8)
+
+    def test_bundle_picks_target_nearest_to_center(self):
+        fn, image = self.make(FakeModel([det(0.95, 0, 200, 100, 500), det(0.6, 600, 300, 680, 500)]))
+        self.assertEqual(fn(image), {})                          # 아직 결과 없음
+        fn.perception.step()
+        s = fn(image)
+        self.assertEqual((s['target_seen'], s['target_count']), (True, 2))
+        self.assertAlmostEqual(s['target_x'], 0.5)
+        self.assertEqual(s['target_yaw'], 0.0)
+        self.assertEqual(len(s['targets']['items']), 2)
+        self.assertNotIn('enemy_seen', s)                        # 옛 발사 근거 이름으로 새지 않는다
+
+    def test_empty_result_is_whole_bundle(self):
+        fn, image = self.make(FakeModel([]))
+        fn(image)
+        fn.perception.step()
+        s = fn(image)
+        self.assertEqual((s['target_seen'], s['target_count'], s['target_x']), (False, 0, -1.0))
+
+    def test_stale_result_gives_nothing(self):
+        fn, image = self.make(FakeModel([]), max_age_ms=200)
+        fn(image)
+        fn.perception.step()
+        self.clock.now_ms = 201
+        self.assertEqual(fn(image), {})
+
+    def test_unavailable_reports_reason(self):
+        fn, image = self.make(FakeModel(error=DetectorUnavailable('no gpu')))
+        fn(image)
+        fn.perception.step()
+        self.assertEqual(fn(image), {'detector_error': 'DetectorUnavailable: no gpu'})
+
+    def test_check_and_hfov_from_card(self):
+        self.assertEqual(check({'model_dir': 'm', 'max_age_ms': 300}), [])
+        self.assertTrue(check({'max_age_ms': 0}))
+        card = type('C', (), {'camera': lambda self: {'hfov_deg': 70}})()
+        fn = make_signals({'model_dir': 'm'}, card, model=FakeModel(), start=False)
+        self.assertEqual(fn.perception.params.hfov_deg, 70)
+
+
+class ImportTest(unittest.TestCase):
+    def test_import_does_not_load_torch(self):
+        code = 'import sys; import agent.perception.detector; print("torch" in sys.modules, "transformers" in sys.modules)'
+        out = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=60,
+                             cwd=Path(__file__).resolve().parents[2], creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        self.assertEqual(out.stdout.strip(), 'False False', out.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()
