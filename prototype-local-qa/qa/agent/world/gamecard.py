@@ -1153,6 +1153,14 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                     out.append(f'{w}.combat.reticle_red: 객체여야 함')
                 else:
                     pos('combat.reticle_red', rr, 'streak', True)
+            fh = sec.get('fire_hold')
+            if fh is not None:                                  # 발사 키 누르고 있기(U10): 절이 있으면 켠다
+                if not isinstance(fh, dict):
+                    out.append(f'{w}.combat.fire_hold: 객체여야 함')
+                else:
+                    pos('combat.fire_hold', fh, 'gap_ms', False)
+                    if 'ms' in fh and (not _num(fh['ms']) or not 100 <= fh['ms'] <= 280):
+                        out.append(f'{w}.combat.fire_hold.ms: 100..280이어야 함')
             ht = sec.get('hit_turn')
             if ht is not None:                                  # 맞은 쪽으로 돌기(U4b): 절이 있으면 켠다
                 if not isinstance(ht, dict):
