@@ -142,6 +142,12 @@ class ThreatClauseTest(unittest.TestCase):
             self.assertEqual(validate_card(self.card({'enabled': False, 'policy': 'fight'})), [])
             self.assertEqual(validate_card(self.card({'policy': 'x'})), ['mission.threat: policy: fight여야 함'])
 
+    def test_check_that_raises_is_a_problem(self):
+        fake = types.ModuleType('agent.control.threat')
+        fake.check = lambda spec: spec['없는 키']
+        with mock.patch.dict(sys.modules, {'agent.control': types.ModuleType('agent.control'), 'agent.control.threat': fake}):
+            self.assertIn('검사할 수 없음', ' '.join(validate_card(self.card({'enabled': False}))))
+
     def test_without_the_module_only_a_disabled_clause_passes(self):
         with mock.patch.dict(sys.modules, {'agent.control': None, 'agent.control.threat': None}):
             self.assertEqual(validate_card(self.card({'enabled': False, 'policy': 'fight'})), [])

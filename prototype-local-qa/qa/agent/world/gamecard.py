@@ -1237,13 +1237,13 @@ def _check_threat(sec: dict, out: list[str]) -> None:
         out.append('mission.threat.enabled: true 또는 false여야 함')
     try:
         from agent.control.threat import check
-    except ModuleNotFoundError as e:
-        if e.name not in ('agent.control', 'agent.control.threat'):
-            raise
-        if sec.get('enabled') is True:
-            out.append('mission.threat.enabled: 위협 대응 제어기(agent.control.threat)가 없음')
-        return
-    out.extend(f'mission.threat: {p}' for p in check(sec))
+        out.extend(f'mission.threat: {p}' for p in check(sec))
+    except Exception as e:                  # 카드 검증은 어떤 입력에도 예외를 내지 않는다
+        if isinstance(e, ModuleNotFoundError) and e.name in ('agent.control', 'agent.control.threat'):
+            if sec.get('enabled') is True:
+                out.append('mission.threat.enabled: 위협 대응 제어기(agent.control.threat)가 없음')
+        else:
+            out.append(f'mission.threat: 검사할 수 없음({type(e).__name__}: {e})')
 
 
 def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: list[str]) -> None:
