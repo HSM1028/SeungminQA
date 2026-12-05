@@ -361,6 +361,26 @@ class FireTest(unittest.TestCase):
         self.assertEqual(cmd.aim_err, (1.0, 0.5))
         self.assertEqual(self.one((marker(2.5),), tap_ok=True).trigger, 'tap')    # 작은 보정(1.75도)과 같은 틱
 
+    def test_tap_on_a_qualified_chevron_within_two_degrees(self):
+        mark = Seen(0.0, 0.0, 'weak', True)
+        cmd = self.one((mark,), chevron_ok=True)
+        self.assertEqual((cmd.trigger, cmd.why), ('tap', 'chevron'))
+        self.assertEqual(self.one((mark,)).trigger, 'none')                                   # 어댑터의 문이 닫힘
+        self.assertEqual(self.one((Seen(2.5, 0.0, 'weak', True),), chevron_ok=True).trigger, 'none')   # 2도 밖
+        self.assertEqual(self.one((weak(0.0),), chevron_ok=True).trigger, 'none')             # 문을 못 채운 갈매기표
+        self.assertEqual(self.one((det(0.0),), chevron_ok=True).trigger, 'none')
+
+    def test_chevron_only_hostility_fades_and_opens_no_seek_or_strafe(self):
+        core = ThreatCore(Params(strafe=True))
+        cmd = core.step(make(0, (Seen(10.0, 0.0, 'weak', True),)))
+        self.assertEqual((cmd.mode, cmd.strafe), ('track', None))
+        cmd = core.step(make(100, yaw=90.0))                          # 화면 밖: 찾아 돌지 않는다
+        self.assertEqual((cmd.mode, cmd.dyaw_deg, seeks(cmd)), ('idle', 0.0, []))
+        core = ThreatCore(Params())
+        core.step(make(0, (Seen(0.0, 0.0, 'weak', True),)))
+        modes = [core.step(make(n * 100, (weak(0.0),))).mode for n in range(1, 60)]
+        self.assertEqual(modes[-1], 'idle')                            # 문을 못 채우면 적대가 풀리고 unconfirmed 한도가 다시 선다
+
     def test_tap_gates(self):
         self.assertEqual(self.one((marker(4.0),), tap_ok=True).trigger, 'none')   # 정렬 안이어도 회전 2.8도
         self.assertEqual(self.one((marker(8.0),), tap_ok=True).trigger, 'none')

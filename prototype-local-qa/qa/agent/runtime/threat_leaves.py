@@ -35,7 +35,7 @@ from agent.perception.depth import depth_cues
 from agent.perception.vocab import read as _read
 from agent.runtime.leaves import DEFAULT_LOOK, _key, _send_look, look_units
 from agent.runtime.mission_combat import (CYAN_HOLD_MS, GLITCH_CLASSES, _ammo_empty, _ammo_reloading, _can_fire, _can_steer,
-                                          _chevron_target, _config, _cyan_blocked, _cyan_held, _cyan_locked, _finite, _frame_fresh,
+                                          _chevron_armed, _chevron_target, _config, _cyan_blocked, _cyan_held, _cyan_locked, _finite, _frame_fresh,
                                           _hold_open, _hold_red, _hp_dead, _input_rest, _note_pitch, _pending, _red_unlocks,
                                           _reticle_red_n, _set_cyan_lock, _set_pending, _signals, _skull_target)
 from agent.runtime.mission_crouch import stand_before_move
@@ -235,8 +235,12 @@ def _gather(ctx, dets: list) -> tuple:
         i = _attach(signals, x_name, y_name, dets, used)
         if i is not None:
             used.add(i)
+            own = (yaw, pitch)
             yaw, pitch, score, box = dets[i]
-        mark = threat.Seen(yaw=yaw, pitch=pitch, src=src, hostile=src == 'marker', score=score, box=box)
+            if src == 'weak' and _chevron_armed(ctx):
+                yaw, pitch = own                       # 쏠 수 있는 갈매기표는 기존 U3처럼 표시의 조준점을 겨눈다
+        hostile = src == 'marker' or _chevron_armed(ctx)   # 갈매기표는 기존 U3 문(체력·피격·해골 없음·연속 2)을 채울 때만
+        mark = threat.Seen(yaw=yaw, pitch=pitch, src=src, hostile=hostile, score=score, box=box)
         skull = mark if src == 'marker' else skull
         markers.append(mark)
         seen.append(mark)
@@ -427,6 +431,9 @@ class ThreatControl:
         tap_ok = (may and skull is not None and self._aligned(skull, moved)
                   and not red_holds                                  # 연속 빨강이면 누름의 몫이다(간격을 탭으로 메우지 않는다)
                   and self._tap_open(ctx))
+        chevron = next((m for m in markers if m.src == 'weak' and m.hostile), None)
+        chevron_ok = (may and chevron is not None and self._aligned(chevron, moved, threat.CHEVRON_ALIGN_DEG)
+                      and not red_holds and self._tap_open(ctx))
         hit_deg, hit_behind = _hit(ctx)
         cues = depth_cues(ctx.snap, ctx.now_ns)
         reticle = signals.get('reticle_state')
@@ -436,11 +443,11 @@ class ThreatControl:
             seen=tuple(seen), reticle=reticle if isinstance(reticle, str) else None, red_streak=_red_streak(ctx, obs),
             hit_deg=hit_deg, hit_behind=hit_behind, target_recent=_target_recent(ctx), hold_ok=bool(hold_ok), tap_ok=bool(tap_ok),
             side_open=(cues['side_open_left'], cues['side_open_right']), blocked=ctx.bb.get('blocked') is True,
-            rest=_input_rest(ctx) or self._resting(ctx))
+            rest=_input_rest(ctx) or self._resting(ctx), chevron_ok=bool(chevron_ok))
 
-    def _aligned(self, mark, moved: tuple) -> bool:
-        """프레임 뒤에 돈 만큼(moved = yaw, pitch) 보상한 표시가 align_deg 안이다."""
-        limit = self._cfg['align_deg']
+    def _aligned(self, mark, moved: tuple, within: Optional[float] = None) -> bool:
+        """프레임 뒤에 돈 만큼(moved = yaw, pitch) 보상한 표시가 align_deg(within이 더 좁으면 within) 안이다."""
+        limit = self._cfg['align_deg'] if within is None else min(within, self._cfg['align_deg'])
         return abs(mark.yaw - moved[0]) <= limit and abs(mark.pitch - moved[1]) <= limit
 
     def _cyan_gate(self, ctx, markers: list, moved: tuple, new_frame: bool) -> bool:
@@ -534,13 +541,13 @@ class ThreatControl:
                 self._reject(ctx)
                 return
             why = 'red'
-        elif cmd.trigger == 'tap' and inp.tap_ok:
+        elif cmd.trigger == 'tap' and (inp.chevron_ok if cmd.why == 'chevron' else inp.tap_ok):
             if not ctx.actuator.send(Intent('tap', key=cfg['fire_key'], ms=cfg['fire_ms'], tag='fire')):
                 self._reject(ctx)
                 return
             if cfg['fire_hold'] is not None:
                 note_tap(ctx, cfg['fire_ms'])
-            why = 'marker'
+            why = cmd.why or 'marker'
         else:
             return
         self._shots += 1

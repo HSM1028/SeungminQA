@@ -98,6 +98,10 @@ class StubCore:
         return {'tracks': 3, 'drops': 1}
 
 
+CHEVRON = {'reticle_state': 'unknown', 'hp': 100, 'enemy_chevron': True, 'enemy_chevron_yaw': 0.0,
+           'enemy_chevron_pitch': 0.0, 'enemy_chevron_x': 0.5, 'enemy_chevron_y': 0.45}
+
+
 class Rig:
     """가짜 ctx. rig 자체가 Actuator다(TrackingActuator처럼 look_dx_total·last_look_ns·held를 둔다)."""
 
@@ -517,20 +521,49 @@ class FireGateTest(StubBase):
                     self.assertFalse(any(i.hold_ok or i.tap_ok for i in self.core.inputs))
                     self.assertFalse(any(s.hostile for i in self.core.inputs for s in i.seen))
 
-    def test_aligned_chevron_without_red_never_fires(self):
-        sig = {'reticle_state': 'unknown', 'hp': 100, 'enemy_chevron': True, 'enemy_chevron_yaw': 0.0,
-               'enemy_chevron_pitch': 0.0, 'enemy_chevron_x': 0.5, 'enemy_chevron_y': 0.45}
+    def chevron_shot(self, sig=None, hit_age_ms=0, streak=3, setup=None):
+        """U3 문을 채운 갈매기표에 코어가 chevron 탭을 냈을 때 어댑터가 보낸 발사 의도."""
+        sig = dict(CHEVRON, **(sig or {}))
         rig = self.started(**sig)
-        for trigger in ('hold', 'tap'):
-            self.core.cmd = threat.Command(trigger=trigger)
-            for _ in range(3):
-                rig.observe(**sig)
-                rig.bb.set('hit_ns', rig.now())
-                rig.bb.set('chevron_track', {'frame_id': rig.frame, 'n': 3, 'x': 0.5, 'y': 0.45})
-                rig.tick()
-        self.assertEqual(fire_intents(rig.all_sent), [])
+        rig.observe(**sig)
+        if hit_age_ms is not None:
+            rig.bb.set('hit_ns', rig.now() - hit_age_ms * MS)
+        rig.bb.set('chevron_track', {'frame_id': rig.frame, 'n': streak, 'x': 0.5, 'y': 0.45})
+        if setup:
+            setup(rig)
+        self.core.cmd = threat.Command(trigger='tap', why='chevron')
+        return rig, fire_intents(rig.tick()[1])
+
+    def test_chevron_tap_when_the_existing_gate_is_met(self):
+        rig, sent = self.chevron_shot()
+        self.assertEqual([(i.kind, i.ms, i.tag) for i in sent], [('tap', 80, 'fire')])
+        self.assertEqual(rig.kinds('ctrl_fire')[0]['why'], 'chevron')
         mark = self.core.inputs[-1].seen[0]
-        self.assertEqual((mark.src, mark.hostile), ('weak', False))
+        self.assertEqual((mark.src, mark.hostile), ('weak', True))
+
+    def test_a_firing_chevron_keeps_its_own_aim_point_on_a_box(self):
+        def boxed(rig):
+            rig.bb.set('obs', with_targets(rig, [detection(1.0, 6.0)]))
+        self.chevron_shot(setup=boxed)
+        mark = self.core.inputs[-1].seen[0]
+        self.assertEqual((mark.src, mark.yaw, mark.pitch), ('weak', 0.0, 0.0))
+        self.assertIsNotNone(mark.box)
+
+    def test_each_closed_gate_blocks_the_chevron_tap(self):
+        cases = {
+            'combat off': dict(sig={'combat': False}), 'hp unread': dict(sig={'hp': MISSING}), 'hp 0': dict(sig={'hp': 0}),
+            'hp dead': dict(setup=_hp_dead_flag), 'no hit': dict(hit_age_ms=None), 'old hit': dict(hit_age_ms=3100),
+            'streak 1': dict(streak=1), 'cyan': dict(sig={'reticle_state': 'cyan'}), 'locked': dict(setup=_locked),
+            'menu': dict(setup=_menu), 'stale': dict(setup=_stale), 'empty': dict(setup=_empty),
+            'interval': dict(setup=_just_fired), 'pressing': dict(setup=_pressing),
+            'off aim': dict(sig={'enemy_chevron_yaw': 3.0}), 'low': dict(sig={'enemy_chevron_pitch': 3.0}),
+            'skull seen': dict(sig={'enemy_seen': True, 'enemy_yaw': 20.0, 'enemy_pitch': 0.0}),
+        }
+        for name, case in cases.items():
+            with self.subTest(gate=name):
+                rig, sent = self.chevron_shot(**case)
+                self.assertEqual(sent, [])
+                self.assertFalse(self.core.inputs and self.core.inputs[-1].chevron_ok)
 
 
 # ---------------------------------------------------------------- 입력 모으기
@@ -784,14 +817,25 @@ class RealCoreTest(Base):
         self.assertTrue(shots)
         self.assertTrue(all(i.kind == 'tap' for i in shots))
 
-    def test_detector_or_chevron_alone_never_fire(self):
+    def test_chevron_after_a_recent_hit_is_aimed_and_tapped(self):
+        rig, tree = Rig(), self.tree()
+        for _ in range(60):
+            rig.observe(**CHEVRON)
+            rig.bb.set('chevron_track', {'frame_id': rig.frame, 'n': 3, 'x': 0.5, 'y': 0.45})
+            rig.bb.set('hit_ns', rig.now())
+            tree.tick(rig.ctx())
+        shots = fire_intents(rig.all_sent)
+        self.assertGreater(len(shots), 5)                      # 3초(unconfirmed_ms) 뒤에도 놓지 않는다
+        self.assertTrue(all(i.kind == 'tap' for i in shots))
+        self.assertGreater(shots and rig.bb.get('combat_fire_ns'), T0_MS * MS + 4000 * MS)
+
+    def test_detector_or_chevron_without_a_hit_never_fire(self):
         rig, tree = Rig(), self.tree()
         for _ in range(30):
             sig = {'reticle_state': 'unknown', 'enemy_seen': False, 'target_seen': True, 'hp': 100, 'enemy_chevron': True,
                    'enemy_chevron_yaw': 0.0, 'enemy_chevron_pitch': 0.0, 'enemy_chevron_x': 0.5, 'enemy_chevron_y': 0.45}
             rig.observe(**sig)
             rig.bb.set('chevron_track', {'frame_id': rig.frame, 'n': 3, 'x': 0.5, 'y': 0.45})
-            rig.bb.set('hit_ns', rig.now())
             rig.bb.set('obs', with_targets(rig, [detection(0.0, 0.0)]))
             tree.tick(rig.ctx())
         self.assertEqual(fire_intents(rig.all_sent), [])

@@ -105,7 +105,10 @@ REGAIN_S = 3.0
 REGAIN_DEG = 8.0
 EPS_DEG = 0.1                    # M6 각도 비교의 반올림 여유
 EPS_MS = 0.5                     # M6·M8 시간 비교의 반올림 여유
-EVIDENCE_FAULTS = ('no_red', 'no_marker')
+EVIDENCE_FAULTS = ('no_red', 'no_marker', 'no_hp', 'hit_old')
+CHEVRON_STREAK = 2               # M6 갈매기표 근거(기존 U3): 연속 관측 수, 피격 뒤 시간, 정렬 각
+CHEVRON_HIT_MS = 3000
+CHEVRON_ALIGN_DEG = 2.0
 # 제어기가 대신하는 가지의 기록 이름. 'look(기타)'에는 대신하는 회전과 경로 회전이 섞여 있어 넣지 않는다.
 REPLACED_NAMES = ('engage', 'hit_turn', 'cover_turn', 'retreat', 'relocate', 'skill')
 
@@ -583,14 +586,24 @@ def fire_violations(ctx, cfg: dict, kind: str, *, moved: tuple = (0.0, 0.0), tur
         if since_end_ms is not None and cfg['fire_hold'] is not None and since_end_ms < cfg['fire_hold']['gap_ms'] - EPS_MS:
             out.append('hold_gap')
         return out
-    if signals.get('enemy_seen') is not True:
+    skull = signals.get('enemy_seen') is True
+    prefix = 'enemy' if skull else 'enemy_chevron'
+    track, obs = ctx.bb.get('chevron_track') or {}, ctx.snap.get('obs')
+    if not skull and not (signals.get('enemy_chevron') is True and obs is not None and track.get('frame_id') == obs.frame_id
+                          and (track.get('n') or 0) >= CHEVRON_STREAK):
         out.append('no_marker')
     else:
-        aims = [(signals.get('enemy_yaw'), signals.get('enemy_pitch'))]
-        i = _attach(signals, 'enemy_x', 'enemy_y', list(dets), set())
+        if not skull:
+            hp, hit = signals.get('hp'), ctx.bb.get('hit_ns')
+            if not isinstance(hp, (int, float)):
+                out.append('no_hp')
+            if not isinstance(hit, (int, float)) or not 0 <= (ctx.now_ns - hit) / 1e6 <= CHEVRON_HIT_MS:
+                out.append('hit_old')
+        aims = [(signals.get(prefix + '_yaw'), signals.get(prefix + '_pitch'))]
+        i = _attach(signals, prefix + '_x', prefix + '_y', list(dets), set()) if skull else None
         if i is not None:                             # 박스에 붙은 해골은 박스의 조준점을 겨눈다(§3.3)
             aims.append(dets[i][:2])
-        limit = cfg['align_deg'] + EPS_DEG
+        limit = (cfg['align_deg'] if skull else min(cfg['align_deg'], CHEVRON_ALIGN_DEG)) + EPS_DEG
         if not any(isinstance(y, (int, float)) and isinstance(p, (int, float))
                    and abs(y - moved[0]) <= limit and abs(p - moved[1]) <= limit for y, p in aims):
             out.append('marker_off')

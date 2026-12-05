@@ -15,7 +15,7 @@ from unittest import mock
 from agent.bt import TickContext
 from agent.contracts import MAX_MOVE, Belief, Blackboard, Intent, Observation, null_emit
 from agent.harness.recorder import frame_name
-from agent.runtime.mission_combat import _config
+from agent.runtime.mission_combat import CHEVRON_HIT_MS, CHEVRON_STREAK, _config
 from agent.spikes import threat_replay
 from agent.spikes.threat_replay import (CARD_PATH, ControllerReplay, Ev, acts_from, apply_cuts, branch_namer, card_reader,
                                         combat_windows, controller_markdown, controller_session, crouch_double_taps,
@@ -422,6 +422,31 @@ class FireViolationTest(unittest.TestCase):
         self.assertEqual(self.check(self.ctx(), 'hold', turn_deg=2.5, pressed=True, since_end_ms=20.0),
                          ['turn', 'pressing', 'hold_gap'])
         self.assertEqual(self.check(self.ctx(), 'tap', since_fire_ms=0.0), ['tap_interval'])
+
+    def test_chevron_tap_needs_streak_hp_recent_hit_and_two_degrees(self):
+        base = {'reticle_state': 'unknown', 'enemy_seen': False, 'enemy_chevron': True, 'enemy_chevron_yaw': 0.0,
+                'enemy_chevron_pitch': 0.0, 'enemy_chevron_x': 0.5, 'enemy_chevron_y': 0.45, 'hp': 100}
+
+        def run(n=2, hit=True, **sig):
+            ctx = self.ctx(**{**base, **sig})
+            ctx.bb.set('chevron_track', {'frame_id': 1, 'n': n})
+            if hit:
+                ctx.bb.set('hit_ns', 10**9)
+            ctx = TickContext(ctx.bb, ctx.bb.snapshot(), ctx.now_ns, None, null_emit, ctx.services)
+            return self.check(ctx, 'tap')
+
+        self.assertEqual(run(), [])
+        self.assertEqual(run(n=1), ['no_marker'])
+        self.assertEqual(run(hit=False), ['hit_old'])
+        self.assertEqual(run(hp=None), ['no_hp'])
+        self.assertEqual(run(enemy_chevron_yaw=3.0), ['marker_off'])
+        on_box = ((0.0, 0.0, 0.9, (0.45, 0.4, 0.55, 0.8)),)             # 붙은 박스의 점만 2도 안이면 근거가 아니다
+        ctx = self.ctx(**{**base, 'enemy_chevron_yaw': 3.0})
+        ctx.bb.set('chevron_track', {'frame_id': 1, 'n': 2})
+        ctx.bb.set('hit_ns', 10**9)
+        ctx = TickContext(ctx.bb, ctx.bb.snapshot(), ctx.now_ns, None, null_emit, ctx.services)
+        self.assertEqual(self.check(ctx, 'tap', dets=on_box), ['marker_off'])
+        self.assertEqual((threat_replay.CHEVRON_STREAK, threat_replay.CHEVRON_HIT_MS), (CHEVRON_STREAK, CHEVRON_HIT_MS))
 
     def test_tap_needs_aligned_marker_after_own_turn_or_on_its_box(self):
         ctx = self.ctx(reticle_state='unknown', enemy_yaw=8.0)
