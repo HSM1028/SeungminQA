@@ -68,6 +68,8 @@ def main(argv=None) -> int:
 
     summ = sub.add_parser('summarize', help='세션 폴더의 지표를 다시 계산한다')
     summ.add_argument('session_dir')
+    summ.add_argument('--progress', choices=('v1', 'v2'), default='v1',
+                      help='M1·M2의 진행 정의. v1은 기록된 progress 사건, v2는 새 장면(metrics/continuity.py)')
 
     args = parser.parse_args(argv)
     if args.command == 'research':
@@ -90,7 +92,12 @@ def main(argv=None) -> int:
         from agent.metrics import continuity
         from agent.timeline.store import read_events
         events = read_events(str(Path(args.session_dir) / 'timeline.jsonl'))
-        print(json.dumps(continuity.summarize(events), ensure_ascii=False, indent=2, default=str))
+        try:
+            result = continuity.summarize(events, progress=args.progress)
+        except continuity.NoSceneHashes as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
         return 0
     if (args.map_in or args.map_out) and not args.map_key:
         parser.error('--map-in, --map-out에는 --map-key가 필요합니다')
