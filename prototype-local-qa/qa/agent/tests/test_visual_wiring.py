@@ -1,8 +1,10 @@
-"""화면 탐색 연결 시험. 카드의 map.explorer가 visual일 때만 새 지각(신호·깊이)과 새 탐색 잎이 조립되는지 본다.
+"""화면 탐색 연결 시험. 카드의 map.explorer가 visual일 때만 새 지각(신호·깊이)과 새 탐색 잎이 조립되는지 본다
+(깊이 지각만은 perception.depth 절이 있으면 지도 없이도 켜진다. DepthWithoutMapTest).
 가상 게임과 가짜 깊이 지각만 쓴다(torch 없이 돈다)."""
 import json
 import threading
 import unittest
+from pathlib import Path
 
 from agent.bt import validate_tree
 from agent.contracts import EVENT_DATA
@@ -11,7 +13,7 @@ from agent.runtime import trees
 from agent.runtime.agent import Agent
 from agent.tests.simgame import FakeClock, SimGame, sim_card
 from agent.timeline.bus import TimelineBus
-from agent.world.gamecard import GameCard
+from agent.world.gamecard import GameCard, validate_card
 from agent.world.spatial import OPEN_MIN
 
 
@@ -35,7 +37,7 @@ class FakeDepth:
     def step(self) -> None:
         self.frame_id += 1
         self.bb.set('view', {'t_ns': self.clock(), 'frame_id': self.frame_id,
-                             'strips': list(self.strips), 'hfov_deg': 107.5})
+                             'strips': list(self.strips), 'grid': [[1.0] * 16 for _ in range(9)], 'hfov_deg': 107.5})
 
     def start(self) -> None:
         self.started += 1
@@ -200,6 +202,70 @@ class WorldModelOffTest(unittest.TestCase):
         rig = Rig(GameCard.from_dict(card))
         self.assertIsNone(rig.agent.depth)
         self.assertIsNone(rig.agent.space)
+
+
+def depth_only_card(**depth) -> GameCard:
+    """지도(map)도 화면 탐색도 없이 perception.depth 절만 있는 카드(12-05 T1-1 사이버펑크 모양)."""
+    card = sim_card()
+    card['perception'] = {'depth': dict(depth)}
+    return GameCard.from_dict(card)
+
+
+class DepthWithoutMapTest(unittest.TestCase):
+    def test_depth_section_alone_builds_a_depth_perception_from_the_card(self):
+        rig = Rig(depth_only_card(hz=5, fp16=False, short_side=252, grid=[8, 4], hfov_deg=80), depth=None)
+        dp = rig.agent.depth
+        self.assertIsInstance(dp, DepthPerception)
+        self.assertIsNone(rig.agent.space)                       # 지도는 여전히 안 만든다
+        self.assertEqual((dp._grid, dp._hfov_deg, dp._period_ns), ((8, 4), 80.0, int(1e9 / 5)))
+        self.assertEqual((dp._model._fp16, dp._model._short_side), (False, 252))
+        self.assertIsNotNone(rig.agent.report()['depth_perception'])
+
+    def test_card_defaults_fill_the_rest(self):
+        dp = Rig(depth_only_card(), depth=None).agent.depth
+        self.assertEqual((dp._grid, dp._strips, dp._hfov_deg), ((16, 9), 16, 107.5))   # hfov는 카메라 기본값
+        self.assertTrue(dp._model._fp16)
+
+    def test_given_depth_is_used_and_started_on_run(self):
+        rig = Rig(depth_only_card(), inline=False)
+        self.assertIs(rig.agent.depth, rig.fake)
+        stop = threading.Event()
+        stop.set()
+        rig.agent.run(stop)
+        self.assertEqual((rig.fake.started, rig.fake.stopped), (1, 1))
+
+    def test_sectors_map_with_a_depth_section_turns_depth_on_without_visual_parts(self):
+        card = card_with('sectors', open_min=0.62)                     # 지도는 있고 explorer는 sectors
+        rig = Rig(card, depth=None)
+        self.assertIsInstance(rig.agent.depth, DepthPerception)
+        self.assertIn('explore_unvisited', explore_map_spec(rig.agent))
+        self.assertNotIn('explore_visual', explore_map_spec(rig.agent))
+
+    def test_bad_card_values_fail_at_assembly(self):
+        for bad in ({'fp16': 'false'}, {'grid': 16}, {'grid': [16.7, 9]}, {'hfov_deg': -5}):
+            with self.subTest(**bad), self.assertRaises(ValueError):
+                Rig(depth_only_card(**bad), depth=None)
+
+    def test_false_or_world_model_off_builds_none(self):
+        self.assertIsNone(Rig(depth_only_card(), depth=False).agent.depth)
+        self.assertIsNone(Rig(depth_only_card(), depth=None, world_model=False).agent.depth)
+
+    def test_tree_and_signals_do_not_change_with_depth_on(self):
+        rig = Rig(depth_only_card())
+        off = Rig(GameCard.from_dict(sim_card())).agent
+        self.assertEqual(json.dumps(rig.agent.library, sort_keys=True), json.dumps(off.library, sort_keys=True))
+        rig.run(20)
+        signals = rig.agent.bb.get('obs').signals
+        for name in ('near_wall', 'prompt_on', 'door_seen'):         # 화면 탐색 신호는 visual에서만 붙는다
+            self.assertNotIn(name, signals)
+        self.assertEqual(rig.agent.bb.get('view')['frame_id'], 20)   # 깊이는 bb.view까지 온다
+
+    def test_cyberpunk_card_turns_depth_on(self):
+        card = GameCard.load(str(Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json'))
+        cfg = card.depth()
+        self.assertIsNone(card.map_config())
+        self.assertEqual((cfg['hz'], cfg['fp16'], cfg['short_side'], cfg['grid'], cfg['hfov_deg']), (5, True, 308, [16, 9], 80))
+        self.assertEqual(validate_card(card.data), [])
 
 
 if __name__ == '__main__':

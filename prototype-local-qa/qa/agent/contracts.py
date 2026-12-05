@@ -312,6 +312,11 @@ CARD_KEYS = {
         'motion을 쓸 때는 지금 값 그대로. 값은 spikes/motion_dist.py로 기록에서 고른다. '
         '칸은 64x36 회색조 썸네일의 칸이고(1280x720에서 20px), include·exclude 모두 사각형과 조금이라도 겹치는 칸을 '
         '포함·제외한다. 앞 프레임이 없으면 0(motion과 같다), 남는 칸이 없으면 self_motion을 내지 않는다',
+    'perception.depth':
+        '{"model"?: Hugging Face 깊이 모델 이름, "short_side"?: 정수(기본 308), "hz"?: 양수(기본 5), "strips"?: 정수(기본 16), '
+        '"grid"?: [열, 행] 1 이상 정수 둘(기본 [16, 9]), "fp16"?: bool(기본 true), "hfov_deg"?: 0..180(기본 map.camera.hfov_deg), '
+        '"open_min"·"near_stop"·"near_frames"·"near_strips"?: 화면 탐색 문턱} 있으면(월드모델이 켜졌을 때) 지도·explorer 없이도 '
+        '깊이 지각 스레드가 돌아 bb.view(strips·grid)를 쓴다. grid·fp16·hfov_deg가 틀리면 조립 때 ValueError (depth())',
     'perception.place_stuck':
         '{"max_bits": 0..64 정수, "after_ms": 1000..120000 정수} 이동 키를 누르는 동안 신호 place(장면 해시)가 창 시작 해시에서 '
         'max_bits 이하로 after_ms 이어지면 화면 변화와 상관없이 StuckMonitor가 막힘으로 본다(그림자·빛이 움직여 self_motion이 '
@@ -578,8 +583,9 @@ class Blackboard:
                                    'ms': 시작부터 걸린 시간, 't_ns': 잎의 now_ns}. bt/route_heading_end와 같은 값. LoopHeading이 읽는다
       target         dict | None   SLM이 답한 대상의 방향 {'target', 'where', 't_ns'}
       target_doubt   dict | None   그 답을 믿지 않는 기간 {'objective', 'fails', 'until_ns'}. doubt_target이 쓴다
-      view           dict | None   깊이 지각이 쓰는 최신 깊이 {'t_ns', 'frame_id', 'strips': [float × 16], 'hfov_deg'}.
-                                   strips[k]는 왼쪽부터 k번째 세로 띠에서 가장 먼 곳의 점수(0..1, 클수록 멀다)
+      view           dict | None   깊이 지각이 쓰는 최신 깊이 {'t_ns', 'frame_id', 'strips': [float × 16], 'grid': [[float × 16] × 9], 'hfov_deg'}.
+                                   strips[k]는 왼쪽부터 k번째 세로 띠에서 가장 먼 곳의 점수(0..1, 클수록 멀다).
+                                   grid[r][c]는 위에서 r행·왼쪽에서 c열 칸의 상대 역깊이(약 1이면 발밑 앞 바닥, 클수록 가깝다, 0에 가까우면 멀다)
       place_vec      dict | None   장면 서술자 {'t_ns', 'frame_id', 'vec': float32 (D,)}. 지각 스레드가 쓰고 MapMonitor가 읽는다
       cues           dict          {kind: {'t_ns','x','z','dist','heading','u','v','area'}} 마지막으로 확정된 표지 관측.
                                    표지 감시자가 쓰고 접근 잎이 읽는다(읽는 쪽이 t_ns로 나이를 본다)

@@ -9,7 +9,7 @@ import numpy as np
 
 from agent.contracts import Blackboard, Frame
 from agent.perception import depth
-from agent.perception.depth import DepthPerception, DepthUnavailable, strips_from_disparity
+from agent.perception.depth import GRID, DepthPerception, DepthUnavailable, grid_from_disparity, strips_from_disparity
 
 H, W = 100, 200
 
@@ -113,13 +113,50 @@ class TestStripsFromDisparity(unittest.TestCase):
         self.assertTrue(all(v < 1e-3 for v in s))
 
 
+class TestGridFromDisparity(unittest.TestCase):
+    def test_shape_rows_then_columns(self):
+        g = grid_from_disparity(np.ones((90, 160)), cols=16, rows=9)
+        self.assertEqual(len(g), 9)
+        self.assertTrue(all(len(row) == 16 for row in g))
+        self.assertTrue(all(type(v) is float for row in g for v in row))
+
+    def test_uniform_is_one_and_far_left_is_small(self):
+        self.assertTrue(all(v == 1.0 for row in grid_from_disparity(np.full((90, 160), 5.0)) for v in row))
+        d = np.full((90, 160), 10.0)
+        d[:, :40] = 2.0                      # 왼쪽 4분의 1이 멀다(ref는 아래 가운데 10)
+        g = grid_from_disparity(d, cols=4, rows=2)
+        self.assertTrue(all(row == [0.2, 1.0, 1.0, 1.0] for row in g))
+
+    def test_near_object_is_above_one(self):
+        d = np.full((90, 160), 4.0)
+        d[:, :40] = 12.0                     # 왼쪽 벽(밴 옆면)이 발밑 바닥보다 가깝다
+        g = grid_from_disparity(d, cols=4, rows=3)
+        self.assertTrue(all(row[0] == 3.0 and row[1] == 1.0 for row in g))
+
+    def test_bad_values_do_not_raise(self):
+        d = left_far_disp()
+        d[10:20, :] = np.nan
+        d[50:55, 100:110] = np.inf
+        g = grid_from_disparity(d)
+        self.assertTrue(all(np.isfinite(v) and v >= 0.0 for row in g for v in row))
+        self.assertEqual(len(grid_from_disparity(np.zeros((90, 160)))), GRID[1])
+        self.assertTrue(all(v == 0.0 for row in grid_from_disparity(np.full((90, 160), -3.0)) for v in row))
+        d = np.full((90, 160), 5.0)
+        d[70:, 50:110] = 0.0                 # 아래 가운데(ref)가 0이고 나머지는 양수
+        self.assertTrue(all(0.0 <= v <= depth.GRID_MAX for row in grid_from_disparity(d) for v in row))
+        self.assertEqual(max(max(row) for row in grid_from_disparity(d)), depth.GRID_MAX)
+        self.assertEqual(len(grid_from_disparity(np.ones((3, 5)), cols=16, rows=9)), 9)
+
+
 class TestStep(unittest.TestCase):
     def test_blackboard_format(self):
         r = Rig(hfov_deg=100.0)
         r.source.put(7, t_ns=12_345)
         out = r.dp.step()
         view = r.bb.get('view')
-        self.assertEqual(set(view), {'t_ns', 'frame_id', 'strips', 'hfov_deg'})
+        self.assertEqual(set(view), {'t_ns', 'frame_id', 'strips', 'grid', 'hfov_deg'})
+        self.assertEqual((len(view['grid'][0]), len(view['grid'])), GRID)
+        self.assertEqual(view['grid'], grid_from_disparity(left_far_disp()))
         self.assertEqual(view['t_ns'], 12_345)
         self.assertEqual(view['frame_id'], 7)
         self.assertEqual(view['hfov_deg'], 100.0)
@@ -331,6 +368,25 @@ class TestConstruct(unittest.TestCase):
             DepthPerception(FakeSource(), Blackboard(), model=FakeModel(), hz=0)
         with self.assertRaises(ValueError):
             DepthPerception(FakeSource(), Blackboard(), model=FakeModel(), event_hz=0)
+
+    def test_grid_follows_argument_and_must_be_positive(self):
+        r = Rig(grid=(8, 4))
+        r.source.put(1)
+        g = r.dp.step()['grid']
+        self.assertEqual((len(g[0]), len(g)), (8, 4))
+        for bad in ((0, 9), (16,), (16, 9, 1), (16, -1), (16.7, 9), ('16', 9), (True, 9), 16, None):
+            with self.subTest(grid=bad), self.assertRaises(ValueError):
+                DepthPerception(FakeSource(), Blackboard(), model=FakeModel(), grid=bad)
+        self.assertEqual(Rig(grid=[8, 4]).dp._grid, (8, 4))          # 카드의 JSON 목록도 받는다
+
+    def test_fp16_and_hfov_must_have_the_right_type(self):
+        for kw in ({'fp16': 'false'}, {'fp16': 1}, {'hfov_deg': -5}, {'hfov_deg': 0}, {'hfov_deg': 180}, {'hfov_deg': True}):
+            with self.subTest(**kw), self.assertRaises(ValueError):
+                DepthPerception(FakeSource(), Blackboard(), model=FakeModel(), **kw)
+
+    def test_fp16_reaches_the_default_model(self):
+        self.assertTrue(DepthPerception(FakeSource(), Blackboard())._model._fp16)
+        self.assertFalse(DepthPerception(FakeSource(), Blackboard(), fp16=False)._model._fp16)
 
 
 class TestNoEagerTorch(unittest.TestCase):
