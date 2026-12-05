@@ -13,6 +13,8 @@ Candidate = dict
 _MOTION_STILL = 0.001
 _DARK_LIMIT = 0.97
 _BEARING_MOVED = 20.0  # 도. 정지 탐지에서 시점 입력 직후 미니맵 경로 방향이 이만큼 바뀌면 화면이 움직였다
+_SURE = 0.6            # 관측 확신 문턱(분류기 ChainClassifier의 min_confidence 기본값과 같다)
+_PRE_DEATH_NS = 10_000_000_000   # 사망 반복: 직전 게임 화면은 사망 앞 10초 안이어야 한다(실측 2.4~3.1초)
 
 
 def _cand(kind: str, severity: str, t0_ns: int, t1_ns: int, **detail: Any) -> Candidate:
@@ -379,7 +381,102 @@ class ObjectiveBlockedDetector(Detector):
                       objective=oid, reason=data.get('reason'))]
 
 
+class DeathLoopDetector(Detector):
+    """같은 목표에서 사망이 되풀이되는 사망 반복(death loop). QA 발견으로는 "같은 체크포인트에서 n번 죽었다"이다.
+
+    사망은 믿음 부류가 dead로 바뀐 것이다. 죽은 뒤 gameplay로 돌아오기 전에 (loading 등을 거쳐) 다시 dead가 돼도
+    한 번만 센다. 목표는 마지막 objective_start의 id다(잘린 읽기를 온전한 글로 고친 같은 목표는 id가 같다).
+    목표를 모르는 동안의 사망(세션이 사망 화면에서 시작한 경우 등)은 세지 않는다. 전투 여부는 보지 않는다
+    (불·낙사로 되풀이해 죽는 것도 같은 발견이다). 같은 목표의 사망이 window_s 안에 deaths번이면 후보를 한 번 낸다.
+    같은 목표에서 window_s 넘게 죽지 않으면 반복이 풀린 것으로 보고 다시 셀 수 있다. 목표가 바뀌면 처음부터 센다.
+    objective_done(같은 id)이면 목표를 모르는 것으로 돌린다(끝난 목표에 사망을 세지 않는다).
+    후보 t0은 마지막 사망의 직전 게임 화면 시각(없으면 사망 시각), t1은 그 사망 시각이다. 보고서의 t0 그림이
+    사망 직전 게임 화면이 되고, 증거 묶음이 몇 분짜리 반복 전체의 프레임을 복사하지 않는다. 반복은 detail에 있다:
+    death_t_ns(창 안 사망 시각), alive_s(gameplay로 돌아온 뒤, 첫 사망은 목표 시작 뒤 죽기까지 초),
+    pre_t_ns(사망마다 직전 게임 화면 시각, 모르면 None), span_s, loop_deaths(풀리지 않은 이 반복의 사망 수).
+    직전 게임 화면은 gameplay로 돌아온 뒤, 사망 앞 10초(_PRE_DEATH_NS) 안에 관측이 state gameplay를 확신 _SURE 이상으로
+    읽은 마지막 시각이다(더 오래된 것은 None: 후보 창과 증거 묶음이 길어지지 않게). 믿음이
+    gameplay인 마지막 관측은 이미 사망 화면이다: 32~35차 사망 42번 모두 사망 화면이 2.4~3.1초 동안 서서히 떠오르며
+    그동안 관측은 기본 규칙 gameplay 0.5였고 믿음은 그 뒤에야 dead가 됐다(그림으로 확인).
+    frame_marks_ns(pre_t_ns 가운데 아는 것)는 증거 묶음이 사망마다 직전 프레임을 복사하는 데 쓴다.
+    문턱(12-05 실측, 24~35차 타임라인): 32~35차는 'Enter the mall.' 하역장 교전에서 사망 간격 49~113초로 25·4·5·8번
+    죽었고 처음 3번이 108~138초 안이었다. 24~31차는 목표마다 사망 0~1번이다. deaths 3·window_s 300은 32~35차에서
+    각 1건(세션 323·165·130·166초) 내고 24~31차에서 0건이다.
+    """
+
+    INPUT_KINDS: tuple[str, ...] = ('belief_change', 'objective_start', 'objective_done', 'observation')
+    CANDIDATE_KINDS: tuple[str, ...] = ('death_loop',)
+
+    def __init__(self, deaths: int = 3, window_s: float = 300.0) -> None:
+        self._need = deaths
+        self._window_s = window_s
+        self._window_ns = int(window_s * 1e9)
+        self._belief = _BeliefClass()
+        self._objective: Optional[tuple] = None    # (id, text, t_ns)
+        self._dead = False                          # 죽은 뒤 아직 gameplay로 돌아오지 않았다
+        self._alive_ns: Optional[int] = None        # 마지막 사망 뒤(사망이 없었으면 처음) gameplay에 들어온 시각
+        self._play_ns: Optional[int] = None         # 관측이 gameplay를 확신 있게 읽은 마지막 시각
+        self._deaths: list[dict] = []               # 이 목표에서 window 안의 사망
+        self._loop_n = 0
+        self._fired = False
+
+    def feed(self, event: dict) -> list[Candidate]:
+        kind = event.get('kind')
+        data = event.get('data') or {}
+        if kind == 'objective_start':
+            oid = data.get('id')
+            if self._objective is None or oid != self._objective[0]:
+                self._objective = (oid, data.get('text'), event['t_ns'])
+                self._deaths, self._loop_n, self._fired = [], 0, False
+            return []
+        if kind == 'objective_done':
+            if self._objective is not None and data.get('id') == self._objective[0]:
+                self._objective = None
+                self._deaths, self._loop_n, self._fired = [], 0, False
+            return []
+        if kind == 'observation':
+            sure = data.get('confidence')
+            if (data.get('state') == 'gameplay' and isinstance(sure, (int, float)) and not isinstance(sure, bool)
+                    and sure >= _SURE):
+                self._play_ns = event['t_ns']
+            return []
+        if not self._belief.update(event):
+            return []
+        t = event['t_ns']
+        cls = self._belief.state_class
+        if cls == 'gameplay':
+            if self._dead or self._alive_ns is None:
+                self._alive_ns = t
+            self._dead = False
+            return []
+        if cls != 'dead' or self._dead:
+            return []
+        self._dead = True
+        if self._objective is None:
+            return []
+        self.judged += 1
+        if self._deaths and t - self._deaths[-1]['t_ns'] > self._window_ns:
+            self._loop_n, self._fired = 0, False   # window_s 넘게 죽지 않았다: 반복이 풀렸다
+        since = max(x for x in (self._alive_ns, self._objective[2]) if x is not None)
+        pre = (self._play_ns if self._play_ns is not None and self._play_ns >= since
+               and t - self._play_ns <= _PRE_DEATH_NS else None)
+        self._loop_n += 1
+        self._deaths = [x for x in self._deaths if t - x['t_ns'] <= self._window_ns]
+        self._deaths.append({'t_ns': t, 'alive_s': round((t - since) / 1e9, 1), 'pre_t_ns': pre})
+        if self._fired or len(self._deaths) < self._need:
+            return []
+        self._fired = True
+        recent = self._deaths
+        return [_cand('death_loop', 'S3', pre if pre is not None else t, t,
+                      objective=self._objective[0], objective_text=self._objective[1],
+                      deaths=len(recent), window_s=self._window_s, loop_deaths=self._loop_n,
+                      span_s=round((t - recent[0]['t_ns']) / 1e9, 1),
+                      death_t_ns=[x['t_ns'] for x in recent], alive_s=[x['alive_s'] for x in recent],
+                      pre_t_ns=[x['pre_t_ns'] for x in recent],
+                      frame_marks_ns=[x['pre_t_ns'] for x in recent if x['pre_t_ns'] is not None])]
+
+
 def default_detectors() -> list:
     return [TerrainStuckDetector(), SoftlockDetector(), FreezeDetector(),
             BlackScreenDetector(), CrashDetector(), ForbiddenDetector(),
-            ObjectiveBlockedDetector()]
+            ObjectiveBlockedDetector(), DeathLoopDetector()]

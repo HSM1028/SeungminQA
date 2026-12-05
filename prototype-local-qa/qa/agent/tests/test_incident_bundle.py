@@ -279,6 +279,22 @@ class BundleTest(unittest.TestCase):
         self.assertEqual([int(n[:19]) for n in names], [85 * NS, 90 * NS, 100 * NS, 111 * NS])
         self.assertTrue(all(p.stat().st_size > 0 for p in (path / 'frames').iterdir()))
 
+    def test_frame_marks_copy_last_frame_before_each_mark(self):
+        # 사망 반복처럼 창 밖 시각(사망마다 직전 관측)의 프레임도 묶음에 넣는다
+        self.cand['detail']['frame_marks_ns'] = [50 * NS, 84 * NS, 100 * NS, True, 'x']
+        path = self.bundle()
+        names = sorted(p.name for p in (path / 'frames').iterdir())
+        self.assertEqual([int(n[:19]) for n in names], [83 * NS, 85 * NS, 90 * NS, 100 * NS, 111 * NS])
+        j = json.loads((path / 'incident.json').read_text(encoding='utf-8'))
+        frames = {int(n[:19]): n for n in names}
+        self.assertEqual(j['frame_marks'], [{'t_ns': 50 * NS, 'frame': None},              # 48~50초에 프레임 없음
+                                            {'t_ns': 84 * NS, 'frame': f'frames/{frames[83 * NS]}'},
+                                            {'t_ns': 100 * NS, 'frame': f'frames/{frames[100 * NS]}'}])
+
+    def test_no_frame_marks_key_without_marks(self):
+        j = json.loads((self.bundle() / 'incident.json').read_text(encoding='utf-8'))
+        self.assertNotIn('frame_marks', j)
+
     def test_custom_window(self):
         path = self.bundle(before_s=1.0, after_s=0.0)
         names = [p.name for p in (path / 'frames').iterdir()]

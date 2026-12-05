@@ -68,7 +68,7 @@ class DetectorStatsTest(unittest.TestCase):
         self.assertEqual(got, {
             'TerrainStuckDetector': 0, 'SoftlockDetector': 0, 'FreezeDetector': 3,
             'BlackScreenDetector': 2, 'CrashDetector': 1, 'ForbiddenDetector': 1,
-            'ObjectiveBlockedDetector': 0})
+            'ObjectiveBlockedDetector': 0, 'DeathLoopDetector': 2})
 
     def test_empty_input_kinds_counts_all_events(self):
         pipe, _ = make([AllEventsDetector()])
@@ -219,6 +219,7 @@ class DetectorKindsTableTest(unittest.TestCase):
             'SoftlockDetector': (('transition', 'expectation_violation'), ('softlock',)),
             'ForbiddenDetector': (('belief_change',), ('forbidden_state',)),
             'ObjectiveBlockedDetector': (('objective_start', 'objective_blocked'), ('objective_blocked',)),
+            'DeathLoopDetector': (('belief_change', 'objective_start', 'objective_done', 'observation'), ('death_loop',)),
             'FrameHitchDetector': (('session_start', 'belief_change', 'perf_frame'), ('frame_hitch',)),
             'StutterDetector': (('session_start', 'belief_change', 'perf_frame'), ('stutter',)),
             'MemoryGrowthDetector': (('belief_change', 'perf_sys'), ('memory_growth',)),
