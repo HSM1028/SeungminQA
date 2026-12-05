@@ -23,6 +23,13 @@
   283~300초 밝은 하늘 앞에서 실제 HP 172~200을 '4'·'0'(첫 글자 26~30 px)으로 두 번씩 읽어 4·0을 확정했고, 실게임 기록도
   확정 0·1·3·5·8이었다. 32~39차 저장 프레임의 읽기 3734개 가운데 3690개가 9~11 px에서 시작했고, 13 px 넘는 31개는 모두
   한 자리 읽기(16~48 px)였다. 9 px보다 왼쪽인 13개는 그대로 둔다.
+- '0'으로 읽은 글자의 가운데(높이 40~60%, 가운데 3열)가 밝으면(밝힘값을 5%·99.5% 백분위 사이 0~1로 폈을 때 평균
+  ZERO_CENTER_MAX 0.5 이상) None이다. 8의 가운데 가로획이 밝은 배경에서 흐려 문턱 아래로 빠지면 0과 같은 꼴이 되는데,
+  획은 문턱 바로 아래로 남아 있고 진짜 0의 가운데는 비어 있다. 40차 20261205-181721 53.2·57.3·226.8초 밝은 하늘 앞
+  화면 186·189·188을 106·109로 두 번씩 읽어 확정했고 두 번 회복 탭을 냈다(실게임 확정값은 그 앞 193·196·195여서 확정값과
+  견주는 규칙으로는 막지 못한다). 33·35·39·40차 저장 프레임에서 '0'으로 읽은 글자 1053개 가운데 0.5 이상은 40차
+  106·109·160(화면 168)과 39차 160(화면 168), 35차 21.1초 90(화면 98)(모두 0.60~0.73), 그리고 max_hp 밖 '700'(0.51)
+  하나였다. 나머지는 모두 0.45 아래였고 그중 0.40~0.45를 눈으로 본 4개(160·0·90·105)는 진짜 0이었다.
 
 확정(HpStabilizer, objective_dist와 같은 꼴):
 - 형식에 맞는(0..max_hp) 읽기가 연달아 두 번, 서로 tol 안이면 뒤 값을 확정한다.
@@ -62,6 +69,7 @@ MAX_DIGITS = 4
 MIN_HEIGHT = 0.35     # 글자로 볼 연결 요소의 최소 높이(영역 높이 비율)
 DROP_READS = 5        # 자리가 빠진 꼴의 같은 읽기(두 자리 이상)가 이만큼 잇따르면 받는다
 MIN_CONTRAST = 40     # 밝힌 값의 5%·99.5% 백분위 차이가 이보다 작으면 글자가 없다
+ZERO_CENTER_MAX = 0.5  # '0'으로 읽은 글자 가운데의 편 밝힘값(0~1) 평균이 이 값 이상이면 8의 가로획이 흐려진 읽기다
 LEFT_MAX = 13         # 첫 글자가 영역 왼쪽 끝에서 이 px(ref_width 기준)보다 오른쪽에서 시작하면 앞자리를 잃은 읽기다(사이버펑크 카드 rect 왼쪽 0.192 기준 값. rect를 옮기면 다시 잰다)
 
 
@@ -91,6 +99,12 @@ def crop_hp(image: np.ndarray, rect, ref_width: int) -> np.ndarray:
 
 def digit_mask(crop: np.ndarray, level: float, height: int) -> Optional[np.ndarray]:
     """빨간 글자 줄을 (height, W) float 0/1로. 글자가 없으면 None."""
+    bands = _digit_bands(crop, level, height)
+    return bands[0] if bands is not None else None
+
+
+def _digit_bands(crop: np.ndarray, level: float, height: int) -> Optional[tuple[np.ndarray, np.ndarray]]:
+    """(digit_mask의 글자 줄, 같은 자리의 밝힘값을 5%·99.5% 백분위 사이 0~1로 편 줄). 글자가 없으면 None."""
     if crop.ndim != 3 or crop.shape[0] < 3 or crop.shape[1] < 3:
         return None
     r = crop[..., 0].astype(np.int16)
@@ -110,9 +124,11 @@ def digit_mask(crop: np.ndarray, level: float, height: int) -> Optional[np.ndarr
     if not len(rows):
         return None
     band = keep[rows.min():rows.max() + 1].astype(np.float32)
+    light = np.clip((v[rows.min():rows.max() + 1].astype(np.float32) - lo) / (hi - lo), 0, 1)
     if band.shape[0] != height:
         band = cv2.resize(band, (band.shape[1], height), interpolation=cv2.INTER_AREA)
-    return band
+        light = cv2.resize(light, (light.shape[1], height), interpolation=cv2.INTER_AREA)
+    return band, light
 
 
 def column_runs(mask: np.ndarray) -> list[tuple[int, int]]:
@@ -145,12 +161,30 @@ def _fit(sl: np.ndarray, w: int) -> np.ndarray:
     return sl if sl.shape[1] == w else cv2.resize(sl, (w, sl.shape[0]), interpolation=cv2.INTER_AREA)
 
 
-def _score_split(run: np.ndarray, kinds: tuple[int, ...], digits: np.ndarray) -> tuple[str, list[float]]:
+def _edges(kinds: tuple[int, ...], width: int) -> list[int]:
+    """나눔 kinds로 width px 덩어리를 자르는 열 경계들(글자 너비 비율대로)."""
     base = sum(NARROW if k else WIDE for k in kinds)
     edges, acc = [0], 0
     for k in kinds:
         acc += NARROW if k else WIDE
-        edges.append(round(acc * run.shape[1] / base))
+        edges.append(round(acc * width / base))
+    return edges
+
+
+def _zero_center_lit(light: np.ndarray, text: str, kinds: tuple[int, ...]) -> bool:
+    """덩어리의 편 밝힘값 light에서 '0'으로 읽은 글자 가운데(높이 40~60%, 가운데 3열) 평균이 ZERO_CENTER_MAX 이상인 것이 있다."""
+    edges = _edges(kinds, light.shape[1])
+    for ch, a, b in zip(text, edges, edges[1:]):
+        if ch == '0':
+            g = _fit(light[:, a:b], WIDE)
+            h = g.shape[0]
+            if float(g[int(h * 0.4):int(h * 0.6) + 1, 3:6].mean()) >= ZERO_CENTER_MAX:
+                return True
+    return False
+
+
+def _score_split(run: np.ndarray, kinds: tuple[int, ...], digits: np.ndarray) -> tuple[str, list[float]]:
+    edges = _edges(kinds, run.shape[1])
     text, scores = '', []
     for k, a, b in zip(kinds, edges, edges[1:]):
         sl = run[:, a:b]
@@ -167,13 +201,14 @@ def _score_split(run: np.ndarray, kinds: tuple[int, ...], digits: np.ndarray) ->
 
 def read_number(crop: np.ndarray, digits: np.ndarray, level: float, match_min: float) -> tuple[Optional[int], str, float]:
     """(값|None, 읽은 숫자 글자, 가장 낮은 숫자 점수). 글자가 없거나 점수가 match_min 아래거나 MAX_DIGITS를 넘거나
-    첫 글자가 LEFT_MAX보다 오른쪽에서 시작하면 값은 None."""
-    mask = digit_mask(crop, level, digits.shape[1])
-    if mask is None:
+    첫 글자가 LEFT_MAX보다 오른쪽에서 시작하거나 가운데가 밝은 '0'(ZERO_CENTER_MAX)이 있으면 값은 None."""
+    bands = _digit_bands(crop, level, digits.shape[1])
+    if bands is None:
         return None, '', 0.0
+    mask, light = bands
     runs = column_runs(mask)
     left = runs[0][0] if runs else 0
-    text, worst = '', 1.0
+    text, worst, lit = '', 1.0, False
     for a, b in runs:
         run = mask[:, a:b]
         best = None
@@ -181,12 +216,13 @@ def read_number(crop: np.ndarray, digits: np.ndarray, level: float, match_min: f
             t, sc = _score_split(run, kinds, digits)
             mean = float(np.mean(sc))
             if best is None or mean > best[0]:
-                best = (mean, t, min(sc))
+                best = (mean, t, min(sc), kinds)
         if best is None:
             return None, text + '?', 0.0
         text += best[1]
         worst = min(worst, best[2])
-    if not text or worst < match_min or len(text) > MAX_DIGITS or left > LEFT_MAX:
+        lit = lit or _zero_center_lit(light[:, a:b], best[1], best[3])
+    if not text or worst < match_min or len(text) > MAX_DIGITS or left > LEFT_MAX or lit:
         return None, text, worst
     return int(text), text, worst
 
