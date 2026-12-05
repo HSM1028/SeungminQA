@@ -278,16 +278,22 @@ class MemoryGrowthDetector(Detector):
         while self._pts and self._pts[0][0] < start:
             self._pts.popleft()
 
+    def _value(self, data: dict) -> Optional[float]:
+        mb = _num(data.get('private_mb'))
+        return _num(data.get('rss_mb')) if mb is None else mb
+
+    def _candidate(self, pts: list, t: int, slope: float, first: float, second: float) -> dict:
+        return _cand('memory_growth', 'S2', pts[0][0], t, slope_mb_per_min=round(slope, 3),
+                     start_mb=pts[0][1], end_mb=pts[-1][1], samples=len(pts),
+                     slope_first_half=round(first, 3), slope_second_half=round(second, 3))
+
     def feed(self, event: dict) -> list[dict]:
         if event.get('kind') == 'belief_change':
             self._note_belief(event)
             return []
         if event.get('kind') != 'perf_sys':
             return []
-        data = _data(event)
-        mb = _num(data.get('private_mb'))
-        if mb is None:
-            mb = _num(data.get('rss_mb'))
+        mb = self._value(_data(event))
         if mb is None:
             return []
         t = event['t_ns']
@@ -314,9 +320,34 @@ class MemoryGrowthDetector(Detector):
         if first <= self._slope or second <= self._slope:
             return []
         self._active = True
-        return [_cand('memory_growth', 'S2', pts[0][0], t, slope_mb_per_min=round(slope, 3),
-                      start_mb=pts[0][1], end_mb=pts[-1][1], samples=len(pts),
-                      slope_first_half=round(first, 3), slope_second_half=round(second, 3))]
+        return [self._candidate(pts, t, slope, first, second)]
+
+
+class HandleGrowthDetector(MemoryGrowthDetector):
+    """핸들 증가. perf_sys의 handles(게임 프로세스의 핸들 수)가 window_s 동안 분당 slope_per_min개를 넘게 계속 는다.
+
+    판정은 MemoryGrowthDetector와 같다(Theil–Sen 기울기, 처음 gameplay 뒤 warmup_s 유예, 창 전체와 앞·뒤 절반이
+    모두 문턱을 넘어야 내고 창 기울기가 문턱의 절반 아래로 내려가야 다시 낸다). 값과 기본값만 다르다.
+    핸들 수는 정수이고 메모리처럼 수백 MB 단위로 흔들리지 않아(10초 안 계단은 게임 종료 때를 빼면 ±70개 안)
+    창을 300초로 줄였다. 그래서 처음 gameplay 뒤 약 6.5분(120 + 0.9 x 300초)부터 판정하고, 5분 실행은 판정 없음이다.
+    문턱 분당 5개 근거(사이버펑크 perf 세션 46개, 12-03~12-05): 판정한 세션 28개는 모두 세션 전체 기울기가
+    분당 11~18개로 거의 단조 증가했고(같은 게임 프로세스에서 세션을 넘어 이어진다: 12-05 1305 → 10678개),
+    첫 판정 창의 기울기는 분당 10.6~15.2개였다. 평탄한 기준선 세션이 아직 없어 0과 관측값 사이로 잡았다.
+    """
+
+    CANDIDATE_KINDS: tuple[str, ...] = ('handle_growth',)
+
+    def __init__(self, window_s: float = 300, slope_per_min: float = 5, min_samples: int = 120,
+                 min_span_s: Optional[float] = None, warmup_s: float = 120) -> None:
+        super().__init__(window_s, slope_per_min, min_samples, min_span_s, warmup_s)
+
+    def _value(self, data: dict) -> Optional[float]:
+        return _num(data.get('handles'))
+
+    def _candidate(self, pts: list, t: int, slope: float, first: float, second: float) -> dict:
+        return _cand('handle_growth', 'S3', pts[0][0], t, slope_per_min=round(slope, 3),
+                     start_handles=int(pts[0][1]), end_handles=int(pts[-1][1]), samples=len(pts),
+                     slope_first_half=round(first, 3), slope_second_half=round(second, 3))
 
 
 class LongLoadingDetector(Detector):
@@ -357,4 +388,5 @@ class LongLoadingDetector(Detector):
 
 
 def default_perf_detectors() -> list:
-    return [FrameHitchDetector(), StutterDetector(), MemoryGrowthDetector(), LongLoadingDetector()]
+    return [FrameHitchDetector(), StutterDetector(), MemoryGrowthDetector(), HandleGrowthDetector(),
+            LongLoadingDetector()]

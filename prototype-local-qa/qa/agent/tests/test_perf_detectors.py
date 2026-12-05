@@ -360,6 +360,46 @@ class MemoryGrowthTest(unittest.TestCase):
         self.assertEqual(pd._theil_sen_per_min([(0, 1.0)]), 0.0)
 
 
+def hs(t, handles):
+    return E(t, 'perf_sys', {'cpu_percent': 10.0, 'rss_mb': 4000.0, 'private_mb': 8000.0, 'handles': handles,
+                             'gpu_percent': None, 'vram_mb': None})
+
+
+class HandleGrowthTest(unittest.TestCase):
+    def test_steady_growth_fires_once_when_the_first_window_fills(self):
+        # 실측 꼴: 분당 12개, 잡음 ±20개(사이버펑크 12차 30분 1645 → 2010)
+        evs = [belief(0, 'gameplay')] + [hs(i, round(1500 + i / 5 + _noise(i, 20))) for i in range(1801)]
+        out = feed_all(pd.HandleGrowthDetector(), evs)
+        self.assertEqual(len(out), 1)
+        c = out[0]
+        self.assertEqual((c['kind'], c['severity']), ('handle_growth', 'S3'))
+        self.assertEqual(c['t0_ns'], 120 * NS)                                  # 처음 gameplay 뒤 120초 유예
+        self.assertEqual(c['t1_ns'], 390 * NS)                                  # 300초 창의 0.9배가 찼을 때
+        self.assertAlmostEqual(c['detail']['slope_per_min'], 12.0, delta=0.5)
+        self.assertEqual(c['detail']['samples'], 271)
+        self.assertIsInstance(c['detail']['start_handles'], int)
+        self.assertEqual(set(c['detail']), {'slope_per_min', 'start_handles', 'end_handles', 'samples',
+                                            'slope_first_half', 'slope_second_half'})
+        json.dumps(out)
+
+    def test_flat_handles_do_not_fire_while_memory_grows(self):
+        evs = [belief(0, 'gameplay')] + [E(i, 'perf_sys', {'private_mb': 1000.0 + i, 'handles': 1500 + (i % 3)})
+                                         for i in range(901)]
+        self.assertEqual(feed_all(pd.HandleGrowthDetector(), evs), [])
+        self.assertEqual(len(feed_all(pd.MemoryGrowthDetector(), evs)), 1)     # 같은 표본에서 메모리는 낸다
+
+    def test_one_step_then_flat_does_not_fire(self):
+        evs = [belief(0, 'gameplay')] + [hs(i, 1500 + (200 if i >= 300 else 0)) for i in range(901)]
+        det = pd.HandleGrowthDetector()
+        self.assertEqual(feed_all(det, evs), [])
+        self.assertGreater(det.judged, 0)
+
+    def test_missing_handles_are_skipped(self):
+        det = pd.HandleGrowthDetector()
+        feed_all(det, [belief(0, 'gameplay')] + [hs(i, None) for i in range(901)])
+        self.assertEqual(det.judged, 0)
+
+
 class LongLoadingTest(unittest.TestCase):
     def test_default_budget_60s(self):
         out = feed_all(pd.LongLoadingDetector(), [belief(10, 'loading'), belief(80, 'gameplay')])
@@ -513,7 +553,8 @@ class DefaultsTest(unittest.TestCase):
     def test_default_perf_detectors(self):
         dets = pd.default_perf_detectors()
         self.assertEqual({type(d).__name__ for d in dets},
-                         {'FrameHitchDetector', 'StutterDetector', 'MemoryGrowthDetector', 'LongLoadingDetector'})
+                         {'FrameHitchDetector', 'StutterDetector', 'MemoryGrowthDetector', 'HandleGrowthDetector',
+                          'LongLoadingDetector'})
 
     def test_candidates_are_json_serializable(self):
         out = feed_all(pd.FrameHitchDetector(warmup_ms=0), [belief(0, 'gameplay'), pf(1, mx=300)])
