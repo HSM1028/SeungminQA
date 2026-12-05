@@ -18,7 +18,8 @@
   전투(등 뒤·안 보이는 적)는 지금처럼 물러난다. 본 시각은 bb.combat_seen_ns(전투 시작 시각보다 뒤일 때만: 시작 때 그 값은
   시작 시각이다)와 교전 잎의 combat_engage.last_seen_ns(전투 시작 이후), 갈매기표 없는 마름모(엄폐물 뒤 적, U2)를 본
   bb.combat_cover_ns(전투 시작 이후) 중 늦은 것이다. 지금 마름모가 보이면(enemy_cover) 물러나지 않는다(mission_combat의 turn_to_cover가
-  그쪽으로 돈다). 한계: 전투 첫 틱의 관측에만 해골이 있고
+  그쪽으로 돈다). 고립 갈매기표(enemy_chevron, U3)도 같다: 보이면 물러나지 않고, engage_chevron이 쓴 combat_engage.chevron_seen_ns도
+  본 시각으로 친다. 한계: 전투 첫 틱의 관측에만 해골이 있고
   (그 틱은 무기 꺼내기 가지가 이겨 교전이 시작되지 않는다) 다음 틱에 새 프레임에서 사라지면 본 것으로 치지 않는다.
 - 전투 신호가 켜져 있는 동안 위 둘이 아니면 제자리에 선다(combat_on → noop). task_mission이 이기니 route의 follow_route·우회·
   달리기가 돌지 않는다. 해골을 못 본 채 hold_max_ms가 지나면(bb.combat_seen_ns, MissionMonitor가 쓴다) 서기를 풀어 경로·대화·
@@ -220,7 +221,8 @@ def _last_seen_ns(ctx, episode: int) -> Optional[float]:
     times = [seen] if _finite(seen) and seen > episode else []
     last = engage.get('last_seen_ns') if isinstance(engage, dict) else None
     cover = ctx.bb.get('combat_cover_ns')
-    times += [t for t in (last, cover) if _finite(t) and t >= episode]
+    chevron = engage.get('chevron_seen_ns') if isinstance(engage, dict) else None
+    times += [t for t in (last, cover, chevron) if _finite(t) and t >= episode]
     return max(times) if times else None
 
 
@@ -232,7 +234,7 @@ def retreat_ready(ctx) -> bool:
     episode = _episode(ctx)
     if spec is None or episode is None or not combat_on(ctx) or enemy_engageable(ctx):
         return False
-    if _signals(ctx).get('enemy_seen') is True or _signals(ctx).get('enemy_cover') is True:   # 보이는 적에게는 등을 돌리지 않는다
+    if any(_signals(ctx).get(k) is True for k in ('enemy_seen', 'enemy_cover', 'enemy_chevron')):   # 보이는 적에게는 등을 돌리지 않는다
         return False
     last = _last_seen_ns(ctx, episode)                          # 방금 본 적은 엄폐물 뒤에 있다: 등을 돌리지 않고 선다(U1)
     if last is not None and (ctx.now_ns - last) / 1e6 < RETREAT_SEEN_MS:

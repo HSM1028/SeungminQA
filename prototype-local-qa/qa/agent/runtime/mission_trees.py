@@ -10,6 +10,8 @@ task_mission: 과제 가지(bb.goal.type == 'mission')의 본문. 할 일이 없
     빠져나가기(breakaway_ready → combat_breakaway: 같은 목표에서 전투 뒤 사망이 deaths번 이어진 뒤의 전투마다 180도 돌아 run_ms 달린다,
     mission_breakaway)를 넣는다. 전투 신호가 켜진 동안 task_mission이 이겨
     route의 경로 달리기·우회가 돌지 않는다(27차 20261205-091606 253~256·258~260초에 무기를 넣은 채 적에게 달려가 죽었다).
+  - 카드 perception.enemy_marker.lone_chevron이 있으면 교전 바로 뒤에 고립 갈매기표 교전(chevron_engageable → engage_chevron: 해골이
+    없을 때 최근 3초 안 피격·체력 > 0·연속 2관측 등이 모두 참이면 겨누고 쏜다, fire_chevron)을 넣는다.
   - 카드 perception.enemy_marker.cover가 있으면 교전과 물러나기 사이에 엄폐물 뒤 적(갈매기표 없는 마름모) 쪽으로 돌기(cover_turn_ready →
     turn_to_cover, 쏘지 않는다)를 넣는다. mission.retreat도 있으면 combat_on과 같이 건다(전투 유지 상한 뒤에는 돌지 않는다).
   - 카드 mission.stealth가 있으면 맨 앞에 웅크리기(crouch_due → tap_crouch: 같은 목표에서 진 전투가 deaths번 이어진 뒤(0이면 첫 목숨부터)
@@ -67,6 +69,9 @@ def mission_library(card) -> dict[str, dict]:
         branches.append(guard('mission_combat', cond('enemy_engageable'),
                               timeout(engage_ms + 500, act('engage_enemy'))))
         marker = card.enemy_marker() if hasattr(card, 'enemy_marker') else None
+        if isinstance(marker, dict) and marker.get('lone_chevron') is not None:   # 해골 없는 고립 갈매기표(최근 피격 등 더 좁은 문)
+            branches.append(guard('mission_chevron', cond('chevron_engageable'),
+                                  timeout(engage_ms + 500, act('engage_chevron'))))
         if isinstance(marker, dict) and marker.get('cover') is not None:   # 엄폐물 뒤 적 쪽으로 돌기만 한다(쏘지 않는다)
             ready = cond('cover_turn_ready')
             if 'retreat' in spec:                                  # 전투 유지 상한 뒤에는 경로 가지와 시점을 다투지 않는다

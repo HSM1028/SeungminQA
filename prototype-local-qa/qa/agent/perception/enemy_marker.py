@@ -18,6 +18,13 @@
    엄폐물 뒤 적 표시로 본다(find_cover). 38차 20261205-163408 전투 프레임: 근거리 적의 빨간 마름모(16~18x17~19 px, 채움 0.55~0.66)가
    갈매기표 없이 엄폐물 위에 떠 있었다(45장). 해골 조건(갈매기표)에 들지 않으니 enemy_seen이 아니고, 신호 enemy_cover·enemy_cover_yaw로만
    낸다(발사 근거가 아니다, 돌기에만 쓴다). 대상은 yaw가 가장 작은 것.
+7. lone_chevron이 spec에 있으면(선택) 해골에 딸리지 않은 갈매기표 하나(크기·채움·가로세로비가 lone_chevron 안, 중심이 region 안)
+   가운데 둘레 ring_px 고리 안 느슨한 빨강(loose_ranges) 비율이 ring_max 미만인 것(고립)을 낸다(find_lone_chevrons). 39차
+   20261205-165235(쉬움): 근접 갱 머리 위에는 해골·마름모 없이 갈매기표(5~9x3~5 px)만 떠 있어 전투 35초 동안 검출 0이었다. 갈매기표
+   크기만으로는 조준선 근처 비전투 11.6%(빨간 차 도장·EXIT 표지·네온)가 걸리고, 고립 조건을 더하면 비전투 표본 11569장 중 4장(0.03%,
+   죽는 화면·클럽 조명), 39차 전투 조준선 근처 582장 중 472장이 남는다(눈 확인 18/18 진짜). 조준점은 갈매기표 중심 + aim_dy_px 아래
+   (머리). 신호 enemy_chevron·enemy_chevron_x·_y·_w·_h·_ring·_yaw·_pitch. enemy_seen이 아니다: mission_combat의 engage_chevron만
+   (전투 신호, 최근 피격, 연속 관측 등 더 좁은 문 뒤에서) 쓴다.
 
 시험: python -m unittest agent.tests.test_enemy_marker
 """
@@ -54,6 +61,21 @@ class CoverParams:
 
 
 @dataclass(frozen=True)
+class LoneChevronParams:
+    """해골에 딸리지 않은 고립 갈매기표 조건. w_px/h_px/ring_px/aim_dy_px는 ref_width 폭 기준 픽셀(프레임 폭에 비례).
+    region: 중심이 들어야 하는 비율 사각형 [x0, y0, x1, y1]. loose_ranges: 고리 검사용 느슨한 빨강 HSV 범위."""
+    w_px: tuple[float, float]
+    h_px: tuple[float, float]
+    fill: tuple[float, float]
+    aspect: tuple[float, float]
+    region: tuple[float, float, float, float]
+    ring_px: float
+    ring_max: float
+    loose_ranges: tuple[tuple[tuple[int, int, int], tuple[int, int, int]], ...]
+    aim_dy_px: float
+
+
+@dataclass(frozen=True)
 class EnemyParams:
     """게임 카드 perception.enemy_marker에서 온 값. 앞쪽 필수 값에는 기본값이 없다(코어가 게임 값을 품지 않는다).
 
@@ -72,12 +94,14 @@ class EnemyParams:
     exclude: tuple[tuple[float, float, float, float], ...] = ()
     chevron: Optional[ChevronParams] = None
     cover: Optional[CoverParams] = None
+    lone_chevron: Optional[LoneChevronParams] = None
 
     @classmethod
     def from_spec(cls, spec: Mapping) -> "EnemyParams":
         """GameCard.enemy_marker()의 spec에서 만든다."""
         chev = spec.get('chevron')
         cov = spec.get('cover')
+        lone = spec.get('lone_chevron')
         return cls(
             ranges=tuple((tuple(int(v) for v in lo), tuple(int(v) for v in hi)) for lo, hi in spec['ranges']),
             w_px=tuple(float(v) for v in spec['w_px']),
@@ -99,6 +123,17 @@ class EnemyParams:
                 h_px=tuple(float(v) for v in cov['h_px']),
                 fill=tuple(float(v) for v in cov['fill']),
                 aspect=tuple(float(v) for v in cov['aspect']),
+            ),
+            lone_chevron=None if lone is None else LoneChevronParams(
+                w_px=tuple(float(v) for v in lone['w_px']),
+                h_px=tuple(float(v) for v in lone['h_px']),
+                fill=tuple(float(v) for v in lone['fill']),
+                aspect=tuple(float(v) for v in lone['aspect']),
+                region=tuple(float(v) for v in lone['region']),
+                ring_px=float(lone['ring_px']),
+                ring_max=float(lone['ring_max']),
+                loose_ranges=tuple((tuple(int(v) for v in lo), tuple(int(v) for v in hi)) for lo, hi in lone['loose_ranges']),
+                aim_dy_px=float(lone['aim_dy_px']),
             ),
         )
 
@@ -213,6 +248,58 @@ def _cover(comps: list[tuple], skulls: list[EnemyCandidate], scale: float, param
     return out
 
 
+@dataclass(frozen=True)
+class LoneChevron:
+    """고립 갈매기표 하나. 좌표는 프레임 픽셀, ring은 고리 안 느슨한 빨강 비율."""
+    x: int
+    y: int
+    w: int
+    h: int
+    cx: float
+    cy: float
+    ring: float
+
+
+def find_lone_chevrons(image_rgb: np.ndarray, params: EnemyParams) -> list[LoneChevron]:
+    """해골에 딸리지 않은 고립 갈매기표 전부. lone_chevron이 없으면 []."""
+    h_img, w_img = image_rgb.shape[:2]
+    if params.lone_chevron is None or h_img == 0 or w_img == 0:
+        return []
+    comps = _components(image_rgb, params)
+    scale = w_img / params.ref_width
+    return _lone(image_rgb, comps, _skulls(comps, scale, params), scale, params)
+
+
+def _lone(image_rgb: np.ndarray, comps: list[tuple], skulls: list[EnemyCandidate], scale: float,
+          params: EnemyParams) -> list[LoneChevron]:
+    lc = params.lone_chevron
+    h_img, w_img = image_rgb.shape[:2]
+    rx0, ry0, rx1, ry1 = lc.region
+    chev = params.chevron
+    out = []
+    for x, y, w, h, area, cx, cy in comps:
+        if not (lc.w_px[0] * scale <= w <= lc.w_px[1] * scale and lc.h_px[0] * scale <= h <= lc.h_px[1] * scale
+                and lc.fill[0] <= area / (w * h) <= lc.fill[1] and lc.aspect[0] <= w / h <= lc.aspect[1]):
+            continue
+        if not (rx0 * w_img <= cx <= rx1 * w_img and ry0 * h_img <= cy <= ry1 * h_img):
+            continue
+        if chev is not None and any(abs(cx - s.cx) <= chev.dx_px * scale and chev.dy_px[0] * scale <= cy - s.cy <= chev.dy_px[1] * scale
+                                    for s in skulls):
+            continue                                    # 해골에 딸린 갈매기표
+        r = max(1, int(round(lc.ring_px * scale)))
+        x0, y0, x1, y1 = max(0, x - r), max(0, y - r), min(w_img, x + w + r), min(h_img, y + h + r)
+        hsv = cv2.cvtColor(np.ascontiguousarray(image_rgb[y0:y1, x0:x1, :3]), cv2.COLOR_RGB2HSV)
+        loose = np.zeros(hsv.shape[:2], np.uint8)
+        for lo, hi in lc.loose_ranges:
+            loose |= cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8)) // 255
+        loose[y - y0:y - y0 + h, x - x0:x - x0 + w] = 0
+        n_ring = (y1 - y0) * (x1 - x0) - w * h
+        ring = float(loose.sum()) / n_ring if n_ring > 0 else 1.0
+        if ring < lc.ring_max:
+            out.append(LoneChevron(x, y, w, h, cx, cy, ring))
+    return out
+
+
 def _angles(c: EnemyCandidate, w_img: int, h_img: int, params: EnemyParams) -> tuple[float, float]:
     """핀홀 모델의 (yaw, pitch) 도."""
     f = (w_img / 2.0) / math.tan(math.radians(params.hfov_deg) / 2.0)
@@ -246,20 +333,26 @@ def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
     반환 키: enemy_seen(bool), enemy_count(int), enemy_x, enemy_y(float 0..1, 없으면 -1.0),
     enemy_yaw, enemy_pitch(float 도. yaw + 오른쪽, pitch + 아래, 없으면 0.0).
     spec에 cover가 있을 때만 enemy_cover(bool, 갈매기표 없는 마름모가 있다)·enemy_cover_yaw(float 도, yaw가 가장 작은 것, 없으면 0.0)도 낸다.
+    spec에 lone_chevron이 있을 때만 enemy_chevron(bool)·enemy_chevron_x·_y(0..1, 없으면 -1.0)·_w·_h(int 프레임 px, 없으면 0)·_ring(고리 빨강 비율)·
+    _yaw·_pitch(조준점 = 갈매기표 중심 + aim_dy_px 아래, 도, 없으면 0.0)도 낸다. 대상은 조준점이 화면 중심에 가장 가까운 것.
     """
     params = EnemyParams.from_spec(spec)
 
     def signals(image: np.ndarray) -> dict:
         h_img, w_img = image.shape[:2]
         cover: list[EnemyCandidate] = []
-        if params.cover is None or h_img == 0 or w_img == 0:
+        lone: list[LoneChevron] = []
+        if (params.cover is None and params.lone_chevron is None) or h_img == 0 or w_img == 0:
             obs = detect_enemy(image, params)
         else:                                           # 마스크·성분을 한 번만 구해 해골과 마름모에 같이 쓴다
             comps = _components(image, params)
             scale = w_img / params.ref_width
             skulls = _skulls(comps, scale, params)
             obs = _obs(skulls, w_img, h_img, params)
-            cover = _cover(comps, skulls, scale, params)
+            if params.cover is not None:
+                cover = _cover(comps, skulls, scale, params)
+            if params.lone_chevron is not None:
+                lone = _lone(np.asarray(image), comps, skulls, scale, params)
         out = {
             'enemy_seen': bool(obs.seen),
             'enemy_count': int(obs.count),
@@ -272,6 +365,25 @@ def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
             yaws = [_angles(c, w_img, h_img, params)[0] for c in cover]
             out['enemy_cover'] = bool(yaws)
             out['enemy_cover_yaw'] = float(min(yaws, key=abs)) if yaws else 0.0
+        if params.lone_chevron is not None:
+            best = None
+            dy = params.lone_chevron.aim_dy_px * (w_img / params.ref_width)
+            f = (w_img / 2.0) / math.tan(math.radians(params.hfov_deg) / 2.0)
+            for c in lone:                              # 겨눌 점은 갈매기표 aim_dy_px 아래(해골의 aim_dy는 쓰지 않는다)
+                yaw = math.degrees(math.atan((c.cx - w_img / 2.0) / f))
+                pitch = math.degrees(math.atan((c.cy + dy - h_img / 2.0) / f))
+                key = yaw * yaw + pitch * pitch
+                if best is None or key < best[0]:
+                    best = (key, c, yaw, pitch)
+            out['enemy_chevron'] = best is not None
+            c = best[1] if best else None
+            out['enemy_chevron_x'] = float(c.cx / w_img) if c else -1.0
+            out['enemy_chevron_y'] = float(c.cy / h_img) if c else -1.0
+            out['enemy_chevron_w'] = int(c.w) if c else 0
+            out['enemy_chevron_h'] = int(c.h) if c else 0
+            out['enemy_chevron_ring'] = float(round(c.ring, 3)) if c else 0.0
+            out['enemy_chevron_yaw'] = float(best[2]) if best else 0.0
+            out['enemy_chevron_pitch'] = float(best[3]) if best else 0.0
         return out
 
     return signals

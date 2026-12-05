@@ -563,6 +563,133 @@ class CombatTest(unittest.TestCase):
         self.assertEqual(r.mon.stats()['quest_reads'], 0)
 
 
+class HitAndChevronTest(unittest.TestCase):
+    """12-05 Head U3: mission_combat의 chevron_engageable이 쓰는 bb.hit_ns(체력이 줄어든 시각)·bb.chevron_track(같은 자리 연속 관측 수)."""
+
+    def setUp(self):
+        self.r = Rig(FakeCard(combat={'checks': []}))
+        self.frame = 0
+
+    def feed(self, new_frame=True, dt_ms=100, **sig):
+        self.r.t += dt_ms * MS
+        if new_frame:
+            self.frame += 1
+        obs = Observation(self.r.t, self.frame, 's', 1.0, {'combat': True, **sig})
+        self.r.mon.update({'obs': obs}, self.r.t, self.r.bb)
+
+    def chev(self, x, y, new_frame=True, **sig):
+        self.feed(new_frame, enemy_chevron=True, enemy_chevron_x=x, enemy_chevron_y=y, **sig)
+        return self.r.bb.get('chevron_track')['n']
+
+    def test_hit_ns_only_when_hp_drops_while_alive(self):
+        self.feed(hp=200)
+        self.assertIsNone(self.r.bb.get('hit_ns'))
+        self.feed(hp=180)
+        hit = self.r.t
+        self.assertEqual(self.r.bb.get('hit_ns'), hit)
+        for hp in (180, 190, 0, 150, None, 'x', True):                   # 그대로·회복·0(죽음)·리스폰·읽기 실패는 피격이 아니다
+            self.feed(hp=hp)
+            self.assertEqual(self.r.bb.get('hit_ns'), hit, hp)
+        self.feed(hp=120)
+        self.assertEqual(self.r.bb.get('hit_ns'), self.r.t)
+        hit = self.r.t
+        for hp in (117, float('nan'), 115):                              # tol(3) 안 흔들림·NaN은 피격도 기준값도 아니다
+            self.feed(hp=hp)
+            self.assertEqual(self.r.bb.get('hit_ns'), hit, hp)
+        self.feed(hp=111)                                                # 115 -> 111: tol을 넘었다
+        self.assertEqual(self.r.bb.get('hit_ns'), self.r.t)
+
+    def reads(self, seq, confirmed=None, dt_ms=100):
+        """이 프레임 체력 읽기(hp_read) 열을 dt_ms마다 먹이고 관측마다 bb.hp_dead를 준다. confirmed는 확정 hp(없으면 읽기와 같다)."""
+        out = []
+        for k, read in enumerate(seq):
+            hp = read if confirmed is None else confirmed[k]
+            self.feed(dt_ms=dt_ms, hp=hp, hp_read=read)
+            out.append(self.r.bb.get('hp_dead'))
+        return out
+
+    def test_zero_reads_over_a_second_after_a_fall_are_death_until_respawn(self):
+        # 38차 145초: 118에서 0으로 떨어져 0 읽기가 이어졌다. 1초 넘게 이어진 뒤부터 죽음, 리스폰(200 읽기)까지 유지
+        dead = self.reads([118] + [0] * 12 + [1] + [0] * 5 + [200])
+        self.assertEqual(dead[:12], [False] * 12)                       # 첫 0 읽기부터 1초까지는 열려 있다
+        self.assertEqual(dead[12:19], [True] * 7)                        # 죽는 화면의 작은 오독(1) 하나로 풀리지 않는다
+        self.assertFalse(dead[19])
+
+    def test_misread_zero_then_unreadable_is_not_death(self):
+        # 리뷰 P1: 0 한 번 뒤 숫자를 못 읽는 프레임(안정기가 0을 붙든다)은 0 구간을 늘리지 않는다
+        dead = self.reads([200, 96, 0] + [None] * 25 + [1], confirmed=[200, 96] + [0] * 21 + [None] * 5 + [1])
+        self.assertFalse(any(dead))
+
+    def test_run39_bright_sky_misreads_are_not_death(self):
+        # 39차 290.8~300.4초(살아 있음) 기록된 hp_read를 실제 간격(0.5초)으로: 0·1·3·5·8 오독은 0 읽기가 이어지지 않는다
+        seq = [96, 0, None, 1, None, 184, 5, 5, 1, 0, 3, None, None, None, 0, 0, None, 8, 8, None]
+        self.assertFalse(any(self.reads(seq, dt_ms=500)))
+        self.assertFalse(any(self.reads(seq)))                           # 10 Hz로 눌러도 같다
+
+    def test_one_frame_repeated_during_a_stall_is_not_death(self):
+        # 리뷰 P2-A: 지각이 멈춰 같은 0 읽기 프레임이 1.4초 동안 틱마다 다시 와도 한 번만 센다
+        self.feed(hp=150, hp_read=150)
+        self.feed(hp=150, hp_read=0)
+        for _ in range(14):
+            self.feed(new_frame=False, hp=150, hp_read=0)
+        self.assertFalse(self.r.bb.get('hp_dead'))
+
+    def test_two_zero_reads_across_a_long_unreadable_gap_are_not_death(self):
+        # 리뷰 P2-B: 0, 못 읽음 1.2초, 0 -> 구간이 이어지지 않는다(HP_GAP_MS)
+        self.assertFalse(any(self.reads([96, 0] + [None] * 12 + [0, None, None, 0])))
+
+    def test_low_hp_and_digit_zero_deaths_are_still_caught(self):
+        # 리뷰 P2: 10 -> 4 -> 2 -> 0 같은 낮은 체력 죽음(3초 안 tol 넘는 체력), 101처럼 0 자리가 있어 확정이 늦는 죽음
+        dead = self.reads([10, 4, 2] + [0] * 12)
+        self.assertTrue(dead[-1])
+        dead = self.reads([150] + [0] * 12, confirmed=[150] * 8 + [0] * 5)        # 확정은 늦어도 읽기 0부터 센다
+        self.assertTrue(dead[-1])
+
+    def test_zero_without_a_recent_fall_is_not_death(self):
+        self.feed(hp=150, hp_read=150)
+        self.r.t += 3100 * MS                                            # 3초 넘게 지난 뒤
+        self.assertFalse(any(self.reads([2, 0] + [0] * 15, confirmed=[2] * 17)))
+
+    def test_hit_tol_comes_from_the_card(self):
+        class Card(FakeCard):
+            def hp_number(self):
+                return {'tol': 10}
+        r = Rig(Card(combat={'checks': []}))
+        for k, hp in enumerate((200, 192, 189)):
+            r.t += 100 * MS
+            r.mon.update({'obs': Observation(r.t, k, 's', 1.0, {'combat': True, 'hp': hp})}, r.t, r.bb)
+        self.assertIsNone(r.bb.get('hit_ns'))                            # 8 줄었다(10 안)
+        r.t += 100 * MS
+        r.mon.update({'obs': Observation(r.t, 9, 's', 1.0, {'combat': None, 'hp': 170})}, r.t, r.bb)
+        self.assertEqual(r.bb.get('hit_ns'), r.t)                        # 전투 신호가 없어도 그 시각에 적는다
+
+    def test_chevron_track_counts_observations_in_place(self):
+        self.assertEqual(self.chev(0.5, 0.4), 1)
+        self.assertEqual(self.chev(0.5, 0.4, new_frame=False), 1)           # 같은 프레임은 두 번 세지 않는다
+        self.assertEqual(self.chev(0.5 + 15 / 1280, 0.4 + 15 / 720), 2)     # 20 px 안
+        self.assertEqual(self.chev(0.5 + 15 / 1280, 0.4 + 15 / 720), 3)
+        self.assertEqual(self.chev(0.5 + 40 / 1280, 0.4), 1)                # 25 px 뛰면 처음부터
+        self.feed(enemy_chevron=False, enemy_chevron_x=-1.0, enemy_chevron_y=-1.0)
+        self.assertEqual(self.r.bb.get('chevron_track')['n'], 0)
+        self.assertEqual(self.chev(0.5 + 40 / 1280, 0.4), 1)                # 놓친 뒤에는 이어지지 않는다
+        self.assertEqual(self.chev(-1.0, 0.4), 0)                           # 자리를 모르면 0
+        self.assertEqual(self.r.bb.get('chevron_track')['frame_id'], self.frame)
+
+    def test_no_chevron_signal_leaves_the_track_alone(self):
+        self.feed(enemy_seen=False)
+        self.assertIsNone(self.r.bb.get('chevron_track'))
+
+    def test_gap_without_combat_or_chevron_signal_breaks_the_streak(self):
+        # 끊긴 관측을 건너 같은 자리라고 이어 세지 않는다(리뷰 P3-1)
+        self.assertEqual(self.chev(0.5, 0.4), 1)
+        self.feed(combat=None, enemy_chevron=True, enemy_chevron_x=0.5, enemy_chevron_y=0.4)
+        self.assertEqual(self.r.bb.get('chevron_track')['n'], 0)
+        self.assertEqual(self.chev(0.5, 0.4), 1)
+        self.feed(enemy_seen=False)                                      # enemy_chevron 키가 빠진 관측
+        self.assertEqual(self.r.bb.get('chevron_track')['n'], 0)
+        self.assertEqual(self.chev(0.5, 0.4), 1)
+
+
 class DisabledTest(unittest.TestCase):
     def test_card_without_sections_does_nothing(self):
         r = Rig(FakeCard())
