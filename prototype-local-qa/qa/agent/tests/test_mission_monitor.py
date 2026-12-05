@@ -2,7 +2,7 @@
 import unittest
 
 from agent.contracts import Belief, Blackboard, Observation
-from agent.runtime.mission_monitor import MissionMonitor, edit_ratio, partial_ratio
+from agent.runtime.mission_monitor import FAMILY_KEEP, MissionMonitor, edit_ratio, partial_ratio
 
 MS = 1_000_000
 A = 'Find the terminal in the lab'
@@ -320,6 +320,77 @@ class QuestTest(unittest.TestCase):
         r.read('Find the xxxxinal')
         self.assertEqual(r.kinds()[-2:], ['objective_start', 'progress'])
         self.assertEqual(r.mon.stats()['objectives'], 2)
+
+    def test_misread_first_confirm_does_not_split_the_objective(self):
+        # 39차 20261205-165235: 'griter the mall.'이 네 번 읽혀 quest:1로 확정되고, 7.5초 'Enterthe mall.'(확정 글자와 0.27)이
+        # quest:2가 됐다. 그 사이 같은 목표로 본 읽기와 공백을 뺀 거리로 묶어야 한다
+        r = quest_rig(stable_reads=4, min_change=0.25)
+        for _ in range(4):
+            r.read('griter the mall.')
+        for raw in ('Enter the mall.', 'Enter the mall.', 'Enterithe mall.', 'Enter-the mall.', 'Enterthe mall.',
+                    'Enterthe mall.', 'Enterthe mall.', 'Enterthe mall.', 'Enter the mall.', 'Enter the mall.'):
+            r.read(raw)
+        self.assertEqual(r.kinds(), ['objective_start', 'progress'])
+        self.assertEqual(r.bb.get('objective')['id'], 'quest:1')
+
+    def test_a_read_close_only_to_the_family_is_the_same_objective(self):
+        # 'enterithe mall'은 확정 'griter the mall'과 0.27(공백을 빼면 0.31)로 멀지만, 먼저 묶음에 든 'enter the mall'(0.20)과 0.07이다
+        r = quest_rig(stable_reads=4, min_change=0.25)
+        for raw in ['griter the mall.'] * 4 + ['Enter the mall.'] * 4 + ['Enterithe mall.'] * 4:
+            r.read(raw)
+        self.assertEqual(r.mon.stats()['objectives'], 1)
+        self.assertIn('enter the mall', r.mon._family)
+
+    def test_a_spaced_misread_is_not_a_new_objective(self):
+        # 띄어쓰기는 맞고 글자만 틀린 오독: 공백을 센 비율 0.23, 공백을 빼면 0.27
+        r = quest_rig(stable_reads=4, min_change=0.25)
+        for raw in ['Meet with Placide’s people.'] * 4 + ['Mcet wlth Plaeibe’s pcopie.'] * 4:
+            r.read(raw)
+        self.assertEqual(r.mon.stats()['objectives'], 1)
+
+    def test_spacing_alone_is_not_a_new_objective(self):
+        r = quest_rig(stable_reads=2, min_change=0.1)
+        r.read('Enter the mall.')
+        r.read('Enter the mall.')
+        r.read('Enterthemall.')                         # 공백 둘 빠짐: 공백을 세면 2/14 > 0.1
+        r.read('Enterthemall.')
+        self.assertEqual(r.mon.stats()['objectives'], 1)
+
+    def test_real_changes_still_count_after_the_family_grows(self):
+        # 27차 20261205-091606: Talk -> Enter -> Talk(돌아간 목표도 새 목표다)
+        r = quest_rig(stable_reads=2)
+        for raw in ('Talk to Placide’s people.', 'Talk to Placide’s people.', 'Talk to Placides people',
+                    'Talk to Placides people', 'Talk t0 Placide’s people.', 'Talk t0 Placide’s people.'):
+            r.read(raw)
+        for raw in ('Enter the mall.', 'Enter the mall.', 'Talk to Placide’s people.', 'Talk to Placide’s people.',
+                    'Meet with Placide’s people.', 'Meet with Placide’s people.'):
+            r.read(raw)
+        starts = [e[2]['text'] for e in r.events if e[1] == 'objective_start']
+        self.assertEqual(starts, ['Talk to Placide’s people.', 'Enter the mall.', 'Talk to Placide’s people.',
+                                  'Meet with Placide’s people.'])
+
+    def test_the_family_does_not_drift_away_from_the_confirmed_text(self):
+        # 한 걸음씩 0.1씩 멀어지는 읽기: 확정 글자와 2 * min_change(0.5) 안인 것만 묶음에 들어가 연쇄가 멈춘다
+        r = quest_rig(stable_reads=1, min_change=0.25)
+        r.read('abcdefghij')
+        for raw in ('abcdefghiX', 'abcdefghXX', 'abcdefgXXX', 'abcdefXXXX', 'abcdeXXXXX'):
+            r.read(raw)                                 # 0.1~0.5: 같은 목표, 묶음에 든다
+        r.read('abcdXXXXXX')                            # 0.6: 묶음 끝(0.1)과 가까워 같은 목표지만 묶음에는 안 든다
+        r.read('abcXXXXXXX')                            # 묶음 끝과 0.2: 아직 같은 목표
+        self.assertEqual(r.mon.stats()['objectives'], 1)
+        self.assertEqual(r.mon._family[-1], 'abcdexxxxx')
+        r.read('abXXXXXXXX')                            # 묶음 어느 것과도 0.3 넘는다: 새 목표
+        self.assertEqual(r.mon.stats()['objectives'], 2)
+        self.assertEqual(r.mon._family, [])
+
+    def test_the_family_keeps_only_the_latest(self):
+        r = quest_rig(stable_reads=1, min_change=0.25)
+        r.read('abcdefghijklmnopqrst')
+        reads = [f'abcdefghijklmnopqrs{c}' for c in 'ABCDEFGHIJ']    # 확정 글자와 0.05씩: 모두 묶음에 든다
+        for raw in reads:
+            r.read(raw)
+        self.assertEqual(r.mon.stats()['objectives'], 1)
+        self.assertEqual(r.mon._family, [x.lower() for x in reads[-FAMILY_KEEP:]])
 
     def test_reads_outside_gameplay_are_dropped(self):
         # 16차 307·313·419·422초: 분류기가 intro_splash로 믿는 동안 깨진 읽기가 목표 바뀜으로 잡혔다
