@@ -64,7 +64,7 @@ EVENT_KINDS = frozenset({
     # 미니맵 경로 잎(follow_minimap_route)
     'route_detour', 'route_detour_end', 'route_bias', 'route_reanchor', 'route_end', 'route_end_switch',
     'route_heading', 'route_heading_end', 'route_stall', 'route_stall_veto', 'route_detour_marker',
-    'route_threat_hold', 'route_threat_hold_end', 'route_watch_start', 'route_watch_end',
+    'route_threat_hold', 'route_threat_hold_end', 'route_watch_start', 'route_watch_end', 'route_watch_sidestep',
     'route_scan_start', 'route_scan_try', 'route_scan_walk', 'route_scan_end',
     # 미션 행동(안내 누르기, 전투 감시, 전투 대응)
     'prompt_pressed', 'prompt_blocked', 'combat_start', 'combat_end', 'engage_start', 'engage_end',
@@ -126,11 +126,12 @@ EVENT_DATA = {
     'route_end_switch': 'angle, held_ms',                  # 보류 뒤 뒤쪽으로 전환했다
     'route_heading': 'id, src, deg, applied, reason',      # bb route_bias(mode heading)를 다뤘다. reason: ok|no_frame|expired|no_counter
     'route_heading_end': 'id, reason, ms',                 # heading이 끝났다. reason: until|new_bias|halted|released|lost
-    'route_stall': 'ms, diff, src',                        # 전진 중 막혔다(src bt). src thumb: 미니맵 축소 그림이 ms 동안 안 변했다(diff: 칸당 평균 자릿수 차). src depth: 깊이 front_blocked가 ms 동안 이어졌다(diff None). 돌아가기를 시작한다
+    'route_stall': 'ms, diff, src',                        # 전진 중 막혔다(src bt). src thumb: 미니맵 축소 그림이 ms 동안 안 변했다(diff: 칸당 평균 자릿수 차). src depth: 깊이 front_blocked가 ms 동안 이어졌다(diff None). 돌아가기를 시작한다(지켜보는 중 R7c에서는 1~2번째 thumb 막힘이 돌아가기 대신 옆걸음 route_watch_sidestep을 한다)
     'route_threat_hold': 'bearing, dist',                  # 경로 잎이 위협 아이콘(경계 전 NPC의 흐린 베이지 미니맵 아이콘. 빨간 경보 원은 뺀다) 앞에서 전진을 떼고 멈췄다(src bt). 방위(도, 오른쪽 +)·거리(미니맵 ROI px)
     'route_threat_hold_end': 'reason, ms',                 # 멈춤이 끝났다(src bt). reason: timeout(hold_ms 경과, 다시 걷는다. 카드에 threat.watch가 있으면 route_watch_start로 들어간다)|halted(잎이 멈췄다: halt·경로 잃음·gameplay 아님·입력 거절)|combat(잎이 스스로 combat True를 봤다)
     'route_watch_start': 'bearing, dist, alert',           # 멈춤이 timeout으로 끝나 지켜보기(R7b, 카드 threat.watch)를 시작했다(src bt). 대상(베이지 아이콘과 빨간 경보 중 가까운 것)의 방위(도)·거리(ROI px)·경보인가(bool). 대상이 없으면 bearing·dist None
-    'route_watch_end': 'reason, ms, turns',                # 지켜보기가 끝났다(src bt). reason: combat|gone(대상이 1500 ms 넘게 안 보임)|far(거리 > exit_px)|max(max_ms 초과)|stall(썸네일 막힘)|halted(halt·경로 잃음·gameplay 아님·입력 거절). ms는 지켜본 시간, turns는 마우스를 돌린 횟수
+    'route_watch_end': 'reason, ms, turns, stalls',        # 지켜보기가 끝났다(src bt). reason: combat|gone(대상이 1500 ms 넘게 안 보임)|far(거리 > exit_px)|max(max_ms 초과)|stall(썸네일 막힘이 3번째)|halted(halt·경로 잃음·gameplay 아님·입력 거절). ms는 지켜본 시간, turns는 마우스를 돌린 횟수, stalls는 지켜보는 동안 센 썸네일 막힘 횟수
+    'route_watch_sidestep': 'n, side, src',                # 지켜보다 막혀(3번째 전) 끝내지 않고 옆걸음(R7c)을 시작했다(src bt). n은 이번 지켜보기의 막힘 횟수, side는 +1 오른쪽·-1 왼쪽, src는 depth(깊이 side_open)|flip(눌려 있던 옆키·직전 옆걸음의 반대)|default(오른쪽)
     'route_scan_start': 'dist, marker, side',              # 벽 훑기(R9, 카드 minimap_route.scan) 세션을 열었다(src bt). 확정 거리 m·마커 방위(도)·먼저 볼 쪽(+1 오른쪽, -1 왼쪽)
     'route_scan_try': 'off, yaw, result',                  # 후보 방향을 돌아 앞을 봤다(src bt). off는 마커 월드 yaw 기준 각(도), yaw는 목표 월드 yaw(도). result: blocked|open|nodepth
     'route_scan_walk': 'off, ms, reason',                  # 후보 방향 걸음이 끝났다(src bt). reason: walked|blocked
