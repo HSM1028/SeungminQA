@@ -26,6 +26,7 @@ GRID_MAX = 10.0
 
 _WINDOW = 200  # 추론 시간은 최근 이만큼만 남긴다
 _EPS = 1e-6
+_MULTIPLE = 14  # 모델 입력 변은 14의 배수여야 한다(ViT 패치 크기)
 
 
 class DepthUnavailable(Exception):
@@ -75,6 +76,17 @@ def grid_from_disparity(disp: np.ndarray, cols: int = GRID[0], rows: int = GRID[
     return out
 
 
+def input_size(h: int, w: int, short_side: int = SHORT_SIDE) -> tuple[int, int]:
+    """h x w 화면에서 모델에 넣을 (높이, 너비). 짧은 변을 short_side에 맞추고 비율을 지키며 각 변을 14의 배수로 반올림한다(최소 14).
+
+    줄일 때(짧은 변 > short_side) HF 이미지 처리기의 keep_aspect_ratio + ensure_multiple_of=14와 같다. 1280x720, 308이면 (308, 546).
+    키울 때는 다르다(HF는 1에 가까운 배율이라 긴 변을 맞춘다). 게임 캡처(720p)는 늘 줄이는 쪽이다.
+    """
+    scale = short_side / min(h, w)
+    return (max(_MULTIPLE, round(h * scale / _MULTIPLE) * _MULTIPLE),
+            max(_MULTIPLE, round(w * scale / _MULTIPLE) * _MULTIPLE))
+
+
 def _clean(disp) -> np.ndarray:
     return np.nan_to_num(np.asarray(disp, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
 
@@ -91,6 +103,8 @@ class DepthModel:
     """Depth Anything V2 계열 깊이 모델. 처음 infer()(또는 load())를 부를 때 적재한다.
 
     infer(image)는 RGB uint8 배열(H, W, 3)을 받아 상대 역깊이 2차원 배열(값이 클수록 가깝다)을 낸다.
+    전처리(줄이기·정규화)는 HF 이미지 처리기(PIL·CPU) 대신 GPU 텐서로 하고, 모델은 fp16이면 .half()로 직접 돌린다
+    (autocast는 쓰지 않는다. 오프라인 추론 15.5 -> 6.0 ms, 출력은 거의 같다). 정규화 평균·표준편차만 처리기 설정에서 읽는다.
     GPU가 없거나 가져오기·적재에 실패하면 DepthUnavailable을 던진다.
     """
 
@@ -99,7 +113,8 @@ class DepthModel:
         self._short_side = int(short_side)
         self._fp16 = fp16
         self._torch: Any = None
-        self._processor: Any = None
+        self._mean: Any = None
+        self._std: Any = None
         self._model: Any = None
         self.load_ms = 0.0
 
@@ -119,27 +134,36 @@ class DepthModel:
                 raise DepthUnavailable('CUDA GPU가 없다')
             processor = AutoImageProcessor.from_pretrained(self._name)
             model = AutoModelForDepthEstimation.from_pretrained(self._name).eval().cuda()
+            if self._fp16:
+                model = model.half()
+            mean = torch.tensor(list(processor.image_mean), dtype=torch.float32, device='cuda').view(1, 3, 1, 1)
+            std = torch.tensor(list(processor.image_std), dtype=torch.float32, device='cuda').view(1, 3, 1, 1)
         except DepthUnavailable:
             raise
         except Exception as ex:
             raise DepthUnavailable(f'{type(ex).__name__}: {ex}') from ex
-        self._torch, self._processor, self._model = torch, processor, model
+        self._torch, self._mean, self._std, self._model = torch, mean, std, model
         self.load_ms = (time.perf_counter() - began) * 1000
 
     def infer(self, image: np.ndarray) -> np.ndarray:
         self.load()
-        from PIL import Image
         torch = self._torch
-        pil = Image.fromarray(np.ascontiguousarray(image)).convert('RGB')
-        inputs = self._processor(images=pil, return_tensors='pt',
-                                 size={'height': self._short_side, 'width': self._short_side},
-                                 keep_aspect_ratio=True).to('cuda')
+        img = np.asarray(image)
+        if img.dtype != np.uint8:
+            raise ValueError(f'uint8 RGB 프레임이어야 한다: {img.dtype}')  # 0..1 float 등을 조용히 잘못 읽지 않게(step이 오류로 센다)
+        if img.ndim == 2:
+            img = np.stack([img] * 3, axis=-1)
+        elif img.shape[2] == 4:
+            img = img[:, :, :3]
+        img = np.array(img, dtype=np.uint8, order='C')  # 쓰기 가능한 연속 복사(읽기 전용 배열에서 torch 경고를 막는다)
+        th, tw = input_size(img.shape[0], img.shape[1], self._short_side)
         with torch.inference_mode():
+            x = torch.from_numpy(img).cuda().permute(2, 0, 1).unsqueeze(0).float().div_(255.0)
+            x = torch.nn.functional.interpolate(x, size=(th, tw), mode='bicubic', align_corners=False, antialias=True)
+            x = (x - self._mean) / self._std
             if self._fp16:
-                with torch.autocast('cuda', dtype=torch.float16):
-                    out = self._model(**inputs).predicted_depth
-            else:
-                out = self._model(**inputs).predicted_depth
+                x = x.half()
+            out = self._model(pixel_values=x).predicted_depth
             return out[0].float().cpu().numpy()
 
 

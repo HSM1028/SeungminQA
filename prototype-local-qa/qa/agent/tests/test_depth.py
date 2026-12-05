@@ -9,7 +9,8 @@ import numpy as np
 
 from agent.contracts import Blackboard, Frame
 from agent.perception import depth
-from agent.perception.depth import GRID, DepthPerception, DepthUnavailable, grid_from_disparity, strips_from_disparity
+from agent.perception.depth import (GRID, DepthPerception, DepthUnavailable, grid_from_disparity, input_size,
+                                    strips_from_disparity)
 
 H, W = 100, 200
 
@@ -387,6 +388,28 @@ class TestConstruct(unittest.TestCase):
     def test_fp16_reaches_the_default_model(self):
         self.assertTrue(DepthPerception(FakeSource(), Blackboard())._model._fp16)
         self.assertFalse(DepthPerception(FakeSource(), Blackboard(), fp16=False)._model._fp16)
+
+
+class TestInputSize(unittest.TestCase):
+    """모델 입력 크기. HF 이미지 처리기(keep_aspect_ratio, 14의 배수)와 같다. torch 없이 돈다."""
+
+    def test_landscape_720p(self):
+        self.assertEqual(input_size(720, 1280, 308), (308, 546))
+        self.assertEqual(input_size(720, 1280, 252), (252, 448))
+        self.assertEqual(input_size(720, 1280, 224), (224, 392))
+
+    def test_portrait_swaps_the_axes(self):
+        self.assertEqual(input_size(1280, 720, 308), (546, 308))
+
+    def test_both_sides_are_multiples_of_14(self):
+        for h, w in ((720, 1280), (1080, 1920), (600, 800), (101, 333)):
+            th, tw = input_size(h, w, 308)
+            self.assertEqual((th % 14, tw % 14), (0, 0))
+
+    def test_tiny_values_stay_at_least_14(self):
+        self.assertEqual(input_size(10, 10, 1), (14, 14))
+        self.assertEqual(input_size(10, 1000, 1), (14, 98))     # 짧은 변만 최소로 오르고 긴 변은 비율대로(1000*0.1=100 -> 98)
+        self.assertEqual(input_size(100, 200, 5), (14, 14))
 
 
 class TestNoEagerTorch(unittest.TestCase):
