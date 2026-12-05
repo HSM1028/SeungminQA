@@ -108,6 +108,12 @@ fire_reticle_red{streak}를 낸다. 마지막 발사 시각 bb.combat_fire_ns는
 않고 이동 키도 누르지 않는다. 청록 발사 금지(U5)는 그대로다(청록이면 조건이 거짓이다).
 해골·갈매기표 잎이 서로 넘겨받을 때(ReactiveFallback은 앞 가지를 시작한 뒤에 돌던 가지를 멈춘다) bb.combat_engage.owner가 다른
 잎이면 멈춘 잎은 발사 키 release·양보·상태 쓰기를 하지 않고 못 되돌린 세로 회전만 pitch_pending_units에 더한다.
+전투 연사(12-06 Head U10, mission_firehold): 카드 mission.combat.fire_hold {"ms", "gap_ms"}가 있으면 누름 시작 문이 열릴 때 단발 탭 대신
+fire_key를 ms 동안 누른다(hold 한 번, 다시 보내지 않는다). 문(모두): 발사 조건, 프레임 신선, 체력으로 죽지 않음, 탄약 없음·재장전 대기 아님,
+지금 관측의 조준선이 'red'이고 bb.reticle_red_streak의 frame_id가 지금 obs.frame_id이며 n >= HOLD_RED_STREAK, 누르고 있지 않음(발사 키가
+눌려 있지 않음), 마지막 누름(누름·단발 탭)이 끝난 뒤 gap_ms. 교전 잎은 청록 잠금(U5d·U5e)을 지금처럼 따른 뒤에만 _fire에 온다. 교전 잎은
+빨강 연속이 모자라면 단발 탭을 그대로 하고, 연속이 있는데 다른 문이 닫혔으면 기다린다. fire_reticle_red는 누르는 동안·gap 중에는 SUCCESS로
+가지를 쥔다. 누르는 동안에는 탭도 새 hold도 보내지 않고 시점 회전은 한다. 놓기는 fire_hold_guard와 교전 잎의 끝·halt(engage_end)다.
 """
 from __future__ import annotations
 
@@ -118,6 +124,8 @@ from typing import Any, Optional
 from agent.bt.registry import Registry
 from agent.contracts import MAX_MOVE, MOUSE_KEYS, Intent, Status, resolve
 from agent.runtime.leaves import _send_look, look_units
+from agent.runtime.mission_firehold import (fire_hold_clause, note_tap, pressing, register_firehold_leaves, release_hold,
+                                            since_end_ms, start_hold)
 from agent.runtime.mission_steer import LOOK_SETTLE_MS
 
 SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
@@ -139,6 +147,7 @@ CYAN_HOLD_MS = 2000                                   # 마지막 청록 판독�
 FINE_ALIGN_DEG = 1.0                                  # 청록에서 표적이 이 안이면 엄폐물로 보고 끝낸다, 밖이면 미세 조준한다(57차 2~3도 비킨 작은 적)
 RETICLE_STREAK = 2                                    # 조준선 빨강이 이어져야 쏘는 관측 수의 기본값(U5c, 카드 mission.combat.reticle_red.streak)
 CYAN_UNLOCK_STREAK = 2                                # 청록 잠금을 푸는 데 필요한 빨강 연속 관측 수의 기본값(U5e, 카드 mission.combat.cyan_unlock_streak)
+HOLD_RED_STREAK = 2                                   # 발사 키를 누르고 있기 시작하려면 필요한 조준선 빨강 연속 관측 수(U10)
 MIN_TAP_MS, MAX_TAP_MS = 20, 6000
 FRAME_FRESH_MS = 200                                  # 루트 blind 가지(trees.py frame_stale ms=200)와 같은 기준
 
@@ -203,6 +212,7 @@ def _config(ctx) -> Optional[dict]:
         'cyan_grace_ms': _pos(section, 'cyan_grace_ms', CYAN_GRACE_MS),
         'reticle_streak': reticle_streak,
         'cyan_unlock_streak': int(unlock),
+        'fire_hold': fire_hold_clause(section),           # 절이 없으면 None: 단발 탭만(U10)
     }
 
 
@@ -541,18 +551,53 @@ def reticle_red_ready(ctx) -> bool:
     return _reticle_red_n(ctx, _config(ctx)) > 0
 
 
+def _hold_red(ctx) -> bool:
+    """누르고 있기를 할 만한 빨강이다(U10): 지금 'red'이고 bb.reticle_red_streak의 frame_id가 지금 obs.frame_id이며 n >= HOLD_RED_STREAK."""
+    if _signals(ctx).get('reticle_state') != 'red':
+        return False
+    bb = getattr(ctx, 'bb', None)
+    streak = bb.get('reticle_red_streak') if bb is not None else None
+    obs = ctx.snap.get('obs')
+    return (obs is not None and isinstance(streak, dict) and streak.get('frame_id') == obs.frame_id
+            and _finite(streak.get('n')) and streak['n'] >= HOLD_RED_STREAK)
+
+
+def _hold_open(ctx, cfg: dict) -> bool:
+    """_hold_red 말고 나머지 누름 시작 문(모듈 설명 U10): 발사 조건, 프레임 신선, 생존, 탄약, 누르고 있지 않음, 마지막 누름 뒤 gap_ms."""
+    if not _can_fire(ctx) or not _frame_fresh(ctx) or _hp_dead(ctx) or _ammo_empty(ctx) or _ammo_reloading(ctx):
+        return False
+    held = getattr(ctx.actuator, 'held', None)             # 아직 눌린 발사 키의 hold는 그 누름의 기한만 늘린다
+    if pressing(ctx) or (callable(held) and cfg['fire_key'] in held(ctx.now_ns)):
+        return False
+    ago = since_end_ms(ctx)
+    return ago is None or ago >= cfg['fire_hold']['gap_ms']
+
+
 def fire_reticle_red(ctx) -> Status:
     """조준선 빨강이면 발사 간격이 지났을 때 fire_key를 fire_ms 탭한다(시점·이동 없음, 사건 fire_reticle_red{streak}).
-    간격 전이면 탭하지 않고 SUCCESS(가지를 쥔다). 문이 닫혔거나 보내기가 거절되면 FAILURE."""
+    간격 전이면 탭하지 않고 SUCCESS(가지를 쥔다). 문이 닫혔거나 보내기가 거절되면 FAILURE.
+    카드에 fire_hold 절이 있고 빨강 연속이 HOLD_RED_STREAK 이상이면 탭 대신 누르고 있기를 시작한다(발사 간격 대신 gap_ms,
+    누르는 동안과 다른 문이 닫힌 동안은 SUCCESS, U10)."""
     cfg = _config(ctx)
     n = _reticle_red_n(ctx, cfg)
     if n == 0:
         return FAILURE
-    last = ctx.bb.get('combat_fire_ns')                    # 교전 잎과 공유하는 마지막 발사 시각
-    if _finite(last) and (ctx.now_ns - last) / 1e6 < cfg['fire_interval_ms']:
+    hold = cfg['fire_hold']
+    if hold is not None and pressing(ctx):
         return SUCCESS
-    if not ctx.actuator.send(Intent('tap', key=cfg['fire_key'], ms=cfg['fire_ms'], tag='fire')):
-        return FAILURE
+    if hold is not None and _hold_red(ctx):
+        if not _hold_open(ctx, cfg):
+            return SUCCESS
+        if not start_hold(ctx, cfg['fire_key'], hold['ms'], None):
+            return FAILURE
+    else:
+        last = ctx.bb.get('combat_fire_ns')                # 교전 잎과 공유하는 마지막 발사 시각
+        if _finite(last) and (ctx.now_ns - last) / 1e6 < cfg['fire_interval_ms']:
+            return SUCCESS
+        if not ctx.actuator.send(Intent('tap', key=cfg['fire_key'], ms=cfg['fire_ms'], tag='fire')):
+            return FAILURE
+        if hold is not None:
+            note_tap(ctx, cfg['fire_ms'])
     ctx.bb.set('combat_fire_ns', ctx.now_ns)
     ctx.emit('bt', 'fire_reticle_red', {'streak': n})
     return SUCCESS
@@ -572,6 +617,7 @@ class EngageEnemy:
        잠금(_cyan_lock)이나 붙든 청록이면 쏘지 않고 미세 조준하거나 기다린다(U5d, 모듈 설명). 잠금은 이어진 빨강(_red_unlocks, U5e)만 풀고,
        그에 못 미치는 빨강은 잠긴 모름과 같다. 탄약이 없거나(bb.ammo_empty) 재장전을 기다리는
        중이면(bb.ammo_reload_until_ns) 탭하지 않고 이어 간다(U5 탄약).
+       카드에 fire_hold 절이 있고 빨강 연속이 있으면 탭 대신 fire_key를 누르고 있는다(U10, 모듈 설명). 끝·halt 때 누르는 중이면 놓는다.
     4. 적이 lost_ms 넘게 안 보이면 끝(lost, SUCCESS). 입력 보내기가 거절되면 끝(refused, FAILURE).
     끝·halt 때 쏜 적이 있으면 fire_key를 떼고, 게임 화면이고 프레임이 신선하면 누적 세로 회전을 되돌리고(못 되돌린 남은 단위는
     bb pitch_pending_units에 두어 restore_pitch가 나중에 되돌린다), now + yield_ms까지 양보 시간을 두고, engage_end를 낸다.
@@ -710,6 +756,17 @@ class EngageEnemy:
         cfg = self._cfg
         if _ammo_empty(ctx) or _ammo_reloading(ctx):       # 탄약 없음·재장전 대기: 누르지 않고 교전은 잇는다(U5 탄약)
             return True
+        hold = cfg['fire_hold']
+        if hold is not None and pressing(ctx):             # 누르는 동안에는 탭도 새 hold도 보내지 않는다(U10)
+            return True
+        if hold is not None and _hold_red(ctx):
+            if not _hold_open(ctx, cfg):
+                return True
+            self._pressed = True
+            if not start_hold(ctx, cfg['fire_key'], hold['ms'], id(self)):
+                return False
+            self._shot(ctx, signals)
+            return True
         last = self._last_fire_ns                          # 자기 마지막 발사와 bb.combat_fire_ns(다른 교전 잎·fire_reticle_red) 중 늦은 시각
         shared = ctx.bb.get('combat_fire_ns') if getattr(ctx, 'bb', None) is not None else None
         if _finite(shared) and (last is None or shared > last):
@@ -719,13 +776,19 @@ class EngageEnemy:
         self._pressed = True
         if not ctx.actuator.send(Intent('tap', key=cfg['fire_key'], ms=cfg['fire_ms'], tag='fire')):
             return False
+        if hold is not None:
+            note_tap(ctx, cfg['fire_ms'])
+        self._shot(ctx, signals)
+        return True
+
+    def _shot(self, ctx, signals) -> None:
+        """발사(탭 또는 누름 시작)를 하나 센다."""
         self._last_fire_ns = ctx.now_ns
         self._shots += 1
         self._publish(ctx, '')
         if getattr(ctx, 'bb', None) is not None:
             ctx.bb.set('combat_fire_ns', ctx.now_ns)
         self._on_fire(ctx, signals)
-        return True
 
     def _turn(self, ctx, yaw: float, pitch: float) -> bool:
         """시점을 한 번 돌린다. 입력이 거절되면 False. 실제로 move를 보냈는지는 self._turn_sent에 둔다."""
@@ -763,6 +826,8 @@ class EngageEnemy:
         self._result = status
         owner = _state(ctx).get('owner')
         superseded = owner is not None and owner != id(self)  # 다른 교전 잎이 이미 시작했다(그 잎의 탭·상태를 건드리지 않는다)
+        if not superseded and release_hold(ctx, 'engage_end'):  # 누르는 중이면 여기서 놓는다(U10)
+            self._pressed = False
         if self._pressed and not superseded:
             ctx.actuator.send(Intent('release', key=cfg['fire_key'], tag='fire'))
         self._pressed = False
@@ -834,5 +899,6 @@ def register_combat_leaves(registry: Registry) -> None:
     registry.register_action('turn_to_cover', turn_to_cover, instant=True)
     registry.register_condition('reticle_red_ready', reticle_red_ready)
     registry.register_action('fire_reticle_red', fire_reticle_red, instant=True)
+    register_firehold_leaves(registry)
     from agent.runtime.mission_retreat import register_retreat_leaves     # mission_retreat이 이 모듈을 가져오므로 늦게 가져온다
     register_retreat_leaves(registry)
