@@ -28,7 +28,7 @@ from agent.runtime.mission_heading import LoopHeading, loop_heading_enabled
 from agent.runtime.mission_leaves import register_mission_leaves
 from agent.runtime.mission_steer import register_marker_leaves
 from agent.runtime.mission_monitor import MissionMonitor
-from agent.runtime.mission_breakaway import DeathStreak, breakaway_enabled
+from agent.runtime.mission_breakaway import DeathStreak, death_streak_enabled
 from agent.runtime.mission_damage import DamageReflex, damage_reflex_enabled
 from agent.runtime.mission_talk import TalkHold, talk_hold_enabled
 from agent.runtime.mission_trees import mission_library
@@ -172,8 +172,8 @@ class Agent:
         self.talk_hold = TalkHold(card, emit) if talk_hold_enabled(card) else None
         # 전투가 아닌 gameplay에서 피해(화상 아이콘, 체력 막대 등장)를 입으면 잠깐 bb.damage_reflex를 켠다. mission.damage가 있을 때만
         self.damage_reflex = DamageReflex(card, emit) if damage_reflex_enabled(card) else None
-        # 같은 목표에서 전투 뒤 사망이 이어지면 bb.breakaway를 켠다(다음 전투부터 빠져나가기). mission.retreat.breakaway가 있을 때만
-        self.death_streak = DeathStreak(card, emit) if breakaway_enabled(card) else None
+        # 전투 뒤 사망을 세어 combat_death를 내고, mission.retreat.breakaway가 있으면 이어진 사망 뒤 bb.breakaway를 켠다. mission.retreat이 있을 때만
+        self.death_streak = DeathStreak(card, emit) if death_streak_enabled(card) else None
         self.slm = SlmBridge(advisor, card, emit, subtree_ok=self.subtrees.ok)
         # 지도(구조형 월드모델의 공간 부분). 게임 카드에 map이 있고 월드모델을 켰을 때만 만든다.
         # 자기 입력으로 자세를 추정하고, 다닌 곳을 노드와 방향 칸으로 남긴다. 틱 스레드만 만진다

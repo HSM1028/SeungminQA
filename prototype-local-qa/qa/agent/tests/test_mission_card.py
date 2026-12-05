@@ -662,10 +662,8 @@ class MarkerDistCardTest(unittest.TestCase):
         c = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
         retreat = dict(c.mission()['retreat'])
         heal = retreat.pop('heal')
-        ba = retreat.pop('breakaway')
         retreat.pop('note')
-        self.assertEqual({k: v for k, v in ba.items() if k != 'note'},
-                         {'deaths': 2, 'run_ms': 10000, 'reset_ms': 120000, 'death_ms': 15000})   # 12-05 Head(G)
+        self.assertNotIn('breakaway', retreat)                 # 12-05 Head: 35차 생존 0으로 G를 껐다
         self.assertEqual(retreat, {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000})
         self.assertEqual((heal['key'], heal['max_taps'], heal['at_ms'], heal['tap_ms']), ('x', 2, [1500, 3000], 150))
         self.assertEqual((heal['hp_frac'], heal['min_gap_ms']), (0.6, 2000))
