@@ -127,7 +127,7 @@ def stutter_windows(start, count, spiky_idx=()):
 
 class StutterTest(unittest.TestCase):
     def test_spiky_share_fires(self):
-        out = feed_all(pd.StutterDetector(warmup_ms=0), [belief(0, 'gameplay')] + stutter_windows(0, 61, spiky_idx={5, 40}))
+        out = feed_all(pd.StutterDetector(warmup_ms=0), [belief(-0.5, 'gameplay')] + stutter_windows(0, 61, spiky_idx={5, 40}))
         self.assertEqual(len(out), 1)
         c = out[0]
         self.assertEqual((c['kind'], c['severity']), ('stutter', 'S3'))
@@ -135,13 +135,13 @@ class StutterTest(unittest.TestCase):
         self.assertEqual((c['t0_ns'], c['t1_ns']), (0, 30 * NS))
 
     def test_below_share_does_not_fire(self):
-        self.assertEqual(feed_all(pd.StutterDetector(warmup_ms=0), [belief(0, 'gameplay')] + stutter_windows(0, 61)), [])
-        out = feed_all(pd.StutterDetector(warmup_ms=0), [belief(0, 'gameplay')] + stutter_windows(0, 61, spiky_idx={7}))
+        self.assertEqual(feed_all(pd.StutterDetector(warmup_ms=0), [belief(-0.5, 'gameplay')] + stutter_windows(0, 61)), [])
+        out = feed_all(pd.StutterDetector(warmup_ms=0), [belief(-0.5, 'gameplay')] + stutter_windows(0, 61, spiky_idx={7}))
         self.assertEqual(out, [])                                       # 1/61 < 2 %
 
     def test_once_then_again_after_clean_interval(self):
         det = pd.StutterDetector(warmup_ms=0)
-        evs = [belief(0, 'gameplay')]
+        evs = [belief(-0.5, 'gameplay')]
         evs += stutter_windows(0, 61, spiky_idx={1, 2, 3})
         evs += stutter_windows(30.5, 61, spiky_idx={1, 2, 3})           # 계속 걸림: 다시 내지 않는다
         self.assertEqual(len(feed_all(det, evs)), 1)
@@ -154,10 +154,10 @@ class StutterTest(unittest.TestCase):
             e['data']['spikes'] = spikes
             return e
         # 실측(아레나 B04 재실행): 30초 1800프레임에 45 ms 프레임 두 장. 0.1 %라 끊김이 아니다
-        evs = [belief(0, 'gameplay')] + [win(i, 1 if i in (5, 40) else 0) for i in range(61)]
+        evs = [belief(-0.5, 'gameplay')] + [win(i, 1 if i in (5, 40) else 0) for i in range(61)]
         self.assertEqual(feed_all(pd.StutterDetector(warmup_ms=0), evs), [])
         # 창마다 30장 중 1장이 튄다: 3.3 %
-        out = feed_all(pd.StutterDetector(warmup_ms=0), [belief(0, 'gameplay')] + [win(i, 1) for i in range(61)])
+        out = feed_all(pd.StutterDetector(warmup_ms=0), [belief(-0.5, 'gameplay')] + [win(i, 1) for i in range(61)])
         self.assertEqual(len(out), 1)
         d = out[0]['detail']
         self.assertEqual((d['spiky_frames'], d['frames']), (61, 61 * 30))
@@ -171,13 +171,13 @@ class StutterTest(unittest.TestCase):
             e = pf(i * 0.5, p50=60.0 if slow else 16.0, mx=65.0 if slow else 18.0, n=8 if slow else 30)
             e['data']['spikes'] = 0
             return e
-        out = feed_all(pd.StutterDetector(warmup_ms=0), [belief(0, 'gameplay')] + [win(i) for i in range(61)])
+        out = feed_all(pd.StutterDetector(warmup_ms=0), [belief(-0.5, 'gameplay')] + [win(i) for i in range(61)])
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0]['detail']['spiky_frames'], 80)        # 10창 x 8장, 전체 1610장의 5 %
 
     def test_long_freeze_windows_are_not_stutter(self):
         # 800 ms 정지 두 번(실측: 아레나 B04)은 frame_hitch 두 건이지 끊김이 아니다
-        evs = [belief(0, 'gameplay')] + [pf(i * 0.5, mx=817.0 if i in (5, 40) else 18.0) for i in range(61)]
+        evs = [belief(-0.5, 'gameplay')] + [pf(i * 0.5, mx=817.0 if i in (5, 40) else 18.0) for i in range(61)]
         self.assertEqual(feed_all(pd.StutterDetector(warmup_ms=0), evs), [])
         out = feed_all(pd.StutterDetector(warmup_ms=0, hitch_ms=1000), evs)      # 한계를 올리면 다시 센다
         self.assertEqual(len(out), 1)
@@ -187,8 +187,23 @@ class StutterTest(unittest.TestCase):
             out = feed_all(pd.StutterDetector(warmup_ms=0), [belief(0, cls)] + stutter_windows(0, 61, spiky_idx={1, 2, 3}))
             self.assertEqual(out, [], cls)
 
+    def test_windows_starting_before_the_return_to_gameplay_are_not_counted(self):
+        # 로딩 끝 창 두 개가 gameplay 믿음 뒤에 늦게 도착한다. 세면 2/63 = 3.2 %로 끊김이 된다
+        late = [pf_at(10.4, 9.0, 9.5, mx=70.0, p99=60.0), pf_at(10.9, 9.5, 10.0, mx=70.0, p99=60.0)]
+        evs = [belief(0, 'loading'), belief(10, 'gameplay')] + late + stutter_windows(10.5, 61)
+        self.assertEqual(feed_all(pd.StutterDetector(warmup_ms=0), evs), [])
+        after = [pf_at(11.4, 10.5, 11.0, mx=70.0, p99=60.0), pf_at(11.9, 11.0, 11.5, mx=70.0, p99=60.0)]
+        evs = [belief(0, 'loading'), belief(10, 'gameplay')] + after + stutter_windows(11.5, 61)
+        self.assertEqual(len(feed_all(pd.StutterDetector(warmup_ms=0), evs)), 1)   # 들어온 뒤 시작한 창은 센다
+
+    def test_judged_to_judged_change_keeps_the_entry_time(self):
+        # gameplay → dead → gameplay는 판정 부류 사이 바뀜이라 들어온 시각(0초)이 그대로다: 6초 뒤 창도 센다
+        evs = [belief(0, 'gameplay'), belief(5, 'dead', to='death'), belief(6, 'gameplay')]
+        evs += [pf_at(6.4, 5.5, 6.0, mx=70.0, p99=60.0), pf_at(6.9, 6.0, 6.5, mx=70.0, p99=60.0)]
+        self.assertEqual(len(feed_all(pd.StutterDetector(warmup_ms=0), evs + stutter_windows(7.0, 61))), 1)
+
     def test_too_few_windows(self):
-        out = feed_all(pd.StutterDetector(warmup_ms=0), [belief(0, 'gameplay')] +
+        out = feed_all(pd.StutterDetector(warmup_ms=0), [belief(-0.5, 'gameplay')] +
                        [pf(0, p99=60.0), pf(15, p99=60.0), pf(30, p99=60.0)])
         self.assertEqual(out, [])
 
@@ -415,7 +430,7 @@ class WindowTimeAndWarmupTest(unittest.TestCase):
         self.assertEqual(len(det._p50s), 0)
 
     def test_stutter_warmup(self):
-        evs = [session_start(0), belief(0, 'gameplay')] + stutter_windows(0, 71, spiky_idx=set(range(9)))
+        evs = [session_start(0), belief(-0.5, 'gameplay')] + stutter_windows(0, 71, spiky_idx=set(range(9)))
         self.assertEqual(feed_all(pd.StutterDetector(), evs), [])
         self.assertEqual(len(feed_all(pd.StutterDetector(warmup_ms=0), evs)), 1)
 
@@ -457,14 +472,14 @@ class JudgedTest(unittest.TestCase):
 
     def test_stutter_counts_only_when_the_window_fills(self):
         det = pd.StutterDetector(warmup_ms=0)
-        feed_all(det, [belief(0, 'gameplay')] + stutter_windows(0, 40))      # 19.5초: 창이 안 찼다
+        feed_all(det, [belief(-0.5, 'gameplay')] + stutter_windows(0, 40))      # 19.5초: 창이 안 찼다
         self.assertEqual(det.judged, 0)
         feed_all(det, stutter_windows(20, 21))                               # 30초를 넘겨 창이 찼다
         self.assertEqual(det.judged, 1)
 
     def test_stutter_too_few_windows_and_non_gameplay_are_not_judged(self):
         det = pd.StutterDetector(warmup_ms=0)
-        feed_all(det, [belief(0, 'gameplay'), pf(0, p99=60.0), pf(15, p99=60.0), pf(30, p99=60.0)])
+        feed_all(det, [belief(-0.5, 'gameplay'), pf(0, p99=60.0), pf(15, p99=60.0), pf(30, p99=60.0)])
         self.assertEqual(det.judged, 0)
         det = pd.StutterDetector(warmup_ms=0)
         feed_all(det, [belief(0, 'loading')] + stutter_windows(0, 61))

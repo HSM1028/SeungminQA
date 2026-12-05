@@ -8,7 +8,7 @@ plans/2026-11-21_QA머신_계획/70_성능_계측과_탐지.md §4의 시작값�
 창의 시각은 perf_frame data의 t0_ns·t1_ns(프레임 시계)를 쓰고, 없으면 사건의 t_ns를 쓴다
 (수집이 늦게 도착해도 후보의 시각은 실제 프레임 시각이다).
 FrameHitch와 StutterDetector는 시작 직후 warmup_ms 동안의 창을 판정하지 않는다(게임이 뜨는 중).
-FrameHitch는 판정 부류에 들어오기 전에 시작한 창(늦게 도착한 로딩 끝 창)도 판정하지 않는다.
+FrameHitch와 StutterDetector는 판정 부류에 들어오기 전에 시작한 창(늦게 도착한 로딩 끝 창)도 판정하지 않는다.
 """
 from __future__ import annotations
 
@@ -140,6 +140,9 @@ class StutterDetector(Detector):
     연속 구간에서 계속 걸리면 한 번만 내고, 안 걸린 구간이 오면 다시 낼 수 있다.
     ft_max가 hitch_ms 이상인 창은 세지 않는다. 그것은 frame_hitch가 따로 내는 한 번의 긴 정지이고,
     드문 정지 몇 번을 끊김으로 또 내면 같은 일이 두 사건이 된다.
+    믿음이 판정 부류에 들어오기 전에 시작한 창은 구간에 넣지 않는다. perf_frame은 창 끝 뒤 0.4~2초에
+    도착하므로 리스폰 로딩 끝 창이 gameplay 믿음 아래 들어오고, 프레임 비율 경로는 hitch 창도 세므로
+    그 창의 느린 프레임이 끊김으로 잡힐 수 있다(FrameHitch와 같은 근거).
     """
 
     INPUT_KINDS: tuple[str, ...] = ('session_start', 'belief_change', 'perf_frame')
@@ -156,6 +159,7 @@ class StutterDetector(Detector):
         self._belief = _BeliefClass()
         self._buf: list = []      # (t_ns, ft_p50, ft_p99, 긴 정지 창인가, 프레임 수, 튄 프레임 수 또는 None)
         self._active = False
+        self._since: Optional[int] = None    # 믿음이 판정 부류에 들어온 시각
 
     def _reset(self) -> None:
         self._buf = []
@@ -163,16 +167,19 @@ class StutterDetector(Detector):
 
     def feed(self, event: dict) -> list[dict]:
         self._warmup.note(event)
+        before = self._belief.state_class
         if self._belief.update(event):
             if self._belief.state_class in _NOT_JUDGED:
                 self._reset()
+            elif before in _NOT_JUDGED:
+                self._since = event['t_ns']
             return []
         if event.get('kind') != 'perf_frame':
             return []
         if self._belief.state_class in _NOT_JUDGED:
             self._reset()
             return []
-        if self._warmup.skip(event):
+        if self._warmup.skip(event) or _window_span(event)[0] < self._since:
             return []
         data = _data(event)
         p50, p99 = _num(data.get('ft_p50')), _num(data.get('ft_p99'))
