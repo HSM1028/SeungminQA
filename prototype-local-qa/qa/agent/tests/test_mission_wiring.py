@@ -146,7 +146,7 @@ class CyberpunkWiringTest(unittest.TestCase):
         data = json.loads((GAMES / 'cyberpunk2077' / 'gamecard.json').read_text(encoding='utf-8'))
         clause = data['mission']['combat']['hit_turn']
         self.assertEqual({k: clause[k] for k in ('min_deg', 'streak', 'gap_ms', 'hold_ms', 'gain')},
-                         {'min_deg': 60, 'streak': 2, 'gap_ms': 2000, 'hold_ms': 1200, 'gain': 1.0})
+                         {'min_deg': 60, 'streak': 2, 'gap_ms': 2000, 'hold_ms': 1200, 'gain': 0.5})
         self.assertIn('45차', clause['note'])
         del data['mission']['combat']['hit_turn']
         lib = mission_library(GameCard.from_dict(data))
@@ -456,7 +456,7 @@ class HitTurnAgentLoopTest(unittest.TestCase):
         self.assertGreaterEqual(len(turns), 1)
         k_turn, data = turns[0]
         self.assertGreaterEqual(k_turn, self.ARC_FROM + 1)                    # 연속 2관측이 있어야 돈다
-        self.assertEqual(data, {'deg': -118.0, 'units': look_units(card, -118.0)})
+        self.assertEqual(data, {'deg': -118.0, 'units': look_units(card, -118.0 * 0.5)})   # 카드 gain 0.5(52차: 호 각은 방위의 약 2배)
         moves = [i for i in self.per_tick[k_turn] if i.kind == 'move']
         self.assertEqual(sum(i.dx for i in moves), data['units'])             # 가로만, 세로·발사 없음
         self.assertTrue(all(i.dy == 0 for i in moves))

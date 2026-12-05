@@ -372,7 +372,7 @@ class CombatCardTest(unittest.TestCase):
         base = json.loads((GAMES / 'cyberpunk2077' / 'gamecard.json').read_text(encoding='utf-8'))
         clause = base['mission']['combat']['hit_turn']
         self.assertEqual({k: clause[k] for k in ('min_deg', 'streak', 'gap_ms', 'hold_ms', 'gain')},
-                         {'min_deg': 60, 'streak': 2, 'gap_ms': 2000, 'hold_ms': 1200, 'gain': 1.0})
+                         {'min_deg': 60, 'streak': 2, 'gap_ms': 2000, 'hold_ms': 1200, 'gain': 0.5})
         self.assertIn('45차', clause['note'])
         self.assertIn('220', clause['note'])
         self.assertEqual(validate_card(base), [])
