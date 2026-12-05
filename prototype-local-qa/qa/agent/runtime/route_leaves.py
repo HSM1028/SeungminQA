@@ -424,7 +424,8 @@ class FollowMinimapRoute:
     조향 대신 한 걸음을 한다. 새 묶음(RouteDetour)의 첫 걸음은 카드에 jump 조작(key)이 있으면 앞을 누른 채 점프(tap, tag 'jump')하고
     walk_ms 동안 걷는다. 그 밖의 걸음은 앞·달리기를 떼고 제자리에서 돈 뒤(관측 한 장에 한 번, 한 번에 30도 이하, tag 'detour')
     walk_ms 동안 앞으로 걷는다. 도는 쪽과 각도는 RouteDetour가 정한다(같은 묶음이면 같은 쪽으로 점점 크게, 경로 쪽 남은 각도
-    RouteSteer._track의 부호가 묶음의 첫 방향). 걷는 동안 새로 막히면(걷기 시작 뒤 blocked가 한 번 False였다가 다시 True) 걸음을 일찍 끝내고(blocked) 다음 걸음을
+    RouteSteer._track의 부호가 묶음의 첫 방향. |_track|이 deadzone 이하이거나 없으면 화면 목표 마커 쪽(marker_seen이 참이고
+    marker_bearing이 0이 아닌 수일 때, 36차 20261205-155347 278초에 _track +2·마커 -20인데 오른쪽 벽으로 돌았다)). 걷는 동안 새로 막히면(걷기 시작 뒤 blocked가 한 번 False였다가 다시 True) 걸음을 일찍 끝내고(blocked) 다음 걸음을
     바로 시작한다. 점프는 시점을 돌리지 않아 막힘 신호가 그대로 남으므로, 안 풀리면 walk_ms를 다 걷고(walked) 다음 걸음으로 간다.
     돌아가는 동안에도 RouteSteer는 관측마다 돌려 경로를 놓치지 않지만 그 조향은 쓰지 않는다. 사건 bt/route_detour
     (kind jump|turn, bout, step, turn이면 side·turn_deg·flip), bt/route_detour_end(reason walked|blocked|aborted|halted, ms).
@@ -835,14 +836,23 @@ class FollowMinimapRoute:
         return self._detour_turn(ctx, new_frame)
 
     def _detour_track(self, ctx) -> Optional[float]:
-        """돌아가기 첫 방향이 따를 경로 쪽 남은 각도. heading 중이면 목표까지 남은 각 err(0이면 _track)."""
+        """돌아가기 첫 방향이 따를 경로 쪽 남은 각도. heading 중이면 목표까지 남은 각 err(0이면 _track).
+        _track이 없거나 |_track|이 deadzone 이하(경로가 거의 정면이라 부호가 뜻이 없다)면 화면 목표 마커 쪽 marker_bearing."""
         if self._hd is not None:
             total = self._yaw_total(ctx)
             if total is not None:
                 err = _wrap((self._hd['target'] - total) / self._upd)
                 if err:
                     return err
-        return self._steer._track
+        track = self._steer._track
+        if track is None or abs(track) <= self._steer.deadzone_deg:
+            obs = ctx.snap.get('obs')
+            signals = obs.signals if obs is not None else {}
+            bearing = signals.get('marker_bearing')
+            if (signals.get('marker_seen') is True and isinstance(bearing, Real) and not isinstance(bearing, bool)
+                    and math.isfinite(bearing) and bearing):
+                return float(bearing)
+        return track
 
     def _detour_begin(self, ctx, new_frame: bool) -> bool:
         self._sw.reset()
