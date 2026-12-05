@@ -472,6 +472,8 @@ CARD_KEYS = {
         '최근 target_ms 안에 조준선 빨강·갈매기표·enemy_seen이 보였으면(정면에 쏠 대상이 있으면) 돌지 않는다. 최근 streak관측이 모두 |각| > behind_deg(바로 뒤)이면 gain 대신 '
         'behind_gain으로 돈다. bb.route_scan_active가 True(route 벽 훑기 중)이면 돌기 간격을 scan_gap_ms로 하고 돈 뒤 서지 않으며(돌기를 마치면 훑기로 돌아간다) '
         '마지막 돌기 뒤 hold_ms 안에는 자리 옮기기가 시작하지 않는다 (mission())',
+    'mission.combat.goal_guard':
+        '{"max_deg"?: 양수 기본 60, "dist_fresh_ms"?: 양수 기본 20000, "note"?: 근거 글} mission.combat의 하위 절(있으면 켠다, 없으면 꺼짐). 돌파 중이거나 목표 바로 앞(확정 거리 <= mission.retreat.breakaway.close_m, dist_fresh_ms 안, 경로가 close_deg 안)이면 맞은 쪽 돌기와 새 물러나기는 돌 각이 경로 방위(돌파 중 경로가 안 보이면 0)와 max_deg 안일 때만 한다 (mission())',
     'mission.weapon':
         '{"switch"?: {"keys"?: "1"·"2"·"3" 가운데서만 고른 비어 있지 않은 중복 없는 목록 기본 ["1", "2", "3"], "wait_ms"?: 양수 기본 1500, "tap_ms"?: 양수 기본 80}, '
         '"reload"?: {"key"?: "r"만, "gap_ms"?: 양수 기본 3000, "tap_ms"?: 양수 기본 80, "mag_max"?: 0 이상 정수 기본 0}, "note"?: 근거 글} '
