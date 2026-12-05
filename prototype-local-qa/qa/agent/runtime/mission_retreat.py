@@ -349,3 +349,5 @@ def register_retreat_leaves(registry: Any) -> None:
     register_breakaway_leaves(registry)
     from agent.runtime.mission_stealth import register_stealth_leaves       # 같은 까닭(mission_combat을 가져온다)
     register_stealth_leaves(registry)
+    from agent.runtime.mission_relocate import register_relocate_leaves     # mission_relocate가 이 모듈을 가져온다
+    register_relocate_leaves(registry)

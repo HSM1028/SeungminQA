@@ -804,6 +804,27 @@ def _check_enemy_marker(spec: Any, out: list[str]) -> None:
                     out.append(f'{wc}.{k}: 0 < 최소 <= 최대인 숫자 두 개여야 함(필수)')
             if not _pair(cov.get('fill'), lambda c: 0 <= c <= 1):
                 out.append(f'{wc}.fill: 0..1 범위의 최소 <= 최대인 숫자 두 개여야 함(필수)')
+    xh = spec.get('crosshair')
+    if xh is not None:
+        wc = f'{w}.crosshair'
+        if not isinstance(xh, dict):
+            out.append(f'{wc}: 객체가 아님')
+        else:
+            for k in ('tick_half_px', 'min_px'):
+                if not _num(xh.get(k)) or xh[k] <= 0:
+                    out.append(f'{wc}.{k}: 양수여야 함(필수)')
+            for k in ('tick_dx_px', 'mark_d_px'):
+                if not _pair(xh.get(k), lambda c: c > 0):
+                    out.append(f'{wc}.{k}: 0 < 최소 <= 최대인 숫자 두 개여야 함(필수)')
+            if not _int(xh.get('mark_min')) or xh['mark_min'] < 1:
+                out.append(f'{wc}.mark_min: 1 이상 정수여야 함(필수)')
+            if not _int(xh.get('mark_quads')) or not 1 <= xh['mark_quads'] <= 4:
+                out.append(f'{wc}.mark_quads: 1..4 정수여야 함(필수)')
+            for k, n in (('red', 3), ('cyan', 4)):
+                v = xh.get(k)
+                if (not isinstance(v, list) or len(v) != n
+                        or not all(_int(c) and 0 <= c <= 255 for c in v)):
+                    out.append(f'{wc}.{k}: 0..255 정수 {n}개여야 함(필수)')
     lone = spec.get('lone_chevron')
     if lone is not None:
         wc = f'{w}.lone_chevron'
@@ -890,7 +911,8 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                 out.append(f'{w}.combat.fire_key: {list(MOUSE_KEYS)} 중 하나여야 함(필수)')
             if 'fire_ms' in sec and (not _num(sec['fire_ms']) or not 20 <= sec['fire_ms'] <= 6000):
                 out.append(f'{w}.combat.fire_ms: 20..6000이어야 함')
-            for k in ('fire_interval_ms', 'align_deg', 'turn_gain', 'max_pitch_deg', 'engage_ms', 'yield_ms', 'lost_ms'):
+            for k in ('fire_interval_ms', 'align_deg', 'turn_gain', 'max_pitch_deg', 'engage_ms', 'yield_ms', 'lost_ms',
+                      'cyan_grace_ms'):
                 pos(name, sec, k, False)
             if 'pitch_scale' in sec and (not _num(sec['pitch_scale']) or sec['pitch_scale'] == 0):
                 out.append(f'{w}.combat.pitch_scale: 0이 아닌 숫자여야 함(음수면 세로가 뒤집힘)')
@@ -940,6 +962,17 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                     for k in ('run_ms', 'reset_ms', 'death_ms'):
                         if k in ba:
                             pos('retreat.breakaway', ba, k, False)
+            rl = sec.get('relocate')
+            if rl is not None:
+                if not isinstance(rl, dict):
+                    out.append(f'{w}.retreat.relocate: 객체여야 함')
+                else:
+                    for k in ('stall_ms', 'strafe_ms', 'advance_ms'):
+                        if not _num(rl.get(k)) or rl[k] <= 0:
+                            out.append(f'{w}.retreat.relocate.{k}: 양수여야 함(필수)')
+                    for c in ('left', 'right', 'forward'):        # 옆걸음·전진 키(없으면 잎이 사건 없이 끝난다)
+                        if not isinstance(ctl.get(c), dict) or not _text(ctl[c].get('key')):
+                            out.append(f'{w}.retreat.relocate: controls.{c}.key가 있어야 함')
         elif name == 'stealth':
             key = sec.get('key')
             if not _text(key) or key in MOUSE_KEYS or key.lower() in ('enter', 'return'):

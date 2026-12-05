@@ -718,6 +718,9 @@ class MarkerDistCardTest(unittest.TestCase):
         retreat = dict(c.mission()['retreat'])
         heal = retreat.pop('heal')
         retreat.pop('note')
+        relocate = retreat.pop('relocate')
+        relocate.pop('note')
+        self.assertEqual(relocate, {'stall_ms': 3000, 'strafe_ms': 1000, 'advance_ms': 2000})   # 12-05 Head U5
         self.assertNotIn('breakaway', retreat)                 # 12-05 Head: 35차 생존 0으로 G를 껐다
         self.assertEqual(retreat, {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000})
         self.assertEqual((heal['key'], heal['max_taps'], heal['at_ms'], heal['tap_ms']), ('x', 2, [1500, 3000], 150))

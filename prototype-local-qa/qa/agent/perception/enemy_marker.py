@@ -25,6 +25,13 @@
    죽는 화면·클럽 조명), 39차 전투 조준선 근처 582장 중 472장이 남는다(눈 확인 18/18 진짜). 조준점은 갈매기표 중심 + aim_dy_px 아래
    (머리). 신호 enemy_chevron·enemy_chevron_x·_y·_w·_h·_ring·_yaw·_pitch. enemy_seen이 아니다: mission_combat의 engage_chevron만
    (전투 신호, 최근 피격, 연속 관측 등 더 좁은 문 뒤에서) 쓴다.
+8. crosshair가 spec에 있으면(선택) 조준선 색과 명중 표시를 읽는다(find_crosshair). 게임은 조준선이 적대 대상 위면 빨강, 아니면
+   청록으로 그린다. 화면 중심 좌우 가로 눈금(|dy| <= tick_half_px 줄, |dx| tick_dx_px 칸) 두 쪽 모두에서 한 줄의 빨강(red: R, R-G, R-B
+   하한)·청록(cyan: G, B, G-R 하한, |G-B| 상한) 화소 수를 세고, 두 쪽 중 작은 값이 min_px 이상이고 다른 색보다 많으면 그 색, 아니면
+   'unknown'이다. 명중 표시는 중심 둘레 네 대각선(중심에서 mark_d_px)의 빨간 X다: 대각선마다 빨강 화소가 mark_min개 이상인 쪽이
+   mark_quads개 이상이면 hit_confirm. 40·41·42차 20261205-181721·182609·184418 발사 303발 실측(저장 JPEG): 엄폐물(밴 문·방벽·차체)에
+   쏜 발사는 청록(222발), 어두운 근접 적 위는 어두운 빨강(R 70~90, G·B 0~30)이다. 청록인데 명중한 발사도 있다(41차 74.7·75.0초 밴 너머
+   CRITICAL, 178.3·179.4초 근접 적 HEADSHOT): 발사 문은 mission_combat이 정한다. 신호 reticle_state('red'|'cyan'|'unknown')·hit_confirm(bool).
 
 시험: python -m unittest agent.tests.test_enemy_marker
 """
@@ -76,6 +83,24 @@ class LoneChevronParams:
 
 
 @dataclass(frozen=True)
+class CrosshairParams:
+    """조준선 색·명중 표시 조건. 거리는 ref_width 폭 기준 px(프레임 폭에 비례), 중심은 화면 중심.
+
+    tick_half_px: 가로 눈금 줄 |dy| 상한. tick_dx_px: 눈금 칸 |dx| [최소, 최대]. min_px: 색으로 볼 한 줄 화소 수 하한.
+    mark_d_px: 명중 X 대각선 거리 [최소, 최대]. mark_min: 대각선 하나의 빨강 화소 하한. mark_quads: 그런 대각선 수 하한.
+    red: (R 하한, R-G 하한, R-B 하한). cyan: (G 하한, B 하한, G-R 하한, |G-B| 상한).
+    """
+    tick_half_px: float
+    tick_dx_px: tuple[float, float]
+    min_px: float
+    mark_d_px: tuple[float, float]
+    mark_min: int
+    mark_quads: int
+    red: tuple[int, int, int]
+    cyan: tuple[int, int, int, int]
+
+
+@dataclass(frozen=True)
 class EnemyParams:
     """게임 카드 perception.enemy_marker에서 온 값. 앞쪽 필수 값에는 기본값이 없다(코어가 게임 값을 품지 않는다).
 
@@ -95,6 +120,7 @@ class EnemyParams:
     chevron: Optional[ChevronParams] = None
     cover: Optional[CoverParams] = None
     lone_chevron: Optional[LoneChevronParams] = None
+    crosshair: Optional[CrosshairParams] = None
 
     @classmethod
     def from_spec(cls, spec: Mapping) -> "EnemyParams":
@@ -102,6 +128,7 @@ class EnemyParams:
         chev = spec.get('chevron')
         cov = spec.get('cover')
         lone = spec.get('lone_chevron')
+        xh = spec.get('crosshair')
         return cls(
             ranges=tuple((tuple(int(v) for v in lo), tuple(int(v) for v in hi)) for lo, hi in spec['ranges']),
             w_px=tuple(float(v) for v in spec['w_px']),
@@ -134,6 +161,16 @@ class EnemyParams:
                 ring_max=float(lone['ring_max']),
                 loose_ranges=tuple((tuple(int(v) for v in lo), tuple(int(v) for v in hi)) for lo, hi in lone['loose_ranges']),
                 aim_dy_px=float(lone['aim_dy_px']),
+            ),
+            crosshair=None if xh is None else CrosshairParams(
+                tick_half_px=float(xh['tick_half_px']),
+                tick_dx_px=tuple(float(v) for v in xh['tick_dx_px']),
+                min_px=float(xh['min_px']),
+                mark_d_px=tuple(float(v) for v in xh['mark_d_px']),
+                mark_min=int(xh['mark_min']),
+                mark_quads=int(xh['mark_quads']),
+                red=tuple(int(v) for v in xh['red']),
+                cyan=tuple(int(v) for v in xh['cyan']),
             ),
         )
 
@@ -300,6 +337,75 @@ def _lone(image_rgb: np.ndarray, comps: list[tuple], skulls: list[EnemyCandidate
     return out
 
 
+MARK_SIDE_PX = 5     # 명중 X 화소의 가로 양옆 표본 거리(ref_width 기준 px). 얇은 대각선이면 양옆이 빨강이 아니다
+RED_GB_MAX = 0.5     # 빨강은 G·B가 R의 이 비율 이하다. 41차 벽 베이지(245,190,146)·주황 불길(255,140,0)이 차이 문턱만으로는 빨강이었다
+
+
+def find_crosshair(image_rgb: np.ndarray, params: EnemyParams) -> Optional[tuple[str, bool]]:
+    """(조준선 색 'red'|'cyan'|'unknown', 명중 X 표시가 있다). crosshair가 없거나 프레임이 너무 작으면 None.
+
+    배경 빼기: 눈금은 얇은 가로줄이다. 눈금 칸 바로 위·아래 줄(dy ±(tick_half_px+2), X가 닿지 않는 바깥쪽 dx만) 가운데 색 화소 비율이
+    적은 줄의 비율만큼을 칸 너비로 늘려 가장 많은 줄의 수에서 뺀다(한 줄에만 걸친 적 갈매기표·글자는 빼지 않는다: 40차 55.47초). 빨간 차체·불길·네온이 칸을 덮으면 빨강이 0 가까이로 줄어 청록 눈금이 이긴다.
+    명중 X도 얇은 대각선이다: 빨간 대각선 화소의 가로 양옆(±MARK_SIDE_PX)이 둘 다 빨강이면 세지 않는다(빨간 면: 40~43차 빨간 손
+    벽화, 죽는 화면 SYSTEM CRITICAL 가로 줄무늬). 한쪽 옆만 빨강인 것(명중 피해 숫자 '24 CRITICAL'이 붙은 X)은 센다."""
+    xh = params.crosshair
+    h_img, w_img = image_rgb.shape[:2]
+    if xh is None or h_img == 0 or w_img == 0:
+        return None
+    s = w_img / params.ref_width
+    cx, cy = w_img // 2, h_img // 2
+    reach = int(round(max(xh.tick_dx_px[1], xh.mark_d_px[1] + 1) * s)) + 1
+    half = int(round(xh.tick_half_px * s))
+    guard = half + max(2, int(round(2 * s)))
+    if cx - reach < 0 or cy - max(guard, reach) < 0 or cx + reach >= w_img or cy + max(guard, reach) >= h_img:
+        return None
+    z = np.asarray(image_rgb).astype(np.int16)
+    r, g, b = z[..., 0], z[..., 1], z[..., 2]
+    lo, hi = int(round(xh.tick_dx_px[0] * s)), int(round(xh.tick_dx_px[1] * s))
+    g_lo = max(lo, int(round((xh.mark_d_px[1] + 3) * s)))     # 바깥 줄은 X 대각선이 닿지 않는 dx만
+    if g_lo > hi:
+        g_lo = lo
+
+    def masks(rr, gg, bb):
+        red = ((rr >= xh.red[0]) & (rr - gg >= xh.red[1]) & (rr - bb >= xh.red[2])
+               & (gg <= RED_GB_MAX * rr) & (bb <= RED_GB_MAX * rr))
+        cyan = ((gg >= xh.cyan[0]) & (bb >= xh.cyan[1]) & (gg - rr >= xh.cyan[2])
+                & (np.abs(gg - bb) <= xh.cyan[3]))
+        return red, cyan
+
+    counts = []
+    for x0, x1, gx0, gx1 in ((cx - hi, cx - lo, cx - hi, cx - g_lo), (cx + lo, cx + hi, cx + g_lo, cx + hi)):
+        red, cyan = masks(*(c[cy - half:cy + half + 1, x0:x1 + 1] for c in (r, g, b)))
+        rows = [cy - guard, cy + guard]
+        g_red, g_cyan = masks(*(c[rows, gx0:gx1 + 1] for c in (r, g, b)))
+        width = x1 - x0 + 1
+        bg_red, bg_cyan = (float(m.mean(axis=1).min()) * width for m in (g_red, g_cyan))
+        counts.append((int(red.sum(axis=1).max()) - bg_red, int(cyan.sum(axis=1).max()) - bg_cyan))
+    need = max(1, int(round(xh.min_px * s)))
+    n_red, n_cyan = min(c[0] for c in counts), min(c[1] for c in counts)
+    color = ('red' if n_red >= need and n_red > n_cyan
+             else 'cyan' if n_cyan >= need and n_cyan > n_red else 'unknown')
+    side = max(1, int(round(MARK_SIDE_PX * s)))
+
+    def is_red(y, x):
+        rv, gv, bv = int(r[y, x]), int(g[y, x]), int(b[y, x])
+        return (rv >= xh.red[0] and rv - gv >= xh.red[1] and rv - bv >= xh.red[2]
+                and gv <= RED_GB_MAX * rv and bv <= RED_GB_MAX * rv)
+
+    quads = 0
+    for sy in (-1, 1):
+        for sx in (-1, 1):
+            n = 0
+            for d_ref in range(int(xh.mark_d_px[0]), int(xh.mark_d_px[1]) + 1):
+                d = int(round(d_ref * s))
+                y = cy + sy * d
+                for e in (-1, 0, 1):
+                    x = cx + sx * (d + e)
+                    n += is_red(y, x) and not (is_red(y, x - side) and is_red(y, x + side))
+            quads += n >= xh.mark_min
+    return color, quads >= xh.mark_quads
+
+
 def _angles(c: EnemyCandidate, w_img: int, h_img: int, params: EnemyParams) -> tuple[float, float]:
     """핀홀 모델의 (yaw, pitch) 도."""
     f = (w_img / 2.0) / math.tan(math.radians(params.hfov_deg) / 2.0)
@@ -335,6 +441,7 @@ def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
     spec에 cover가 있을 때만 enemy_cover(bool, 갈매기표 없는 마름모가 있다)·enemy_cover_yaw(float 도, yaw가 가장 작은 것, 없으면 0.0)도 낸다.
     spec에 lone_chevron이 있을 때만 enemy_chevron(bool)·enemy_chevron_x·_y(0..1, 없으면 -1.0)·_w·_h(int 프레임 px, 없으면 0)·_ring(고리 빨강 비율)·
     _yaw·_pitch(조준점 = 갈매기표 중심 + aim_dy_px 아래, 도, 없으면 0.0)도 낸다. 대상은 조준점이 화면 중심에 가장 가까운 것.
+    spec에 crosshair가 있을 때만 reticle_state('red'|'cyan'|'unknown', 조준선 색)·hit_confirm(bool, 명중 X 표시)도 낸다.
     """
     params = EnemyParams.from_spec(spec)
 
@@ -384,6 +491,10 @@ def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
             out['enemy_chevron_ring'] = float(round(c.ring, 3)) if c else 0.0
             out['enemy_chevron_yaw'] = float(best[2]) if best else 0.0
             out['enemy_chevron_pitch'] = float(best[3]) if best else 0.0
+        if params.crosshair is not None:
+            xh = find_crosshair(np.asarray(image), params)
+            out['reticle_state'] = xh[0] if xh else 'unknown'
+            out['hit_confirm'] = bool(xh[1]) if xh else False
         return out
 
     return signals
