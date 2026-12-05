@@ -202,10 +202,19 @@ class RingTest(unittest.TestCase):
         q = GameCard.from_dict(data, Path(self.dir.name)).quest_marker()
         self.assertEqual(Path(q['ring']['template']), self.path)
         self.assertTrue(detect_marker(ring_icon(blank(), 320, 200), MarkerParams.from_spec(q)).seen)
-        bad = card(None, quest_marker={**MARKER, 'ring': {'template': '', 'hsv_lo': [1, 2, 3], 'gt': 2}})
+        bad = card(None, quest_marker={**MARKER, 'ring': {'template': '', 'hsv_lo': [1, 2, 3], 'gt': 2, 'near': 1}})
         problems = '\n'.join(validate_card(bad))
-        for key in ('ring.template', 'ring.hsv_hi', 'ring.gt'):
+        for key in ('ring.template', 'ring.hsv_hi', 'ring.gt', 'ring.near'):
             self.assertIn(key, problems)
+
+    def test_near_ring_reports_objective_close_only_from_the_ring(self):
+        signals = make_signals({**SPEC, 'ring': {**self.ring, 'near': True}})
+        self.assertIs(signals(ring_icon(blank(), 31, 300))['objective_close'], True)
+        self.assertIs(signals(disc(blank(), 320, 360))['objective_close'], False)
+        behind = signals(ring_icon(blank(), 640, 675))
+        self.assertEqual((behind['marker_edge'], behind['objective_close']), ('behind', False))
+        self.assertIs(signals(blank())['objective_close'], False)
+        self.assertNotIn('objective_close', make_signals({**SPEC, 'ring': self.ring})(ring_icon(blank(), 31, 300)))
 
     def test_unreadable_template_fails_loudly(self):
         with self.assertRaisesRegex(ValueError, '없는.png'):
