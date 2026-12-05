@@ -66,7 +66,7 @@ EVENT_KINDS = frozenset({
     'route_heading', 'route_heading_end', 'route_stall',
     # 미션 행동(안내 누르기, 전투 감시, 전투 대응)
     'prompt_pressed', 'prompt_blocked', 'combat_start', 'combat_end', 'engage_start', 'engage_end',
-    'talk_hold_start', 'talk_hold_end', 'damage_reflex_start', 'damage_reflex_end', 'weapon_draw', 'retreat_start', 'retreat_end', 'combat_hold_timeout',
+    'talk_hold_start', 'talk_hold_end', 'damage_reflex_start', 'damage_reflex_end', 'weapon_draw', 'retreat_start', 'retreat_end', 'combat_hold_timeout', 'heal_tap',
     # 거리 변화로 낸 route 편향(DistBias), 경로 끝 고리에서 낸 heading 편향(LoopHeading)
     'route_bias_set', 'loop_heading_set', 'loop_heading_result', 'loop_heading_retry', 'loop_heading_seek', 'loop_heading_unseen',
     'loop_heading_exhausted', 'loop_heading_rearm', 'loop_heading_stall',
@@ -122,7 +122,7 @@ EVENT_DATA = {
     'route_heading_end': 'id, reason, ms',                 # heading이 끝났다. reason: until|new_bias|halted|released|lost
     'route_stall': 'ms, diff',                             # 전진 중 미니맵 축소 그림이 ms 동안 안 변했다(src bt). diff: 칸당 평균 자릿수 차. 돌아가기를 시작한다
     'prompt_pressed': 'text, tries',                       # press_prompt가 안내를 눌렀다(src bt). tries는 같은 글자를 누른 횟수. press_prompt_cue는 text '(cue)'
-    'prompt_blocked': 'text, tries, block_ms',             # 눌러도 안내가 남아 block_ms 동안 그 글자를 누르지 않는다(src bt)
+    'prompt_blocked': 'text, tries, block_ms',             # 눌러도 안내가 남아(src bt) 또는 누름 뒤 대화가 확인되지 않아(src mission, TalkHold no_talk) block_ms 동안 그 글자를 누르지 않는다
     'combat_start': 'frac',                                # MissionMonitor(src mission). frac는 첫 check의 비율
     'combat_end': 'ms',                                    # 전투가 이어진 시간
     'engage_start': 'yaw, pitch, count',                   # engage_enemy가 교전을 시작했다(src bt). yaw·pitch는 도, count는 보인 적 수
@@ -136,12 +136,13 @@ EVENT_DATA = {
     'loop_heading_exhausted': 'tried, loops, start_m',     # 쓸 오프셋이 다 떨어졌다(loop_heading_rearm까지 더 내지 않는다)
     'loop_heading_rearm': 'cause, after_ms, ends, tried, exhausted',  # 소진 뒤 exhausted_reset_ms가 지났거나(cause time) route_end가 exhausted_reset_ends번 늘어(ends) 실패 기억을 비우고 새 에피소드로 끝을 센다. exhausted는 누적 소진 수
     'talk_hold_start': 'cause, objective',                 # TalkHold(src mission)가 대화 유지를 시작했다. cause press(안내·선택 F)|dialog(선택지 화면), objective는 그때 bb.objective.id
-    'talk_hold_end': 'reason, ms',                         # 대화 유지를 풀었다. reason objective(목표 바뀜)|combat|idle(대화 표시 없이 idle_ms)|max(max_ms 상한)
+    'talk_hold_end': 'reason, ms',                         # 대화 유지를 풀었다. reason objective(목표 바뀜)|combat|idle(대화 표시 없이 idle_ms)|max(max_ms 상한)|no_talk(누름 뒤 confirm_ms 안에 대화 확인 없음, 그 안내를 막는다)
     'damage_reflex_start': 'cause',                        # DamageReflex(src mission)가 피해 반사를 시작했다. cause burn(화상 아이콘)|hp_bar(체력 막대가 새로 떴다)
     'damage_reflex_end': 'reason, ms',                     # 피해 반사를 풀었다. reason done(창 끝)|combat(전투 신호)|left(gameplay가 아님)
     'weapon_draw': 'ms',                                   # draw_weapon(src bt)이 이 전투에서 무기 꺼내기 탭을 보냈다. ms는 전투 시작부터
     'retreat_start': 'n',                                  # combat_retreat(src bt)이 물러나기를 시작했다. n은 이 전투에서 몇 번째인지
     'retreat_end': 'reason, ms',                           # 물러나기가 끝났다. reason done|combat_off|refused|halted(앞 가지가 이김)
+    'heal_tap': 'n',                                       # 물러나기 시작 때 mission.retreat.heal.key를 탭했다(n: 이 전투에서 몇 번째, 최대 max_taps)
     'combat_hold_timeout': 'ms',                           # MissionMonitor: 전투 신호가 켜진 채 해골을 ms 동안 못 봐(hold_max_ms) 전투 중 서기를 푼다
     'loop_heading_stall': 'stall_ms, min_m, m',            # 확정 거리 최저(min_m)가 stall_ms 넘게 안 내려가 route_end 수와 상관없이 에피소드를 시작했다. m은 지금 확정 거리(낡았으면 None)
     'cutscene_skip_ineffective': 'skips, handover_ms',     # 건너뛰기를 skips번 눌러도 믿음이 cutscene이다(src bt). 분류 의심. handover_ms 동안 gameplay 가지를 돈다
@@ -356,15 +357,16 @@ CARD_KEYS = {
         '"seek_behind_deg"?: 기본 150, "seek_ms"?: 기본 2000, "seek_turn_max_deg"?: 기본 360, "seek_max_sends"?: 정수 기본 12, '
         '"exhausted_reset_ms"?: 기본 120000, "exhausted_reset_ends"?: 정수 기본 4, "objective_reset_m"?: 기본 100, "stall_ms"?: 기본 75000, "stall_near_m"?: 기본 100} route 잎이 남기는 bb.route_end가 거리 진전 없이 loop_window_ms 안에 loops번 늘거나 '
         '확정 거리 최저가 stall_ms 넘게 안 내려가면(둘 다 마지막 확정 거리가 stall_near_m 이하면 시작하지 않는다) 마커 방위 + offsets_deg 방향의 heading 편향(bb.route_bias mode heading)을 차례로 낸다(LoopHeading), '
-        '"talk_hold"?: {"idle_ms"?: 기본 20000, "max_ms"?: 기본 180000} 안내·선택 키를 누르거나 선택지 화면이 보이면 대화 유지(bb.talk_hold)를 켜고 '
+        '"talk_hold"?: {"idle_ms"?: 기본 20000, "max_ms"?: 기본 180000, "confirm_ms"?: 기본 10000, "block_ms"?: 양수 목록 기본 [60000, 120000, 300000]} 안내·선택 키를 누르거나 선택지 화면이 보이면 대화 유지(bb.talk_hold)를 켜고 '
         '목표가 바뀌거나, 전투 신호가 켜지거나, 대화 표시(선택지 화면·누름·신호 talk_cue·talk_sub) 없이 gameplay로 idle_ms가 지나거나, max_ms가 지나면 푼다. '
+        '누름으로 시작한 유지는 dialog·cutscene·talk_cue·talk_sub로 대화가 확인되지 않은 채 gameplay로 confirm_ms가 지나면 풀고(no_talk) 그 안내를 막는다(같은 목표에서 n번째면 block_ms[n-1], 끝 값에서 멈춤). '
         '유지 동안 task_mission이 제자리에 선다(TalkHold), '
         '"damage"?: {"back_ms"?: 기본 1500, "forward_ms"?: 기본 2500, "refractory_ms"?: 기본 6000} 전투 신호가 꺼진 gameplay에서 신호 burn_cue가 참이거나 '
         'hp_bar가 거짓에서 참으로 바뀌면 피해 반사(bb.damage_reflex)를 back_ms + 1000 + forward_ms 동안 켜고, 그동안 task_mission이 뒤로 물러나 '
         '150~180도 돌아서 걷는다. 전투 신호가 켜지면 풀고, 끝나면 refractory_ms 동안 다시 켜지 않는다(DamageReflex), '
-        '"retreat"?: {"run_ms"?: 기본 3500, "settle_ms"?: 기본 1000, "max_retreats"?: 정수 기본 3, "hold_max_ms"?: 기본 45000} 전투마다 처음 한 번 fire_key를 탭해 무기를 꺼내고, '
+        '"retreat"?: {"run_ms"?: 기본 3500, "settle_ms"?: 기본 1000, "max_retreats"?: 정수 기본 3, "hold_max_ms"?: 기본 45000, "heal"?: {"key": 회복 키(마우스·enter 아님), "max_taps"?: 정수 기본 2}} 전투마다 처음 한 번 fire_key를 탭해 무기를 꺼내고, '
         '전투 신호가 켜졌는데 해골이 안 보이면 180도 돌아 run_ms 달린 뒤 다시 돌아 settle_ms 선다(전투마다 max_retreats번). '
-        '그 밖의 전투 중에는 제자리에 서서 경로 달리기를 막되 해골을 못 본 채 hold_max_ms가 지나면 푼다(mission_retreat)} '
+        '그 밖의 전투 중에는 제자리에 서서 경로 달리기를 막되 해골을 못 본 채 hold_max_ms가 지나면 푼다. heal이 있으면 물러나기 시작 때 회복 키를 전투마다 max_taps번까지 탭한다(mission_retreat)} '
         '열 절 가운데 하나 이상 있어야 하고, 절이 없으면 그 기능은 꺼진다. 숫자는 모두 양수다(pitch_scale은 0만 아니면 된다). '
         'marker는 perception.quest_marker가, combat은 perception.enemy_marker와 perception.combat이, dist_bias는 perception.marker_dist가, '
         'loop_heading은 perception.marker_dist와 perception.quest_marker가, damage는 perception.combat과 perception.hp_bar·burn_cue 중 하나 이상이, '

@@ -137,13 +137,45 @@ class CyberpunkWiringTest(unittest.TestCase):
 
 class TalkHoldAgentLoopTest(unittest.TestCase):
     """Agent.tick 전체로 돈다. 대화 키를 누른 뒤(bb.talk_pressed_ns) 대화 표시 없이 idle_ms(20초)가 지날 때까지 걷지 않는다.
-    26차(20261205-085507): 선택지 F 뒤 걸어 나가 대사가 끊겼다."""
+    26차(20261205-085507): 선택지 F 뒤 걸어 나가 대사가 끊겼다. 대화가 확인되지 않으면 confirm_ms(10초) 뒤 풀고 그 안내를 막는다
+    (29차 20261205-095131: 서 있는 NPC의 '[F] Talk' bark)."""
 
-    def test_press_stops_walking_until_idle(self):
+    def make(self):
+        self.state = {'sub': False}
+
         def fake(image):
             return {'combat': False, 'route_visible': False, 'marker_seen': True, 'marker_bearing': 0.0,
-                    'marker_edge': 'none', 'marker_x': 0.5, 'marker_y': 0.4}
-        agent = build_agent('cyberpunk2077', extra_signals=[fake])
+                    'marker_edge': 'none', 'marker_x': 0.5, 'marker_y': 0.4, 'talk_sub': self.state['sub']}
+        self.events = []
+        return build_agent('cyberpunk2077', extra_signals=[fake], emit=lambda src, kind, data: self.events.append((kind, data)))
+
+    def test_bark_press_stands_until_confirm_ms_then_walks_and_blocks_the_cue(self):
+        agent = self.make()
+        game, clock = agent.source, agent.clock
+
+        def run(ticks) -> list:
+            out = []
+            for _ in range(ticks):
+                n = len(game.intents)
+                agent.tick()
+                clock.advance(100)
+                game.step()
+                out.append(game.intents[n:])
+            return out
+
+        walks = lambda per_tick: any(i.key == 'w' and i.kind == 'hold' for tick in per_tick for i in tick)
+        run(30)
+        agent.bb.set('mission_prompt', {'text': '(cue)', 'tries': 1, 'blocked': {}})
+        agent.bb.set('talk_pressed_ns', clock())
+        held = run(95)
+        self.assertFalse(walks(held[2:]))
+        self.assertTrue(walks(run(30)))                               # 10초 뒤 풀려 다시 걷는다
+        self.assertEqual(agent.report()['talk_hold'], {'starts': 1, 'ends': {'no_talk': 1}, 'active': False})
+        self.assertEqual([d for k, d in self.events if k == 'prompt_blocked'], [{'text': '(cue)', 'tries': 1, 'block_ms': 60000}])
+        self.assertEqual(agent.bb.get('talk_hold')['block']['text'], '(cue)')
+
+    def test_press_stops_walking_until_idle(self):
+        agent = self.make()
         self.assertIsNotNone(agent.talk_hold)
         game, clock = agent.source, agent.clock
 
@@ -162,7 +194,10 @@ class TalkHoldAgentLoopTest(unittest.TestCase):
 
         self.assertTrue(walks(run(30)))                               # 마커가 정면이라 걷는다
         agent.bb.set('talk_pressed_ns', clock())
-        held = run(195)
+        self.state['sub'] = True                                      # 대사 자막이 떠 대화로 확인된다
+        held = run(5)
+        self.state['sub'] = False
+        held += run(190)
         self.assertTrue(agent.bb.get('talk_hold')['active'])
         self.assertFalse(walks(held[2:]))                             # 제자리에 선다
         self.assertTrue(walks(run(30)))                               # 20초 뒤 풀려 다시 걷는다
@@ -251,7 +286,9 @@ class RetreatAgentLoopTest(unittest.TestCase):
     def test_draws_once_retreats_three_times_then_stands(self):
         agent, per_tick = self.run_agent(True, 200)
         sent = [i for tick in per_tick for i in tick]
-        self.assertEqual([(i.key, i.tag) for i in sent if i.kind == 'tap'], [('mouse_left', 'draw')])
+        self.assertEqual([(i.key, i.tag) for i in sent if i.kind == 'tap'],
+                         [('mouse_left', 'draw'), ('x', 'heal'), ('x', 'heal')])                       # 회복은 물러나기 시작 때 2번까지
+        self.assertEqual([d for s, k, d in self.events if k == 'heal_tap'], [{'n': 1}, {'n': 2}])
         self.assertEqual({i.tag for i in sent if i.kind == 'hold' and i.key == 'w'}, {'retreat'})      # 경로 달리기 없음
         self.assertFalse(any(i.tag in ('route', 'detour', 'sprint') for i in sent))
         ends = [d for s, k, d in self.events if k == 'retreat_end']

@@ -206,6 +206,14 @@ class TestPromptUsable(unittest.TestCase):
         self.h.bb.set('mission_prompt', {'text': '', 'tries': 0, 'blocked': {'press f to open': ns(9000)}})
         self.assertTrue(cond(self.h, 'prompt_usable', 5000))       # 다른 글자는 안 막힌다
 
+    def test_talk_hold_block_stops_that_text(self):
+        # TalkHold가 대화 없이 끝난 누름의 글자를 막는다(29차 bark)
+        self.h.put_text('Press F to open', 4900)
+        self.h.bb.set('talk_hold', {'active': False, 'block': {'text': 'press f to open', 'until_ns': ns(6000)}})
+        self.assertFalse(cond(self.h, 'prompt_usable', 5000))
+        self.h.bb.set('talk_hold', {'active': False, 'block': {'text': '(cue)', 'until_ns': ns(6000)}})
+        self.assertTrue(cond(self.h, 'prompt_usable', 5000))
+
 
 class TestDialogTextDenied(unittest.TestCase):
     def test_denied_fresh(self):
@@ -480,6 +488,16 @@ class TestPromptCue(unittest.TestCase):
         h = Harness()                                               # cue_m이 없다
         h.bb.set('obs', Observation(ns(1000), 1, 'play', 1.0, {'prompt_cue': True}))
         self.assertFalse(cond(h, 'prompt_cue_near', 1000))
+
+    def test_talk_hold_block_stops_the_cue(self):
+        # 29차 20261205-095131: 서 있는 NPC의 '[F] Talk'을 5.4초마다 49번 눌렀다
+        self.obs(1000)
+        self.h.bb.set('talk_hold', {'active': False, 'block': {'text': '(cue)', 'until_ns': ns(61_000)}})
+        self.assertFalse(cond(self.h, 'prompt_cue_near', 1000))
+        self.obs(61_000)
+        self.assertTrue(cond(self.h, 'prompt_cue_near', 61_000))
+        self.h.bb.set('talk_hold', {'active': False, 'block': {'text': 'talk', 'until_ns': ns(99_000)}})
+        self.assertTrue(cond(self.h, 'prompt_cue_near', 61_000))
 
     def test_near_needs_gameplay_out_of_combat(self):
         self.obs(1000, combat=True)

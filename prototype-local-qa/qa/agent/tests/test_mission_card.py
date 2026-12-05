@@ -493,10 +493,12 @@ class MarkerDistCardTest(unittest.TestCase):
     def test_talk_hold_alone_passes_and_takes_defaults(self):
         d = card({'talk_hold': {}})
         self.assertEqual(validate_card(d), [])
-        self.assertEqual(GameCard.from_dict(d).mission(), {'talk_hold': {'idle_ms': 20000, 'max_ms': 180000}})
+        self.assertEqual(GameCard.from_dict(d).mission(), {'talk_hold': {'idle_ms': 20000, 'max_ms': 180000, 'confirm_ms': 10000,
+                                                                         'block_ms': [60000, 120000, 300000]}})
 
     def test_talk_hold_rejections(self):
-        for key, bad in (('idle_ms', 0), ('idle_ms', 'x'), ('max_ms', -1), ('max_ms', True)):
+        for key, bad in (('idle_ms', 0), ('idle_ms', 'x'), ('max_ms', -1), ('max_ms', True), ('confirm_ms', 0), ('block_ms', 'x'),
+                         ('block_ms', []), ('block_ms', [60000, 0]), ('block_ms', 60000)):
             with self.subTest(key=key, bad=bad):
                 self.assertProblem(card({'talk_hold': {key: bad}}), f'mission.talk_hold.{key}')
 
@@ -520,7 +522,8 @@ class MarkerDistCardTest(unittest.TestCase):
     def test_cyberpunk_card_holds_talks(self):
         # 26차(20261205-085507): 선택지 F 뒤 걸어 나가 대사가 끊겼다
         c = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
-        self.assertEqual(c.mission()['talk_hold'], {'idle_ms': 20000, 'max_ms': 180000})
+        self.assertEqual(c.mission()['talk_hold'], {'idle_ms': 20000, 'max_ms': 180000, 'confirm_ms': 10000,
+                                                    'block_ms': [60000, 120000, 300000]})
         self.assertTrue((c.base_dir / c.talk_cue()['template']).is_file())
         self.assertEqual([chk['gt'] for chk in c.talk_sub()['checks']], [0.01, 0.002])
 
@@ -575,7 +578,8 @@ class MarkerDistCardTest(unittest.TestCase):
     # ---------------------------------------------------------- retreat
 
     def test_retreat_events_and_keys_registered(self):
-        for kind, keys in (('weapon_draw', 'ms'), ('retreat_start', 'n'), ('retreat_end', 'reason, ms'), ('combat_hold_timeout', 'ms')):
+        for kind, keys in (('weapon_draw', 'ms'), ('retreat_start', 'n'), ('retreat_end', 'reason, ms'), ('combat_hold_timeout', 'ms'),
+                           ('heal_tap', 'n')):
             with self.subTest(kind=kind):
                 self.assertIn(kind, EVENT_KINDS)
                 self.assertEqual(EVENT_DATA[kind], keys)
@@ -593,9 +597,26 @@ class MarkerDistCardTest(unittest.TestCase):
             with self.subTest(key=key, bad=bad):
                 self.assertProblem(card({'retreat': {key: bad}}), f'mission.retreat.{key}')
 
+    def test_retreat_heal_key_and_max_taps(self):
+        base = {'combat': {'fire_key': 'mouse_left'}}
+        ok = card({**base, 'retreat': {'heal': {'key': 'x'}}}, combat=COMBAT, enemy_marker=ENEMY_MARKER)
+        self.assertEqual(validate_card(ok), [])
+        for heal in ({'key': 'mouse_left'}, {'key': ''}, {'key': 'enter'}, {}, 'x'):
+            with self.subTest(heal=heal):
+                self.assertProblem(card({**base, 'retreat': {'heal': heal}}, combat=COMBAT, enemy_marker=ENEMY_MARKER),
+                                   'mission.retreat.heal.key')
+        for bad in (0, 1.5, 'x'):
+            with self.subTest(max_taps=bad):
+                self.assertProblem(card({**base, 'retreat': {'heal': {'key': 'x', 'max_taps': bad}}}, combat=COMBAT,
+                                        enemy_marker=ENEMY_MARKER), 'mission.retreat.heal.max_taps')
+
     def test_cyberpunk_card_retreats_in_combat(self):
         c = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
-        self.assertEqual(c.mission()['retreat'], {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000})
+        retreat = dict(c.mission()['retreat'])
+        heal = retreat.pop('heal')
+        self.assertEqual(retreat, {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000})
+        self.assertEqual((heal['key'], heal['max_taps']), ('x', 2))
+        self.assertIsNone(c.control('heal'))                                    # SLM 기준선 행동 목록에 끼지 않는다
         self.assertEqual(c.mission()['combat']['yield_ms'], 800)
         self.assertEqual(c.control('sprint')['key'], 'shift')
 
