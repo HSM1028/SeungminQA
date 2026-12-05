@@ -331,6 +331,7 @@ class CrouchLeafTest(unittest.TestCase):
         tap_crouch(rig.make_ctx())
         self.assertEqual(rig.sent, [])
         self.assertEqual(rig.bb.get('stealth_crouch')['taps'], 1)               # 거절돼도 그 차례는 쓴다
+        self.assertNotIn('sent_ns', rig.bb.get('stealth_crouch'))               # 받아들여진 탭만 남긴다(mission_crouch가 읽는다)
 
     def test_first_tap_is_skipped_when_already_crouched_and_made_when_standing(self):
         rig = crouch_rig(stance='crouch')
@@ -351,7 +352,8 @@ class CrouchLeafTest(unittest.TestCase):
         self.assertEqual([(i.kind, i.key) for i in rig.sent], [('release', 'shift'), ('tap', 'c')])
         self.assertEqual([d for s, k, d in rig.events if k == 'crouch_tap'],
                          [{'life': 1, 'ms': 30_000, 'objective': MALL, 'reason': 'restore', 'stance': 'stand'}])
-        self.assertEqual(rig.bb.get('stealth_crouch'), {'episode': 1, 'life': 1, 'taps': 2, 'last_ns': 30_000 * MS})
+        self.assertEqual(rig.bb.get('stealth_crouch'),
+                         {'episode': 1, 'life': 1, 'taps': 2, 'last_ns': 30_000 * MS, 'sent_ns': 30_000 * MS})
         self.assertFalse(crouch_due(rig.make_ctx()))     # 바로 다음 틱은 쿨다운
 
     def test_no_restore_tap_when_crouched_unread_short_stand_cooldown_cap_or_combat(self):

@@ -51,6 +51,7 @@ from agent.contracts import Intent, Status
 from agent.perception.depth import depth_cues
 from agent.runtime.leaves import _key, _send_look, look_units
 from agent.runtime.mission_combat import _ammo_empty, _can_fire, _config, _finite, _frame_fresh, _hp_dead, _signals
+from agent.runtime.mission_crouch import stand_before_move
 from agent.runtime.mission_hitturn import _spec as _hit_spec, scan_hold
 from agent.runtime.mission_retreat import LEASE_MS, _episode, _spec, combat_on
 
@@ -199,6 +200,7 @@ class CombatRelocate:
         self._active = True
         ctx.emit('bt', 'relocate_start', {'n': self._n, 'kind': kind, 'key': key, 'bearing': self._bearing, 'src': src,
                                           'side_l': side_l, 'side_r': side_r, 'front_blocked': blocked})
+        stand_before_move(ctx)                             # 웅크렸으면 첫 이동 키보다 먼저 일어선다(U8a)
 
     def tick(self, ctx) -> Status:
         if not self._active:
