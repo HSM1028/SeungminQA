@@ -140,12 +140,15 @@ class CrouchTest(unittest.TestCase):
 
     def test_low_hp(self):
         rig = CrouchRig()
-        rig.look(hp=100)
+        rig.watch(hp=100)
+        self.assertEqual(rig.posture(), [])                  # 한 번 읽기로는 앉지 않는다(U8c)
+        rig.watch(hp=100)
         self.assert_crouches(rig, 'low_hp', 100)
         for hp in (101, 200, 0, -1, None, True):
             with self.subTest(hp=hp):
                 rig = CrouchRig()
-                rig.look(hp=hp)
+                rig.watch(hp=hp)
+                rig.watch(hp=hp)
                 self.assertEqual(rig.posture(), [])
 
     def test_reload_wait_or_a_recent_r(self):
@@ -186,6 +189,7 @@ class CrouchTest(unittest.TestCase):
             'retreating': lambda r: (r.look(**HIT), r.bb.set('combat_retreat', {'episode': 0, 'running': True})),
             'breaking_away': lambda r: (r.look(**HIT), r.bb.set('combat_breakaway', {'episode': 0, 'running': True})),
             'retreat_ready': lambda r: r.look(enemy_seen=False, **HIT),
+            'breakthrough': lambda r: (r.look(**HIT), r.bb.set('breakthrough', {'active': True, 'until_ns': r.now() + MS})),
         }
         for name, setup in cases.items():
             with self.subTest(name):
@@ -739,6 +743,9 @@ class WatchdogTest(unittest.TestCase):
         leaf.halt(rig.make_ctx())
         self.assertEqual([i.tag for i in rig.sent if i.key == 'c'], ['combat_crouch'])
         rig.watch(2000, **HIT)
+        self.assertEqual(rig.posture(), [])                  # U8c: 이동이 일으켜 세운 뒤 5초는 다시 앉지 않는다
+        rig.watch(3000, **HIT)
+        rig.bb.set('combat_fire_ns', rig.now())              # 진척이 있어 자리 옮기기는 아직 차례가 아니다
         self.assertEqual(rig.posture(), [C_TAP])
         self.assertEqual(self.end_combat(rig), [])
         self.assertEqual(rig.violations, [])
