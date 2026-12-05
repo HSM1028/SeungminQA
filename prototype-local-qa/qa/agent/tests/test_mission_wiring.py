@@ -11,7 +11,7 @@ from agent.bt import TickContext, default_registry, load_tree, validate_tree
 from agent.contracts import MOUSE_KEYS, Belief, Blackboard, Observation, Status, null_emit
 from agent.runtime import trees
 from agent.runtime.agent import Agent
-from agent.runtime.leaves import register_runtime_leaves
+from agent.runtime.leaves import look_units, register_runtime_leaves
 from agent.runtime.mission_combat import register_combat_leaves
 from agent.runtime.mission_dist import register_dist_leaves
 from agent.runtime.mission_leaves import register_mission_leaves
@@ -106,7 +106,9 @@ class CyberpunkWiringTest(unittest.TestCase):
         self.assertEqual(self.agent.bb.get('goal'), {'type': 'mission'})
 
     def test_task_mission_starts_with_pitch_restore_then_combat(self):
-        self.assertEqual(names(self.agent.library['task_mission']['children'])[:2], ['mission_pitch', 'mission_combat'])
+        # 27차(20261205-091606): 무기를 꺼내고(mission_draw), 겨눌 적이 없으면 물러나고(mission_retreat), 그 밖의 전투 중에는 선다
+        self.assertEqual(names(self.agent.library['task_mission']['children'])[:5],
+                         ['mission_pitch', 'mission_draw', 'mission_combat', 'mission_retreat', 'mission_combat_hold'])
 
     def test_no_control_uses_a_mouse_key(self):
         # 발사 키는 mission.combat.fire_key에만 둔다. controls에 있으면 SLM 행동 목록과 이름으로 누르는 잎에 샌다
@@ -226,6 +228,48 @@ class DamageAgentLoopTest(unittest.TestCase):
         self.assertTrue(any(self.held(per_tick, 's')))
 
 
+class RetreatAgentLoopTest(unittest.TestCase):
+    """Agent.tick 전체로 돈다. 27차(20261205-091606) 253~256초처럼 전투가 켜졌는데 해골이 안 보이고 경로가 보인다.
+    예전에는 follow_route가 무기를 넣은 채 달렸다. 이제 무기를 꺼내고(탭 1번), 물러나기 3번 뒤에는 제자리에 선다."""
+
+    def run_agent(self, combat, ticks):
+        def fake(image):
+            return {'combat': combat, 'enemy_seen': False, 'enemy_count': 0, 'route_visible': True, 'route_bearing': 0.0,
+                    'marker_seen': True, 'marker_bearing': 0.0, 'marker_edge': 'none', 'marker_x': 0.5, 'marker_y': 0.4}
+        self.events = []
+        agent = build_agent('cyberpunk2077', extra_signals=[fake], emit=lambda src, kind, data: self.events.append((src, kind, data)))
+        game, clock = agent.source, agent.clock
+        per_tick = []
+        for _ in range(ticks):
+            n = len(game.intents)
+            agent.tick()
+            clock.advance(100)
+            game.step()
+            per_tick.append(game.intents[n:])
+        return agent, per_tick
+
+    def test_draws_once_retreats_three_times_then_stands(self):
+        agent, per_tick = self.run_agent(True, 200)
+        sent = [i for tick in per_tick for i in tick]
+        self.assertEqual([(i.key, i.tag) for i in sent if i.kind == 'tap'], [('mouse_left', 'draw')])
+        self.assertEqual({i.tag for i in sent if i.kind == 'hold' and i.key == 'w'}, {'retreat'})      # 경로 달리기 없음
+        self.assertFalse(any(i.tag in ('route', 'detour', 'sprint') for i in sent))
+        ends = [d for s, k, d in self.events if k == 'retreat_end']
+        self.assertEqual([d['reason'] for d in ends], ['done'] * 3)                 # 세 번째도 끊기지 않고 끝까지 한다
+        half = look_units(agent.card, 180)
+        turns = sum(i.dx for i in sent if i.kind == 'move' and i.tag == 'look')
+        self.assertEqual(turns % (2 * half), 0)                                     # 끝나면 적 쪽(처음 방향)을 본다
+        holds = [i for i, tick in enumerate(per_tick) if any(x.kind == 'hold' for x in tick)]
+        self.assertFalse(any(x.kind == 'hold' for tick in per_tick[holds[-1] + 1:] for x in tick))   # 상한 뒤에는 선다
+        self.assertLess(holds[-1], 160)
+
+    def test_without_combat_the_route_runs_as_before(self):
+        agent, per_tick = self.run_agent(False, 60)
+        sent = [i for tick in per_tick for i in tick]
+        self.assertEqual([i for i in sent if i.kind == 'tap'], [])
+        self.assertTrue(any(i.kind == 'hold' and i.key == 'w' and i.tag != 'retreat' for i in sent))
+
+
 class OtherCardsTest(unittest.TestCase):
     def check(self, name: str) -> None:
         card, game_trees = game_files(name)
@@ -324,6 +368,18 @@ class MissionLibraryTest(unittest.TestCase):
             5500, trees.seq('damage_reflex', trees.act('hold_control', name='back', ms=1500),
                             trees.act('turn_away', min_deg=150, max_deg=180), trees.act('wait', ms=1000),
                             trees.act('hold_control', name='forward', ms=2500)))))
+        self.assert_valid(lib)
+
+    def test_retreat_adds_draw_before_and_retreat_and_hold_after_combat(self):
+        lib = self.library(combat={'fire_key': 'mouse_left'}, prompt=self.PROMPT,
+                           retreat={'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3})
+        children = lib['task_mission']['children']
+        self.assertEqual(names(children), ['mission_pitch', 'mission_draw', 'mission_combat', 'mission_retreat',
+                                           'mission_combat_hold', 'mission_prompt'])
+        self.assertEqual(children[1], trees.guard('mission_draw', trees.cond('weapon_draw_pending'), trees.act('draw_weapon')))
+        self.assertEqual(children[3], trees.guard('mission_retreat', trees.cond('retreat_ready'),
+                                                  trees.timeout(5500, trees.act('combat_retreat'))))
+        self.assertEqual(children[4], trees.guard('mission_combat_hold', trees.cond('combat_on'), trees.act('noop')))
         self.assert_valid(lib)
 
     def test_choice_adds_mission_dialog_and_denied_branch_needs_prompt(self):

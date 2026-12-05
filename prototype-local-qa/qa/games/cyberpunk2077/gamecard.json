@@ -968,6 +968,7 @@
     "loop_heading": {"stall_ms": 75000, "stall_near_m": 100},
     "talk_hold": {"idle_ms": 20000, "max_ms": 180000},
     "damage": {"back_ms": 1500, "forward_ms": 2500, "refractory_ms": 6000},
+    "retreat": {"run_ms": 3500, "settle_ms": 1000, "max_retreats": 3},
     "combat": {
       "fire_key": "mouse_left"
     },

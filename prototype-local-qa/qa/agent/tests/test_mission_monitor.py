@@ -401,6 +401,18 @@ class CombatTest(unittest.TestCase):
         s = r.mon.stats()
         self.assertEqual((s['combat_episodes'], s['combat_ms']), (1, 300.0))
 
+    def test_combat_since_ns_marks_the_episode(self):
+        # mission_retreat가 전투마다 무기 꺼내기·물러나기 수를 센다
+        r = self.rig()
+        r.combat(False)
+        self.assertIsNone(r.bb.get('combat_since_ns'))
+        r.combat(True)
+        start = r.t
+        r.combat(True)
+        self.assertEqual(r.bb.get('combat_since_ns'), start)
+        r.combat(False)
+        self.assertIsNone(r.bb.get('combat_since_ns'))
+
     def test_two_episodes_sum_ms(self):
         r = self.rig()
         for on in (True, False, True, True, False):

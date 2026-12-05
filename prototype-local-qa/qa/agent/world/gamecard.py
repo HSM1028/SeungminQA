@@ -543,6 +543,7 @@ DEFAULT_MISSION = {
                      'stall_ms': 75000, 'stall_near_m': 100},
     'talk_hold': {'idle_ms': 20000, 'max_ms': 180000},
     'damage': {'back_ms': 1500, 'forward_ms': 2500, 'refractory_ms': 6000},
+    'retreat': {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3},
 }
 """mission 절에서 적지 않은 값. 절이 카드에 있을 때만 채운다."""
 
@@ -723,14 +724,14 @@ def _check_enemy_marker(spec: Any, out: list[str]) -> None:
 
 
 def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: list[str]) -> None:
-    """mission 섹션(선택). prompt·quest·choice·marker·combat·dist_bias·loop_heading·talk_hold·damage 중 하나 이상. roi는 screen.text_rois에, control은 controls의 null 아닌 조작에 있어야 한다."""
+    """mission 섹션(선택). prompt·quest·choice·marker·combat·dist_bias·loop_heading·talk_hold·damage·retreat 중 하나 이상. roi는 screen.text_rois에, control은 controls의 null 아닌 조작에 있어야 한다."""
     w = 'mission'
     if not isinstance(spec, dict):
         out.append(f'{w}: 객체가 아님')
         return
     sections = [k for k in DEFAULT_MISSION if spec.get(k) is not None]
     if not sections:
-        out.append(f'{w}: prompt·quest·choice·marker·combat·dist_bias·loop_heading·talk_hold·damage 중 하나 이상 있어야 함')
+        out.append(f'{w}: prompt·quest·choice·marker·combat·dist_bias·loop_heading·talk_hold·damage·retreat 중 하나 이상 있어야 함')
         return
     rois = screen.get('text_rois') if isinstance(screen, dict) else None
     ctl = controls if isinstance(controls, dict) else {}
@@ -788,6 +789,12 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
         elif name in ('talk_hold', 'damage'):
             for k in DEFAULT_MISSION[name]:
                 pos(name, sec, k, False)
+        elif name == 'retreat':
+            pos(name, sec, 'max_retreats', True)
+            for k in ('run_ms', 'settle_ms'):
+                pos(name, sec, k, False)
+            if spec.get('combat') is None:
+                out.append(f'{w}.retreat: mission.combat이 필요함')
         elif name == 'loop_heading':
             offsets = sec.get('offsets_deg')
             if 'offsets_deg' in sec and (not isinstance(offsets, list) or not offsets
@@ -1082,7 +1089,7 @@ class GameCard:
         return out
 
     def mission(self) -> Optional[dict]:
-        """미션 행동 설정. 카드의 mission 깊은 사본에서 있는 절(prompt·quest·choice·marker·combat·dist_bias·loop_heading·talk_hold·damage)만 남기고
+        """미션 행동 설정. 카드의 mission 깊은 사본에서 있는 절(prompt·quest·choice·marker·combat·dist_bias·loop_heading·talk_hold·damage·retreat)만 남기고
         적지 않은 값을 DEFAULT_MISSION으로 채운다(prompt의 deny·allow는 기본값이 없어 적었을 때만 있다: allow가 없으면 제한 없음).
         없거나 null이면 None(미션 행동을 끈다)."""
         spec = self.data.get('mission')

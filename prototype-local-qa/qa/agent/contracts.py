@@ -66,7 +66,7 @@ EVENT_KINDS = frozenset({
     'route_heading', 'route_heading_end', 'route_stall',
     # 미션 행동(안내 누르기, 전투 감시, 전투 대응)
     'prompt_pressed', 'prompt_blocked', 'combat_start', 'combat_end', 'engage_start', 'engage_end',
-    'talk_hold_start', 'talk_hold_end', 'damage_reflex_start', 'damage_reflex_end',
+    'talk_hold_start', 'talk_hold_end', 'damage_reflex_start', 'damage_reflex_end', 'weapon_draw', 'retreat_start', 'retreat_end',
     # 거리 변화로 낸 route 편향(DistBias), 경로 끝 고리에서 낸 heading 편향(LoopHeading)
     'route_bias_set', 'loop_heading_set', 'loop_heading_result', 'loop_heading_retry', 'loop_heading_seek', 'loop_heading_unseen',
     'loop_heading_exhausted', 'loop_heading_rearm', 'loop_heading_stall',
@@ -139,6 +139,9 @@ EVENT_DATA = {
     'talk_hold_end': 'reason, ms',                         # 대화 유지를 풀었다. reason objective(목표 바뀜)|combat|idle(대화 표시 없이 idle_ms)|max(max_ms 상한)
     'damage_reflex_start': 'cause',                        # DamageReflex(src mission)가 피해 반사를 시작했다. cause burn(화상 아이콘)|hp_bar(체력 막대가 새로 떴다)
     'damage_reflex_end': 'reason, ms',                     # 피해 반사를 풀었다. reason done(창 끝)|combat(전투 신호)|left(gameplay가 아님)
+    'weapon_draw': 'ms',                                   # draw_weapon(src bt)이 이 전투에서 무기 꺼내기 탭을 보냈다. ms는 전투 시작부터
+    'retreat_start': 'n',                                  # combat_retreat(src bt)이 물러나기를 시작했다. n은 이 전투에서 몇 번째인지
+    'retreat_end': 'reason, ms',                           # 물러나기가 끝났다. reason done|combat_off|refused|halted(앞 가지가 이김)
     'loop_heading_stall': 'stall_ms, min_m, m',            # 확정 거리 최저(min_m)가 stall_ms 넘게 안 내려가 route_end 수와 상관없이 에피소드를 시작했다. m은 지금 확정 거리(낡았으면 None)
     'cutscene_skip_ineffective': 'skips, handover_ms',     # 건너뛰기를 skips번 눌러도 믿음이 cutscene이다(src bt). 분류 의심. handover_ms 동안 gameplay 가지를 돈다
     'slm_request': 'id, kind, belief_version',
@@ -353,11 +356,14 @@ CARD_KEYS = {
         '유지 동안 task_mission이 제자리에 선다(TalkHold), '
         '"damage"?: {"back_ms"?: 기본 1500, "forward_ms"?: 기본 2500, "refractory_ms"?: 기본 6000} 전투 신호가 꺼진 gameplay에서 신호 burn_cue가 참이거나 '
         'hp_bar가 거짓에서 참으로 바뀌면 피해 반사(bb.damage_reflex)를 back_ms + 1000 + forward_ms 동안 켜고, 그동안 task_mission이 뒤로 물러나 '
-        '150~180도 돌아서 걷는다. 전투 신호가 켜지면 풀고, 끝나면 refractory_ms 동안 다시 켜지 않는다(DamageReflex)} '
-        '아홉 절 가운데 하나 이상 있어야 하고, 절이 없으면 그 기능은 꺼진다. 숫자는 모두 양수다(pitch_scale은 0만 아니면 된다). '
+        '150~180도 돌아서 걷는다. 전투 신호가 켜지면 풀고, 끝나면 refractory_ms 동안 다시 켜지 않는다(DamageReflex), '
+        '"retreat"?: {"run_ms"?: 기본 3500, "settle_ms"?: 기본 1000, "max_retreats"?: 정수 기본 3} 전투마다 처음 한 번 fire_key를 탭해 무기를 꺼내고, '
+        '전투 신호가 켜졌는데 겨눌 적이 없으면 180도 돌아 run_ms 달린 뒤 다시 돌아 settle_ms 선다(전투마다 max_retreats번). '
+        '그 밖의 전투 중에는 제자리에 서서 경로 달리기를 막는다(mission_retreat)} '
+        '열 절 가운데 하나 이상 있어야 하고, 절이 없으면 그 기능은 꺼진다. 숫자는 모두 양수다(pitch_scale은 0만 아니면 된다). '
         'marker는 perception.quest_marker가, combat은 perception.enemy_marker와 perception.combat이, dist_bias는 perception.marker_dist가, '
-        'loop_heading은 perception.marker_dist와 perception.quest_marker가, damage는 perception.combat과 perception.hp_bar·burn_cue 중 하나 이상이 '
-        '있어야 한다 (mission())',
+        'loop_heading은 perception.marker_dist와 perception.quest_marker가, damage는 perception.combat과 perception.hp_bar·burn_cue 중 하나 이상이, '
+        'retreat은 mission.combat이 있어야 한다 (mission())',
     'perception.quest_marker':
         '{"hsv_lo": [h, s, v], "hsv_hi": [h, s, v], "size_px": [최소, 최대] 연결 성분의 너비·높이 범위(ref_width 폭 기준 px), '
         '"hfov_deg": 화면 안 마커의 방위 = (x-0.5)*hfov_deg, "ref_width"?: 기본 1280, "aspect"?: [최소, 최대] w/h 기본 [0.75, 1.33], '

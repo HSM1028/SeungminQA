@@ -355,3 +355,5 @@ def register_combat_leaves(registry: Registry) -> None:
     registry.register_action('engage_enemy', EngageEnemy)
     registry.register_condition('pitch_restore_pending', pitch_restore_pending)
     registry.register_action('restore_pitch', restore_pitch, instant=True)
+    from agent.runtime.mission_retreat import register_retreat_leaves     # mission_retreat이 이 모듈을 가져오므로 늦게 가져온다
+    register_retreat_leaves(registry)
