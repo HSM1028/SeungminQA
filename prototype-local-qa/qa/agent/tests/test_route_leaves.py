@@ -6,8 +6,8 @@ from types import SimpleNamespace
 from agent.bt import default_registry, load_tree, validate_tree
 from agent.contracts import EVENT_DATA, EVENT_KINDS, MAX_MOVE, Observation, Status
 from agent.runtime.leaves import look_units
-from agent.runtime.route_leaves import (END_HOLD_MS, LOOK_SETTLE_MS, MARKER_WALK_MS, MATCH_DEG, MAX_SHIFT_DEG, REANCHOR_DEG,
-                                        RESYNC_MS, SWITCH_N, YAW_MEMORY_MS, FollowMinimapRoute, RouteDetour, RouteSteer, StallWatch,
+from agent.runtime.route_leaves import (END_HOLD_MS, FAST_MAX, FAST_WINDOW_MS, LOOK_SETTLE_MS, MARKER_WALK_MS, MATCH_DEG,
+                                        MAX_SHIFT_DEG, REANCHOR_DEG, RESYNC_MS, SWITCH_N, YAW_MEMORY_MS, FollowMinimapRoute, RouteDetour, RouteSteer, StallWatch,
                                         _diff, register_route_leaves, thumb_diff)
 from agent.tests.simgame import sim_card
 from agent.world.gamecard import GameCard
@@ -738,6 +738,48 @@ class RouteDetourTest(unittest.TestCase):
         self.assertEqual(det.begin(5000 * MS, 9.0, jump=True), (1, 0.0))    # 새 묶음은 다시 점프
         self.assertEqual((det.jumps, det.bouts, det.steps), (2, 2, 1))
 
+    def test_prefer_side_picks_the_first_side_of_a_new_bout_over_the_track(self):
+        for track, prefer, side, src in ((5.0, -1, -1, 'depth'), (-5.0, 1, 1, 'depth'), (None, -1, -1, 'depth'),
+                                         (-5.0, None, -1, 'track'), (5.0, 0, 1, 'track'), (-5.0, 2, -1, 'track')):
+            with self.subTest(track=track, prefer=prefer):
+                det = self.make()
+                self.assertEqual(det.begin(0, track, prefer_side=prefer), (side, 40.0))
+                self.assertEqual(det.side_src, src)
+        self.assertEqual(self.make().side_src, 'track')
+
+    def test_prefer_side_is_ignored_inside_a_bout_that_already_turned(self):
+        det = self.make()
+        self.assertEqual(det.begin(0, 5.0), (1, 40.0))
+        det.end(0)
+        self.assertEqual(det.begin(500 * MS, 5.0, prefer_side=-1), (1, 80.0))
+        self.assertEqual(det.side_src, 'track')
+        self.assertEqual((det.flips, det.last_flip), (0, False))
+
+    def test_prefer_side_sets_the_side_of_the_first_turn_after_a_jump_without_a_flip(self):
+        det = self.make()
+        self.assertEqual(det.begin(0, -3.0, jump=True), (-1, 0.0))
+        self.assertEqual(det.side_src, 'track')
+        det.end(0)
+        self.assertEqual(det.begin(100 * MS, 9.0, jump=True, prefer_side=1), (1, 40.0))
+        self.assertEqual((det.side_src, det.last_flip, det.flips, det.k, det.cum, det.steps, det.bouts), ('depth', False, 0, 1, 40.0, 1, 1))
+        det.end(100 * MS)
+        self.assertEqual(det.begin(200 * MS, 9.0, prefer_side=-1), (1, 80.0))   # 그 뒤는 묶음의 쪽
+        # prefer가 없으면 점프 때 정한 쪽 그대로
+        det = self.make()
+        self.assertEqual(det.begin(0, -3.0, jump=True, prefer_side=1), (1, 0.0))
+        self.assertEqual(det.side_src, 'depth')
+        det.end(0)
+        self.assertEqual(det.begin(100 * MS, -9.0, jump=True), (1, 40.0))
+        self.assertEqual(det.side_src, 'depth')
+
+    def test_a_flip_is_not_from_depth(self):
+        det = self.make(flip_deg=150)
+        got = []
+        for k in range(3):
+            got.append((det.begin(k * 500 * MS, 3.0, prefer_side=-1 if k == 0 else None), det.side_src))
+            det.end(k * 500 * MS)
+        self.assertEqual(got, [((-1, 40.0), 'depth'), ((-1, 80.0), 'depth'), ((1, 40.0), 'track')])
+
 
 DETOUR = {'bout_ms': 5000, 'step_deg': 40, 'max_deg': 120, 'flip_deg': 500, 'walk_ms': 1000}
 
@@ -814,7 +856,7 @@ class DetourLeafTest(unittest.TestCase):
         rig.step(-30.0)
         rig.snap['blocked'] = False
         self.assertEqual(kinds(rig, 'route_detour'), [
-            {'kind': 'turn', 'side': -1, 'turn_deg': 40.0, 'step': 1, 'bout': 1, 'flip': False}])
+            {'kind': 'turn', 'side': -1, 'turn_deg': 40.0, 'step': 1, 'bout': 1, 'flip': False, 'side_src': 'track'}])
         for _ in range(12):
             rig.step(-30.0)
         end = kinds(rig, 'route_detour_end')
@@ -1151,6 +1193,571 @@ class DetourLeafTest(unittest.TestCase):
                     rig.leaf._detour_tick(rig.ctx, True)   # 조향(step) 없이 걸음만 본다: 경로 기억이 그대로 남는다
                 self.assertEqual(kinds(rig, 'route_detour_marker'), [])
                 self.assertEqual([e['reason'] for e in kinds(rig, 'route_detour_end')], ['walked'])
+
+
+def set_depth(rig, left, right, front=False, age_ms=0) -> None:
+    """블랙보드의 깊이 신호를 지금 시각 기준 age_ms 전 view로 놓는다(DepthPerception이 쓰는 모양)."""
+    rig.snap.update({'view': {'t_ns': rig.ctx.now_ns - int(age_ms * MS)}, 'front_blocked': front,
+                     'side_open_left': left, 'side_open_right': right})
+
+
+class DepthDetourTest(unittest.TestCase):
+    def first_turn(self, track, left, right, age_ms=0):
+        """경로 쪽 track으로 걷다가 막혀(깊이 신호를 놓고) 돌아가기를 시작한 틱의 (보낸 의도, route_detour 사건들)."""
+        rig = detour_rig(detour_card())
+        rig.step(track)
+        set_depth(rig, left, right, age_ms=age_ms)
+        rig.snap['blocked'] = True
+        _, sent = rig.step(track)
+        rig.snap['blocked'] = False
+        return sent, kinds(rig, 'route_detour')
+
+    def test_without_depth_the_first_side_follows_the_track(self):
+        for track, side in ((-30.0, -1), (30.0, 1)):
+            rig = detour_rig(detour_card())
+            rig.step(track)
+            rig.snap['blocked'] = True
+            _, sent = rig.step(track)
+            self.assertEqual(dxs(sent), [side * 600])
+            self.assertEqual([(e['side'], e['side_src']) for e in kinds(rig, 'route_detour')], [(side, 'track')])
+
+    def test_open_side_beats_the_track_for_a_new_bout(self):
+        sent, ev = self.first_turn(-30.0, 0.2, 0.8)          # 경로는 왼쪽, 오른쪽이 트였다
+        self.assertEqual(dxs(sent), [600])
+        self.assertEqual(ev, [{'kind': 'turn', 'side': 1, 'turn_deg': 40.0, 'step': 1, 'bout': 1, 'flip': False,
+                               'side_src': 'depth'}])
+        sent, ev = self.first_turn(30.0, 0.9, 0.3)           # 경로는 오른쪽, 왼쪽이 트였다
+        self.assertEqual(dxs(sent), [-600])
+        self.assertEqual([(e['side'], e['side_src']) for e in ev], [(-1, 'depth')])
+
+    def test_margin_is_inclusive_and_smaller_differences_follow_the_track(self):
+        for left, right, side, src in ((0.0, 0.2, 1, 'depth'), (0.2, 0.0, -1, 'depth'),
+                                       (0.0, 0.19, -1, 'track'), (0.19, 0.0, -1, 'track'),
+                                       (0.5, 0.6, -1, 'track'), (0.6, 0.5, -1, 'track')):
+            with self.subTest(left=left, right=right):
+                sent, ev = self.first_turn(-30.0, left, right)
+                self.assertEqual([(e['side'], e['side_src']) for e in ev], [(side, src)])
+                self.assertEqual(dxs(sent), [side * 600])
+
+    def test_margin_boundary_survives_float_error(self):
+        # 0.7 - 0.5 == 0.19999999999999996, 0.3 - 0.1 == 0.19999999999999998: 소수 셋째 자리로 반올림해 비교한다
+        for track, left, right, side in ((-30.0, 0.5, 0.7, 1), (30.0, 0.7, 0.5, -1),
+                                         (-30.0, 0.1, 0.3, 1), (30.0, 0.3, 0.1, -1)):
+            with self.subTest(left=left, right=right):
+                sent, ev = self.first_turn(track, left, right)
+                self.assertEqual([(e['side'], e['side_src']) for e in ev], [(side, 'depth')])
+                self.assertEqual(dxs(sent), [side * 600])
+
+    def test_stale_or_future_view_follows_the_track(self):
+        for age_ms in (1500, -500):
+            with self.subTest(age_ms=age_ms):
+                sent, ev = self.first_turn(-30.0, 0.2, 0.8, age_ms=age_ms)
+                self.assertEqual(dxs(sent), [-600])
+                self.assertEqual([(e['side'], e['side_src']) for e in ev], [(-1, 'track')])
+
+    def test_depth_without_the_view_follows_the_track(self):
+        rig = detour_rig(detour_card())
+        rig.step(-30.0)
+        rig.snap.update({'side_open_left': 0.2, 'side_open_right': 0.8, 'front_blocked': False})   # view가 없다
+        rig.snap['blocked'] = True
+        _, sent = rig.step(-30.0)
+        self.assertEqual(dxs(sent), [-600])
+        self.assertEqual([e['side_src'] for e in kinds(rig, 'route_detour')], ['track'])
+
+    def test_depth_chooses_the_side_of_the_first_turn_after_a_jump(self):
+        rig = detour_rig(detour_card(jump=True))
+        rig.step(-30.0)
+        rig.snap['blocked'] = True
+        rig.step(-30.0)                                      # 새 묶음의 점프(깊이 없음: 쪽은 경로 쪽 왼쪽)
+        rig.snap['blocked'] = False
+        rig.step(30.0)
+        set_depth(rig, 0.2, 0.8)
+        rig.snap['blocked'] = True                           # 점프로 걷는 중 또 막혔다
+        _, sent = rig.step(30.0)
+        rig.snap['blocked'] = False
+        self.assertEqual(sent[:3], [('release', 'w'), ('release', 'shift'), ('move', None, 600)])
+        got = kinds(rig, 'route_detour')
+        self.assertEqual(got[0], {'kind': 'jump', 'bout': 1, 'step': 0})
+        self.assertEqual(got[1], {'kind': 'turn', 'side': 1, 'turn_deg': 40.0, 'step': 1, 'bout': 1, 'flip': False,
+                                  'side_src': 'depth'})
+        self.assertEqual(rig.leaf._dt.flips, 0)
+
+    def test_depth_also_picks_the_side_at_a_jump_bout_start(self):
+        rig = detour_rig(detour_card(jump=True))
+        rig.step(-30.0)
+        set_depth(rig, 0.2, 0.8)
+        rig.snap['blocked'] = True
+        rig.step(-30.0)
+        self.assertEqual((rig.leaf._dt.side, rig.leaf._dt.side_src), (1, 'depth'))
+        self.assertEqual(kinds(rig, 'route_detour'), [{'kind': 'jump', 'bout': 1, 'step': 0}])    # jump 사건에는 side_src가 없다
+
+    def extra_walk(self, front, age_ms=0):
+        """마커가 정면이고 경로가 되돌아가는 돌아가기 한 걸음을, 걷는 내내 깊이 신호 front_blocked=front로 끝까지 본다."""
+        rig = detour_rig(detour_card())
+        rig.step(-60.0, marker=(True, -5.0))
+        rig.snap['blocked'] = True
+        rig.step(-60.0, marker=(True, -5.0))
+        rig.snap['blocked'] = False
+        for _ in range(60):
+            if rig.leaf._dt_phase == 'walk':                   # 돌기 전에는 깊이를 주지 않는다(돈 뒤 앞 확인이 끼지 않게)
+                set_depth(rig, 0.5, 0.5, front=front, age_ms=age_ms)
+            rig.step(-60.0, marker=(True, -5.0))
+            if kinds(rig, 'route_detour_end'):
+                break
+        return rig
+
+    def test_front_blocked_stops_the_extra_walk_toward_the_marker(self):
+        rig = self.extra_walk(True)
+        self.assertEqual(kinds(rig, 'route_detour_marker'), [])
+        end = kinds(rig, 'route_detour_end')
+        self.assertEqual([e['reason'] for e in end], ['walked'])
+        self.assertLess(end[0]['ms'], 1300)
+
+    def test_open_or_stale_front_still_walks_on_toward_the_marker(self):
+        for front, age_ms in ((False, 0), (True, 1500), (True, -500)):
+            with self.subTest(front=front, age_ms=age_ms):
+                rig = self.extra_walk(front, age_ms)
+                self.assertEqual(len(kinds(rig, 'route_detour_marker')), 1)
+                self.assertGreaterEqual(kinds(rig, 'route_detour_end')[0]['ms'], 1000 + MARKER_WALK_MS)
+
+
+def set_depth_grid(rig, front, age_ms=0) -> None:
+    """set_depth에 더해 view['grid']의 가운데 행 값을 모두 front로 놓는다(depth_cues의 'front'가 front가 된다)."""
+    set_depth(rig, 0.5, 0.5, front=front >= 0.6, age_ms=age_ms)
+    rig.snap['view']['grid'] = [[front] * 16 for _ in range(9)]
+
+
+class DepthStallTest(unittest.TestCase):
+    """(a) 걷는 중 front_blocked view가 FRONT_STALL_MS 이어지면 막힘(src depth)으로 돌아가기를 시작한다."""
+
+    @staticmethod
+    def feed(rig, view_ms, dt_ms, front=True, combat=False, bearing=0.0) -> None:
+        """t_ns가 view_ms인 view를 놓고 관측을 dt_ms 뒤로 올려 한 틱 돈다."""
+        rig.snap.update({'view': {'t_ns': int(view_ms * MS)}, 'front_blocked': front,
+                         'side_open_left': 0.5, 'side_open_right': 0.5})
+        rig.observe(bearing, dt_ms=dt_ms)
+        if combat:
+            rig.snap['obs'].signals['combat'] = True
+        rig.tick()
+
+    def walking_rig(self):
+        rig = detour_rig(detour_card())
+        rig.step(0.0)                                      # t=100: 걷기 시작(조향을 받아들인다)
+        return rig
+
+    def test_front_blocked_view_for_600_ms_starts_a_detour_with_a_depth_stall(self):
+        rig = self.walking_rig()
+        self.feed(rig, 100, 100)                           # 첫 True view
+        self.feed(rig, 700, 600)                           # 700 - 100 = 600 ms
+        self.assertEqual(kinds(rig, 'route_stall'), [{'ms': 600, 'diff': None, 'src': 'depth'}])
+        self.assertEqual([e['kind'] for e in kinds(rig, 'route_detour')], ['turn'])
+        self.assertEqual(rig.leaf._dt_phase, 'turn')
+
+    def test_599_ms_is_not_a_stall_and_the_next_view_is(self):
+        rig = self.walking_rig()
+        self.feed(rig, 100, 100)
+        self.feed(rig, 699, 500)
+        self.assertEqual(kinds(rig, 'route_stall'), [])
+        self.assertEqual(kinds(rig, 'route_detour'), [])
+        self.feed(rig, 700, 10)
+        self.assertEqual([e['ms'] for e in kinds(rig, 'route_stall')], [600])
+        self.assertEqual(len(kinds(rig, 'route_detour')), 1)
+
+    def test_the_same_view_is_counted_once(self):
+        rig = self.walking_rig()
+        self.feed(rig, 100, 100)
+        self.feed(rig, 100, 100)
+        self.feed(rig, 100, 500)                           # 관측은 700 ms 지났지만 view는 그대로
+        self.assertEqual(kinds(rig, 'route_stall'), [])
+
+    def test_a_clear_view_in_between_restarts_the_count(self):
+        rig = self.walking_rig()
+        self.feed(rig, 100, 100)
+        self.feed(rig, 400, 300, front=False)
+        self.feed(rig, 500, 100)                           # 여기서 다시 센다
+        self.feed(rig, 1000, 500)                          # 500 ms: 처음부터 이었다면 900 ms라 여기서 났을 것
+        self.assertEqual(kinds(rig, 'route_stall'), [])
+        self.feed(rig, 1100, 100)
+        self.assertEqual([e['ms'] for e in kinds(rig, 'route_stall')], [600])
+
+    def test_no_depth_or_combat_or_not_walking_never_stalls(self):
+        rig = self.walking_rig()
+        for _ in range(40):
+            rig.step(0.0)                                  # 깊이가 없다
+        self.assertEqual(kinds(rig, 'route_stall'), [])
+        self.assertEqual(kinds(rig, 'route_detour'), [])
+        rig = self.walking_rig()
+        for _ in range(20):
+            self.feed(rig, rig.t_ms, 100, combat=True)
+        self.assertEqual(kinds(rig, 'route_stall'), [])
+        rig = detour_rig(detour_card())
+        rig.step(100.0)                                    # 걷지 않는다: 경로가 100도 옆이라 제자리에서 돈다(전진 아님)
+        self.assertEqual(rig.leaf._walk, (False, False))
+        for _ in range(20):                                # gameplay 관측이라 걷는지 확인에 닿는다
+            self.feed(rig, rig.t_ms, 100, bearing=100.0)
+            self.assertEqual(rig.leaf._walk, (False, False))
+        self.assertEqual(kinds(rig, 'route_stall'), [])
+        self.assertIsNone(rig.leaf._fs_first)              # 막힌 view여도 세지 않았다
+        rig = self.walking_rig()                           # 대조: 같은 입력에 전투만 빼면 막힘이 난다
+        for _ in range(20):
+            self.feed(rig, rig.t_ms, 100)
+        self.assertEqual(len(kinds(rig, 'route_stall')), 1)
+        self.assertEqual(kinds(rig, 'route_stall')[0]['src'], 'depth')
+
+    def test_stale_view_never_stalls(self):
+        rig = self.walking_rig()
+        for _ in range(20):
+            self.feed(rig, rig.t_ms - 2000, 100)           # 늘 2초 낡은 view
+        self.assertEqual(kinds(rig, 'route_stall'), [])
+
+    @staticmethod
+    def episode(rig, max_ticks=15) -> bool:
+        """앞이 막혔다는 신선한 view를 틱마다 주며 막힘(src depth)이 나는지 본다. 나면 깊이를 끊고 돌아가기 걸음이 끝나 다시 걸을 때까지 돈다."""
+        n = len(kinds(rig, 'route_stall'))
+        for _ in range(max_ticks):
+            rig.observe(0.0)
+            set_depth(rig, 0.5, 0.5, front=True)
+            rig.tick()
+            if len(kinds(rig, 'route_stall')) > n:
+                break
+        else:
+            return False
+        rig.snap.pop('view')
+        for _ in range(30):
+            rig.step(0.0)
+            if rig.leaf._dt_phase is None:
+                break
+        rig.step(0.0)
+        return True
+
+    def test_a_persistent_depth_false_positive_fires_only_fast_max_times_in_the_window(self):
+        rig = self.walking_rig()
+        self.assertEqual(FAST_MAX, 2)
+        self.assertEqual(FAST_WINDOW_MS, 15000)
+        self.assertEqual([self.episode(rig) for _ in range(3)], [True, True, False])    # 세 번째 막힘 에피소드는 안 난다
+        self.assertEqual([e['src'] for e in kinds(rig, 'route_stall')], ['depth', 'depth'])
+        self.assertLess(rig.t_ms, FAST_WINDOW_MS)                                      # 세 에피소드 모두 15초 안
+        self.assertEqual(len(kinds(rig, 'route_detour')), 2)                           # 세 번째는 돌아가기도 없다
+
+    def test_the_depth_stall_fires_again_after_the_window_passes(self):
+        rig = self.walking_rig()
+        self.assertEqual([self.episode(rig) for _ in range(3)], [True, True, False])
+        first = rig.leaf._fs_fires[0]
+        n = len(kinds(rig, 'route_stall'))
+        for _ in range(300):                               # 앞이 계속 막혀 보인다: 첫 기록이 창 밖으로 나가면 난다
+            rig.observe(0.0)
+            set_depth(rig, 0.5, 0.5, front=True)
+            rig.tick()
+            if len(kinds(rig, 'route_stall')) > n:
+                break
+        self.assertEqual(len(kinds(rig, 'route_stall')), n + 1)
+        self.assertEqual(kinds(rig, 'route_stall')[-1]['src'], 'depth')
+        self.assertGreater(rig.ctx.now_ns - first, FAST_WINDOW_MS * MS)
+
+    def test_the_thumb_stall_still_fires_while_the_depth_stall_is_used_up(self):
+        rig = detour_rig(detour_card(stall=STALL))
+        rig.leaf._fs_fires = [0, 0]                        # (a)가 창 안에서 이미 FAST_MAX번 났다
+        for _ in range(21):
+            rig.observe(0.0, thumb=THUMB)
+            set_depth(rig, 0.5, 0.5, front=True)
+            rig.tick()
+        rig.step(0.0, thumb=THUMB)                         # 2200: 썸네일 막힘이 선다
+        self.assertEqual(kinds(rig, 'route_stall'), [{'ms': 2000, 'diff': 0.0, 'src': 'thumb'}])
+        self.assertEqual(len(kinds(rig, 'route_detour')), 1)
+
+    def test_halt_clears_the_depth_stall_count_and_its_fire_log_but_start_keeps_the_log(self):
+        rig = self.walking_rig()
+        self.assertEqual([self.episode(rig) for _ in range(2)], [True, True])
+        self.assertEqual(len(rig.leaf._fs_fires), 2)
+        rig.leaf.start(rig.ctx)                            # start는 20초쯤마다 다시 불린다: 기록은 남는다
+        self.assertEqual(len(rig.leaf._fs_fires), 2)
+        rig.step(0.0)
+        self.assertFalse(self.episode(rig))
+        rig.halt()
+        self.assertEqual(rig.leaf._fs_fires, [])
+        rig.step(0.0)
+        self.assertTrue(self.episode(rig))
+
+    def test_halt_or_start_restarts_the_600_ms_count(self):
+        for how in ('halt', 'start'):
+            with self.subTest(how=how):
+                rig = self.walking_rig()
+                self.feed(rig, 100, 100)                   # 첫 True view
+                self.feed(rig, 500, 300)                   # 400 ms
+                self.assertEqual(rig.leaf._fs_first, 100 * MS)
+                if how == 'halt':
+                    rig.halt()
+                else:
+                    rig.leaf.start(rig.ctx)
+                self.assertIsNone(rig.leaf._fs_first)
+                self.assertIsNone(rig.leaf._fs_last)
+                rig.snap.pop('view')                       # 옛 view가 새 셈의 첫 view가 되지 않게
+                rig.step(0.0)                              # 다시 걷기 시작(조향을 받아들인다)
+                self.feed(rig, 600, 100)                   # 여기서 다시 센다
+                self.feed(rig, 1000, 400)                  # 400 ms: 끊기지 않았다면 900 ms라 여기서 났을 것
+                self.assertEqual(kinds(rig, 'route_stall'), [])
+                self.feed(rig, 1200, 100)                  # 600 ms
+                self.assertEqual([e['ms'] for e in kinds(rig, 'route_stall')], [600])
+
+
+class DepthLookTest(unittest.TestCase):
+    """(b) 돈 뒤 앞 확인('look' 단계)."""
+
+    @staticmethod
+    def at_look(depth=True, front=False, age_ms=0, combat=False):
+        """왼쪽 경로로 걷다 막혀 40도를 돌고(t=200에 30도, t=300에 10도) 돈 끝 틱(t=300)까지 간 rig."""
+        rig = detour_rig(detour_card())
+        rig.step(-30.0)
+        rig.snap['blocked'] = True
+        rig.step(-30.0)
+        rig.snap['blocked'] = False
+        if depth:
+            set_depth(rig, 0.5, 0.5, front=front, age_ms=age_ms)
+        if combat:
+            rig.observe(-30.0)
+            rig.snap['obs'].signals['combat'] = True
+            rig.tick()
+        else:
+            rig.step(-30.0)
+        return rig
+
+    def test_blocked_view_after_the_turn_ends_the_step_and_starts_the_next_turn_in_the_same_tick(self):
+        rig = self.at_look()
+        self.assertEqual(rig.leaf._dt_phase, 'look')
+        self.assertEqual(rig.leaf._dt_look_t0, 300 * MS)
+        for _ in range(2):                                 # t=400, 500: view 300, 400은 돈 끝 + 100(400)보다 뒤가 아니다
+            set_depth(rig, 0.5, 0.5, front=True)
+            _, sent = rig.step(-30.0)
+            self.assertEqual(sent, [])                     # 키는 뗀 채 기다린다
+            self.assertEqual(rig.leaf._dt_phase, 'look')
+        self.assertEqual(kinds(rig, 'route_detour_end'), [])
+        set_depth(rig, 0.5, 0.5, front=True)
+        _, sent = rig.step(-30.0)                          # t=600: view 500 > 400
+        self.assertEqual(kinds(rig, 'route_detour_end'), [{'reason': 'still_blocked', 'ms': 400}])
+        turns = kinds(rig, 'route_detour')
+        self.assertEqual([(e['step'], e['turn_deg'], e['side'], e['bout']) for e in turns], [(1, 40.0, -1, 1), (2, 80.0, -1, 1)])
+        self.assertEqual(sent[:3], [('release', 'w'), ('release', 'shift'), ('move', None, -600)])
+        self.assertEqual(rig.leaf._dt_phase, 'turn')
+
+    def test_clear_view_after_the_turn_walks(self):
+        rig = self.at_look()
+        for _ in range(2):
+            set_depth(rig, 0.5, 0.5)
+            rig.step(-30.0)
+        set_depth(rig, 0.5, 0.5, front=False)
+        _, sent = rig.step(-30.0)                          # t=600
+        self.assertEqual(rig.leaf._dt_phase, 'walk')
+        self.assertIn(('hold', 'w'), sent)
+        self.assertEqual(kinds(rig, 'route_detour_end'), [])
+        self.assertEqual(len(kinds(rig, 'route_detour')), 1)
+
+    def test_a_view_that_never_comes_waits_700_ms_then_walks(self):
+        for case in ('old_view', 'view_gone'):
+            with self.subTest(case=case):
+                rig = self.at_look()                       # 돈 끝 t=300, 이때의 view는 t=200
+                if case == 'view_gone':
+                    rig.snap.pop('view')
+                for _ in range(6):                         # t=400..900: 700 ms가 안 됐다
+                    _, sent = rig.step(-30.0)
+                    self.assertEqual((rig.leaf._dt_phase, sent), ('look', []))
+                _, sent = rig.step(-30.0)                  # t=1000: 700 ms
+                self.assertEqual(rig.leaf._dt_phase, 'walk')
+                self.assertIn(('hold', 'w'), sent)
+                self.assertEqual(kinds(rig, 'route_detour_end'), [])
+
+    def test_without_usable_depth_it_walks_at_once_like_before(self):
+        for kw in ({'depth': False}, {'age_ms': 1500}, {'age_ms': -500}, {'combat': True}):
+            with self.subTest(kw=kw):
+                rig = self.at_look(**kw)
+                self.assertEqual(rig.leaf._dt_phase, 'walk')
+                self.assertEqual(sig(rig.sent), [('move', None, -200), ('hold', 'w')])   # 마지막 10도(왼쪽)를 돌고 곧바로 걷는다
+                self.assertEqual(rig.leaf._dt_look_t0, 0)
+
+    def test_halt_during_the_look_phase_ends_cleanly(self):
+        rig = self.at_look()
+        self.assertEqual(rig.leaf._dt_phase, 'look')
+        sent = rig.halt()
+        self.assertEqual(sent, [('release', 'w'), ('release', 'shift')])
+        self.assertIsNone(rig.leaf._dt_phase)
+        self.assertFalse(rig.leaf._pressed)
+        self.assertEqual(kinds(rig, 'route_detour_end'), [{'reason': 'halted', 'ms': 100}])
+        rig.halt()                                         # 두 번 불러도 한 번만 끝낸다
+        self.assertEqual(len(kinds(rig, 'route_detour_end')), 1)
+        rig.step(-30.0)
+        self.assertIsNone(rig.leaf._dt_phase)              # look이 되살아나지 않는다
+
+    def test_still_blocked_is_capped_per_bout(self):
+        rig = detour_rig(detour_card())
+        rig.step(-30.0)
+        rig.snap['blocked'] = True
+        rig.step(-30.0)
+        rig.snap['blocked'] = False
+        for _ in range(600):
+            set_depth(rig, 0.5, 0.5, front=True)
+            rig.step(-30.0)
+            if 'walked' in [e['reason'] for e in kinds(rig, 'route_detour_end')]:
+                break
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_detour_end')], ['still_blocked'] * 6 + ['walked'])
+        self.assertEqual(len(kinds(rig, 'route_detour')), 7)                 # 7번째 돌기 뒤에는 깊이를 무시하고 걷는다
+        self.assertEqual({e['bout'] for e in kinds(rig, 'route_detour')}, {1})
+
+    def test_the_cap_restarts_with_a_new_bout(self):
+        rig = detour_rig(detour_card())
+        rig.leaf._still_n, rig.leaf._still_bout = 6, rig.leaf._dt.bouts      # 이미 상한이던 묶음
+        rig.step(-30.0)
+        rig.snap['blocked'] = True
+        rig.step(-30.0)                                    # 새 묶음 1
+        self.assertEqual((rig.leaf._still_bout, rig.leaf._still_n), (1, 0))
+
+
+class StallVetoTest(unittest.TestCase):
+    """(c) 썸네일 막힘을 깊이 front로 거르기, 그리고 깊이가 없을 때의 동치."""
+
+    @staticmethod
+    def hit(front, age_ms=0):
+        rig = detour_rig(detour_card(stall=STALL))
+        for _ in range(21):
+            rig.step(0.0, thumb=THUMB)
+        if front is not None:
+            set_depth_grid(rig, front, age_ms)
+        rig.step(0.0, thumb=THUMB)                         # 2200: 썸네일 막힘이 선다
+        return rig
+
+    def test_open_front_vetoes_the_thumb_stall(self):
+        for front in (0.3, 0.08, 0.49):
+            with self.subTest(front=front):
+                rig = self.hit(front)
+                self.assertEqual(kinds(rig, 'route_stall'), [])
+                self.assertEqual(kinds(rig, 'route_stall_veto'), [{'ms': 2000, 'diff': 0.0, 'front': front}])
+                self.assertEqual(kinds(rig, 'route_detour'), [])
+                self.assertIsNone(rig.leaf._dt_phase)
+
+    def test_blocked_or_unknown_front_keeps_the_thumb_stall(self):
+        for front, age_ms in ((0.6, 0), (1.2, 0), (0.5, 0), (None, 0), (0.3, 1500), (0.3, -500)):
+            with self.subTest(front=front, age_ms=age_ms):
+                rig = self.hit(front, age_ms)
+                self.assertEqual(kinds(rig, 'route_stall'), [{'ms': 2000, 'diff': 0.0, 'src': 'thumb'}])
+                self.assertEqual(kinds(rig, 'route_stall_veto'), [])
+                self.assertEqual(len(kinds(rig, 'route_detour')), 1)
+
+    def test_a_second_stall_within_the_window_is_not_vetoed_and_the_window_reopens_after_it(self):
+        rig = detour_rig(detour_card(stall=STALL))
+        log, seen, last_veto = [], 0, None
+        for _ in range(400):                               # 앞이 늘 트여 보인다(front 0.1). 썸네일은 늘 그대로
+            set_depth_grid(rig, 0.1)
+            rig.step(0.0, thumb=THUMB)
+            for kind, _data in rig.events[seen:]:
+                if kind in ('route_stall', 'route_stall_veto'):
+                    log.append((kind, rig.t_ms))
+            seen = len(rig.events)
+            if sum(1 for k, _ in log if k == 'route_stall_veto') >= 2:
+                break
+        self.assertEqual(log[0], ('route_stall_veto', 2200))                       # (1) front 0.1: 거른다
+        self.assertEqual(log[1][0], 'route_stall')                                  # (2) 곧 다시 막히면 거르지 않는다
+        self.assertLess(log[1][1] - 2200, 10000)
+        for kind, t in log:                                                          # 거른 뒤 10초 안은 거르지 않고, 지나면 다시 거른다
+            expect = 'route_stall_veto' if last_veto is None or t - last_veto > 10000 else 'route_stall'
+            self.assertEqual(kind, expect, (kind, t, last_veto))
+            if kind == 'route_stall_veto':
+                last_veto = t
+        vetoes = [t for k, t in log if k == 'route_stall_veto']
+        self.assertEqual(len(vetoes), 2)                                            # (3) 10초 넘어 다시 거른다
+        self.assertGreater(vetoes[1] - vetoes[0], 10000)
+        self.assertGreaterEqual(len(kinds(rig, 'route_detour')), 1)
+
+    def test_combat_turns_the_veto_off(self):
+        rig = detour_rig(detour_card(stall=STALL))
+        for _ in range(21):
+            rig.step(0.0, thumb=THUMB)
+        set_depth_grid(rig, 0.3)
+        rig.observe(0.0, thumb=THUMB)
+        rig.snap['obs'].signals['combat'] = True
+        rig.tick()
+        self.assertEqual([e['src'] for e in kinds(rig, 'route_stall')], ['thumb'])
+        self.assertEqual(kinds(rig, 'route_stall_veto'), [])
+
+    @staticmethod
+    def scenario(stale_depth):
+        """갇힘 → 돌아가기 → 막힘 신호로 또 돌아가기. 틱마다 보낸 입력과 사건을 모은다."""
+        rig = detour_rig(detour_card(stall=STALL))
+        if stale_depth:                                    # 늘 낡은 깊이(앞이 트였고 오른쪽이 트였다고 우길 값들)
+            rig.snap.update({'view': {'t_ns': -10_000 * MS, 'grid': [[0.1] * 16 for _ in range(9)]},
+                             'front_blocked': True, 'side_open_left': 0.0, 'side_open_right': 1.0})
+        sent = []
+        for _ in range(60):
+            rig.step(0.0, thumb=THUMB)
+            sent.append(sig(rig.sent))
+        rig.snap['blocked'] = True
+        rig.step(0.0, thumb=THUMB)
+        sent.append(sig(rig.sent))
+        rig.snap['blocked'] = False
+        for _ in range(40):
+            rig.step(0.0, thumb=THUMB)
+            sent.append(sig(rig.sent))
+        return sent, rig.events
+
+    def test_unusable_depth_changes_neither_inputs_nor_events(self):
+        base_sent, base_events = self.scenario(False)
+        stale_sent, stale_events = self.scenario(True)
+        self.assertEqual(stale_sent, base_sent)
+        self.assertEqual(stale_events, base_events)
+        names = [k for k, _ in base_events]
+        self.assertIn('route_stall', names)
+        self.assertIn('route_detour', names)
+        self.assertNotIn('route_stall_veto', names)
+        self.assertTrue(all(d['src'] == 'thumb' for k, d in base_events if k == 'route_stall'))
+        self.assertTrue(all(d['side_src'] == 'track' for k, d in base_events if k == 'route_detour' and d['kind'] == 'turn'))
+        self.assertTrue(all(d['reason'] in ('walked', 'blocked') for k, d in base_events if k == 'route_detour_end'))
+
+
+class DepthHeadingTest(unittest.TestCase):
+    """heading 중에는 깊이 보태기((a)(b)(c))가 꺼진다."""
+
+    @staticmethod
+    def heading_rig(card=None):
+        rig = YawRig(card or detour_card())
+        rig.step(-30.0)                                    # 100 ms
+        rig.bb['route_bias'] = heading_of(deg=0.0, t_ms=200)
+        rig.step(-30.0)                                    # 200 ms: heading 시작(err 0이라 전진)
+        assert rig.leaf._hd is not None and rig.leaf._walk == (True, True)
+        return rig
+
+    def test_the_fast_stall_does_not_fire_during_a_heading(self):
+        rig = self.heading_rig()
+        for _ in range(20):
+            rig.observe(-30.0)
+            set_depth(rig, 0.5, 0.5, front=True)
+            rig.tick()
+        self.assertIsNotNone(rig.leaf._hd)
+        self.assertEqual(kinds(rig, 'route_stall'), [])
+        self.assertEqual(kinds(rig, 'route_detour'), [])
+
+    def test_the_thumb_stall_is_not_vetoed_during_a_heading(self):
+        rig = self.heading_rig(detour_card(stall=STALL))
+        for _ in range(40):
+            rig.observe(-30.0, thumb=THUMB)
+            set_depth_grid(rig, 0.1)                       # 깊이는 앞이 트였다고 한다
+            rig.tick()
+        self.assertIsNotNone(rig.leaf._hd)
+        self.assertEqual(kinds(rig, 'route_stall_veto'), [])
+        self.assertEqual([e['src'] for e in kinds(rig, 'route_stall')], ['thumb'])
+        self.assertEqual(len(kinds(rig, 'route_detour')), 1)
+
+    def test_no_look_phase_after_a_detour_turn_during_a_heading(self):
+        rig = self.heading_rig()
+        rig.snap['blocked'] = True
+        phases = []
+        for _ in range(8):
+            rig.observe(-30.0)
+            set_depth(rig, 0.5, 0.5, front=True)           # 앞이 막혔다고 해도 기다리지 않는다
+            rig.tick()
+            rig.snap['blocked'] = False
+            phases.append(rig.leaf._dt_phase)
+        self.assertIsNotNone(rig.leaf._hd)
+        self.assertEqual(phases[0], 'turn')
+        self.assertIn('walk', phases)
+        self.assertNotIn('look', phases)
+        self.assertEqual(kinds(rig, 'route_detour_end'), [])
 
 
 TWO = (-25.0, 60.0)                          # 편향 시험의 두 갈래(첫 원소가 주 판독)
@@ -2441,7 +3048,7 @@ class StallLeafTest(unittest.TestCase):
         self.assertEqual(kinds(rig, 'route_detour'), [])
         status, sent = rig.step(0.0, thumb=THUMB)
         self.assertEqual(status, R)
-        self.assertEqual(kinds(rig, 'route_stall'), [{'ms': 2000, 'diff': 0.0}])
+        self.assertEqual(kinds(rig, 'route_stall'), [{'ms': 2000, 'diff': 0.0, 'src': 'thumb'}])
         self.assertEqual(len(kinds(rig, 'route_detour')), 1)
         self.assertEqual(kinds(rig, 'route_detour')[0]['kind'], 'turn')
         self.assertEqual(sent[:2], [('release', 'w'), ('release', 'shift')])
