@@ -335,7 +335,8 @@ CARD_KEYS = {
         '{"prompt"?: {"roi": text_rois 이름, "control": controls의 null 아닌 조작, "deny"?: 소문자 부분 문자열 목록(맞으면 누르지 않는다), '
         '"allow"?: 목록(있으면 이 중 하나와 맞아야 누른다), "min_chars"?: 기본 3, "fresh_ms"?: 기본 1500, "retry_ms"?: 기본 1500, '
         '"tries"?: 기본 2, "block_ms"?: 기본 60000, "cue_m"?: 양수(있으면 perception.prompt_cue가 필요하다. 신호 prompt_cue가 참이고 '
-        '확정 목표 거리 objective_dist.stable_m이 cue_m 이하면 글자 없이도 control을 누른다: press_prompt_cue)} 게임 중 상호작용 안내를 누른다, '
+        '확정 목표 거리 objective_dist.stable_m이 cue_m 이하면 글자 없이도 control을 누른다: press_prompt_cue), '
+        '"cue_x"?: {"origin": 0..1, "step": 양수}(있으면 키 상자 차단 키에 신호 prompt_cue_x의 구간을 붙여 (cue@50)처럼 안내를 가른다)} 게임 중 상호작용 안내를 누른다, '
         '"quest"?: {"roi": text_rois 이름, "stable_reads"?: 기본 2, "min_change"?: 0..1 기본 0.25, "min_chars"?: 기본 6} '
         '퀘스트 추적 문구가 바뀌면 목표 사건을 낸다, '
         '"choice"?: {"control": 조작 이름, "cooldown_ms"?: 기본 1200, "repeat_max"?: 기본 4} 대화 선택지의 강조 칸을 고른다, '
@@ -437,9 +438,9 @@ class Observation:
                combat_frac(0..1, 첫 check의 색 비율),
                enemy_seen(bool)·enemy_count(int)·enemy_x·enemy_y(0..1 해골 중심, 없으면 -1.0)·enemy_yaw·enemy_pitch(도, 오른쪽·아래 양수,
                없으면 0.0)  카드에 perception.enemy_marker가 있을 때만. 조준점이 화면 중심에 가장 가까운 해골이 대상이다,
-               prompt_cue(bool)·prompt_cue_score(0..1)·prompt_cue_deny(0..1, 키 상자의 거를 색 비율)  카드에 perception.prompt_cue가
+               prompt_cue(bool)·prompt_cue_score(0..1)·prompt_cue_deny(0..1, 키 상자의 거를 색 비율)·prompt_cue_x(맞춘 자리 왼쪽 끝 x 비율, 없으면 -1.0)  카드에 perception.prompt_cue가
                있을 때만. 거를 색이 아닌 상호작용 안내 키 상자가 보인다,
-               talk_cue(bool)·talk_cue_score·talk_cue_deny  카드에 perception.talk_cue가 있을 때만. 대사 중 HUD 안내가 보인다,
+               talk_cue(bool)·talk_cue_score·talk_cue_deny·talk_cue_x  카드에 perception.talk_cue가 있을 때만. 대사 중 HUD 안내가 보인다,
                talk_sub(bool, 히스테리시스)·talk_sub_frac  카드에 perception.talk_sub가 있을 때만. 대사 자막이 떠 있다,
                hp_bar(bool, 히스테리시스)·hp_bar_frac  카드에 perception.hp_bar가 있을 때만. 체력 막대가 떠 있다(체력이 닳았다),
                burn_cue(bool)·burn_cue_score·burn_cue_deny  카드에 perception.burn_cue가 있을 때만. 화상 아이콘이 보인다,

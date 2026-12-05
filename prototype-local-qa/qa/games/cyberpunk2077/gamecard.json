@@ -950,7 +950,8 @@
       "roi": "prompt",
       "control": "advance",
       "allow": ["continue", "conversation", "talk"],
-      "cue_m": 50
+      "cue_m": 50,
+      "cue_x": {"origin": 0.431, "step": 0.066, "note": "12-05 F 상자 x 구간으로 안내 차단 키를 가른다. '[F] Continue conversation' F 상자 x 552(0.431: 27차 3706, 30차 5465·5481장), '[F] Talk' x 636(0.497: 28차 3898, 30차 663·5088·6235장). 30차 20261205-101106: Talk 실패의 '(cue)' 차단이 181.9~183초 Continue conversation을 막았다. 후보(넣지 않음): OCR 허용어 흐린 일치(30차 183초 'cerinue conversction')"}
     },
     "quest": {
       "roi": "quest",

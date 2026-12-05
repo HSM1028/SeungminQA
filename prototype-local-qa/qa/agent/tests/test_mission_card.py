@@ -443,6 +443,8 @@ class MarkerDistCardTest(unittest.TestCase):
         # 25차(20261205-082910): 2 Hz OCR이 0.3~0.5초 안내를 놓쳤다. 키 상자 템플릿은 빠른 지각이 매 프레임 본다
         c = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
         self.assertEqual(c.mission()['prompt']['cue_m'], 50)
+        cue_x = c.mission()['prompt']['cue_x']                     # 30차: Talk(0.497)과 Continue conversation(0.431)을 가른다
+        self.assertEqual((cue_x['origin'], cue_x['step']), (0.431, 0.066))
         cue = c.prompt_cue()
         self.assertEqual((cue['template'], cue['gt']), ('templates/dialogue_f_key.png', 0.7))
         self.assertTrue((c.base_dir / cue['template']).is_file())
@@ -625,6 +627,13 @@ class MarkerDistCardTest(unittest.TestCase):
                            'mission.prompt.cue_m: perception.prompt_cue가 필요함')
         self.assertProblem(card({'prompt': {'roi': 'prompt', 'control': 'interact', 'cue_m': 0}}, prompt_cue=self.CUE),
                            'mission.prompt.cue_m')
+
+    def test_cue_x_needs_origin_in_0_1_and_a_positive_step(self):
+        ok = {'roi': 'prompt', 'control': 'interact', 'cue_m': 50, 'cue_x': {'origin': 0.431, 'step': 0.066}}
+        self.assertEqual(validate_card(card({'prompt': ok}, prompt_cue=self.CUE)), [])
+        for bad in ({'origin': 1.5, 'step': 0.066}, {'origin': 0.4, 'step': 0}, {'step': 0.066}, 0.066):
+            with self.subTest(bad=bad):
+                self.assertProblem(card({'prompt': dict(ok, cue_x=bad)}, prompt_cue=self.CUE), 'mission.prompt.cue_x')
 
 
 class DistBiasCardTest(unittest.TestCase):
