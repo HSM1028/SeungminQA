@@ -1,7 +1,7 @@
 """전투 중 물러나기·무기 꺼내기·제자리 서기 BT 잎(카드 mission.retreat).
 
-  조건  weapon_draw_pending, retreat_ready, combat_on
-  행동  draw_weapon(즉시형), combat_retreat(지속형)
+  조건  weapon_draw_pending, heal_due, retreat_ready, combat_on
+  행동  draw_weapon(즉시형), tap_heal(즉시형), combat_retreat(지속형)
 
 왜 있나: 27차(20261205-091606) 253.2초 전투가 시작된 뒤 3초 동안 해골이 안 보여(enemy_engageable 거짓) 전투 가지가 돌지
 않았고, 이미 돌던 경로 우회·달리기가 무기를 넣은 채 적 쪽으로 달렸다(체력 200→107). 256.2초 첫 교전의 첫 탭은 무기를 꺼내는
@@ -15,10 +15,18 @@
 - 전투 신호가 켜져 있는 동안 위 둘이 아니면 제자리에 선다(combat_on → noop). task_mission이 이기니 route의 follow_route·우회·
   달리기가 돌지 않는다. 해골을 못 본 채 hold_max_ms가 지나면(bb.combat_seen_ns, MissionMonitor가 쓴다) 서기를 풀어 경로·대화·
   마커 가지가 다시 돈다(전투 신호가 붙어 버리면 영영 서 있지 않게). 해골이 다시 보이면 서기로 돌아간다.
-- 카드 mission.retreat.heal {key, max_taps 기본 2}이 있으면 물러나기를 시작할 때 heal.key를 한 번 탭한다(사건 heal_tap{n}).
-  한 전투에서 max_taps번까지(사이버펑크 X 칸 회복 주사기는 충전 2개). 안전 조건은 무기 꺼내기와 같다(전투 신호 + 게임 화면).
+- 카드 mission.retreat.heal {key, max_taps 기본 2, at_ms 기본 [1500, 3000], tap_ms 기본 150}이 있으면 전투 신호가 켜진 뒤
+  at_ms 각 시각에 heal.key를 tap_ms 한 번 탭한다(heal_due → tap_heal, 사건 heal_tap{n, ms}). 물러나기와 상관없다.
+  한 전투에서 max_taps번까지(사이버펑크 X 칸 회복 주사기는 충전 2개). 늦게 돌아 여러 시각이 한꺼번에 지났으면 한 번만 누르고
+  지난 칸은 건너뛴다(연달아 두 번 눌러 충전을 버리지 않게). 안전 조건은 무기 꺼내기와 같다(전투 신호 + 게임 화면).
+  12-05 Head: 물러나기 시작 때 누르던 32차 4번은 HP 200(가득)과 HP 0·6(이미 죽는 중)에서만 눌려 중간 HP 회복이 한 번도
+  시험되지 않았다. 32차 수치로 +1.5초는 HP 100~150, +3.0초는 50~100 구간이다. 누름 길이 80 ms는 충전이 2→2였다.
   회복량은 재지 않았다: 27차 체력 막대의 빨간 비율은 HP 0에서도 0.22~0.34라 HP를 못 따른다. 키는 controls에 두지 않는다
   (slm_only.action_list가 controls의 키 있는 조작을 모두 SLM 행동으로 내놓아 기준선 행동 목록이 바뀐다, fire_key와 같은 까닭).
+  tap_heal은 탭을 보낸 뒤에도 늘 FAILURE를 돌려준다: 이 가지는 전투 가지 앞이지만 같은 틱에 뒤 가지(교전·물러나기·서기)가
+  이어서 돌아 도는 중인 물러나기·교전을 halt하지 않는다(SUCCESS면 ReactiveFallback이 뒤 가지를 끊는다).
+한계(12-05 32차 20261205-103036): '180도 돌면 적을 등진다'는 가정이 1차 전투에서 틀렸다(적이 등 뒤에 있어 돌자마자 해골이 보여
+교전이 물러나기를 끊었다). HP 200→0이 2.5~5.7초라 물러나기·회복 모두 시간이 짧다.
 180도는 지금 바라보는 쪽 기준이다. 전투가 시작될 때 대개 경로 방향(적 쪽)을 보고 달리던 중이라 그 반대가 온 쪽이다.
 
 전투 한 번은 MissionMonitor가 쓰는 bb['combat_since_ns'](전투 신호가 켜진 시각, 꺼지면 None)로 가른다.
@@ -41,8 +49,9 @@ SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
 
 LEASE_MS = 300
 TURN_DEG = 180.0
-HEAL_TAP_MS = 80
+HEAL_TAP_MS = 150
 HEAL_MAX_TAPS = 2
+HEAL_AT_MS = (1500, 3000)
 
 
 def _spec(ctx) -> Optional[dict]:
@@ -65,7 +74,7 @@ def _state(ctx, episode: int) -> dict:
     """지금 전투의 기록. 다른 전투의 기록이면 새로 시작한다."""
     state = ctx.bb.get('combat_retreat')
     if not isinstance(state, dict) or state.get('episode') != episode:
-        state = {'episode': episode, 'retreats': 0, 'drawn': False, 'running': False, 'heals': 0}
+        state = {'episode': episode, 'retreats': 0, 'drawn': False, 'running': False, 'heals': 0, 'heal_slot': 0}
     return dict(state)
 
 
@@ -97,6 +106,44 @@ def draw_weapon(ctx) -> Status:
         return FAILURE
     ctx.emit('bt', 'weapon_draw', {'ms': int((ctx.now_ns - episode) / 1e6)})
     return SUCCESS
+
+
+def _heal_spec(ctx) -> Optional[dict]:
+    spec = _spec(ctx)
+    heal = spec.get('heal') if spec is not None else None
+    return heal if isinstance(heal, dict) and heal.get('key') else None
+
+
+def _heal_slot(ctx, heal: dict, episode: int) -> int:
+    """전투 신호가 켜진 뒤 지금까지 시각이 된 at_ms 칸 수."""
+    elapsed = (ctx.now_ns - episode) / 1e6
+    return sum(1 for t in heal.get('at_ms', HEAL_AT_MS) if elapsed >= t)
+
+
+def heal_due(ctx) -> bool:
+    """전투 중이고(combat is True, 게임 화면) 이 전투에서 새 at_ms 시각이 지났고 회복 탭이 max_taps번 남았다."""
+    heal, episode = _heal_spec(ctx), _episode(ctx)
+    if heal is None or episode is None or not _can_fire(ctx):
+        return False
+    state = _state(ctx, episode)
+    return (state.get('heals', 0) < heal.get('max_taps', HEAL_MAX_TAPS)
+            and state.get('heal_slot', 0) < _heal_slot(ctx, heal, episode))
+
+
+def tap_heal(ctx) -> Status:
+    """heal.key를 tap_ms 한 번 탭한다. 지난 칸은 모두 쓴 것으로 친다. 거절돼도 되풀이하지 않는다.
+    늘 FAILURE다(곁가지: task_mission이 같은 틱에 뒤 가지로 넘어가 도는 중인 물러나기·교전을 끊지 않는다)."""
+    if not heal_due(ctx):
+        return FAILURE
+    heal, episode = _heal_spec(ctx), _episode(ctx)
+    state = _state(ctx, episode)
+    state['heals'] = state.get('heals', 0) + 1
+    state['heal_slot'] = _heal_slot(ctx, heal, episode)
+    ctx.bb.set('combat_retreat', state)
+    if not ctx.actuator.send(Intent('tap', key=heal['key'], ms=heal.get('tap_ms', HEAL_TAP_MS), tag='heal')):
+        return FAILURE
+    ctx.emit('bt', 'heal_tap', {'n': state['heals'], 'ms': int((ctx.now_ns - episode) / 1e6)})
+    return FAILURE
 
 
 def retreat_ready(ctx) -> bool:
@@ -144,21 +191,6 @@ class CombatRetreat:
         self._phase_t0 = ctx.now_ns
         self._active = True
         ctx.emit('bt', 'retreat_start', {'n': state['retreats']})
-        self._heal(ctx, spec, episode)
-
-    @staticmethod
-    def _heal(ctx, spec: dict, episode: int) -> None:
-        """mission.retreat.heal이 있고 이 전투의 회복 탭이 남았으면 heal.key를 한 번 탭한다. 거절돼도 되풀이하지 않는다."""
-        heal = spec.get('heal')
-        if not isinstance(heal, dict) or not heal.get('key') or not _can_fire(ctx):
-            return
-        state = _state(ctx, episode)
-        if state.get('heals', 0) >= heal.get('max_taps', HEAL_MAX_TAPS):
-            return
-        state['heals'] = state.get('heals', 0) + 1
-        ctx.bb.set('combat_retreat', state)
-        if ctx.actuator.send(Intent('tap', key=heal['key'], ms=HEAL_TAP_MS, tag='heal')):
-            ctx.emit('bt', 'heal_tap', {'n': state['heals']})
 
     def tick(self, ctx) -> Status:
         if not self._active:
@@ -220,5 +252,7 @@ def register_retreat_leaves(registry: Any) -> None:
     registry.register_condition('combat_on', combat_on)
     registry.register_condition('weapon_draw_pending', weapon_draw_pending)
     registry.register_action('draw_weapon', draw_weapon, instant=True)
+    registry.register_condition('heal_due', heal_due)
+    registry.register_action('tap_heal', tap_heal, instant=True)
     registry.register_condition('retreat_ready', retreat_ready)
     registry.register_action('combat_retreat', CombatRetreat)

@@ -142,7 +142,7 @@ EVENT_DATA = {
     'weapon_draw': 'ms',                                   # draw_weapon(src bt)이 이 전투에서 무기 꺼내기 탭을 보냈다. ms는 전투 시작부터
     'retreat_start': 'n',                                  # combat_retreat(src bt)이 물러나기를 시작했다. n은 이 전투에서 몇 번째인지
     'retreat_end': 'reason, ms',                           # 물러나기가 끝났다. reason done|combat_off|refused|halted(앞 가지가 이김)
-    'heal_tap': 'n',                                       # 물러나기 시작 때 mission.retreat.heal.key를 탭했다(n: 이 전투에서 몇 번째, 최대 max_taps)
+    'heal_tap': 'n',                                       # tap_heal: 전투 신호가 켜진 뒤 at_ms 시각에 mission.retreat.heal.key를 탭했다(n: 이 전투에서 몇 번째, 최대 max_taps, ms: 전투 시작 뒤 ms)
     'combat_hold_timeout': 'ms',                           # MissionMonitor: 전투 신호가 켜진 채 해골을 ms 동안 못 봐(hold_max_ms) 전투 중 서기를 푼다
     'loop_heading_stall': 'stall_ms, min_m, m',            # 확정 거리 최저(min_m)가 stall_ms 넘게 안 내려가 route_end 수와 상관없이 에피소드를 시작했다. m은 지금 확정 거리(낡았으면 None)
     'cutscene_skip_ineffective': 'skips, handover_ms',     # 건너뛰기를 skips번 눌러도 믿음이 cutscene이다(src bt). 분류 의심. handover_ms 동안 gameplay 가지를 돈다
@@ -361,9 +361,9 @@ CARD_KEYS = {
         '"damage"?: {"back_ms"?: 기본 1500, "forward_ms"?: 기본 2500, "refractory_ms"?: 기본 6000} 전투 신호가 꺼진 gameplay에서 신호 burn_cue가 참이거나 '
         'hp_bar가 거짓에서 참으로 바뀌면 피해 반사(bb.damage_reflex)를 back_ms + 1000 + forward_ms 동안 켜고, 그동안 task_mission이 뒤로 물러나 '
         '150~180도 돌아서 걷는다. 전투 신호가 켜지면 풀고, 끝나면 refractory_ms 동안 다시 켜지 않는다(DamageReflex), '
-        '"retreat"?: {"run_ms"?: 기본 3500, "settle_ms"?: 기본 1000, "max_retreats"?: 정수 기본 3, "hold_max_ms"?: 기본 45000, "heal"?: {"key": 회복 키(마우스·enter 아님), "max_taps"?: 정수 기본 2}} 전투마다 처음 한 번 fire_key를 탭해 무기를 꺼내고, '
+        '"retreat"?: {"run_ms"?: 기본 3500, "settle_ms"?: 기본 1000, "max_retreats"?: 정수 기본 3, "hold_max_ms"?: 기본 45000, "heal"?: {"key": 회복 키(마우스·enter 아님), "max_taps"?: 정수 기본 2, "at_ms"?: 양수 목록 기본 [1500, 3000], "tap_ms"?: 기본 150}} 전투마다 처음 한 번 fire_key를 탭해 무기를 꺼내고, '
         '전투 신호가 켜졌는데 해골이 안 보이면 180도 돌아 run_ms 달린 뒤 다시 돌아 settle_ms 선다(전투마다 max_retreats번). '
-        '그 밖의 전투 중에는 제자리에 서서 경로 달리기를 막되 해골을 못 본 채 hold_max_ms가 지나면 푼다. heal이 있으면 물러나기 시작 때 회복 키를 전투마다 max_taps번까지 탭한다(mission_retreat)} '
+        '그 밖의 전투 중에는 제자리에 서서 경로 달리기를 막되 해골을 못 본 채 hold_max_ms가 지나면 푼다. heal이 있으면 전투 신호가 켜진 뒤 at_ms 시각마다 회복 키를 tap_ms 탭한다(전투마다 max_taps번까지, mission_retreat)} '
         '열 절 가운데 하나 이상 있어야 하고, 절이 없으면 그 기능은 꺼진다. 숫자는 모두 양수다(pitch_scale은 0만 아니면 된다). '
         'marker는 perception.quest_marker가, combat은 perception.enemy_marker와 perception.combat이, dist_bias는 perception.marker_dist가, '
         'loop_heading은 perception.marker_dist와 perception.quest_marker가, damage는 perception.combat과 perception.hp_bar·burn_cue 중 하나 이상이, '
