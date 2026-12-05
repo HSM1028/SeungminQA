@@ -343,6 +343,17 @@ class SignalWiringTest(unittest.TestCase):
         self.assertIs(signals['combat'], False)
         self.assertIs(signals['enemy_seen'], False)
 
+    def test_talk_sub_signal_needs_red_name_and_cyan_text_for_three_frames(self):
+        agent = build_agent('cyberpunk2077')
+        img = self.blank()
+        img[655:672, 500:540] = (230, 40, 40)                 # 화자 이름(빨강)
+        img[655:672, 550:760] = (40, 220, 230)                # 대사(청록)
+        self.assertEqual([self.run_signals(agent, img)['talk_sub'] for _ in range(3)], [False, False, True])
+        only_cyan = self.blank()
+        only_cyan[655:672, 550:760] = (40, 220, 230)          # 청록 연석 줄무늬 같은 것만으로는 아니다
+        agent2 = build_agent('cyberpunk2077')
+        self.assertEqual([self.run_signals(agent2, only_cyan)['talk_sub'] for _ in range(4)], [False] * 4)
+
     def test_enemy_signal_sees_a_skull_with_a_chevron(self):
         agent = build_agent('cyberpunk2077')
         img = np.full((720, 1280, 3), 90, np.uint8)

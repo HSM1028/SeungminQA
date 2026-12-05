@@ -9,7 +9,8 @@
 
 읽는 것(틱 스레드):
   snap['belief'].state_class  'dialog'(선택지 화면)이면 대화 중이다.
-  snap['obs'].signals         combat(참이면 유지를 푼다), talk_cue(참이면 대사가 이어지는 중: 카드 perception.talk_cue)
+  snap['obs'].signals         combat(참이면 유지를 푼다), talk_cue(참이면 대사가 이어지는 중: 카드 perception.talk_cue 'Skip Ahead'),
+                              talk_sub(참이면 대사 자막이 떠 있다: 카드 perception.talk_sub)
   bb['talk_pressed_ns']       안내·선택 키를 보낸 시각(mission_leaves._tap이 쓴다). 값이 바뀌면 새로 누른 것이다.
   bb['objective']             MissionMonitor가 쓴다. id가 유지 시작 때와 다르면 목표가 바뀐 것이다.
 쓰는 것:
@@ -17,9 +18,10 @@
 
 규칙:
 - 시작: 유지 중이 아니고 전투 신호가 꺼져 있을 때 새로 누름이 있거나 dialog 부류면 시작한다(talk_hold_start{cause, objective}).
-  talk_cue만으로는 시작하지 않는다: 'Skip Ahead'는 따라 걷는 대화('Follow Placide.' 동안 걸으며 말한다, 사람 녹화
+  talk_cue·talk_sub만으로는 시작하지 않는다: 'Skip Ahead'는 따라 걷는 대화('Follow Placide.' 동안 걸으며 말한다, 사람 녹화
   20261204-000857 435~571초)에도 떠서 그때 서면 NPC를 놓친다.
-- 유지 중 새로 누름·dialog 부류·talk_cue가 보이면 idle 시계를 0으로 되돌린다. 그 밖의 gameplay 틱마다 지난 틱부터의 시간을
+- 유지 중 새로 누름·dialog 부류·talk_cue·talk_sub가 보이면 idle 시계를 0으로 되돌린다(26차 247~249초 다시 시작한 대사는
+  'Skip Ahead' 없이 자막만 떴다). 그 밖의 gameplay 틱마다 지난 틱부터의 시간을
   더한다(dialog가 아닌 다른 부류: cutscene·loading 등은 시계를 멈춘다).
 - 풀림(talk_hold_end{reason, ms}): bb.objective.id가 바뀜(objective), 전투 신호(combat), idle 시계가 idle_ms 이상(idle),
   시작부터 max_ms 이상(max, 대화 표시를 잘못 읽어 영영 서 있지 않게 하는 상한). 푼 틱에는 다시 시작하지 않는다.
@@ -83,7 +85,7 @@ class TalkHold:
             elif (now_ns - self._since_ns) / 1e6 >= self._p['max_ms']:
                 reason = 'max'
             else:
-                if new_press or dialog or signals.get('talk_cue') is True:
+                if new_press or dialog or signals.get('talk_cue') is True or signals.get('talk_sub') is True:
                     self._idle_ms = 0.0
                 elif cls == 'gameplay' and self._tick_ns is not None:
                     self._idle_ms += (now_ns - self._tick_ns) / 1e6
