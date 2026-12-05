@@ -381,6 +381,22 @@ def _make_backend(name: str, hwnd: int, timeout_s: float):
             time.sleep(0.5)
 
 
+def _strategy_runner(card, opt, bus, emit, notes: list):
+    """카드의 mission.strategy가 켜져 있으면 전략 전환 실행기. --slm이 아니면 모델 없이 규칙 대안만 쓴다. 꺼져 있으면 None."""
+    from agent.runtime.mission_strategy import build_strategy, strategy_clause
+    clause = strategy_clause(card)
+    if clause is None:
+        return None
+    client = None
+    if opt.slm:
+        from agent.slm.client import LmStudioClient
+        client = LmStudioClient(model=opt.model, timeout_s=clause.get('deadline_ms', 15000) / 1000)
+    runner = build_strategy(card, bus.subscribe, client, emit)
+    if runner is None:
+        notes.append('strategy: 켜진 절이지만 덮은 카드가 검증을 통과한 옵션이 없어 전략 전환 없이 돕니다')
+    return runner
+
+
 def _load_prior(map_in: Optional[str], map_key: Optional[str], game: str, notes: list) -> Optional[dict]:
     """지난 실행의 표지 문서. 주지 않았으면 None(조용히). 못 읽으면 까닭을 notes에 적고 None."""
     if map_in is None:
@@ -483,7 +499,7 @@ def run_session(opt: SessionOptions) -> dict:
     game_proc: Optional[GameProcess] = None
     exit_code: Optional[int] = None
     watcher: Optional[threading.Thread] = None
-    backend = capture = recorder = advisor = actuator = None
+    backend = capture = recorder = advisor = actuator = strategy_runner = None
     perf_sources: list = []
     stop = threading.Event()
     reason = 'done'
@@ -597,10 +613,11 @@ def run_session(opt: SessionOptions) -> dict:
             game_trees = json.loads(trees_path.read_text(encoding='utf-8')) \
                 if opt.task and trees_path.exists() else {}
             prior = _load_prior(opt.map_in, opt.map_key, card.game, notes)
+            strategy_runner = _strategy_runner(card, opt, bus, emit, notes)
             agent = Agent(card, capture, actuator, clock=clock, emit=emit, advisor=advisor, classifier=classifier,
                           probe=opt.probe, hz=opt.hz, seed=opt.seed, world_model=opt.world_model,
                           extra_library=game_trees.get('library'), task_subtrees=game_trees.get('tasks'),
-                          goal=game_trees.get('default_goal'), prior=prior)
+                          goal=game_trees.get('default_goal'), prior=prior, strategy=strategy_runner)
             _note_unused_prior(prior, agent.prior, notes)
 
         def watch() -> None:
@@ -669,6 +686,7 @@ def run_session(opt: SessionOptions) -> dict:
             lambda: capture.stop() if capture else None,
             lambda: backend.close() if backend else None,
             lambda: advisor.stop() if advisor else None,
+            lambda: strategy_runner.stop() if strategy_runner else None,
             lambda: game_proc.close() if game_proc else None,
         ):
             try:
