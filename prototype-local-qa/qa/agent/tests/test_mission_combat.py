@@ -1147,8 +1147,8 @@ def dead_by_hp(rig, dead=True):
 
 class DeathScreenTest(unittest.TestCase):
     """38차 20261205-163408 145.2~145.8초: HP 0 확정 뒤 죽는 화면의 빨간 글리치를 해골로 읽고 2발 쐈다. 12-05 Head: 죽음 가드는
-    카드 상태 dying·death(게임 화면 아님)가 1차, 체력은 bb.hp_dead(떨어진 뒤 1초 넘게 이어진 0 읽기)만 친다(39차 291~300초 살아서
-    0·1·3·5 오독)."""
+    카드 상태 dying·death(게임 화면 아님)가 1차, 2차는 확정 체력 0 이하(hp_number 180b741 뒤 살아서 확정 0 없음)와 확정이 끊긴 때의
+    bb.hp_dead(떨어진 뒤 1초 넘게 이어진 0 읽기)."""
 
     def test_dying_state_is_never_engageable(self):
         rig = Rig()
@@ -1257,7 +1257,7 @@ class ChevronEngageTest(unittest.TestCase):
         self.see(rig, dt_ms=0)
         self.assertFalse(chevron_engageable(rig.make_ctx()))                     # mission.combat 절이 없으면 꺼짐
 
-    def test_dead_by_hp_never_fires_but_a_misread_zero_does(self):
+    def test_dead_by_hp_never_fires(self):
         rig = self.rig()
         self.see(rig, dt_ms=0, hp=0)
         dead_by_hp(rig)
@@ -1268,7 +1268,8 @@ class ChevronEngageTest(unittest.TestCase):
             status, sent = rig.tick()
             self.assertEqual([i for i in sent if i.kind == 'tap'], [])
         rig = self.rig()
-        self.see(rig, dt_ms=0, hp=None)                                          # 확정이 끊겨도 bb.hp_dead면 닫힌다
+        self.see(rig, dt_ms=0, hp=150)                                           # 확정 hp가 양수여도 bb.hp_dead 깃발만으로 닫힌다
+        self.assertTrue(chevron_engageable(rig.make_ctx()))
         dead_by_hp(rig)
         self.assertFalse(chevron_engageable(rig.make_ctx()))
 
