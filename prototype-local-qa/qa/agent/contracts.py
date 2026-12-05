@@ -68,7 +68,7 @@ EVENT_KINDS = frozenset({
     'prompt_pressed', 'prompt_blocked', 'combat_start', 'combat_end', 'engage_start', 'engage_end',
     'talk_hold_start', 'talk_hold_end', 'damage_reflex_start', 'damage_reflex_end', 'weapon_draw', 'retreat_start', 'retreat_end', 'combat_hold_timeout', 'heal_tap',
     'combat_death', 'breakaway_on', 'breakaway_off', 'breakaway_start', 'breakaway_end',
-    'stealth_on', 'stealth_off', 'crouch_tap',
+    'stealth_on', 'stealth_off', 'crouch_tap', 'crouch_skip',
     # 거리 변화로 낸 route 편향(DistBias), 경로 끝 고리에서 낸 heading 편향(LoopHeading)
     'route_bias_set', 'loop_heading_set', 'loop_heading_result', 'loop_heading_retry', 'loop_heading_seek', 'loop_heading_unseen',
     'loop_heading_exhausted', 'loop_heading_rearm', 'loop_heading_stall',
@@ -148,9 +148,10 @@ EVENT_DATA = {
     'breakaway_off': 'reason, deaths',                     # 빠져나가기를 풀었다. reason objective(목표 문구 바뀜)|quiet(전투 없이 reset_ms)
     'breakaway_start': 'n',                                # combat_breakaway(src bt)가 180도 돌아 달리기를 시작했다. n은 몇 번째 빠져나가기
     'breakaway_end': 'reason, ms',                         # 빠져나가기가 끝났다. reason done|combat_off|refused|halted
-    'stealth_on': 'deaths, objective',                     # StealthMode(src mission): 같은 목표에서 진 전투가 deaths번 이어져 다음 목숨부터 bb.stealth를 켰다
-    'stealth_off': 'reason, lives',                        # 은신을 풀었다. reason objective(목표 바뀜, objective_done과 함께). lives는 은신 중 목숨 수
-    'crouch_tap': 'life, ms, objective',                   # tap_crouch(src bt)가 mission.stealth.key를 탭했다(목숨당 한 번). life는 은신 중 몇 번째 목숨, ms는 그 목숨 gameplay 시작부터
+    'stealth_on': 'deaths, objective',                     # StealthMode(src mission): 같은 목표에서 진 전투가 deaths번 이어져 다음 목숨부터 bb.stealth를 켰다(deaths 0이면 첫 틱)
+    'stealth_off': 'reason, lives',                        # 은신을 풀었다. reason objective(목표 바뀜, objective_done과 함께, deaths 0이면 없음). lives는 은신 중 목숨 수
+    'crouch_tap': 'life, ms, objective, reason, stance',   # tap_crouch(src bt)가 mission.stealth.key를 탭했다. reason first(목숨의 첫 탭)|restore(서기가 이어져 복구), stance는 그때 확정 자세. life는 은신 중 몇 번째 목숨, ms는 그 목숨 gameplay 시작부터
+    'crouch_skip': 'life, stance',                         # tap_crouch가 목숨의 첫 탭을 건너뛰었다(확정 자세가 이미 crouch, 누르면 일어선다)
     'retreat_end': 'reason, ms',                           # 물러나기가 끝났다. reason done|combat_off|refused|halted(앞 가지가 이김)
     'heal_tap': 'n',                                       # tap_heal: mission.retreat.heal.key를 탭했다(n: 이 전투에서 몇 번째, 최대 max_taps, ms: 전투 시작 뒤 ms, by: 'hp'(체력 숫자 문턱)|'time'(at_ms), hp: 그때 확정 체력|None)
     'combat_hold_timeout': 'ms',                           # MissionMonitor: 전투 신호가 켜진 채 해골을 ms 동안 못 봐(hold_max_ms) 전투 중 서기를 푼다
@@ -378,10 +379,12 @@ CARD_KEYS = {
         '"retreat"?: {"run_ms"?: 기본 3500, "settle_ms"?: 기본 1000, "max_retreats"?: 정수 기본 3, "hold_max_ms"?: 기본 45000, "heal"?: {"key": 회복 키(마우스·enter 아님), "max_taps"?: 정수 기본 2, "at_ms"?: 양수 목록 기본 [1500, 3000], "tap_ms"?: 기본 150, "hp_frac"?: 0..1 기본 0.6, "min_gap_ms"?: 기본 2000}, "breakaway"?: {"deaths"?: 정수 기본 2, "run_ms"?: 기본 10000, "reset_ms"?: 기본 120000, "death_ms"?: 기본 15000}} 전투마다 처음 한 번 fire_key를 탭해 무기를 꺼내고, '
         '전투 신호가 켜졌는데 해골이 안 보이면 180도 돌아 run_ms 달린 뒤 다시 돌아 settle_ms 선다(전투마다 max_retreats번). '
         '그 밖의 전투 중에는 제자리에 서서 경로 달리기를 막되 해골을 못 본 채 hold_max_ms가 지나면 푼다. heal이 있으면 확정 체력(신호 hp)이 max_hp x hp_frac 이하일 때 회복 키를 tap_ms 탭하고(두 번째는 min_gap_ms 뒤 다시 문턱 아래로 떨어졌을 때), 체력을 못 읽으면 전투 신호가 켜진 뒤 at_ms 시각마다 탭한다(전투마다 max_taps번까지, mission_retreat). breakaway가 있으면 같은 목표에서 전투 중이나 끝난 지 death_ms 안의 사망이 deaths번 이어진 뒤 전투마다 한 번 180도 돌아 run_ms 동안 forward + sprint로 달리고 돌아서지 않는다. 목표 문구가 바뀌거나 전투 없이 reset_ms가 지나면 푼다(mission_breakaway)}, '
-        '"stealth"?: {"key": 웅크리기 키(마우스·enter 아님, controls에 넣지 않아 SLM 행동 목록에 안 나온다), "deaths"?: 정수 기본 2, "tap_ms"?: 기본 150, "settle_ms"?: 기본 1000, '
-        '"block"?: controls 조작 이름 목록 기본 ["sprint"]} 같은 목표에서 진 전투(combat_death)가 deaths번 이어지면 다음 목숨부터 은신(bb.stealth)을 켜고, 목숨마다 gameplay가 settle_ms 이어지면 '
-        '전투 밖에서 key를 한 번 tap_ms 탭하고, 은신 중 전투 밖에서는 block 조작의 누름을 보내지 않는다(전투가 켜지면 막지 않는다). 목표가 바뀌면 푼다(mission_stealth) '
-        '열한 절 가운데 하나 이상 있어야 하고, 절이 없으면 그 기능은 꺼진다. 숫자는 모두 양수다(pitch_scale은 0만 아니면 된다). '
+        '"stealth"?: {"key": 웅크리기 키(마우스·enter 아님, controls에 넣지 않아 SLM 행동 목록에 안 나온다), "deaths"?: 0 이상 정수 기본 2, "tap_ms"?: 기본 150, "settle_ms"?: 기본 1000, '
+        '"block"?: controls 조작 이름 목록 기본 ["sprint"], "restore_ms"?: 기본 3000, "cooldown_ms"?: 기본 10000, "max_taps"?: 정수 기본 5} 같은 목표에서 진 전투(combat_death)가 deaths번 이어지면 다음 목숨부터 '
+        '은신(bb.stealth)을 켜고(deaths 0이면 첫 목숨부터 실행 내내), 목숨마다 gameplay가 settle_ms 이어지면 전투 밖에서 key를 tap_ms 탭한다(확정 자세 신호 stance가 이미 crouch면 건너뛴다). '
+        '그 뒤 전투 밖에서 stance stand가 restore_ms 이어지면 다시 탭한다(앞 탭에서 cooldown_ms 뒤, 목숨당 max_taps번까지, stance를 못 읽으면 하지 않는다). '
+        '은신 중 전투 밖에서는 block 조작의 누름을 보내지 않는다(전투가 켜지면 막지 않는다). deaths가 1 이상이면 목표가 바뀔 때 푼다(mission_stealth) '
+        '열한 절 가운데 하나 이상 있어야 하고, 절이 없으면 그 기능은 꺼진다. 숫자는 모두 양수다(pitch_scale은 0만 아니면 되고, stealth.deaths는 0이어도 된다). '
         'marker는 perception.quest_marker가, combat은 perception.enemy_marker와 perception.combat이, dist_bias는 perception.marker_dist가, '
         'loop_heading은 perception.marker_dist와 perception.quest_marker가, damage는 perception.combat과 perception.hp_bar·burn_cue 중 하나 이상이, '
         'retreat은 mission.combat이, stealth는 perception.combat과 mission.quest가 있어야 한다 (mission())',
@@ -425,6 +428,10 @@ CARD_KEYS = {
         '"level"?: 0..1 기본 0.6, "match_min"?: 0..1 기본 0.75, "tol"?: 기본 3, "stale_reads"?: 기본 20} 체력 숫자(사이버펑크: 체력 막대 오른쪽 빨간 숫자)를 '
         '숫자 템플릿으로 읽어 신호 hp_read(이번 읽기)·hp(연달아 두 번 tol 안이면 확정, stale_reads번 확정 못 하면 None)·hp_frac(hp/max_hp)을 낸다 '
         '(hp_number()). mission.retreat.heal이 회복 문턱으로 쓴다',
+    'perception.stance':
+        '{"rect": 비율 사각형, "stand_h": [최소, 최대], "crouch_h": [최소, 최대](crouch_h 최대 < stand_h 최소), "ref_width"?: 기본 1280, "red_min"?: 0..255 기본 140, '
+        '"max_w"?: 기본 20, "confirm"?: 정수 기본 2, "stale_reads"?: 정수 기본 10} 자세 아이콘(사이버펑크: 오른쪽 아래 빨간 사람)의 가장 큰 빨간 성분 높이로 '
+        '신호 stance_read(stand|crouch|None)·stance(같은 읽기 confirm번이면 확정, stale_reads번 어긋나면 None)를 낸다(stance()). mission.stealth가 웅크리기 탭을 가른다',
     'perception.burn_cue':
         'perception.prompt_cue와 같은 꼴. 화상 상태 아이콘(사이버펑크: 체력 막대 오른쪽 청록 불꽃)을 찾아 신호 burn_cue·burn_cue_score·'
         'burn_cue_deny를 낸다 (burn_cue()). mission.damage가 피해 근거로 쓴다',
@@ -468,6 +475,7 @@ class Observation:
                hp_bar(bool, 히스테리시스)·hp_bar_frac  카드에 perception.hp_bar가 있을 때만. 체력 막대가 떠 있다(체력이 닳았다),
                burn_cue(bool)·burn_cue_score·burn_cue_deny  카드에 perception.burn_cue가 있을 때만. 화상 아이콘이 보인다,
                hp_read(int|None, 이번 프레임 읽기)·hp(int|None, 확정 체력)·hp_frac(hp/max_hp|None)  카드에 perception.hp_number가 있을 때만,
+               stance_read·stance('stand'|'crouch'|None, 자세 아이콘)  카드에 perception.stance가 있을 때만,
                self_motion(0..1, 카드에 perception.motion_roi가 있을 때만. 미니맵·HUD 같은 가림 영역을 뺀
                화면 변화다. 막힘·부딪힘·진행 판정은 이 값이 있으면 motion보다 먼저 쓴다).
     landmarks  {kind: {'u','v','area','width'}}. 화면에서 찾은 색 단서. u는 오른쪽이 +, v는 아래가 +(-1..1),

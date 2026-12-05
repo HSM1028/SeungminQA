@@ -667,8 +667,11 @@ class MarkerDistCardTest(unittest.TestCase):
         self.assertProblem(card({'stealth': ok}, combat=COMBAT), 'mission.stealth: mission.quest가 필요함')
         self.assertProblem(card({'stealth': dict(ok, key='space'), 'quest': q}, combat=COMBAT),
                            'mission.stealth.key: block 조작의 키와 같으면')
-        for k, bad in (('key', None), ('key', ''), ('key', 'mouse_left'), ('key', 'enter'), ('deaths', 0), ('deaths', 1.5),
-                       ('tap_ms', 0), ('settle_ms', 'x'), ('block', 'jump'), ('block', ['fly']), ('block', ['crouch'])):
+        self.assertEqual(validate_card(card({'stealth': dict(ok, deaths=0, restore_ms=3000, cooldown_ms=10000, max_taps=5),
+                                             'quest': q}, combat=COMBAT)), [])     # 12-05 Head: deaths 0은 첫 목숨부터
+        for k, bad in (('key', None), ('key', ''), ('key', 'mouse_left'), ('key', 'enter'), ('deaths', -1), ('deaths', 1.5),
+                       ('tap_ms', 0), ('settle_ms', 'x'), ('block', 'jump'), ('block', ['fly']), ('block', ['crouch']),
+                       ('restore_ms', 0), ('cooldown_ms', 'x'), ('max_taps', 0), ('max_taps', 2.5)):
             with self.subTest(k=k, bad=bad):
                 sec = dict(ok)
                 if bad is None:
@@ -677,14 +680,38 @@ class MarkerDistCardTest(unittest.TestCase):
                     sec[k] = bad
                 self.assertProblem(card({'stealth': sec, 'quest': q}, combat=COMBAT), f'mission.stealth.{k}')
         self.assertEqual(GameCard.from_dict(card({'stealth': {'key': 'c'}, 'quest': q}, combat=COMBAT)).mission()['stealth'],
-                         {'key': 'c', 'deaths': 2, 'tap_ms': 150, 'settle_ms': 1000, 'block': ['sprint']})
+                         {'key': 'c', 'deaths': 2, 'tap_ms': 150, 'settle_ms': 1000, 'block': ['sprint'], 'restore_ms': 3000,
+                          'cooldown_ms': 10000, 'max_taps': 5})
 
-    def test_cyberpunk_card_crouches_after_two_lost_combats(self):
+    def test_stance_section(self):
+        spec = {'rect': [0.944, 0.915, 0.968, 0.995], 'stand_h': [36, 48], 'crouch_h': [18, 28]}
+        self.assertIn('perception.stance', CARD_KEYS)
+        self.assertEqual(validate_card(card(None, stance=spec)), [])
+        self.assertEqual(GameCard.from_dict(card(None, stance=spec)).stance(),
+                         dict(spec, ref_width=1280, red_min=140, max_w=20, confirm=2, stale_reads=10))
+        self.assertIsNone(GameCard.from_dict(card(None)).stance())
+        for key, bad in (('rect', None), ('rect', [0, 0, 2, 1]), ('stand_h', None), ('stand_h', [0, 40]), ('crouch_h', 5),
+                         ('crouch_h', [18, 36]), ('ref_width', 0), ('confirm', 1.5), ('stale_reads', 0), ('red_min', 256),
+                         ('max_w', 0)):
+            with self.subTest(key=key, bad=bad):
+                sec = dict(spec)
+                if bad is None:
+                    sec.pop(key)
+                else:
+                    sec[key] = bad
+                self.assertProblem(card(None, stance=sec), f'perception.stance.{key}')
+
+    def test_cyberpunk_card_crouches_from_the_first_life_and_reads_the_stance_icon(self):
         c = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
         st = dict(c.mission()['stealth'])
         st.pop('note')
-        self.assertEqual(st, {'key': 'c', 'deaths': 2, 'tap_ms': 150, 'settle_ms': 1000, 'block': ['sprint']})
+        self.assertEqual(st, {'key': 'c', 'deaths': 0, 'tap_ms': 150, 'settle_ms': 1000, 'block': ['sprint'],
+                              'restore_ms': 3000, 'cooldown_ms': 10000, 'max_taps': 5})   # 12-05 Head: 첫 목숨부터, 웅크림 유지
         self.assertEqual(c.control('crouch')['key'], 'c')                       # HUD 'Crouch [C]'와 같은 키
+        stance = dict(c.stance())
+        stance.pop('note')
+        self.assertEqual(stance, {'rect': [0.944, 0.915, 0.968, 0.995], 'stand_h': [36, 48], 'crouch_h': [18, 28],
+                                  'ref_width': 1280, 'red_min': 140, 'max_w': 20, 'confirm': 2, 'stale_reads': 10})
 
     def test_cyberpunk_card_retreats_in_combat(self):
         c = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
