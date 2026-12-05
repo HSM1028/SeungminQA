@@ -80,6 +80,8 @@ EVENT_KINDS = frozenset({
     'upper_escape_start', 'upper_escape_seg', 'upper_escape_end', 'upper_unstick',
     # 사망 뒤 전략 전환(agent.runtime.mission_strategy)
     'strategy_choice', 'strategy_reset',
+    # 위협 대응 제어기(agent.runtime.threat_leaves, 코어 agent.control.threat)
+    'ctrl_start', 'ctrl_end', 'ctrl_fire', 'ctrl_track', 'ctrl_seek',
     # 컷신 건너뛰기 효과 없음: 분류 의심(gameplay 행동 트리에 제어를 넘긴다)
     'cutscene_skip_ineffective',
     # 타임라인 자체
@@ -151,6 +153,11 @@ EVENT_DATA = {
     'route_bias_set': 'id, src, deg, reason, m, ref_m',    # DistBias(src mission)가 bb.route_bias를 냈다. reason: closer(deg 0, 계속)|farther(deg 180, 돌아서기). m은 확정 거리, ref_m은 직전 기준
     'strategy_choice': 'objective, candidates, chosen, by, why, ms',  # src strategy. by model|fallback, why ok|rejected|deadline|not_ready|no_model, ms는 답이 있으면 모델 시간, 없으면 물은 뒤 지난 시간
     'strategy_reset': 'objective, from',                   # 새 목표의 사망으로 원래 카드로 되돌렸다. from은 버린 전략 이름
+    'ctrl_start': 'policy',                                # 위협 대응 제어기(src bt)가 전투를 맡았다. policy는 카드 mission.threat의 정책 이름
+    'ctrl_end': 'ms, reason, shots, tracks, drops',        # 제어기가 전투를 놓았다. reason은 닫힌 가드 절 이름 또는 preempted, shots는 낸 발사 의도 수
+    'ctrl_fire': 'mode, why, streak, yaw, pitch',          # 제어기의 발사 의도. mode hold|tap, why는 발사 근거, streak은 조준선 빨강 연속 관측 수. yaw·pitch는 조준 오차, 없으면 null
+    'ctrl_track': 'id, kind, src, hostile, world_yaw',     # 지금 표적의 변화. kind new|switch|drop|reacquire, src는 표적을 낸 신호, hostile은 게임 적대 신호를 받았는지, world_yaw는 감지 않은 누적 방위
+    'ctrl_seek': 'to, deg',                                # 화면 밖 찾기 회전을 시작했다. to memory|hit|occluded, deg는 돌 각도
     'upper_escape_start': 'n, stalled_ms, m, close',  # UpperEscape(src mission)가 벗어나기를 켰다. m은 정체 동안의 최저 확정 거리(못 읽었으면 null), close는 고리 아이콘 근거가 있었는지
     'upper_escape_seg': 'n, seg, offset',  # 벗어나기의 새 방향 구간. offset은 그때 시점 기준 각도(오른쪽 +)
     'upper_escape_end': 'n, reason',  # 벗어나기 끝(reason timeout|reset: 죽음·로딩)
