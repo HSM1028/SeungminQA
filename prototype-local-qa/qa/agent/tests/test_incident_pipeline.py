@@ -223,6 +223,7 @@ class DetectorKindsTableTest(unittest.TestCase):
             'FrameHitchDetector': (('session_start', 'belief_change', 'perf_frame'), ('frame_hitch',)),
             'StutterDetector': (('session_start', 'belief_change', 'perf_frame'), ('stutter',)),
             'MemoryGrowthDetector': (('belief_change', 'perf_sys'), ('memory_growth',)),
+            'HandleGrowthDetector': (('belief_change', 'perf_sys'), ('handle_growth',)),
             'LongLoadingDetector': (('belief_change',), ('long_loading',)),
         }
         got = {type(x).__name__: (x.INPUT_KINDS, x.CANDIDATE_KINDS)
