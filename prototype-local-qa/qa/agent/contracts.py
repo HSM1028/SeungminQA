@@ -571,6 +571,11 @@ CARD_KEYS = {
         '"ref_width"?: 기본 1280, "red"?: [R 하한, R-G 하한, R-B 하한](셋 다 초과) 기본 [130, 60, 50], "min_pixels"?: 1 이상 정수 기본 80, "match_min"?: 0 초과 1 미만 기본 0.9} '
         '키 안내 목록(사이버펑크 오른쪽 아래 빨간 글자 줄)을 템플릿으로 읽어 신호 in_vehicle·weapon_drawn을 낸다(prompt_hud()). 일치한 안내가 true 쪽에만 '
         '있으면 True, false 쪽에만 있으면 False, 양쪽 다거나 없으면 None. 지각만 하며 입력을 내지 않는다',
+    'perception.weapon':
+        '{"rect": 비율 사각형, "templates": [{"name": 신호에 낼 이름, "class": pistol|smg|rifle|shotgun|sniper|melee, "template": 빨강 마스크 그림(0/255, 영역보다 크지 않다)}] 1개 이상, '
+        '"ref_width"?: 기본 1280, "red"?: [R 하한, R-G 하한, R-B 하한](셋 다 초과) 기본 [130, 60, 50], "min_pixels"?: 정수 기본 150, "match_min"?: 0..1 기본 0.65, "margin"?: 0..1 기본 0.15} '
+        '무기 HUD(사이버펑크 오른쪽 아래 빨간 무기 윤곽 아이콘+이름)를 템플릿으로 읽어 신호 weapon_name·weapon_class·weapon_slot(늘 None, HUD에 슬롯 번호가 없다)을 낸다 '
+        '(weapon_hud()). 일치가 없으면 weapon_name은 None이고 weapon_class는 perception.ammo가 있고 탄약 HUD가 읽히면 \'unknown\', 아니면 None. 지각만 하며 입력을 내지 않는다',
     'perception.burn_cue':
         'perception.prompt_cue와 같은 꼴. 화상 상태 아이콘(사이버펑크: 체력 막대 오른쪽 청록 불꽃)을 찾아 신호 burn_cue·burn_cue_score·'
         'burn_cue_deny를 낸다 (burn_cue()). mission.damage가 피해 근거로 쓴다',
@@ -642,6 +647,8 @@ class Observation:
                in_vehicle·weapon_drawn(bool|None, 오른쪽 아래 키 안내 목록으로 본 탈것 탑승·무기 꺼냄. 안내가 없거나 서로 어긋나면 None)
                카드에 perception.prompts가 있을 때만,
                gadget_ready(True|None, 전투 장비 칸이 청록)  카드에 perception.skill이 있을 때만,
+               weapon_name(str|None, 일치한 무기 템플릿 이름)·weapon_class('pistol'|'smg'|'rifle'|'shotgun'|'sniper'|'melee'|'unknown'|None,
+               'unknown'은 일치 없이 탄약 HUD만 읽힐 때)·weapon_slot(늘 None)  카드에 perception.weapon이 있을 때만,
                self_motion(0..1, 카드에 perception.motion_roi가 있을 때만. 미니맵·HUD 같은 가림 영역을 뺀
                화면 변화다. 막힘·부딪힘·진행 판정은 이 값이 있으면 motion보다 먼저 쓴다).
     landmarks  {kind: {'u','v','area','width'}}. 화면에서 찾은 색 단서. u는 오른쪽이 +, v는 아래가 +(-1..1),
