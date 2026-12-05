@@ -350,6 +350,8 @@ def _check_perception(spec: Any, out: list[str], screen: Any = None, states: Any
         _check_prompt_hud(spec['prompts'], out)
     if spec.get('skill') is not None:
         _check_skill_hud(spec['skill'], out)
+    if spec.get('weapon') is not None:
+        _check_weapon_hud(spec['weapon'], out)
 
 
 DEFAULT_KNN = {'k': 3, 'min_confidence': 0.6}
@@ -665,6 +667,12 @@ DEFAULT_SKILL_HUD = {'cyan': [110, 110, 40], 'ready_gt': 0.06}
 
 PROMPT_HUD_SIGNALS = ('in_vehicle', 'weapon_drawn')
 """perception.prompts.signals에 있어야 하는 신호 이름."""
+
+DEFAULT_WEAPON_HUD = {'ref_width': 1280, 'red': [130, 60, 50], 'min_pixels': 150, 'match_min': 0.65, 'margin': 0.15}
+"""perception.weapon에서 적지 않은 값."""
+
+WEAPON_CLASSES = ('pistol', 'smg', 'rifle', 'shotgun', 'sniper', 'melee')
+"""perception.weapon.templates[].class로 쓸 수 있는 값."""
 
 DEFAULT_COMBAT = {'on_frames': 3, 'off_frames': 10}
 """perception.combat에서 적지 않은 값."""
@@ -1054,6 +1062,42 @@ def _check_mission_skill(spec: dict, controls: dict, perception: Any, out: list[
         for c in ('left', 'right', 'back'):                       # 회피 방향 키
             if not isinstance(controls.get(c), dict) or not _text(controls[c].get('key')):
                 out.append(f'{w}.dodge: controls.{c}.key가 있어야 함')
+
+
+def _check_weapon_hud(spec: Any, out: list[str]) -> None:
+    """perception.weapon: 무기 HUD(빨간 윤곽 아이콘+이름)를 템플릿으로 읽는 영역과 판정 값. rect·templates는 필수."""
+    w = 'perception.weapon'
+    if not isinstance(spec, dict):
+        out.append(f'{w}: 객체가 아님')
+        return
+    if not _rect(spec.get('rect')):
+        out.append(f'{w}.rect: 비율 사각형 [x0, y0, x1, y1]이어야 함(필수)')
+    items = spec.get('templates')
+    if not isinstance(items, list) or not items:
+        out.append(f'{w}.templates: 비어 있지 않은 목록이어야 함(필수)')
+    else:
+        for j, item in enumerate(items):
+            wt = f'{w}.templates[{j}]'
+            if not isinstance(item, dict):
+                out.append(f'{wt}: 객체가 아님')
+                continue
+            if not _text(item.get('name')):
+                out.append(f'{wt}.name: 비어 있지 않은 문자열이어야 함(필수)')
+            if item.get('class') not in WEAPON_CLASSES:
+                out.append(f'{wt}.class: {"|".join(WEAPON_CLASSES)} 가운데 하나여야 함(필수)')
+            if not _text(item.get('template')):
+                out.append(f'{wt}.template: 템플릿 그림 경로(비어 있지 않은 문자열)여야 함(필수)')
+    if 'ref_width' in spec and (not _int(spec['ref_width']) or spec['ref_width'] < 1):
+        out.append(f'{w}.ref_width: 1 이상 정수여야 함')
+    c = spec.get('red')
+    if 'red' in spec and not (isinstance(c, (list, tuple)) and len(c) == 3 and all(_int(v) and 0 <= v <= 255 for v in c)):
+        out.append(f'{w}.red: [R 하한, R-G 하한, R-B 하한] 0..255 정수 셋이어야 함')
+    if 'min_pixels' in spec and (not _int(spec['min_pixels']) or spec['min_pixels'] < 1):
+        out.append(f'{w}.min_pixels: 1 이상 정수여야 함')
+    if 'match_min' in spec and (not _num(spec['match_min']) or not 0 < spec['match_min'] < 1):
+        out.append(f'{w}.match_min: 0 초과 1 미만이어야 함')
+    if 'margin' in spec and (not _num(spec['margin']) or not 0 <= spec['margin'] < 1):
+        out.append(f'{w}.margin: 0 이상 1 미만이어야 함')
 
 
 def _check_prompt_cue(spec: Any, out: list[str], w: str = 'perception.prompt_cue') -> None:
@@ -1864,6 +1908,16 @@ class GameCard:
         if spec is None:
             return None
         out = copy.deepcopy(DEFAULT_SKILL_HUD)
+        out.update(copy.deepcopy(spec))
+        return out
+
+    def weapon_hud(self) -> Optional[dict]:
+        """무기 HUD 지각 설정. perception.weapon 깊은 사본에 적지 않은 값을 DEFAULT_WEAPON_HUD로 채운다.
+        없거나 null이면 None(weapon_name·weapon_class·weapon_slot 신호를 내지 않는다)."""
+        spec = (self.data.get('perception') or {}).get('weapon')
+        if spec is None:
+            return None
+        out = copy.deepcopy(DEFAULT_WEAPON_HUD)
         out.update(copy.deepcopy(spec))
         return out
 

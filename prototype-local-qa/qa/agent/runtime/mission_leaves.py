@@ -23,6 +23,7 @@ x가 글자 길이를 나타낸다. 30차 20261205-101106: 서 있는 NPC '[F] T
 Enter 키(enter·return이 이름에 든 키)는 어떤 경우에도 누르지 않는다.
 입력 안전 문(12-06 Head U12, mission_gate): 카드에 mission.safety_gate가 있으면 두 안내 조건과 두 누름 잎(첫 누름과 다시 누름 모두)은
 prompt_block이 이유를 내는 동안(전투·전투 직후·적 표시·차량) 누르지 않는다(누름 잎은 FAILURE).
+글자 없는 안내(press_prompt_cue와 그 조건)는 적대 구역(area_hostile True, cue_block, U12b)에서도 누르지 않는다.
 """
 from __future__ import annotations
 
@@ -32,7 +33,7 @@ from typing import Any, Optional
 from agent.bt.registry import Registry
 from agent.contracts import Intent, Status, resolve
 from agent.runtime.leaves import DEFAULT_TAP_MS
-from agent.runtime.mission_gate import prompt_block
+from agent.runtime.mission_gate import cue_block, prompt_block
 from agent.runtime.skills import _entry, _key
 
 SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
@@ -202,7 +203,7 @@ def prompt_cue_near(ctx) -> bool:
         return False
     obs = ctx.snap.get('obs')
     signals = getattr(obs, 'signals', None) or {}
-    if signals.get('combat') or not _cue_seen(obs) or prompt_block(ctx) is not None:
+    if signals.get('combat') or not _cue_seen(obs) or cue_block(ctx) is not None:
         return False
     dist = ctx.snap.get('objective_dist')
     m = dist.get('stable_m') if isinstance(dist, dict) else None
@@ -439,7 +440,7 @@ class PressPromptCue:
         return self._press(ctx)
 
     def _press(self, ctx) -> Status:
-        if prompt_block(ctx) is not None or not _tap(ctx, self._name, self._key):
+        if cue_block(ctx) is not None or not _tap(ctx, self._name, self._key):
             return FAILURE
         self._tries += 1
         self._tapped_ns = ctx.now_ns

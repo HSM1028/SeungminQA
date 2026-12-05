@@ -208,6 +208,20 @@
       "ready_gt": 0.06,
       "note": "A3(지각만). 왼쪽 아래 마우스 휠 가젯 칸(1280x720 기준 x 142~170, y 678~704). 청록 화소(G >= 110, B >= 110, G - R >= 40) 비율이 0.06보다 크면 신호 gadget_ready True, 아니면 None(없음과 대기 중을 못 가른다). 실측: 쓸 수 있을 때 0.09~0.19, 빨강·없음 0.00. 이 절을 지우면 꺼진다(mission.skill.gadget도 함께 지운다). 실게임 미측정"
     },
+    "weapon": {
+      "rect": [0.83594, 0.89167, 0.95156, 0.99722],
+      "ref_width": 1280,
+      "red": [130, 60, 50],
+      "min_pixels": 150,
+      "match_min": 0.65,
+      "margin": 0.15,
+      "templates": [
+        {"name": "kongou+dying_night", "class": "pistol", "template": "templates/weapon_akimbo_kongou_dying_night.png"},
+        {"name": "dying_night", "class": "pistol", "template": "templates/weapon_dying_night.png"},
+        {"name": "nehan", "class": "melee", "template": "templates/weapon_nehan.png"}
+      ],
+      "note": "A1(지각만). 오른쪽 아래 빨간 무기 윤곽 아이콘+이름(1280x720 기준 x 1070~1218, y 642~718)을 빨강 마스크 템플릿으로 읽어 신호 weapon_name·weapon_class('unknown'은 일치 없이 탄약 HUD만 읽힐 때)·weapon_slot(늘 None, HUD에 슬롯 번호가 없다)을 낸다. 54~59차와 12-04~05 저장 프레임: 점수 0.65 이상은 눈 확인에서 전부 정답. 본 무기는 셋뿐이다. 이 절을 지우면 신호가 꺼진다"
+    },
     "hp_number": {
       "rect": [0.192, 0.045, 0.24, 0.085],
       "template": "templates/hp_digits.png",
