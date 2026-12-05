@@ -178,6 +178,31 @@ class CombatCardTest(unittest.TestCase):
             with self.subTest(label=label):
                 self.assertProblem(self.with_enemy(cover=cov), text)
 
+    def test_lone_chevron_accepted_and_rejections(self):
+        # 12-05 Head U3: 해골에 딸리지 않은 고립 갈매기표 조건
+        lone = {'w_px': [5, 10], 'h_px': [3, 6], 'fill': [0.3, 0.75], 'aspect': [1.3, 2.6], 'region': [0.34, 0.2, 0.66, 0.63],
+                'ring_px': 4, 'ring_max': 0.2, 'loose_ranges': [[[0, 80, 100], [12, 255, 255]]], 'aim_dy_px': 20}
+        self.assertEqual(validate_card(self.with_enemy(lone_chevron=lone)), [])
+        self.assertEqual(validate_card(self.with_enemy(lone_chevron=None)), [])
+        cases = [('not object', [1], 'lone_chevron: 객체가 아님'), ('w_px reversed', dict(lone, w_px=[10, 5]), 'lone_chevron.w_px'),
+                 ('fill over 1', dict(lone, fill=[0.3, 1.5]), 'lone_chevron.fill'),
+                 ('region outside', dict(lone, region=[0.3, 0.2, 1.4, 0.6]), 'lone_chevron.region'),
+                 ('ring_px zero', dict(lone, ring_px=0), 'lone_chevron.ring_px'),
+                 ('ring_max zero', dict(lone, ring_max=0), 'lone_chevron.ring_max'),
+                 ('ring_max over 1', dict(lone, ring_max=1.5), 'lone_chevron.ring_max'),
+                 ('aim_dy_px text', dict(lone, aim_dy_px='20'), 'lone_chevron.aim_dy_px'),
+                 ('loose empty', dict(lone, loose_ranges=[]), 'lone_chevron.loose_ranges'),
+                 ('loose reversed', dict(lone, loose_ranges=[[[12, 80, 100], [0, 255, 255]]]), 'lone_chevron.loose_ranges')]
+        for k in lone:
+            cases.append((f'missing {k}', {kk: v for kk, v in lone.items() if kk != k}, f'lone_chevron.{k}'))
+        for label, value, text in cases:
+            with self.subTest(label=label):
+                self.assertProblem(self.with_enemy(lone_chevron=value), text)
+
+    def test_fire_chevron_event_registered(self):
+        self.assertIn('fire_chevron', EVENT_KINDS)
+        self.assertEqual(EVENT_DATA['fire_chevron'], 'x, y, w, h, ring, yaw, pitch')
+
     # ---------------------------------------------------------- combat 거부
 
     def test_fire_key_rejections(self):

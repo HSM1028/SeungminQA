@@ -161,6 +161,19 @@ class RetreatTest(unittest.TestCase):
         rig.bb.set('combat_cover_ns', int(rig.t_ms * MS) - 2 * MS)
         self.assertTrue(retreat_ready(rig.make_ctx()))
 
+    def test_a_visible_or_recently_engaged_lone_chevron_blocks_the_retreat(self):
+        # 12-05 Head U3: 고립 갈매기표(enemy_chevron)도 보이면 등을 돌리지 않는다. engage_chevron이 쓴 chevron_seen_ns 뒤 4초 동안도
+        rig = RetreatRig()
+        rig.observe(dt_ms=1000, enemy_seen=False, enemy_chevron=True)
+        self.assertFalse(retreat_ready(rig.make_ctx()))
+        rig.bb.set('combat_engage', {'chevron_seen_ns': int(rig.t_ms * MS)})
+        rig.observe(dt_ms=3900, enemy_seen=False, enemy_chevron=False)
+        self.assertFalse(retreat_ready(rig.make_ctx()))
+        rig.observe(dt_ms=100, enemy_seen=False, enemy_chevron=False)
+        self.assertTrue(retreat_ready(rig.make_ctx()))
+        rig.observe(dt_ms=100, enemy_seen=False, enemy_chevron=1)                 # True 그 자체만
+        self.assertTrue(retreat_ready(rig.make_ctx()))
+
     def test_turn_run_turn_settle(self):
         rig = RetreatRig()
         rig.observe(enemy_seen=False)

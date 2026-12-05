@@ -5,7 +5,7 @@ import unittest
 import cv2
 import numpy as np
 
-from agent.perception.enemy_marker import EnemyParams, detect_enemy, find_cover, find_enemies, make_signals
+from agent.perception.enemy_marker import EnemyParams, detect_enemy, find_cover, find_enemies, find_lone_chevrons, make_signals
 
 RED = (255, 0, 0)           # RGB. HSV(OpenCV)는 H 0, S 255, V 255
 RED_H175 = (255, 0, 43)     # H 175 (두 번째 범위 [172, 179])
@@ -273,6 +273,73 @@ class CyberpunkCardMarkerTest(unittest.TestCase):
         self.assertTrue(sig['enemy_cover'])
         f = (1280 / 2) / math.tan(math.radians(80) / 2)
         self.assertAlmostEqual(sig['enemy_cover_yaw'], math.degrees(math.atan((600 - 640) / f)), delta=0.2)   # 300이 아니라 600
+
+    # 12-05 Head U3: 39차 적은 해골 없이 머리 위 갈매기표(8x5 안팎)만 보였다. 둘레가 비어 있는(고립) 것만 enemy_chevron으로 낸다
+    def lone(self, cx=660, cy=300, img=None):
+        return paste(blank() if img is None else img, thick_chevron_patch(), cx, cy)
+
+    def test_isolated_chevron_gives_enemy_chevron_with_aim_below_it(self):
+        sig = make_signals(self.card_spec)(self.lone())
+        self.assertFalse(sig['enemy_seen'])
+        self.assertTrue(sig['enemy_chevron'])
+        self.assertEqual((sig['enemy_chevron_w'], sig['enemy_chevron_h']), (8, 5))
+        self.assertAlmostEqual(sig['enemy_chevron_x'], 660 / 1280, delta=0.002)
+        self.assertAlmostEqual(sig['enemy_chevron_y'], 300 / 720, delta=0.004)
+        self.assertEqual(sig['enemy_chevron_ring'], 0.0)
+        f = (1280 / 2) / math.tan(math.radians(80) / 2)
+        dy = self.card_spec['lone_chevron']['aim_dy_px']
+        self.assertAlmostEqual(sig['enemy_chevron_yaw'], math.degrees(math.atan((660 - 640) / f)), delta=0.2)
+        self.assertAlmostEqual(sig['enemy_chevron_pitch'], math.degrees(math.atan((300 + dy - 360) / f)), delta=0.2)
+
+    def test_chevron_under_a_skull_is_not_lone(self):
+        img = blank()
+        paste(img, diamond_patch(), 660, 278)
+        self.lone(660, 300, img)
+        sig = make_signals(self.card_spec)(img)
+        self.assertTrue(sig['enemy_seen'])                                     # 해골 교전 몫이다
+        self.assertFalse(sig['enemy_chevron'])
+        self.assertEqual(find_lone_chevrons(img, self.params), [])
+
+    def test_chevron_next_to_a_red_object_is_not_lone(self):
+        img = self.lone()
+        img[280:296, 640:700] = RED                                            # 위쪽 고리(2줄 띄움)
+        img[280:320, 665:700] = RED                                            # 오른쪽 고리(1칸 띄움)
+        sig = make_signals(self.card_spec)(img)
+        self.assertFalse(sig['enemy_chevron'])
+        self.assertEqual((sig['enemy_chevron_x'], sig['enemy_chevron_yaw'], sig['enemy_chevron_w']), (-1.0, 0.0, 0))
+
+    def test_dim_red_neighbour_also_breaks_isolation(self):
+        img = self.lone()
+        img[280:320, 665:700] = (190, 60, 60)                                  # 해골 범위 밖(S·V 낮음)이지만 느슨한 빨강
+        img[280:296, 640:700] = (190, 60, 60)
+        self.assertEqual(find_lone_chevrons(img, self.params), [])
+
+    def test_outside_the_region_or_wrong_shape_is_not_lone(self):
+        for name, img in (('left edge', self.lone(200, 300)), ('bottom', self.lone(660, 600)),
+                          ('thin v (fill 0.29)', paste(blank(), chevron_patch(), 660, 300)),
+                          ('square blob', paste(blank(), np.ones((6, 6), np.uint8), 660, 300))):
+            with self.subTest(name):
+                self.assertFalse(make_signals(self.card_spec)(img)['enemy_chevron'])
+
+    def test_nearest_lone_chevron_to_the_aim_is_chosen(self):
+        img = self.lone(500, 300)
+        self.lone(650, 330, img)
+        sig = make_signals(self.card_spec)(img)
+        self.assertAlmostEqual(sig['enemy_chevron_x'], 650 / 1280, delta=0.002)
+
+    def test_no_lone_chevron_spec_no_keys(self):
+        sig = make_signals({k: v for k, v in self.card_spec.items() if k != 'lone_chevron'})(self.lone())
+        self.assertFalse(any(k.startswith('enemy_chevron') for k in sig))
+        self.assertEqual(find_lone_chevrons(self.lone(), params()), [])
+
+
+def thick_chevron_patch() -> np.ndarray:
+    """8x5 'v', 팔 두께 2(채움 18/40 = 0.45, 가로세로비 1.6). 39차 적 머리 위 갈매기표 크기."""
+    p = np.zeros((5, 8), np.uint8)
+    for row, left in enumerate((0, 1, 2, 2, 3)):
+        p[row, left:left + 2] = 1
+        p[row, 8 - left - 2:8 - left] = 1
+    return p
 
 
 if __name__ == '__main__':

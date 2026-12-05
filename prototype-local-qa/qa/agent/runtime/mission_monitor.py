@@ -37,9 +37,21 @@ mission_retreat가 전투마다 무기 꺼내기·물러나기 수를 센다). �
 한 번 낸다(해골을 다시 보면 다시 셀 수 있다). mission_retreat의 combat_on이 같은 값으로 전투 유지를 푼다.
 전투 중 bb.combat_cover_ns에는 갈매기표 없는 마름모(enemy_cover, 엄폐물 뒤 적)를 마지막으로 본 시각을 쓴다(본 적 없으면 None,
 전투가 끝나면 None). mission_retreat가 그 뒤 RETREAT_SEEN_MS 안에는 물러나지 않는다. 전투 유지 상한(hold_max_ms)에는 쓰지 않는다.
+피격·갈매기표(12-05 Head U3, mission_combat의 engage_chevron이 쓴다. 카드에 combat_hud가 있을 때만): 유한한 확정 체력 신호 hp가
+앞 값보다 카드 perception.hp_number.tol(읽기 흔들림, 없으면 3)을 넘게 낮아지면(둘 다 0 초과) bb.hit_ns에 그 시각을 쓴다(전투 신호가
+True·False·없음 어느 때든 같다). 새 관측(frame_id가 바뀜)마다 고립 갈매기표(enemy_chevron)가 앞 관측의 자리에서 CHEVRON_TRACK_PX
+(1280 기준) 안이면 bb.chevron_track {'frame_id', 'n', 'x', 'y'}의 n을 하나 올리고, 새 자리면 1, 없거나 전투 신호가 bool이 아니거나
+enemy_chevron 신호가 없으면 0으로 쓴다(끊긴 관측을 건너 이어 세지 않는다).
+체력 죽음(bb.hp_dead, mission_combat의 _hp_dead가 쓴다. 12-05 Head: 1차 죽음 가드는 카드 상태 dying·death): 확정 체력이 아니라 이
+프레임 읽기 hp_read로 센다. 0 읽기는 HP_FALL_MS 안에 tol보다 큰 체력(확정이든 읽기든)이 있었을 때만(떨어지는 흐름) 0 구간을
+시작하고, 0 읽기마다 구간 끝을 늘린다. 못 읽은 프레임(None, 안정기가 붙든 0 포함)은 늘리지도 끊지도 않고, 0보다 큰 읽기는 구간을
+끊는다. 0 읽기 사이가 HP_GAP_MS보다 벌어지면 구간을 새로 시작한다. 같은 프레임(frame_id)은 한 번만 세고 시각은 프레임 시각
+(obs.t_ns)이다. 구간의 첫 0 읽기와 마지막 0 읽기가 HP_DEAD_MS 넘게 벌어지면 죽음으로 보고, tol보다 큰 읽기(리스폰 등)가 올 때까지 유지한다
+(죽는 화면의 작은 오독 하나로 풀리지 않게). 39차 291~300초 살아서 0·1·3·5·8 오독은 0 읽기가 이어지지 않아 죽음이 아니다.
 """
 from __future__ import annotations
 
+import math
 from typing import Any, Mapping, Optional
 
 from agent.contracts import Emit
@@ -49,6 +61,10 @@ SRC = 'mission'
 _DEFAULT_STABLE_READS = 2
 _DEFAULT_MIN_CHANGE = 0.25
 _DEFAULT_MIN_CHARS = 6
+CHEVRON_TRACK_PX = 20                               # 연속 관측의 고립 갈매기표가 같은 것으로 보는 거리(1280x720 기준 px)
+HP_DEAD_MS = 1000                                   # 0 읽기가 이보다 길게 이어지면(첫·마지막 0 읽기 사이) 체력으로 죽은 것으로 본다
+HP_FALL_MS = 3000                                   # 0 구간은 이 안에 tol보다 큰 체력이 있었을 때만 시작한다(떨어지는 흐름)
+HP_GAP_MS = 300                                     # 0 읽기 사이가 이보다 벌어지면(못 읽은 프레임만 있어도) 구간을 새로 시작한다
 STABLE_JITTER = 0.1
 """연달은 두 읽기를 같은 글자로 보는 편집거리 비율 상한. 같은 문구를 다시 읽은 OCR 흔들림은 이 안이다."""
 GROW_READS = 10
@@ -116,6 +132,14 @@ class MissionMonitor:
         self._hold_max_ms = _num(retreat.get('hold_max_ms'), 0.0, 0.0) if isinstance(retreat, Mapping) else 0.0
         self._seen_ns = 0
         self._hold_out = False
+        self._hp: Optional[float] = None            # 앞 확정 체력(피격 판정)
+        self._zero: Optional[list] = None           # 0 읽기 구간 [첫 시각, 마지막 시각]
+        self._above_ns: Optional[int] = None        # tol보다 큰 체력을 마지막으로 본 시각
+        self._dead = False                          # 체력으로 죽었다(tol보다 큰 읽기가 올 때까지)
+        self._dead_frame: Any = None                # 체력 죽음을 마지막으로 센 frame_id
+        hp_spec = self._section(card, 'hp_number')
+        self._hit_tol = _num(hp_spec.get('tol'), 3.0, 0.0) if isinstance(hp_spec, Mapping) else 3.0
+        self._track: Optional[dict] = None          # 고립 갈매기표 연속 관측
         self._last_t: Optional[int] = None          # 마지막으로 센 글자 기록의 t_ns
         self._cand = ''                             # 후보 글자(정규화)
         self._run = 0
@@ -226,7 +250,10 @@ class MissionMonitor:
     def _update_combat(self, snap: Mapping[str, Any], now_ns: int, bb=None) -> None:
         obs = snap.get('obs')
         signals = getattr(obs, 'signals', None)
-        if not isinstance(signals, Mapping) or not isinstance(signals.get('combat'), bool):
+        if not isinstance(signals, Mapping):
+            return
+        self._update_hit_and_chevron(obs, signals, now_ns, bb)
+        if not isinstance(signals.get('combat'), bool):
             return
         on = signals['combat']
         if on and not self._in_combat:
@@ -261,6 +288,55 @@ class MissionMonitor:
             bb.set('combat_seen_ns', self._seen_ns)
             if signals.get('enemy_cover') is True:
                 bb.set('combat_cover_ns', now_ns)
+
+    def _update_hit_and_chevron(self, obs, signals: Mapping, now_ns: int, bb) -> None:
+        hp = signals.get('hp')
+        if isinstance(hp, (int, float)) and not isinstance(hp, bool) and math.isfinite(hp):
+            if self._hp is not None and 0 < hp < self._hp - self._hit_tol and bb is not None:
+                bb.set('hit_ns', now_ns)
+            self._hp = float(hp)
+        t_ns = getattr(obs, 't_ns', None)
+        frame_id = getattr(obs, 'frame_id', None)
+        if frame_id is None or frame_id != self._dead_frame:      # 같은 프레임을 틱마다 다시 세지 않는다
+            self._dead_frame = frame_id
+            self._update_dead(hp, signals.get('hp_read'),
+                              t_ns if isinstance(t_ns, int) and not isinstance(t_ns, bool) else now_ns, bb)
+        elif bb is not None:
+            bb.set('hp_dead', self._dead)
+        if self._track is not None and self._track['frame_id'] == frame_id:
+            return
+        if self._track is None and 'enemy_chevron' not in signals:
+            return                                    # 갈매기표 지각이 없는 카드: 쓰지 않는다
+        x, y = signals.get('enemy_chevron_x'), signals.get('enemy_chevron_y')
+        if (signals.get('enemy_chevron') is True and isinstance(signals.get('combat'), bool)
+                and _num(x, -1.0, -1.0) >= 0 and _num(y, -1.0, -1.0) >= 0):
+            prev = self._track
+            near = (prev is not None and prev['n'] > 0 and abs(x - prev['x']) * 1280 <= CHEVRON_TRACK_PX
+                    and abs(y - prev['y']) * 720 <= CHEVRON_TRACK_PX)
+            self._track = {'frame_id': frame_id, 'n': prev['n'] + 1 if near else 1, 'x': float(x), 'y': float(y)}
+        else:
+            self._track = {'frame_id': frame_id, 'n': 0, 'x': -1.0, 'y': -1.0}
+        if bb is not None:
+            bb.set('chevron_track', dict(self._track))
+
+    def _update_dead(self, hp, read, now_ns: int, bb) -> None:
+        def fin(v):
+            return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+        if (fin(hp) and hp > self._hit_tol) or (fin(read) and read > self._hit_tol):
+            self._above_ns = now_ns
+        if fin(read):
+            if read > 0:
+                self._zero = None
+                if read > self._hit_tol:
+                    self._dead = False
+            elif self._zero is not None and (now_ns - self._zero[1]) / 1e6 <= HP_GAP_MS:
+                self._zero[1] = now_ns
+            elif self._dead or (self._above_ns is not None and (now_ns - self._above_ns) / 1e6 <= HP_FALL_MS):
+                self._zero = [now_ns, now_ns]
+            if self._zero is not None and (self._zero[1] - self._zero[0]) / 1e6 > HP_DEAD_MS:
+                self._dead = True
+        if bb is not None:
+            bb.set('hp_dead', self._dead)
 
     def stats(self) -> dict:
         return {'objectives': self._n, 'last_objective': self._last_text,

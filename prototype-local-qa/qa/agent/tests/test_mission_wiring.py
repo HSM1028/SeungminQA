@@ -113,9 +113,9 @@ class CyberpunkWiringTest(unittest.TestCase):
         # 12-05 Head(H): 웅크리기(mission_crouch)는 맨 앞 곁가지다(늘 FAILURE). mission.stealth도 DeathStreak를 쓴다
         self.assertIsNotNone(self.agent.death_streak)
         self.assertIsNotNone(self.agent.stealth)
-        self.assertEqual(names(self.agent.library['task_mission']['children'])[:8],
+        self.assertEqual(names(self.agent.library['task_mission']['children'])[:9],
                          ['mission_crouch', 'mission_pitch', 'mission_draw', 'mission_heal', 'mission_combat',
-                          'mission_cover', 'mission_retreat', 'mission_combat_hold'])
+                          'mission_chevron', 'mission_cover', 'mission_retreat', 'mission_combat_hold'])
 
     def test_no_control_uses_a_mouse_key(self):
         # 발사 키는 mission.combat.fire_key에만 둔다. controls에 있으면 SLM 행동 목록과 이름으로 누르는 잎에 샌다
@@ -364,6 +364,110 @@ class CoverAgentLoopTest(unittest.TestCase):
         self.assertFalse(any(i.kind in ('hold', 'move') for i in sent))
 
 
+class ChevronAgentLoopTest(unittest.TestCase):
+    """Agent.tick 전체로 돈다. 12-05 Head U3: 해골 없이 고립 갈매기표만 정면에 보인다(39차). 쏘는 것은 최근 3초 안 피격이 있고
+    전투 신호가 True, 체력 > 0일 때뿐이다."""
+
+    def run_agent(self, combat=True, hp=lambda k: 200 if k < 10 else 150, chevron=lambda k: True, ticks=60,
+                  skull=lambda k: False, x=lambda k: 0.5):
+        state = {'k': 0}
+
+        def fake(image):
+            k = state['k']
+            state['k'] += 1
+            seen = chevron(k)
+            return {'combat': combat, 'enemy_seen': skull(k), 'enemy_count': int(skull(k)), 'enemy_yaw': 0.0, 'enemy_pitch': 0.0,
+                    'hp': hp(k), 'hp_read': hp(k), 'enemy_chevron': seen,
+                    'enemy_chevron_x': x(k) if seen else -1.0, 'enemy_chevron_y': 0.36 if seen else -1.0,
+                    'enemy_chevron_w': 8 if seen else 0, 'enemy_chevron_h': 5 if seen else 0, 'enemy_chevron_ring': 0.0,
+                    'enemy_chevron_yaw': 0.0, 'enemy_chevron_pitch': 0.0, 'route_visible': True, 'route_bearing': 0.0,
+                    'marker_seen': True, 'marker_bearing': 0.0, 'marker_edge': 'none', 'marker_x': 0.5, 'marker_y': 0.4}
+        self.events = []
+        agent = build_agent('cyberpunk2077', extra_signals=[fake], emit=lambda src, kind, data: self.events.append((src, kind, data)))
+        game, clock = agent.source, agent.clock
+        self.per_tick = []
+        for _ in range(ticks):
+            n = len(game.intents)
+            agent.tick()
+            clock.advance(100)
+            game.step()
+            self.per_tick.append(game.intents[n:])
+        return agent, [i for tick in self.per_tick for i in tick]
+
+    def shots(self, sent):
+        """무기 꺼내기 탭을 뺀 마우스 탭(발사)."""
+        return [i for i in sent if i.key in MOUSE_KEYS and i.kind == 'tap' and i.tag != 'draw']
+
+    def test_recent_hit_and_lone_chevron_fire_and_report(self):
+        agent, sent = self.run_agent()
+        self.assertTrue(self.shots(sent))
+        self.assertEqual({(i.key, i.tag) for i in sent if i.key in MOUSE_KEYS}, {('mouse_left', 'draw'), ('mouse_left', 'fire')})
+        fired = [d for s, k, d in self.events if k == 'fire_chevron']
+        self.assertEqual(len(fired), len(self.shots(sent)))                     # 쏠 때마다 하나씩, 셀 수 있게
+        self.assertEqual(fired[0], {'x': 0.5, 'y': 0.36, 'w': 8, 'h': 5, 'ring': 0.0, 'yaw': 0.0, 'pitch': 0.0})
+        self.assertFalse(any(k == 'retreat_start' for s, k, d in self.events))   # 갈매기표가 보이면 등을 돌리지 않는다
+
+    def test_no_hit_never_fires(self):
+        agent, sent = self.run_agent(hp=lambda k: 200)
+        self.assertEqual(self.shots(sent), [])
+        self.assertFalse(any(k == 'fire_chevron' for s, k, d in self.events))
+
+    def test_combat_off_never_uses_a_mouse_key(self):
+        for combat in (False, None, 1):
+            agent, sent = self.run_agent(combat=combat)
+            self.assertEqual([i for i in sent if i.key in MOUSE_KEYS], [], combat)
+
+    def test_zero_lasting_over_a_second_after_a_hit_never_fires(self):
+        # 맞은 뒤 0 읽기가 1초 넘게 이어지면(죽음) 갈매기표가 보여도 쏘지 않는다. 처음 약 1초는 열려 있고 죽는 화면은 카드 상태 dying이 막는다
+        agent, sent = self.run_agent(hp=lambda k: 200 if k < 10 else (150 if k == 10 else 0), chevron=lambda k: k > 10, ticks=80)
+        fire_ticks = [k for k, tick in enumerate(self.per_tick) if self.shots(tick)]
+        self.assertTrue(fire_ticks)                                         # 열린 1초 안에는 쏜다(이 시험이 빈 발사로 통과하지 않게)
+        self.assertLessEqual(max(fire_ticks), 11 + 11)
+        self.assertIs(agent.bb.get('hp_dead'), True)
+
+    def test_misread_zero_blips_still_fire(self):
+        # 39차 291~300초: 살아서 싸우는 중 밝은 하늘 앞에서 확정 HP가 0·1·3·5·8로 읽혔다. 짧은 0 구간(0.8초)으로는 막지 않는다:
+        # 체력 0인 관측에서도 쏜다(옛 "hp 0이면 막기"라면 0인 관측에서는 못 쏜다)
+        blips = (0, 0, 0, 0, 0, 0, 0, 0, 5)
+        hp = lambda k: 200 if k < 10 else (150 if k == 10 else blips[k % len(blips)])
+        agent, sent = self.run_agent(hp=hp, ticks=60)
+        self.assertTrue([k for k, tick in enumerate(self.per_tick) if self.shots(tick) and hp(k) == 0])
+        self.assertIsNot(agent.bb.get('hp_dead'), True)
+
+    def test_hp_jitter_within_tol_is_not_a_hit(self):
+        # 150 -> 148(읽기 흔들림 tol 3 안)은 피격이 아니다(리뷰 P2-2)
+        agent, sent = self.run_agent(hp=lambda k: 150 if k < 10 else 148)
+        self.assertEqual(self.shots(sent), [])
+        self.assertIsNone(agent.bb.get('hit_ns'))
+
+    def test_jumping_chevron_never_fires(self):
+        # 같은 자리 연속 2관측이 아니면(관측마다 40 px 넘게 뛴다) 실제 MissionMonitor 추적으로도 쏘지 않는다
+        agent, sent = self.run_agent(x=lambda k: 0.47 if k % 2 else 0.53)
+        self.assertEqual(self.shots(sent), [])
+
+    def test_skull_takes_over_a_chevron_engagement_without_release_or_yield(self):
+        # 갈매기표 교전 중 해골이 보이면 해골 교전이 넘겨받는다. 멈춘 갈매기표 잎이 해골 탭 뒤에 release·양보를 쓰지 않는다(리뷰 P2-3)
+        agent, sent = self.run_agent(skull=lambda k: k >= 20, ticks=40)
+        self.assertTrue(any(k == 'fire_chevron' for s, k, d in self.events))
+        handover = self.per_tick[20] + self.per_tick[21]
+        self.assertFalse(any(i.kind == 'release' for i in handover))
+        self.assertEqual([d['reason'] for s, k, d in self.events if k == 'engage_end'], ['halted'])   # 갈매기표 잎만 끝났다
+        state = agent.bb.get('combat_engage')
+        self.assertEqual((state['reason'], state['yield_until_ns']), ('', None))   # 상태는 해골 잎의 것(멈춘 잎이 덮지 않음)
+        self.assertIsNotNone(state['chevron_seen_ns'])
+        later = [k for k, tick in enumerate(self.per_tick) if k > 20 and self.shots(tick)]
+        self.assertTrue(later)                                              # 해골 교전이 양보에 막히지 않고 쏜다
+        self.assertLessEqual(min(later), 23)
+
+    def test_fire_stops_three_seconds_after_the_last_hit(self):
+        # 피격은 10번째 관측(1.0초) 한 번뿐이다. 그 뒤 3초(30틱)가 지나면 갈매기표가 계속 보여도 쏘지 않는다
+        agent, sent = self.run_agent(ticks=120)
+        fire_ticks = [k for k, tick in enumerate(self.per_tick) if self.shots(tick)]
+        self.assertTrue(fire_ticks)
+        self.assertGreaterEqual(min(fire_ticks), 10)
+        self.assertLessEqual(max(fire_ticks), 10 + 31)
+
+
 class StealthAgentLoopTest(unittest.TestCase):
     """Agent.tick 전체로 돈다(전투 없음, 경로가 정면). 12-05 Head(H): 은신 중이면 목숨마다 C를 한 번 탭하고 달리기 없이 걷는다.
     카드는 deaths 0(첫 목숨부터)이다. 은신 없는 기준은 deaths를 2로 돌려 본다."""
@@ -549,6 +653,30 @@ class MissionLibraryTest(unittest.TestCase):
         lib = mission_library(MarkerCard({'combat': {'fire_key': 'mouse_left'}}, cover))       # 물러나기 절이 없으면 조건 하나
         self.assertEqual(lib['task_mission']['children'][2],
                          trees.guard('mission_cover', trees.cond('cover_turn_ready'), trees.act('turn_to_cover')))
+
+    def test_chevron_branch_only_with_enemy_marker_lone_chevron_right_after_combat(self):
+        # 12-05 Head U3: 고립 갈매기표 교전. 카드에 perception.enemy_marker.lone_chevron이 있을 때만, 해골 교전 바로 뒤
+        class MarkerCard(FakeCard):
+            def __init__(self, spec, marker):
+                super().__init__(spec)
+                self._marker = marker
+
+            def enemy_marker(self):
+                return self._marker
+
+        retreat = {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3}
+        for marker in (None, {'hfov_deg': 80}, {'hfov_deg': 80, 'lone_chevron': None}):
+            lib = mission_library(MarkerCard({'combat': {'fire_key': 'mouse_left'}, 'retreat': retreat}, marker))
+            self.assertNotIn('mission_chevron', names(lib['task_mission']['children']), marker)
+        lib = dict(trees.core_library(self.cyber))
+        lib.update(mission_library(MarkerCard({'combat': {'fire_key': 'mouse_left', 'engage_ms': 1500}, 'retreat': retreat},
+                                              {'hfov_deg': 80, 'lone_chevron': {'w_px': [5, 10]}})))
+        children = lib['task_mission']['children']
+        self.assertEqual(names(children), ['mission_pitch', 'mission_draw', 'mission_combat', 'mission_chevron', 'mission_retreat',
+                                           'mission_combat_hold'])
+        self.assertEqual(children[3], trees.guard('mission_chevron', trees.cond('chevron_engageable'),
+                                                  trees.timeout(2000, trees.act('engage_chevron'))))
+        self.assert_valid(lib)
 
     def test_choice_adds_mission_dialog_and_denied_branch_needs_prompt(self):
         with_prompt = self.library(prompt=self.PROMPT, choice=self.CHOICE)
@@ -781,10 +909,14 @@ class CombatAgentLoopTest(unittest.TestCase):
 
     @staticmethod
     def run_agent(combat, ticks=100, **extra) -> list:
-        def fake(image):
+        k = [0]
+
+        def fake(image):                                # extra 값이 함수면 관측 번호로 부른다
+            k[0] += 1
             return {'combat': combat, 'enemy_seen': True, 'enemy_count': 1, 'enemy_x': 0.5, 'enemy_y': 0.45,
                     'enemy_yaw': 0.0, 'enemy_pitch': 0.0, 'route_visible': False, 'marker_seen': True,
-                    'marker_bearing': 0.0, 'marker_edge': 'none', 'marker_x': 0.5, 'marker_y': 0.4, **extra}
+                    'marker_bearing': 0.0, 'marker_edge': 'none', 'marker_x': 0.5, 'marker_y': 0.4,
+                    **{n: v(k[0] - 1) if callable(v) else v for n, v in extra.items()}}
         agent = build_agent('cyberpunk2077', extra_signals=[fake])
         game, clock = agent.source, agent.clock
         per_tick = []
@@ -802,12 +934,18 @@ class CombatAgentLoopTest(unittest.TestCase):
             self.assertEqual([i for i in sent if i.key in MOUSE_KEYS], [], combat)
             self.assertTrue(any(i.key == 'w' for i in sent), combat)          # 쏘지 않고 걷는다
 
-    def test_hp_zero_never_fires_at_a_centred_skull(self):
-        # 38차 20261205-163408 145초: HP 0 확정 뒤 죽는 화면의 빨간 글리치를 해골로 읽고 2발 쐈다
-        sent = [i for tick in self.run_agent(True, hp=0) for i in tick]
-        self.assertEqual([(i.key, i.tag) for i in sent if i.key in MOUSE_KEYS], [('mouse_left', 'draw')])
-        sent = [i for tick in self.run_agent(True, hp=150) for i in tick]
-        self.assertTrue(any(i.tag == 'fire' for i in sent))
+    def test_hp_zero_after_a_hit_stops_firing_at_a_centred_skull(self):
+        # 38차 20261205-163408 145초: HP 0 확정 뒤 죽는 화면의 빨간 글리치를 해골로 읽고 2발 쐈다. 12-05 Head: 피격 뒤 1초 넘게
+        # 이어진 0이면 쏘지 않는다(죽는 화면 자체는 카드 상태 dying이 1차로 막는다)
+        hp = lambda k: 200 if k < 10 else (150 if k < 12 else 0)
+        per_tick = self.run_agent(True, hp=hp, hp_read=hp)
+        fire_ticks = [k for k, tick in enumerate(per_tick) if any(i.tag == 'fire' for i in tick)]
+        self.assertTrue(fire_ticks)
+        self.assertLessEqual(max(fire_ticks), 12 + 11)                      # 0 읽기 1초 넘은 뒤로는 쏘지 않는다
+        blips = (0, 0, 0, 0, 0, 0, 0, 0, 5)              # 39차 밝은 하늘 앞 오독(짧은 0): 살아 있으면 0인 관측에서도 쏜다
+        hp = lambda k: 200 if k < 10 else (150 if k < 12 else blips[k % 9])
+        per_tick = self.run_agent(True, hp=hp, hp_read=hp)
+        self.assertTrue([k for k, tick in enumerate(per_tick) if k > 40 and hp(k) == 0 and any(i.tag == 'fire' for i in tick)])
 
     def test_engagements_yield_by_standing_facing_the_enemy(self):
         # Head 12-05: 해골이 보이는 양보(yield_ms 800) 동안 물러나거나 걷지 않고 적을 본 채 선다(mission_combat_hold)

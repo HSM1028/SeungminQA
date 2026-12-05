@@ -804,6 +804,30 @@ def _check_enemy_marker(spec: Any, out: list[str]) -> None:
                     out.append(f'{wc}.{k}: 0 < 최소 <= 최대인 숫자 두 개여야 함(필수)')
             if not _pair(cov.get('fill'), lambda c: 0 <= c <= 1):
                 out.append(f'{wc}.fill: 0..1 범위의 최소 <= 최대인 숫자 두 개여야 함(필수)')
+    lone = spec.get('lone_chevron')
+    if lone is not None:
+        wc = f'{w}.lone_chevron'
+        if not isinstance(lone, dict):
+            out.append(f'{wc}: 객체가 아님')
+        else:
+            for k in ('w_px', 'h_px', 'aspect'):
+                if not _pair(lone.get(k), lambda c: c > 0):
+                    out.append(f'{wc}.{k}: 0 < 최소 <= 최대인 숫자 두 개여야 함(필수)')
+            if not _pair(lone.get('fill'), lambda c: 0 <= c <= 1):
+                out.append(f'{wc}.fill: 0..1 범위의 최소 <= 최대인 숫자 두 개여야 함(필수)')
+            if not _rect(lone.get('region')):
+                out.append(f'{wc}.region: 비율 사각형 [x0, y0, x1, y1]이어야 함(필수)')
+            if not _num(lone.get('ring_px')) or lone['ring_px'] <= 0:
+                out.append(f'{wc}.ring_px: 0보다 큰 숫자여야 함(필수)')
+            if not _num(lone.get('ring_max')) or not 0 < lone['ring_max'] <= 1:
+                out.append(f'{wc}.ring_max: 0 초과 1 이하여야 함(필수)')
+            if not _num(lone.get('aim_dy_px')):
+                out.append(f'{wc}.aim_dy_px: 숫자여야 함(필수)')
+            lr = lone.get('loose_ranges')
+            if (not isinstance(lr, list) or not lr
+                    or not all(isinstance(r, (list, tuple)) and len(r) == 2 and _hsv(r[0]) and _hsv(r[1])
+                               and all(a <= b for a, b in zip(r[0], r[1])) for r in lr)):
+                out.append(f'{wc}.loose_ranges: [[H, S, V], [H, S, V]] 두 점(lo <= hi)의 목록이어야 함(필수)')
 
 
 def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: list[str]) -> None:

@@ -9,8 +9,9 @@ from agent.bt import TickContext
 from agent.bt.registry import Registry
 from agent.contracts import Belief, Blackboard, Observation, Status
 from agent.runtime.leaves import look_units
-from agent.runtime.mission_combat import (EngageEnemy, cover_turn_ready, enemy_engageable, pitch_restore_pending,
-                                          register_combat_leaves, restore_pitch, turn_to_cover)
+from agent.runtime.mission_combat import (CHEVRON_HIT_MS, EngageChevron, EngageEnemy, chevron_engageable, cover_turn_ready,
+                                          enemy_engageable, pitch_restore_pending, register_combat_leaves, restore_pitch,
+                                          turn_to_cover)
 
 S, F, R = Status.SUCCESS, Status.FAILURE, Status.RUNNING
 MS = 1_000_000
@@ -19,7 +20,7 @@ MISSING = object()
 
 COMBAT = {'fire_key': FIRE, 'fire_ms': 80, 'fire_interval_ms': 250, 'align_deg': 2.0, 'turn_gain': 0.7,
           'pitch_scale': 1.0, 'max_pitch_deg': 20, 'engage_ms': 1500, 'yield_ms': 2500, 'lost_ms': 500}
-CLASSES = {'play': 'gameplay', 'menu': 'menu', 'dialog': 'dialog', 'forbid': 'forbidden'}
+CLASSES = {'play': 'gameplay', 'menu': 'menu', 'dialog': 'dialog', 'forbid': 'forbidden', 'dying': 'dead'}
 
 
 class FakeCard:
@@ -1056,12 +1057,13 @@ class EventAndBlackboardTest(unittest.TestCase):
         rig.cond()
         self.assertIsNone(rig.state())                            # 조건은 쓰지 않는다
         rig.begin()
+        me = id(rig.leaf)                                         # 넘겨받기 판단용 주인(12-05 U3)
         self.assertEqual(rig.state(), {'last_seen_ns': 0 + 100 * MS, 'yield_until_ns': None, 'shots': 0, 'reason': '',
-                                       'pitch_pending_units': 0})
+                                       'owner': me, 'pitch_pending_units': 0})
         rig.step()
         self.assertEqual(rig.state(), {'last_seen_ns': 200 * MS, 'yield_until_ns': None, 'shots': 1, 'reason': '',
-                                       'pitch_pending_units': 0})
-        self.assertEqual(set(rig.state()), {'last_seen_ns', 'yield_until_ns', 'shots', 'reason', 'pitch_pending_units'})
+                                       'owner': me, 'pitch_pending_units': 0})
+        self.assertEqual(set(rig.state()), {'last_seen_ns', 'yield_until_ns', 'shots', 'reason', 'owner', 'pitch_pending_units'})
 
     def test_new_engagement_keeps_yield_until_prior_value_valid(self):
         rig = Rig(FakeCard(engage_ms=100))
@@ -1138,16 +1140,181 @@ class CoverTurnTest(unittest.TestCase):
         self.assertFalse(cover_turn_ready(rig.make_ctx()))
 
 
-class DeathScreenTest(unittest.TestCase):
-    """38차 20261205-163408 145.2~145.8초: HP 0 확정 뒤 죽는 화면의 빨간 글리치를 해골로 읽고 2발 쐈다."""
+def dead_by_hp(rig, dead=True):
+    """MissionMonitor가 쓰는 bb.hp_dead(떨어진 뒤 1초 넘게 이어진 0 읽기, 규칙은 test_mission_monitor)를 흉내 낸다."""
+    rig.bb.set('hp_dead', dead)
 
-    def test_hp_zero_is_never_engageable(self):
+
+class DeathScreenTest(unittest.TestCase):
+    """38차 20261205-163408 145.2~145.8초: HP 0 확정 뒤 죽는 화면의 빨간 글리치를 해골로 읽고 2발 쐈다. 12-05 Head: 죽음 가드는
+    카드 상태 dying·death(게임 화면 아님)가 1차, 체력은 bb.hp_dead(떨어진 뒤 1초 넘게 이어진 0 읽기)만 친다(39차 291~300초 살아서
+    0·1·3·5 오독)."""
+
+    def test_dying_state_is_never_engageable(self):
+        rig = Rig()
+        rig.observe(state='dying', enemy_seen=True, hp=150)
+        self.assertFalse(enemy_engageable(rig.make_ctx()))
+
+    def test_dead_by_hp_is_never_engageable_and_never_turns_to_cover(self):
         rig = Rig()
         rig.observe(enemy_seen=True, hp=0)
+        dead_by_hp(rig)
         self.assertFalse(enemy_engageable(rig.make_ctx()))
+        rig.observe(enemy_seen=False, enemy_cover=True, enemy_cover_yaw=20.0, hp=0)
+        self.assertFalse(cover_turn_ready(rig.make_ctx()))
+
+    def test_hp_zero_alone_does_not_block(self):
+        for name, dead in (('no flag', MISSING), ('flag False', False), ('flag not True itself', 1)):
+            with self.subTest(name):
+                rig = Rig()
+                rig.observe(enemy_seen=True, hp=0)
+                if dead is not MISSING:
+                    dead_by_hp(rig, dead)
+                self.assertTrue(enemy_engageable(rig.make_ctx()))
         for hp in (1, 200, MISSING, None):
+            rig = Rig()
             rig.observe(enemy_seen=True, hp=hp)
             self.assertTrue(enemy_engageable(rig.make_ctx()), hp)
+
+
+CHEV = {'enemy_seen': False, 'enemy_count': 0, 'hp': 150, 'enemy_chevron': True, 'enemy_chevron_x': 0.52,
+        'enemy_chevron_y': 0.4, 'enemy_chevron_w': 8, 'enemy_chevron_h': 5, 'enemy_chevron_ring': 0.05,
+        'enemy_chevron_yaw': 0.0, 'enemy_chevron_pitch': 0.0}
+
+
+class ChevronEngageTest(unittest.TestCase):
+    """12-05 Head U3: 39차 적은 해골 없이 머리 위 갈매기표만 보였다. 고립 갈매기표는 전투 신호·게임 화면·체력 > 0·해골 없음·
+    최근 3초 안 피격·같은 자리 연속 2관측·조준선 2도 안이 모두 참일 때만 쏜다(fire_chevron)."""
+
+    def rig(self):
+        rig = Rig()
+        rig.leaf = EngageChevron()
+        return rig
+
+    def see(self, rig, n=2, hit_age_ms=500, dt_ms=100, **sig):
+        """갈매기표 관측 하나를 올리고 MissionMonitor가 쓰는 bb.chevron_track(n)·hit_ns를 흉내 낸다(hit_age_ms None이면 피격 없음)."""
+        rig.observe(dt_ms, **{**CHEV, **sig})
+        rig.bb.set('chevron_track', {'frame_id': rig.frame, 'n': n, 'x': 0.52, 'y': 0.4})
+        rig.bb.set('hit_ns', None if hit_age_ms is None else int((rig.t_ms - hit_age_ms) * MS))
+
+    def test_fires_only_with_every_gate_and_reports_fire_chevron(self):
+        rig = self.rig()
+        self.see(rig, dt_ms=0)
+        self.assertTrue(chevron_engageable(rig.make_ctx()))
+        self.assertFalse(enemy_engageable(rig.make_ctx()))                     # 해골 교전은 그대로 갈매기표를 쓰지 않는다
+        rig.begin()
+        status, sent = rig.tick()
+        self.assertEqual([(i.kind, i.key, i.tag) for i in sent], [('tap', FIRE, 'fire')])
+        fired = [d for s, k, d in rig.events if k == 'fire_chevron']
+        self.assertEqual(fired, [{'x': 0.52, 'y': 0.4, 'w': 8, 'h': 5, 'ring': 0.05, 'yaw': 0.0, 'pitch': 0.0}])
+        self.assertEqual(len(rig.kinds('engage_start')), 1)
+        state = rig.state()
+        self.assertEqual(state['chevron_seen_ns'], 0)
+        self.assertIsNone(state.get('last_seen_ns'))                             # 해골을 본 시각으로 치지 않는다
+
+    def test_off_aim_turns_without_firing(self):
+        rig = self.rig()
+        self.see(rig, dt_ms=0, enemy_chevron_yaw=10.0, enemy_chevron_pitch=0.0)
+        rig.begin()
+        status, sent = rig.tick()
+        self.assertEqual([i.kind for i in sent], ['move'])
+        self.assertEqual(rig.kinds('fire_chevron'), [])
+
+    ZERO = {'no recent hit': {'hit_age_ms': None}, 'hit 3.1 s ago': {'hit_age_ms': CHEVRON_HIT_MS + 100},
+            'hit in the future': {'hit_age_ms': -100},
+            'combat off': {'combat': False}, 'combat missing': {'combat': MISSING}, 'combat not True itself': {'combat': 1},
+            'dying state': {'state': 'dying'}, 'hp missing': {'hp': MISSING}, 'hp None': {'hp': None},
+            'hp nan': {'hp': float('nan')}, 'one observation only': {'n': 1}, 'skull visible': {'enemy_seen': True},
+            'not isolated (perception rejected)': {'enemy_chevron': False}, 'chevron missing': {'enemy_chevron': MISSING},
+            'chevron not True itself': {'enemy_chevron': 1}, 'yaw nan': {'enemy_chevron_yaw': float('nan')},
+            'observed state not gameplay': {'state': 'menu'}}
+
+    def test_zero_fire_cases(self):
+        for name, over in self.ZERO.items():
+            with self.subTest(name):
+                rig = self.rig()
+                self.see(rig, dt_ms=0, **over)
+                self.assertFalse(chevron_engageable(rig.make_ctx()))
+                rig.begin()                                                       # 가드를 건너뛰고 잎을 억지로 돌려도 쏘지 않는다
+                for _ in range(20):
+                    self.see(rig, **over)
+                    status, sent = rig.tick()
+                    self.assertEqual([i for i in sent if i.kind == 'tap'], [])
+                self.assertEqual(rig.kinds('fire_chevron'), [])
+        for name, setup in (('belief menu', lambda r: r.set_class('menu')), ('forbidden', lambda r: r.bb.set('forbidden', True))):
+            with self.subTest(name):
+                rig = self.rig()
+                self.see(rig, dt_ms=0)
+                setup(rig)
+                self.assertFalse(chevron_engageable(rig.make_ctx()))
+        rig = Rig(FakeCard(mission=False))
+        rig.leaf = EngageChevron()
+        self.see(rig, dt_ms=0)
+        self.assertFalse(chevron_engageable(rig.make_ctx()))                     # mission.combat 절이 없으면 꺼짐
+
+    def test_dead_by_hp_never_fires_but_a_misread_zero_does(self):
+        rig = self.rig()
+        self.see(rig, dt_ms=0, hp=0)
+        dead_by_hp(rig)
+        self.assertFalse(chevron_engageable(rig.make_ctx()))
+        rig.begin()                                                               # 가드를 건너뛰어도 잎이 다시 본다
+        for _ in range(10):
+            self.see(rig, hp=0)
+            status, sent = rig.tick()
+            self.assertEqual([i for i in sent if i.kind == 'tap'], [])
+        rig = self.rig()
+        self.see(rig, dt_ms=0, hp=0)                                             # 39차: 살아서 밝은 하늘 앞 0 오독(죽음 아님)
+        dead_by_hp(rig, False)
+        self.assertTrue(chevron_engageable(rig.make_ctx()))
+
+    def test_real_detector_output_for_non_isolated_chevrons_never_fires(self):
+        # 해골 아래 갈매기표·빨간 물체 옆 갈매기표: 카드 enemy_marker로 실제 make_signals를 돌린 신호를 그대로 먹인다
+        from pathlib import Path
+        from agent.perception.enemy_marker import make_signals
+        from agent.tests.test_enemy_marker import RED, blank, diamond_patch, paste, thick_chevron_patch
+        from agent.world.gamecard import GameCard
+        spec = GameCard.load(Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json').enemy_marker()
+        signals = make_signals(spec)
+        lone = paste(blank(), thick_chevron_patch(), 660, 300)
+        under_skull = paste(paste(blank(), diamond_patch(), 660, 278), thick_chevron_patch(), 660, 300)
+        by_red = paste(blank(), thick_chevron_patch(), 660, 300)
+        by_red[280:296, 640:700] = RED
+        by_red[280:320, 665:700] = RED
+        for name, img, fires in (('isolated', lone, True), ('under a skull', under_skull, False), ('next to red', by_red, False)):
+            with self.subTest(name):
+                rig = self.rig()
+                det = {k: v for k, v in signals(img).items() if k.startswith('enemy_')}
+                det['enemy_chevron_yaw'], det['enemy_chevron_pitch'] = 0.0, 0.0      # 조준선 위로 옮겨 놓은 셈
+                self.see(rig, dt_ms=0, **det)
+                self.assertIs(chevron_engageable(rig.make_ctx()), fires)
+                rig.begin()
+                status, sent = rig.tick()
+                self.assertEqual(any(i.kind == 'tap' for i in sent), fires)
+
+    def test_track_of_another_frame_is_not_a_streak(self):
+        rig = self.rig()
+        self.see(rig, dt_ms=0)
+        rig.bb.set('chevron_track', {'frame_id': rig.frame - 1, 'n': 5, 'x': 0.52, 'y': 0.4})
+        self.assertFalse(chevron_engageable(rig.make_ctx()))
+
+    def test_yield_and_lost_ms(self):
+        rig = self.rig()
+        self.see(rig, dt_ms=0)
+        rig.bb.set('combat_engage', {'yield_until_ns': 200 * MS})
+        self.assertFalse(chevron_engageable(rig.make_ctx()))
+        rig.bb.set('combat_engage', {'chevron_seen_ns': 0})
+        self.see(rig, dt_ms=300, enemy_chevron=False)                             # 잠깐 놓쳐도 lost_ms(500) 안이면 이어 간다
+        self.assertTrue(chevron_engageable(rig.make_ctx()))
+        self.see(rig, dt_ms=300, enemy_chevron=False)
+        self.assertFalse(chevron_engageable(rig.make_ctx()))
+
+    def test_skull_engagement_keeps_chevron_seen(self):
+        rig = Rig()
+        rig.bb.set('combat_engage', {'chevron_seen_ns': 7})
+        rig.ready()
+        rig.tick()
+        self.assertEqual(rig.state()['chevron_seen_ns'], 7)
+        self.assertIsNotNone(rig.state()['last_seen_ns'])
 
 
 if __name__ == '__main__':
