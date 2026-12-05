@@ -617,6 +617,7 @@ DEFAULT_MISSION = {
     'retreat': {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000},
     'stealth': {'deaths': 2, 'tap_ms': 150, 'settle_ms': 1000, 'block': ['sprint'], 'restore_ms': 3000, 'cooldown_ms': 10000,
                 'max_taps': 5},
+    'weapon': {},
 }
 """mission 절에서 적지 않은 값. 절이 카드에 있을 때만 채운다."""
 
@@ -1114,6 +1115,29 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
             names = block if isinstance(block, list) else DEFAULT_MISSION['stealth']['block']
             if _text(key) and any(isinstance(ctl.get(b), dict) and ctl[b].get('key') == key for b in names if _text(b)):
                 out.append(f'{w}.stealth.key: block 조작의 키와 같으면 안 됨(막기가 웅크리기 탭을 버린다)')
+        elif name == 'weapon':                                  # 하위 절 switch·reload는 각각 있으면 켠다(U6)
+            sw = sec.get('switch')
+            if sw is not None:
+                if not isinstance(sw, dict):
+                    out.append(f'{w}.weapon.switch: 객체여야 함')
+                else:
+                    keys = sw.get('keys')
+                    if 'keys' in sw and (not isinstance(keys, list) or not keys or len(set(map(str, keys))) != len(keys)
+                                         or not all(isinstance(k, str) and k in ('1', '2', '3') for k in keys)):
+                        out.append(f'{w}.weapon.switch.keys: "1"·"2"·"3" 가운데서만 고른 비어 있지 않은 중복 없는 목록이어야 함')
+                    for k in ('wait_ms', 'tap_ms'):
+                        pos('weapon.switch', sw, k, False)
+            rl = sec.get('reload')
+            if rl is not None:
+                if not isinstance(rl, dict):
+                    out.append(f'{w}.weapon.reload: 객체여야 함')
+                else:
+                    if 'key' in rl and rl['key'] != 'r':
+                        out.append(f'{w}.weapon.reload.key: "r"만 가능함')
+                    for k in ('gap_ms', 'tap_ms'):
+                        pos('weapon.reload', rl, k, False)
+                    if 'mag_max' in rl and (not _int(rl['mag_max']) or rl['mag_max'] < 0):
+                        out.append(f'{w}.weapon.reload.mag_max: 0 이상 정수여야 함')
         elif name == 'loop_heading':
             offsets = sec.get('offsets_deg')
             if 'offsets_deg' in sec and (not isinstance(offsets, list) or not offsets
@@ -1153,6 +1177,13 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
             out.append(f'{w}.stealth: perception.combat이 필요함')
         if spec.get('quest') is None:                       # 목표 id(bb.objective)가 없으면 은신이 풀리지 않는다
             out.append(f'{w}.stealth: mission.quest가 필요함')
+    if spec.get('weapon') is not None:
+        # 탄약 신호(ammo_mag·ammo_reserve)가 없으면 bb.ammo_confirmed가 없어 두 잎이 조용히 죽고, 바꾸기는 전투 신호가 있어야 한다
+        if not isinstance(perception, dict) or perception.get('ammo') is None:
+            out.append(f'{w}.weapon: perception.ammo가 필요함(신호 ammo_mag·ammo_reserve가 여기서 온다)')
+        if isinstance(spec['weapon'], dict) and spec['weapon'].get('switch') is not None and (
+                not isinstance(perception, dict) or perception.get('combat') is None):
+            out.append(f'{w}.weapon.switch: perception.combat이 필요함')
     if spec.get('loop_heading') is not None:
         for k in ('marker_dist', 'quest_marker'):
             if not isinstance(perception, dict) or perception.get(k) is None:
