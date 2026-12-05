@@ -146,6 +146,21 @@ class RetreatTest(unittest.TestCase):
         rig.observe(dt_ms=3000, enemy_seen=False)
         self.assertTrue(retreat_ready(rig.make_ctx()))
 
+    def test_a_visible_or_recent_cover_marker_blocks_the_retreat(self):
+        # 12-05 Head U2: 갈매기표 없는 마름모(엄폐물 뒤 적)가 보이면 등을 돌리지 않는다. 마지막으로 본 뒤 4초 동안도
+        rig = RetreatRig()
+        rig.observe(dt_ms=1000, enemy_seen=False, enemy_cover=True)
+        self.assertFalse(retreat_ready(rig.make_ctx()))
+        self.assertTrue(combat_on(rig.make_ctx()))
+        rig.bb.set('combat_cover_ns', int(rig.t_ms * MS))                       # MissionMonitor가 쓴다
+        rig.observe(dt_ms=3900, enemy_seen=False, enemy_cover=False)
+        self.assertFalse(retreat_ready(rig.make_ctx()))
+        rig.observe(dt_ms=100, enemy_seen=False, enemy_cover=False)
+        self.assertTrue(retreat_ready(rig.make_ctx()))
+        rig.bb.set('combat_since_ns', int(rig.t_ms * MS) - 1 * MS)               # 앞 전투의 마름모는 치지 않는다
+        rig.bb.set('combat_cover_ns', int(rig.t_ms * MS) - 2 * MS)
+        self.assertTrue(retreat_ready(rig.make_ctx()))
+
     def test_turn_run_turn_settle(self):
         rig = RetreatRig()
         rig.observe(enemy_seen=False)

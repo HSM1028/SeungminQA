@@ -14,6 +14,10 @@
    yaw = degrees(atan((ax - W/2)/f)), pitch = degrees(atan((ay - H/2)/f)). yaw + 오른쪽, pitch + 아래.
 5. 대상은 yaw^2 + pitch^2이 가장 작은 해골(조준점이 화면 중심에 가장 가까운 것), 같으면 넓이가 큰 것.
    count = 받아들인 해골 수, x, y = 대상 해골 중심 / (W, H) (0..1).
+6. cover가 spec에 있으면(선택) 같은 마스크의 성분 중 해골로 받지 않은 것 가운데 크기·채움·가로세로비가 cover 안인 것을
+   엄폐물 뒤 적 표시로 본다(find_cover). 38차 20261205-163408 전투 프레임: 근거리 적의 빨간 마름모(16~18x17~19 px, 채움 0.55~0.66)가
+   갈매기표 없이 엄폐물 위에 떠 있었다(45장). 해골 조건(갈매기표)에 들지 않으니 enemy_seen이 아니고, 신호 enemy_cover·enemy_cover_yaw로만
+   낸다(발사 근거가 아니다, 돌기에만 쓴다). 대상은 yaw가 가장 작은 것.
 
 시험: python -m unittest agent.tests.test_enemy_marker
 """
@@ -41,6 +45,15 @@ class ChevronParams:
 
 
 @dataclass(frozen=True)
+class CoverParams:
+    """갈매기표 없는 마름모(엄폐물 뒤 적) 조건. w_px/h_px는 ref_width 폭 기준 픽셀(프레임 폭에 비례), fill·aspect는 비율."""
+    w_px: tuple[float, float]
+    h_px: tuple[float, float]
+    fill: tuple[float, float]
+    aspect: tuple[float, float]
+
+
+@dataclass(frozen=True)
 class EnemyParams:
     """게임 카드 perception.enemy_marker에서 온 값. 앞쪽 필수 값에는 기본값이 없다(코어가 게임 값을 품지 않는다).
 
@@ -58,11 +71,13 @@ class EnemyParams:
     aim_dy: float = 0.0
     exclude: tuple[tuple[float, float, float, float], ...] = ()
     chevron: Optional[ChevronParams] = None
+    cover: Optional[CoverParams] = None
 
     @classmethod
     def from_spec(cls, spec: Mapping) -> "EnemyParams":
         """GameCard.enemy_marker()의 spec에서 만든다."""
         chev = spec.get('chevron')
+        cov = spec.get('cover')
         return cls(
             ranges=tuple((tuple(int(v) for v in lo), tuple(int(v) for v in hi)) for lo, hi in spec['ranges']),
             w_px=tuple(float(v) for v in spec['w_px']),
@@ -78,6 +93,12 @@ class EnemyParams:
                 h_px=tuple(float(v) for v in chev['h_px']),
                 dx_px=float(chev['dx_px']),
                 dy_px=tuple(float(v) for v in chev['dy_px']),
+            ),
+            cover=None if cov is None else CoverParams(
+                w_px=tuple(float(v) for v in cov['w_px']),
+                h_px=tuple(float(v) for v in cov['h_px']),
+                fill=tuple(float(v) for v in cov['fill']),
+                aspect=tuple(float(v) for v in cov['aspect']),
             ),
         )
 
@@ -116,13 +137,9 @@ def _mask(image_rgb: np.ndarray, params: EnemyParams) -> np.ndarray:
     return mask
 
 
-def find_enemies(image_rgb: np.ndarray, params: EnemyParams) -> list[EnemyCandidate]:
-    """image_rgb: HxWx3 uint8 RGB 프레임 전체. 받아들인 해골 전부(chevron이 spec에 있으면 갈매기표가 딸린 것만)."""
-    h_img, w_img = image_rgb.shape[:2]
-    if h_img == 0 or w_img == 0:
-        return []
+def _components(image_rgb: np.ndarray, params: EnemyParams) -> list[tuple]:
+    """마스크의 8-연결 성분마다 (x, y, w, h, area, cx, cy)."""
     mask = _mask(image_rgb, params)
-    scale = w_img / params.ref_width
     n, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
 
     # 성분마다 (x, y, w, h, area, cx, cy)
@@ -132,7 +149,18 @@ def find_enemies(image_rgb: np.ndarray, params: EnemyParams) -> list[EnemyCandid
         w, h = int(stats[i, cv2.CC_STAT_WIDTH]), int(stats[i, cv2.CC_STAT_HEIGHT])
         area = int(stats[i, cv2.CC_STAT_AREA])
         comps.append((x, y, w, h, area, x + w / 2.0, y + h / 2.0))
+    return comps
 
+
+def find_enemies(image_rgb: np.ndarray, params: EnemyParams) -> list[EnemyCandidate]:
+    """image_rgb: HxWx3 uint8 RGB 프레임 전체. 받아들인 해골 전부(chevron이 spec에 있으면 갈매기표가 딸린 것만)."""
+    h_img, w_img = image_rgb.shape[:2]
+    if h_img == 0 or w_img == 0:
+        return []
+    return _skulls(_components(image_rgb, params), w_img / params.ref_width, params)
+
+
+def _skulls(comps: list[tuple], scale: float, params: EnemyParams) -> list[EnemyCandidate]:
     chev = params.chevron
     chevrons = []   # 갈매기표 크기에 드는 성분의 (성분 번호, 중심 x, 중심 y)
     if chev is not None:
@@ -161,6 +189,30 @@ def find_enemies(image_rgb: np.ndarray, params: EnemyParams) -> list[EnemyCandid
     return found
 
 
+def find_cover(image_rgb: np.ndarray, params: EnemyParams) -> list[EnemyCandidate]:
+    """갈매기표 없는 마름모(엄폐물 뒤 적 표시) 전부: 해골로 받지 않은 성분 중 cover 크기·채움·가로세로비 안인 것. cover가 없으면 []."""
+    cov = params.cover
+    h_img, w_img = image_rgb.shape[:2]
+    if cov is None or h_img == 0 or w_img == 0:
+        return []
+    comps = _components(image_rgb, params)
+    scale = w_img / params.ref_width
+    return _cover(comps, _skulls(comps, scale, params), scale, params)
+
+
+def _cover(comps: list[tuple], skulls: list[EnemyCandidate], scale: float, params: EnemyParams) -> list[EnemyCandidate]:
+    cov = params.cover
+    taken = {(c.x, c.y, c.w, c.h) for c in skulls}
+    out = []
+    for x, y, w, h, area, cx, cy in comps:
+        if (x, y, w, h) in taken:
+            continue
+        if (cov.w_px[0] * scale <= w <= cov.w_px[1] * scale and cov.h_px[0] * scale <= h <= cov.h_px[1] * scale
+                and cov.fill[0] <= area / (w * h) <= cov.fill[1] and cov.aspect[0] <= w / h <= cov.aspect[1]):
+            out.append(EnemyCandidate(x, y, w, h, cx, cy, area))
+    return out
+
+
 def _angles(c: EnemyCandidate, w_img: int, h_img: int, params: EnemyParams) -> tuple[float, float]:
     """핀홀 모델의 (yaw, pitch) 도."""
     f = (w_img / 2.0) / math.tan(math.radians(params.hfov_deg) / 2.0)
@@ -172,10 +224,12 @@ def _angles(c: EnemyCandidate, w_img: int, h_img: int, params: EnemyParams) -> t
 
 def detect_enemy(image_rgb: np.ndarray, params: EnemyParams) -> EnemyObs:
     """image_rgb: HxWx3 uint8 RGB 프레임 전체. 해골을 못 찾으면 EnemyObs(seen=False)."""
-    found = find_enemies(image_rgb, params)
+    return _obs(find_enemies(image_rgb, params), image_rgb.shape[1], image_rgb.shape[0], params)
+
+
+def _obs(found: list[EnemyCandidate], w_img: int, h_img: int, params: EnemyParams) -> EnemyObs:
     if not found:
         return EnemyObs(False)
-    h_img, w_img = image_rgb.shape[:2]
     best = None   # ((yaw^2 + pitch^2, -넓이), 후보, yaw, pitch)
     for c in found:
         yaw, pitch = _angles(c, w_img, h_img, params)
@@ -191,12 +245,22 @@ def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
 
     반환 키: enemy_seen(bool), enemy_count(int), enemy_x, enemy_y(float 0..1, 없으면 -1.0),
     enemy_yaw, enemy_pitch(float 도. yaw + 오른쪽, pitch + 아래, 없으면 0.0).
+    spec에 cover가 있을 때만 enemy_cover(bool, 갈매기표 없는 마름모가 있다)·enemy_cover_yaw(float 도, yaw가 가장 작은 것, 없으면 0.0)도 낸다.
     """
     params = EnemyParams.from_spec(spec)
 
     def signals(image: np.ndarray) -> dict:
-        obs = detect_enemy(image, params)
-        return {
+        h_img, w_img = image.shape[:2]
+        cover: list[EnemyCandidate] = []
+        if params.cover is None or h_img == 0 or w_img == 0:
+            obs = detect_enemy(image, params)
+        else:                                           # 마스크·성분을 한 번만 구해 해골과 마름모에 같이 쓴다
+            comps = _components(image, params)
+            scale = w_img / params.ref_width
+            skulls = _skulls(comps, scale, params)
+            obs = _obs(skulls, w_img, h_img, params)
+            cover = _cover(comps, skulls, scale, params)
+        out = {
             'enemy_seen': bool(obs.seen),
             'enemy_count': int(obs.count),
             'enemy_x': float(obs.x),
@@ -204,5 +268,10 @@ def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
             'enemy_yaw': float(obs.yaw_deg),
             'enemy_pitch': float(obs.pitch_deg),
         }
+        if params.cover is not None:
+            yaws = [_angles(c, w_img, h_img, params)[0] for c in cover]
+            out['enemy_cover'] = bool(yaws)
+            out['enemy_cover_yaw'] = float(min(yaws, key=abs)) if yaws else 0.0
+        return out
 
     return signals

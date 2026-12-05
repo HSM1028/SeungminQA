@@ -6,11 +6,12 @@ task_mission: 과제 가지(bb.goal.type == 'mission')의 본문. 할 일이 없
     끝나면 yield_ms 동안 조건이 거짓이라 이동(prompt·마커·route)이 돈다. 발사는 이 가지에서만 나온다.
   - 카드 mission.retreat이 있으면(mission.combat과 함께) 전투 가지 앞에 무기 꺼내기(weapon_draw_pending → draw_weapon: 전투마다
     fire_key 한 번)와 회복(heal이 있으면 heal_ready → tap_heal: 체력 숫자가 문턱 아래일 때, 못 읽으면 전투 시작 뒤 at_ms 시각에), 뒤에 물러나기(retreat_ready → combat_retreat: 겨눌 적이 없으면 180도 돌아 run_ms 달리고 다시 돌아 선다, 이 전투에서 본 해골을 놓친 지
-    RETREAT_SEEN_MS 안이면 물러나지 않고 선다,
-    전투마다 max_retreats번)와 전투 중 제자리 서기(combat_on → noop)를 넣는다. retreat.breakaway가 있으면 회복 뒤·교전 앞에
+    RETREAT_SEEN_MS 안이면 물러나지 않고 선다, 전투마다 max_retreats번)와 전투 중 제자리 서기(combat_on → noop)를 넣는다. retreat.breakaway가 있으면 회복 뒤·교전 앞에
     빠져나가기(breakaway_ready → combat_breakaway: 같은 목표에서 전투 뒤 사망이 deaths번 이어진 뒤의 전투마다 180도 돌아 run_ms 달린다,
     mission_breakaway)를 넣는다. 전투 신호가 켜진 동안 task_mission이 이겨
     route의 경로 달리기·우회가 돌지 않는다(27차 20261205-091606 253~256·258~260초에 무기를 넣은 채 적에게 달려가 죽었다).
+  - 카드 perception.enemy_marker.cover가 있으면 교전과 물러나기 사이에 엄폐물 뒤 적(갈매기표 없는 마름모) 쪽으로 돌기(cover_turn_ready →
+    turn_to_cover, 쏘지 않는다)를 넣는다. mission.retreat도 있으면 combat_on과 같이 건다(전투 유지 상한 뒤에는 돌지 않는다).
   - 카드 mission.stealth가 있으면 맨 앞에 웅크리기(crouch_due → tap_crouch: 같은 목표에서 진 전투가 deaths번 이어진 뒤(0이면 첫 목숨부터)
     목숨마다 gameplay가 settle_ms 이어지면 전투 밖에서 key를 탭하고(이미 웅크렸으면 건너뜀), 선 자세가 이어지면 다시 탭한다, mission_stealth)를 넣는다. 늘 FAILURE다.
   - 카드 mission.damage가 있으면 피해 반사(bb.damage_reflex.active, mission_damage.DamageReflex) 동안 뒤로 물러나(back_ms)
@@ -65,6 +66,12 @@ def mission_library(card) -> dict[str, dict]:
                                       timeout(breakaway_ms(spec['retreat']), act('combat_breakaway'))))
         branches.append(guard('mission_combat', cond('enemy_engageable'),
                               timeout(engage_ms + 500, act('engage_enemy'))))
+        marker = card.enemy_marker() if hasattr(card, 'enemy_marker') else None
+        if isinstance(marker, dict) and marker.get('cover') is not None:   # 엄폐물 뒤 적 쪽으로 돌기만 한다(쏘지 않는다)
+            ready = cond('cover_turn_ready')
+            if 'retreat' in spec:                                  # 전투 유지 상한 뒤에는 경로 가지와 시점을 다투지 않는다
+                ready = seq('cover_turn_guard', cond('combat_on'), ready)
+            branches.append(guard('mission_cover', ready, act('turn_to_cover')))
         if 'retreat' in spec:
             branches.append(guard('mission_retreat', cond('retreat_ready'),
                                   timeout(retreat_ms(spec['retreat']), act('combat_retreat'))))

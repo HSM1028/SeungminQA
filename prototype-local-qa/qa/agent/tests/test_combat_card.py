@@ -164,6 +164,20 @@ class CombatCardTest(unittest.TestCase):
     def test_chevron_null_is_absent(self):
         self.assertEqual(validate_card(self.with_enemy(chevron=None)), [])
 
+    def test_cover_accepted_and_rejections(self):
+        # 12-05 Head U2: 갈매기표 없는 마름모(엄폐물 뒤 적) 조건
+        cover = {'w_px': [16, 18], 'h_px': [16, 19], 'fill': [0.54, 0.67], 'aspect': [0.75, 1.15]}
+        self.assertEqual(validate_card(self.with_enemy(cover=cover)), [])
+        self.assertEqual(validate_card(self.with_enemy(cover=None)), [])
+        cases = [('not object', [1], 'cover: 객체가 아님'), ('w_px reversed', dict(cover, w_px=[18, 16]), 'cover.w_px'),
+                 ('h_px zero', dict(cover, h_px=[0, 19]), 'cover.h_px'), ('fill over 1', dict(cover, fill=[0.5, 1.2]), 'cover.fill'),
+                 ('aspect one', dict(cover, aspect=[1.0]), 'cover.aspect')]
+        for k in cover:
+            cases.append((f'missing {k}', {kk: v for kk, v in cover.items() if kk != k}, f'cover.{k}'))
+        for label, cov, text in cases:
+            with self.subTest(label=label):
+                self.assertProblem(self.with_enemy(cover=cov), text)
+
     # ---------------------------------------------------------- combat 거부
 
     def test_fire_key_rejections(self):
