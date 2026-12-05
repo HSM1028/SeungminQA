@@ -18,7 +18,8 @@ class TCard:
 
 
 def card(**over) -> TCard:
-    return TCard({'talk_hold': {'idle_ms': 20000, 'max_ms': 180000, **over}})
+    return TCard({'talk_hold': {'idle_ms': 20000, 'max_ms': 180000, 'confirm_ms': 10000, 'block_ms': [60000, 120000, 300000],
+                                **over}})
 
 
 class TalkHoldTest(unittest.TestCase):
@@ -31,7 +32,8 @@ class TalkHoldTest(unittest.TestCase):
         self.h = TalkHold(card(**over), lambda src, kind, data: self.events.append((src, kind, data)))
         self.t = 0                                    # ms
 
-    def tick(self, dt_ms=100, cls='gameplay', press=False, cue=False, combat=False, objective=None, sub=False) -> None:
+    def tick(self, dt_ms=100, cls='gameplay', press=False, cue=False, combat=False, objective=None, sub=False,
+             text='(cue)') -> None:
         self.t += dt_ms
         now = NOW + self.t * MS
         self.bb.set('belief', Belief(cls, cls, 0, 1, 1.0))
@@ -39,6 +41,7 @@ class TalkHoldTest(unittest.TestCase):
             self.bb.set('objective', {'id': objective})
         if press:
             self.bb.set('talk_pressed_ns', now)
+            self.bb.set('mission_prompt', {'text': text, 'tries': 1, 'blocked': {}})
         self.bb.set('obs', Observation(now, self.t, cls, 1.0, {'combat': combat, 'talk_cue': cue, 'talk_sub': sub}))
         self.h.update(self.bb.snapshot(), now, self.bb)
 
@@ -88,7 +91,7 @@ class TalkHoldTest(unittest.TestCase):
     # ------------------------------------------------------------ idle 시계
 
     def test_idle_releases_after_idle_ms_of_gameplay(self):
-        self.tick(press=True)
+        self.tick(press=True, sub=True)
         self.wait(19_900)
         self.assertTrue(self.active())
         self.tick()
@@ -112,7 +115,7 @@ class TalkHoldTest(unittest.TestCase):
         # 26차 247~249초: 다시 시작한 대사는 'Skip Ahead' 없이 자막만 떴다
         self.wait(2000, sub=True)
         self.assertFalse(self.active())
-        self.tick(press=True)
+        self.tick(press=True, sub=True)
         self.wait(19_000)
         self.wait(25_000, sub=True)
         self.assertTrue(self.active())
@@ -122,7 +125,7 @@ class TalkHoldTest(unittest.TestCase):
         self.assertEqual(self.kinds('talk_hold_end')[-1]['reason'], 'idle')
 
     def test_a_new_press_resets_the_idle_clock(self):
-        self.tick(press=True)
+        self.tick(press=True, sub=True)
         self.wait(15_000)
         self.tick(press=True)
         self.wait(15_000)
@@ -130,7 +133,7 @@ class TalkHoldTest(unittest.TestCase):
         self.assertEqual(len(self.kinds('talk_hold_start')), 1)
 
     def test_other_classes_freeze_the_idle_clock(self):
-        self.tick(press=True)
+        self.tick(press=True, sub=True)
         self.wait(15_000)
         self.wait(30_000, cls='cutscene')
         self.assertTrue(self.active())
@@ -177,7 +180,76 @@ class TalkHoldTest(unittest.TestCase):
         self.bb.set('objective', 'x')
         self.bb.set('obs', None)
         self.h.update(self.bb.snapshot(), NOW, self.bb)
-        self.assertEqual(self.bb.get('talk_hold'), {'active': False, 'since_ns': None, 'cause': None, 'idle_ms': 0})
+        self.assertEqual(self.bb.get('talk_hold'), {'active': False, 'since_ns': None, 'cause': None, 'idle_ms': 0,
+                                                    'block': None})
+
+    # ------------------------------------------------------------ 대화 확인(29차 bark)
+
+    def test_bark_press_without_talk_releases_and_blocks_the_cue(self):
+        # 29차 20261205-095131: '[F] Talk' 뒤 위 가운데 한 줄 대사만 뜨고 5.4초마다 다시 눌렀다
+        self.tick(press=True)
+        self.wait(5400)
+        self.tick(press=True)                          # 확인 전 누름은 유지를 늘리지 않는다
+        self.wait(4400)
+        self.assertTrue(self.active())
+        self.tick()
+        self.assertFalse(self.active())
+        self.assertEqual(self.kinds('talk_hold_end'), [{'reason': 'no_talk', 'ms': 10000}])
+        self.assertEqual(self.kinds('prompt_blocked'), [{'text': '(cue)', 'tries': 2, 'block_ms': 60000}])
+        self.assertEqual(self.bb.get('talk_hold')['block'], {'text': '(cue)', 'until_ns': NOW + 70_100 * MS})
+        self.wait(59_900)
+        self.assertIsNotNone(self.bb.get('talk_hold')['block'])
+        self.tick()
+        self.assertIsNone(self.bb.get('talk_hold')['block'])
+
+    def test_repeated_bark_blocks_longer_and_a_talk_or_new_objective_resets(self):
+        # 30분 실행에서 같은 bark를 60초마다 다시 누르지 않게: 60 -> 120 -> 300 -> 300초
+        def bark():
+            self.tick(press=True)
+            self.wait(10_000)
+            return self.kinds('prompt_blocked')[-1]['block_ms']
+        self.assertEqual([bark() for _ in range(4)], [60000, 120000, 300000, 300000])
+        self.tick(press=True, sub=True)                # 대화가 되면 다시 센다
+        self.wait(20_000)
+        self.assertEqual(bark(), 60000)
+        self.assertEqual(bark(), 120000)
+        self.tick(objective='quest:2')                 # 목표가 바뀌어도 다시 센다
+        self.assertEqual(bark(), 60000)
+        self.tick(press=True, text='talk')             # 안내마다 따로 센다
+        self.wait(10_000)
+        self.assertEqual(self.kinds('prompt_blocked')[-1], {'text': 'talk', 'tries': 1, 'block_ms': 60000})
+
+    def test_text_press_blocks_its_text(self):
+        self.tick(press=True, text='talk')
+        self.wait(10_000)
+        self.assertEqual(self.bb.get('talk_hold')['block']['text'], 'talk')
+
+    def test_talk_signs_within_confirm_ms_keep_the_hold(self):
+        # 27차: '(cue)' 뒤 0.4초에 자막, 26차: F 뒤 자막 없이 8.0초 만에 선택지
+        for kw in ({'sub': True}, {'cue': True}, {'cls': 'dialog'}, {'cls': 'cutscene'}):
+            with self.subTest(kw=kw):
+                self.make()
+                self.tick(press=True)
+                self.wait(7900)
+                self.tick(**kw)
+                self.wait(11_000)                      # confirm_ms를 넘겼고 idle_ms(20초)는 안 넘었다
+                self.assertTrue(self.active())
+                self.assertEqual(self.kinds('prompt_blocked'), [])
+
+    def test_confirm_clock_counts_only_gameplay(self):
+        self.tick(press=True)
+        self.wait(9_000)
+        self.wait(30_000, cls='pause_menu')
+        self.wait(900)
+        self.assertTrue(self.active())
+        self.tick()
+        self.assertEqual(self.kinds('talk_hold_end')[-1]['reason'], 'no_talk')
+
+    def test_dialog_start_needs_no_confirmation(self):
+        self.tick(cls='dialog')
+        self.wait(15_000)
+        self.assertTrue(self.active())
+        self.assertIsNone(self.bb.get('talk_hold')['block'])
 
 
 if __name__ == '__main__':

@@ -122,7 +122,7 @@ EVENT_DATA = {
     'route_heading_end': 'id, reason, ms',                 # heading이 끝났다. reason: until|new_bias|halted|released|lost
     'route_stall': 'ms, diff',                             # 전진 중 미니맵 축소 그림이 ms 동안 안 변했다(src bt). diff: 칸당 평균 자릿수 차. 돌아가기를 시작한다
     'prompt_pressed': 'text, tries',                       # press_prompt가 안내를 눌렀다(src bt). tries는 같은 글자를 누른 횟수. press_prompt_cue는 text '(cue)'
-    'prompt_blocked': 'text, tries, block_ms',             # 눌러도 안내가 남아 block_ms 동안 그 글자를 누르지 않는다(src bt)
+    'prompt_blocked': 'text, tries, block_ms',             # 눌러도 안내가 남아(src bt) 또는 누름 뒤 대화가 확인되지 않아(src mission, TalkHold no_talk) block_ms 동안 그 글자를 누르지 않는다
     'combat_start': 'frac',                                # MissionMonitor(src mission). frac는 첫 check의 비율
     'combat_end': 'ms',                                    # 전투가 이어진 시간
     'engage_start': 'yaw, pitch, count',                   # engage_enemy가 교전을 시작했다(src bt). yaw·pitch는 도, count는 보인 적 수
@@ -136,7 +136,7 @@ EVENT_DATA = {
     'loop_heading_exhausted': 'tried, loops, start_m',     # 쓸 오프셋이 다 떨어졌다(loop_heading_rearm까지 더 내지 않는다)
     'loop_heading_rearm': 'cause, after_ms, ends, tried, exhausted',  # 소진 뒤 exhausted_reset_ms가 지났거나(cause time) route_end가 exhausted_reset_ends번 늘어(ends) 실패 기억을 비우고 새 에피소드로 끝을 센다. exhausted는 누적 소진 수
     'talk_hold_start': 'cause, objective',                 # TalkHold(src mission)가 대화 유지를 시작했다. cause press(안내·선택 F)|dialog(선택지 화면), objective는 그때 bb.objective.id
-    'talk_hold_end': 'reason, ms',                         # 대화 유지를 풀었다. reason objective(목표 바뀜)|combat|idle(대화 표시 없이 idle_ms)|max(max_ms 상한)
+    'talk_hold_end': 'reason, ms',                         # 대화 유지를 풀었다. reason objective(목표 바뀜)|combat|idle(대화 표시 없이 idle_ms)|max(max_ms 상한)|no_talk(누름 뒤 confirm_ms 안에 대화 확인 없음, 그 안내를 막는다)
     'damage_reflex_start': 'cause',                        # DamageReflex(src mission)가 피해 반사를 시작했다. cause burn(화상 아이콘)|hp_bar(체력 막대가 새로 떴다)
     'damage_reflex_end': 'reason, ms',                     # 피해 반사를 풀었다. reason done(창 끝)|combat(전투 신호)|left(gameplay가 아님)
     'weapon_draw': 'ms',                                   # draw_weapon(src bt)이 이 전투에서 무기 꺼내기 탭을 보냈다. ms는 전투 시작부터
@@ -353,8 +353,9 @@ CARD_KEYS = {
         '"seek_behind_deg"?: 기본 150, "seek_ms"?: 기본 2000, "seek_turn_max_deg"?: 기본 360, "seek_max_sends"?: 정수 기본 12, '
         '"exhausted_reset_ms"?: 기본 120000, "exhausted_reset_ends"?: 정수 기본 4, "objective_reset_m"?: 기본 100, "stall_ms"?: 기본 75000, "stall_near_m"?: 기본 100} route 잎이 남기는 bb.route_end가 거리 진전 없이 loop_window_ms 안에 loops번 늘거나 '
         '확정 거리 최저가 stall_ms 넘게 안 내려가면(둘 다 마지막 확정 거리가 stall_near_m 이하면 시작하지 않는다) 마커 방위 + offsets_deg 방향의 heading 편향(bb.route_bias mode heading)을 차례로 낸다(LoopHeading), '
-        '"talk_hold"?: {"idle_ms"?: 기본 20000, "max_ms"?: 기본 180000} 안내·선택 키를 누르거나 선택지 화면이 보이면 대화 유지(bb.talk_hold)를 켜고 '
+        '"talk_hold"?: {"idle_ms"?: 기본 20000, "max_ms"?: 기본 180000, "confirm_ms"?: 기본 10000, "block_ms"?: 양수 목록 기본 [60000, 120000, 300000]} 안내·선택 키를 누르거나 선택지 화면이 보이면 대화 유지(bb.talk_hold)를 켜고 '
         '목표가 바뀌거나, 전투 신호가 켜지거나, 대화 표시(선택지 화면·누름·신호 talk_cue·talk_sub) 없이 gameplay로 idle_ms가 지나거나, max_ms가 지나면 푼다. '
+        '누름으로 시작한 유지는 dialog·cutscene·talk_cue·talk_sub로 대화가 확인되지 않은 채 gameplay로 confirm_ms가 지나면 풀고(no_talk) 그 안내를 막는다(같은 목표에서 n번째면 block_ms[n-1], 끝 값에서 멈춤). '
         '유지 동안 task_mission이 제자리에 선다(TalkHold), '
         '"damage"?: {"back_ms"?: 기본 1500, "forward_ms"?: 기본 2500, "refractory_ms"?: 기본 6000} 전투 신호가 꺼진 gameplay에서 신호 burn_cue가 참이거나 '
         'hp_bar가 거짓에서 참으로 바뀌면 피해 반사(bb.damage_reflex)를 back_ms + 1000 + forward_ms 동안 켜고, 그동안 task_mission이 뒤로 물러나 '

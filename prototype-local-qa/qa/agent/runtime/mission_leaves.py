@@ -14,6 +14,8 @@
 확정 목표 거리(objective_dist.stable_m, 낡아도 쓴다: 바로 옆이면 마커가 가려 거리를 못 읽는다)가 cue_m 이하일 때 글자 없이 누른다
 (prompt_cue_near -> press_prompt_cue). 목표 가까이에서 뜬 안내는 그 목표의 대화일 가능성이 크고, 줍기 같은 다른 안내를 눌러도
 금지 화면으로 가지 않는다(빨간 안내 'Break in'·'(Disabled)'는 지각이 deny_ranges로 걸러 prompt_cue가 거짓이다). 차단 키는 '(cue)'다.
+차단은 두 곳에서 온다: bb.mission_prompt.blocked(누른 뒤에도 안내가 남음, 이 잎들이 쓴다)와 bb.talk_hold.block(누름 뒤 대화가 확인되지
+않음, mission_talk.TalkHold가 쓴다: 29차 서 있는 NPC의 '[F] Talk' bark).
 Enter 키(enter·return이 이름에 든 키)는 어떤 경우에도 누르지 않는다.
 """
 from __future__ import annotations
@@ -124,9 +126,19 @@ def _blocked_until(ctx, norm: str) -> Optional[float]:
     return until if isinstance(until, (int, float)) else None
 
 
+def _talk_blocked(ctx, norm: str) -> bool:
+    """TalkHold가 대화 없이 끝난 누름의 안내를 막았다(bb.talk_hold.block)."""
+    hold = ctx.bb.get('talk_hold')
+    block = hold.get('block') if isinstance(hold, dict) else None
+    if not isinstance(block, dict) or block.get('text') != norm:
+        return False
+    until = block.get('until_ns')
+    return isinstance(until, (int, float)) and ctx.now_ns < until
+
+
 def _is_blocked(ctx, norm: str) -> bool:
     until = _blocked_until(ctx, norm)
-    return until is not None and ctx.now_ns < until
+    return (until is not None and ctx.now_ns < until) or _talk_blocked(ctx, norm)
 
 
 def _usable_text(ctx, cfg: dict, entry: Optional[dict]) -> Optional[str]:

@@ -541,7 +541,7 @@ DEFAULT_MISSION = {
                      'seek_behind_deg': 150, 'seek_ms': 2000, 'seek_turn_max_deg': 360, 'seek_max_sends': 12,
                      'exhausted_reset_ms': 120000, 'exhausted_reset_ends': 4, 'objective_reset_m': 100,
                      'stall_ms': 75000, 'stall_near_m': 100},
-    'talk_hold': {'idle_ms': 20000, 'max_ms': 180000},
+    'talk_hold': {'idle_ms': 20000, 'max_ms': 180000, 'confirm_ms': 10000, 'block_ms': [60000, 120000, 300000]},
     'damage': {'back_ms': 1500, 'forward_ms': 2500, 'refractory_ms': 6000},
     'retreat': {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000},
 }
@@ -788,7 +788,12 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                 pos(name, sec, k, False)
         elif name in ('talk_hold', 'damage'):
             for k in DEFAULT_MISSION[name]:
-                pos(name, sec, k, False)
+                if k != 'block_ms':
+                    pos(name, sec, k, False)
+            steps = sec.get('block_ms')
+            if name == 'talk_hold' and 'block_ms' in sec and (
+                    not isinstance(steps, list) or not steps or not all(_num(s) and s > 0 for s in steps)):
+                out.append(f'{w}.talk_hold.block_ms: 양수의 비어 있지 않은 목록이어야 함(n번째 대화 없는 누름의 차단 ms)')
         elif name == 'retreat':
             pos(name, sec, 'max_retreats', True)
             for k in ('run_ms', 'settle_ms', 'hold_max_ms'):
