@@ -646,11 +646,26 @@ class MarkerDistCardTest(unittest.TestCase):
                 self.assertProblem(card({**base, 'retreat': {'heal': {'key': 'x', 'tap_ms': bad}}}, combat=COMBAT,
                                         enemy_marker=ENEMY_MARKER), 'mission.retreat.heal.tap_ms')
 
+    def test_breakaway_values_are_checked(self):
+        base = {'combat': {'fire_key': 'mouse_left'}}
+        ok = card({**base, 'retreat': {'breakaway': {'deaths': 2, 'run_ms': 10000, 'reset_ms': 120000, 'death_ms': 15000}}},
+                  combat=COMBAT, enemy_marker=ENEMY_MARKER)
+        self.assertEqual([p for p in validate_card(ok) if "breakaway" in p], [])
+        for k, bad in (('deaths', 0), ('deaths', 1.5), ('run_ms', 0), ('reset_ms', -1), ('death_ms', 'x')):
+            with self.subTest(k=k, bad=bad):
+                self.assertProblem(card({**base, 'retreat': {'breakaway': {k: bad}}}, combat=COMBAT,
+                                        enemy_marker=ENEMY_MARKER), f'mission.retreat.breakaway.{k}')
+        self.assertProblem(card({**base, 'retreat': {'breakaway': 3}}, combat=COMBAT, enemy_marker=ENEMY_MARKER),
+                           'mission.retreat.breakaway')
+
     def test_cyberpunk_card_retreats_in_combat(self):
         c = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
         retreat = dict(c.mission()['retreat'])
         heal = retreat.pop('heal')
+        ba = retreat.pop('breakaway')
         retreat.pop('note')
+        self.assertEqual({k: v for k, v in ba.items() if k != 'note'},
+                         {'deaths': 2, 'run_ms': 10000, 'reset_ms': 120000, 'death_ms': 15000})   # 12-05 Head(G)
         self.assertEqual(retreat, {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000})
         self.assertEqual((heal['key'], heal['max_taps'], heal['at_ms'], heal['tap_ms']), ('x', 2, [1500, 3000], 150))
         self.assertEqual((heal['hp_frac'], heal['min_gap_ms']), (0.6, 2000))

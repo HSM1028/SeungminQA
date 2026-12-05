@@ -108,9 +108,11 @@ class CyberpunkWiringTest(unittest.TestCase):
     def test_task_mission_starts_with_pitch_restore_then_combat(self):
         # 27차(20261205-091606): 무기를 꺼내고(mission_draw), 겨눌 적이 없으면 물러나고(mission_retreat), 그 밖의 전투 중에는 선다
         # 12-05: 회복(mission_heal)은 전투 시작 뒤 at_ms에 탭하고 늘 FAILURE라 뒤 가지를 끊지 않는다
-        self.assertEqual(names(self.agent.library['task_mission']['children'])[:6],
-                         ['mission_pitch', 'mission_draw', 'mission_heal', 'mission_combat', 'mission_retreat',
-                          'mission_combat_hold'])
+        # 12-05 Head(G): 빠져나가기(mission_breakaway)는 교전 앞이다(달리는 동안 해골이 보여도 서지 않는다)
+        self.assertIsNotNone(self.agent.death_streak)               # 카드 mission.retreat.breakaway가 있어 감시자를 만든다
+        self.assertEqual(names(self.agent.library['task_mission']['children'])[:7],
+                         ['mission_pitch', 'mission_draw', 'mission_heal', 'mission_breakaway', 'mission_combat',
+                          'mission_retreat', 'mission_combat_hold'])
 
     def test_no_control_uses_a_mouse_key(self):
         # 발사 키는 mission.combat.fire_key에만 둔다. controls에 있으면 SLM 행동 목록과 이름으로 누르는 잎에 샌다
