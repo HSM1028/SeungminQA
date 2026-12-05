@@ -632,6 +632,16 @@ class Blackboard:
                                    깊이 지각(DepthPerception)이 view와 함께 한 번에 쓴다. 읽는 쪽은 depth.depth_cues(snap, now_ns)로 view.t_ns 나이를 본다(낡으면 None)
       side_open_left float | None  왼쪽이 트인 정도 0..1(같은 행 바깥 4열 중앙값 m의 1 - m, 클수록 트였다). 생산자·읽는 법은 front_blocked와 같다
       side_open_right float | None 오른쪽(12~15열)이 트인 정도 0..1. 정의는 side_open_left와 같다
+      cover_bearing_deg float | None 가장 가까운 키 큰 장애물(엄폐 후보: 가운데 행과 윗행 grid가 둘 다 >= 0.6)의 방향(도). 프레임 때 정면 기준 0 = 앞, 시계 방향 +, -180..180.
+                                   생산자는 DepthPerception(view와 같은 bb.update). 읽는 쪽은 depth.cover_cues(snap, now_ns, yaw_deg)로 나이를 보고(깊이가 없거나 낡으면 None),
+                                   yaw_deg를 주면 depth_yaw_deg 뒤에 돈 만큼 고친다. 마우스 회전으로 센 world yaw 칸에 5초 기억하므로(yaw 어긋남 실측: 8초 창 p75 20도·p90 38도, 4초 창 p75 10도·p90 19도) 뒤쪽 반원은 최근에 돌아본 적이 있어야 채워진다.
+                                   칸의 나이는 읽는 쪽 now가 아니라 깊이 프레임 시각부터 재므로, view 신선도 1초와 겹쳐 읽는 쪽이 보는 칸은 최대 약 6초(5초 + 1초) 묵은 것일 수 있다.
+                                   기억한 칸은 그걸 본 뒤 이동 키를 합쳐 2초 넘게 누르면 낡은 것으로 본다. 카드에 controls.look.units_per_degree가 없으면 기억 없이 지금 프레임만 본다
+      cover_dist_rel float | None  그 장애물까지의 상대 거리 1 / tall. 1.0쯤이 발밑 앞 바닥 기준이고 작을수록 가깝다. 생산자·읽는 법은 cover_bearing_deg와 같다
+      retreat_open_deg float | None 뒤쪽 반원(|방향| >= 90도)에서 가장 트인 방향(도, 기준·부호는 cover_bearing_deg와 같다). 기억이 없으면 None(yaw가 없으면 늘 None). 생산자·읽는 법은 cover_bearing_deg와 같다
+      retreat_open   float | None  그 후퇴 방향 칸의 트임 0..1(소수 셋째 자리, retreat_open_deg와 함께 None). 뒤쪽이 다 막혀도 방향은 가장 트인 쪽으로 나오지만 이 값이 낮다.
+                                   눈으로 본 결과 0.4 이하는 모두 벽이나 차였다. 방향이 아니라 yaw 보정으로 옮기지 않는다
+      depth_yaw_deg float | None  view 프레임 때 몸 yaw(마우스 회전 합 / 도당 단위, 시계 방향 +, 한계 없음). yaw를 못 얻으면 None. cover_cues가 방향 보정에 쓴다
       place_vec      dict | None   장면 서술자 {'t_ns', 'frame_id', 'vec': float32 (D,)}. 지각 스레드가 쓰고 MapMonitor가 읽는다
       cues           dict          {kind: {'t_ns','x','z','dist','heading','u','v','area'}} 마지막으로 확정된 표지 관측.
                                    표지 감시자가 쓰고 접근 잎이 읽는다(읽는 쪽이 t_ns로 나이를 본다)

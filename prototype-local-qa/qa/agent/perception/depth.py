@@ -5,6 +5,7 @@ bb['view'] = {'t_ns': 프레임 시각, 'frame_id': int, 'strips': [float × N],
 (통째로 바꿔 쓴다). strips[k]는 왼쪽부터 k번째 세로 띠에서 가장 먼 곳의 점수(0..1, 클수록 멀다)다.
 grid[r][c]는 위에서 r번째·왼쪽에서 c번째 칸의 상대 역깊이다(grid_from_disparity. 약 1이면 발밑 앞 바닥만큼 가깝고, 클수록 가깝고, 0에 가까우면 멀다).
 view와 함께 한 번에 쓰는 키: front_blocked(bool, 앞이 막혔다), side_open_left·side_open_right(0..1, 클수록 그쪽이 트였다). cues_from_grid가 만들고 depth_cues가 나이를 보며 읽는다.
+같은 때 쓰는 엄폐·후퇴 키: cover_bearing_deg·cover_dist_rel(가장 가까운 키 큰 장애물의 방향·상대 거리), retreat_open_deg(뒤쪽 반원에서 가장 트인 방향), retreat_open(그 칸의 트임 0..1), depth_yaw_deg(프레임 때의 몸 yaw). DepthRing이 마우스 yaw 칸에 5초 기억해 만들고 cover_cues가 나이를 보며 읽는다.
 
 torch와 transformers는 DepthModel 안에서만 늦게 가져온다. 이 모듈을 가져오는 것만으로는 올라오지 않는다.
 """
@@ -13,7 +14,7 @@ from __future__ import annotations
 import math
 import threading
 from collections import deque
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import numpy as np
 
@@ -34,6 +35,17 @@ CUE_MAX_AGE_MS = 1000
 """view의 t_ns가 now에서 이보다 낡았으면 depth_cues는 None을 준다."""
 CUE_FUTURE_TOL_MS = 50
 """view의 t_ns가 now보다 이만큼까지 미래인 것은 신선하게 본다(스냅샷이 틱의 now 뒤에 찍혀 view가 조금 앞설 수 있다). 더 미래면 None이다."""
+COVER_MIN = 0.6
+"""가운데 행(rows // 2)과 그 윗행의 grid 값이 둘 다 이 이상인 열은 키 큰 장애물(엄폐 후보)이다."""
+RING_BIN_DEG = 10.0
+"""DepthRing이 world yaw를 나누는 칸의 폭(도)."""
+RING_MAX_AGE_MS = 5000
+"""DepthRing의 칸이 now보다 이만큼 넘게 낡았으면 cues가 쓰지 않는다(minimap 회전과 견준 yaw 어긋남: 8초 창 p75 20도·p90 38도, 4초 창 p75 10도·p90 19도라 5초로 줄였다).
+나이는 읽는 쪽의 now가 아니라 깊이 프레임 시각(칸의 t_ns)부터 잰다. 읽는 쪽 view는 CUE_MAX_AGE_MS(1초)까지 신선하게 보므로 읽는 쪽이 보는 칸은 최대 약 6초(5초 + 1초) 묵은 것일 수 있다."""
+RING_MOVE_MAX_MS = 2000
+"""DepthRing의 칸을 본 뒤 이동 키를 누른 시간이 합쳐서 이보다 길면 그 칸은 낡은 것으로 본다(몸이 많이 움직여 기억이 안 맞는다)."""
+LOOK_SETTLE_MS = 150
+"""프레임 시각 앞 이 안에 시점 회전이 있었으면 그 화면은 아직 안 돌았을 수 있어 DepthRing에 넣지 않는다."""
 
 _WINDOW = 200  # 추론 시간은 최근 이만큼만 남긴다
 _EPS = 1e-6
@@ -117,14 +129,8 @@ def depth_cues(snap, now_ns: int, max_age_ms: float = CUE_MAX_AGE_MS) -> dict:
     'front'는 bb 키가 아니라 신선한 view['grid']에서 front_score(grid)로 그때그때 구한다(grid가 없거나 모양이 틀리거나 유한하지 않으면 None).
     """
     none = {'front_blocked': None, 'side_open_left': None, 'side_open_right': None, 'front': None}
-    view = snap.get('view')
-    if not isinstance(view, dict):
-        return none
-    t_ns = view.get('t_ns')
-    if not isinstance(t_ns, int) or isinstance(t_ns, bool):
-        return none
-    age_ms = (now_ns - t_ns) / 1e6
-    if age_ms < -CUE_FUTURE_TOL_MS or age_ms > max_age_ms:
+    view = _fresh_view(snap, now_ns, max_age_ms)
+    if view is None:
         return none
     blocked = snap.get('front_blocked')
     out: dict = {'front_blocked': blocked if isinstance(blocked, bool) else None}
@@ -136,6 +142,123 @@ def depth_cues(snap, now_ns: int, max_age_ms: float = CUE_MAX_AGE_MS) -> dict:
     for key in ('side_open_left', 'side_open_right'):
         v = snap.get(key)
         out[key] = v if (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)) else None
+    return out
+
+
+def _fresh_view(snap, now_ns: int, max_age_ms: float) -> Optional[dict]:
+    """snap['view']가 dict이고 t_ns가 int(bool 아님)이며 나이가 -CUE_FUTURE_TOL_MS..max_age_ms 안이면 그 view, 아니면 None(depth_cues·cover_cues가 같이 쓴다)."""
+    view = snap.get('view')
+    if not isinstance(view, dict):
+        return None
+    t_ns = view.get('t_ns')
+    if not isinstance(t_ns, int) or isinstance(t_ns, bool):
+        return None
+    age_ms = (now_ns - t_ns) / 1e6
+    if age_ms < -CUE_FUTURE_TOL_MS or age_ms > max_age_ms:
+        return None
+    return view
+
+
+def _wrap180(deg: float) -> float:
+    """각도를 (-180, 180]로 접는다."""
+    y = (deg + 180.0) % 360.0 - 180.0
+    return 180.0 if y == -180.0 else y
+
+
+def _num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def column_cues(grid, hfov_deg: float) -> list[tuple[float, float, float]]:
+    """grid의 열마다 (angle_deg, open, tall)을 낸다.
+
+    angle_deg = ((c + 0.5) / cols - 0.5) * hfov_deg라 0이 화면 가운데, 오른쪽이 양수다.
+    m = rows // 2일 때 near = max(grid[m][c], grid[m-1][c]), open = clip(1 - near, 0, 1), tall = min(grid[m][c], grid[m-1][c])다.
+    rows가 2보다 작으면 가운데 행 하나로 둘 다 구한다.
+    """
+    rows = len(grid)
+    m = rows // 2
+    mid = [float(v) for v in grid[m]]
+    up = [float(v) for v in grid[m - 1]] if rows >= 2 else mid
+    cols = len(mid)
+    out = []
+    for c in range(cols):
+        near = max(mid[c], up[c])
+        out.append((((c + 0.5) / cols - 0.5) * hfov_deg, min(1.0, max(0.0, 1.0 - near)), min(mid[c], up[c])))
+    return out
+
+
+class DepthRing:
+    """열 단서(트임·키 큰 정도)를 몸 yaw(world 각도) 칸에 짧게 기억한다. 카메라는 앞 hfov만 보므로 뒤쪽 반원은 돌아본 적이 있어야 채워진다.
+
+    칸은 bin_deg 폭이고 칸 번호는 floor(world / bin_deg)다(world = wrap180(yaw + 열 각도), 정확히 180.0은 -180도 칸으로 접는다). 한 프레임에서 한 칸에 열이 여럿 들어오면 open은 최솟값, tall은 최댓값을 둔다.
+    칸에는 (t_ns, open, tall, 그때까지 누적 이동 ms)를 덮어쓴다. 스레드 안전하지 않다(DepthPerception.step의 잠금 안에서만 쓴다).
+    """
+
+    def __init__(self, bin_deg: float = RING_BIN_DEG) -> None:
+        self._bin = float(bin_deg)
+        self._bins: dict[int, tuple[int, float, float, float]] = {}
+
+    def clear(self) -> None:
+        self._bins.clear()
+
+    def add(self, t_ns: int, yaw_deg: float, grid, hfov_deg: float, odo_ms: float = 0.0) -> None:
+        """프레임 한 장(t_ns, 그때 몸 yaw_deg)의 열 단서를 칸에 덮어쓴다. odo_ms는 그때까지의 누적 이동 ms다."""
+        seen: dict[int, tuple[float, float]] = {}
+        for angle, open_, tall in column_cues(grid, hfov_deg):
+            # _wrap180이 정확히 180.0을 줄 수 있어, 180도 칸이 -180도 칸과 따로 생기지 않게 [-180, 180)로 접어 번호를 매긴다
+            k = math.floor(((_wrap180(yaw_deg + angle) + 180.0) % 360.0) / self._bin) - round(180.0 / self._bin)
+            if k in seen:
+                seen[k] = (min(seen[k][0], open_), max(seen[k][1], tall))
+            else:
+                seen[k] = (open_, tall)
+        for k, (open_, tall) in seen.items():
+            self._bins[k] = (int(t_ns), open_, tall, float(odo_ms))
+
+    def cues(self, t_ns: int, yaw_deg: float, max_age_ms: float = RING_MAX_AGE_MS,
+             odo_ms: float = 0.0, move_max_ms: float = RING_MOVE_MAX_MS) -> dict:
+        """지금 몸 yaw_deg 기준의 {'cover_bearing_deg', 'cover_dist_rel', 'retreat_open_deg', 'retreat_open'}. 없으면 값이 None이다.
+
+        나이((t_ns - 칸 t_ns)/1e6)가 -CUE_FUTURE_TOL_MS..max_age_ms 안이고, 그 칸을 본 뒤 이동한 시간(odo_ms - 칸의 값)이 move_max_ms 이하인 칸만 쓴다.
+        rel = wrap180(칸 가운데 - yaw_deg)(오른쪽 양수). retreat_open_deg는 |rel| >= 90인 칸 가운데 open이 가장 큰 칸의 rel이다(같으면 180도에 가까운 쪽). retreat_open은 그 칸의 open을 round(.., 3)한 값이다(뒤가 다 막혀도 방향은 나오지만 이 값이 낮다).
+        cover는 tall >= COVER_MIN인 칸 가운데 tall이 가장 큰(가장 가까운) 칸이고, cover_bearing_deg = rel, cover_dist_rel = 1 / tall이다.
+        """
+        retreat: Optional[tuple] = None
+        cover: Optional[tuple] = None
+        for k, (bin_t, open_, tall, bin_odo) in self._bins.items():
+            age_ms = (t_ns - bin_t) / 1e6
+            if age_ms < -CUE_FUTURE_TOL_MS or age_ms > max_age_ms or odo_ms - bin_odo > move_max_ms:
+                continue
+            rel = _wrap180((k + 0.5) * self._bin - yaw_deg)
+            if abs(rel) >= 90.0 and (retreat is None or (open_, abs(rel)) > retreat[0]):
+                retreat = ((open_, abs(rel)), rel, open_)
+            if tall >= COVER_MIN and (cover is None or tall > cover[0]):
+                cover = (tall, rel)
+        return {'cover_bearing_deg': round(cover[1], 1) if cover else None,
+                'cover_dist_rel': round(1.0 / cover[0], 3) if cover else None,
+                'retreat_open_deg': round(retreat[1], 1) if retreat else None,
+                'retreat_open': round(retreat[2], 3) if retreat else None}
+
+
+def cover_cues(snap, now_ns: int, yaw_deg: Optional[float] = None, max_age_ms: float = CUE_MAX_AGE_MS) -> dict:
+    """snap(bb.snapshot())의 엄폐·후퇴 신호 {'cover_bearing_deg', 'cover_dist_rel', 'retreat_open_deg', 'retreat_open'}. 믿을 수 없으면 값이 None이다.
+
+    view가 신선하지 않으면(depth_cues와 같은 규칙) 모두 None이다. 유한한 수(bool 아님)가 아닌 값은 None이다.
+    yaw_deg(지금 몸 yaw)가 유한한 수이고 snap['depth_yaw_deg']도 유한한 수면 두 방향(cover_bearing_deg, retreat_open_deg)에
+    wrap180(depth_yaw_deg - yaw_deg)를 더해 프레임 뒤에 돈 만큼 고친다. 거리·retreat_open은 방향이 아니라 옮기지 않는다.
+    """
+    out = {'cover_bearing_deg': None, 'cover_dist_rel': None, 'retreat_open_deg': None, 'retreat_open': None}
+    if _fresh_view(snap, now_ns, max_age_ms) is None:
+        return out
+    for key in out:
+        v = snap.get(key)
+        out[key] = float(v) if _num(v) else None
+    depth_yaw = snap.get('depth_yaw_deg')
+    if _num(yaw_deg) and _num(depth_yaw):
+        shift = _wrap180(depth_yaw - yaw_deg)
+        for key in ('cover_bearing_deg', 'retreat_open_deg'):
+            if out[key] is not None:
+                out[key] = round(_wrap180(out[key] + shift), 1)
     return out
 
 
@@ -390,13 +513,20 @@ class DepthPerception:
     그 적재는 스레드 안에서 처음 step()이 할 때 한 번 한다. 모델이 DepthUnavailable을 던지면
     available이 False가 되고 그 뒤로 step()은 None, start()는 스레드를 시작하지 않는다.
     step()은 그 밖의 예외를 밖으로 던지지 않고 오류 수만 센다.
+
+    yaw는 선택이다. () -> (yaw_deg, last_look_ns) 또는 (yaw_deg, last_look_ns, moving: bool) 또는 None을 돌려주는 함수로,
+    yaw_deg는 마우스 회전으로 센 몸 yaw(시계 방향 양수), last_look_ns는 마지막 시점 회전 시각, moving은 이동 키를 누르는 중인가다(2개짜리는 False).
+    step()은 프레임을 받자마자(추론 전) 이것을 부르고, 던지면 None으로 보고 오류로 센다. yaw가 있고 프레임 앞 LOOK_SETTLE_MS 안에 회전이 없었으면
+    그 프레임의 열 단서를 DepthRing에 넣고, 어느 쪽이든 링에서 엄폐·후퇴 신호를 뽑아 view와 같이 쓴다(cover_bearing_deg, cover_dist_rel, retreat_open_deg, retreat_open, depth_yaw_deg).
+    yaw가 없으면 링 없이 지금 프레임만으로 cover를 내고 retreat_open_deg는 None이다.
+    이동 계수(_move_ms)는 yaw가 있는 연속한 두 걸음 사이에서 앞 걸음이 moving이었으면 그 프레임 간격(1000 ms로 자름)을 더한다.
     """
 
     def __init__(self, source: FrameSource, bb: Blackboard, model: Any = None,
                  clock: Clock = default_clock, emit: Emit = null_emit, hz: float = 5.0,
                  strips: int = 16, hfov_deg: float = 107.5, event_hz: float = 2.0,
                  model_name: str = MODEL_NAME, short_side: int = SHORT_SIDE, grid: tuple = GRID,
-                 fp16: bool = True) -> None:
+                 fp16: bool = True, yaw: Optional[Callable[[], Any]] = None) -> None:
         if hz <= 0:
             raise ValueError('hz는 0보다 커야 한다')
         if event_hz <= 0:
@@ -418,6 +548,11 @@ class DepthPerception:
         self._strips = int(strips)
         self._grid = (grid[0], grid[1])
         self._hfov_deg = float(hfov_deg)
+        self._yaw = yaw
+        self._ring = DepthRing()
+        self._move_ms = 0.0
+        self._prev_moving: Optional[bool] = None     # 앞 걸음에 yaw가 있었으면 그때의 moving, 없었으면 None
+        self._prev_t_ns = 0
         self._period_ns = int(1e9 / hz)
         self._event_period_ns = int(1e9 / event_hz)
         self._lock = threading.RLock()
@@ -454,6 +589,7 @@ class DepthPerception:
             if frame is None or frame.frame_id == self._last_frame_id:
                 return None
             self._last_frame_id = frame.frame_id
+            yaw = self._read_yaw(int(frame.t_ns))
             began = self._clock()
             try:
                 infer_view = getattr(self._model, 'infer_view', None)
@@ -475,7 +611,7 @@ class DepthPerception:
             self._times.append(ms)
             view = {'t_ns': int(frame.t_ns), 'frame_id': int(frame.frame_id),
                     'strips': values, 'grid': cells, 'hfov_deg': self._hfov_deg}
-            self._bb.update({'view': view, **cues_from_grid(cells)})
+            self._bb.update({'view': view, **cues_from_grid(cells), **self._cover(frame, cells, yaw)})
             self._processed += 1
             if self._last_event_ns is None or now - self._last_event_ns >= self._event_period_ns:
                 self._last_event_ns = now
@@ -485,6 +621,49 @@ class DepthPerception:
                 except Exception as ex:
                     self._fail(ex)
             return view
+
+    def _read_yaw(self, t_ns: int) -> Optional[tuple[float, int]]:
+        """yaw 함수를 불러 (yaw_deg, last_look_ns)를 낸다. 함수가 없거나 None이거나 모양이 틀리면 None, 던지면 None이고 오류로 센다.
+
+        yaw가 있으면 이동 계수도 갱신한다: 앞 걸음에도 yaw가 있었고 그때 moving이었으면 프레임 간격(0..1000 ms)을 더하고, 이번 걸음의 moving·t_ns를 기억한다.
+        yaw가 없으면 앞 걸음 기억을 지운다(간격을 걸은 시간으로 세지 않는다).
+        """
+        got = None
+        if self._yaw is not None:
+            try:
+                got = self._yaw()
+            except Exception as ex:
+                self._fail(ex)
+        if (not isinstance(got, (tuple, list)) or len(got) not in (2, 3) or not _num(got[0]) or not _num(got[1])):
+            self._prev_moving = None
+            return None
+        if self._prev_moving:
+            self._move_ms += min(1000.0, max(0.0, (t_ns - self._prev_t_ns) / 1e6))
+        self._prev_moving = bool(got[2]) if len(got) == 3 else False
+        self._prev_t_ns = t_ns
+        return float(got[0]), int(got[1])
+
+    def _cover(self, frame, cells, yaw: Optional[tuple[float, int]]) -> dict:
+        """view와 같이 쓸 {'cover_bearing_deg', 'cover_dist_rel', 'retreat_open_deg', 'retreat_open', 'depth_yaw_deg'}. 계산이 틀리면 값이 None이고 오류로 센다."""
+        out = {'cover_bearing_deg': None, 'cover_dist_rel': None, 'retreat_open_deg': None, 'retreat_open': None,
+               'depth_yaw_deg': yaw[0] if yaw is not None else None}
+        t_ns = int(frame.t_ns)
+        try:
+            if yaw is not None:
+                if yaw[1] <= t_ns - LOOK_SETTLE_MS * 1e6:        # 프레임 때 카메라가 서 있었다
+                    self._ring.add(t_ns, yaw[0], cells, self._hfov_deg, self._move_ms)
+                out.update(self._ring.cues(t_ns, yaw[0], odo_ms=self._move_ms))
+            else:
+                best = None
+                for angle, _open, tall in column_cues(cells, self._hfov_deg):
+                    if tall >= COVER_MIN and (best is None or tall > best[1]):
+                        best = (angle, tall)
+                if best is not None:
+                    out['cover_bearing_deg'] = round(best[0], 1)
+                    out['cover_dist_rel'] = round(1.0 / best[1], 3)
+        except Exception as ex:
+            self._fail(ex)
+        return out
 
     # ------------------------------------------------------------ 스레드
 
