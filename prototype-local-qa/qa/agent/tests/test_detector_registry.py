@@ -155,6 +155,23 @@ class ThreatClauseTest(unittest.TestCase):
             self.assertIn('true 또는 false', ' '.join(validate_card(self.card({'enabled': 1}))))
 
 
+class RtdetrLinkTest(unittest.TestCase):
+    """link=true는 적 표시(enemy_marker)와 잇는다. 없으면 Agent 시작이 아니라 카드 검증에서 알린다."""
+
+    ENTRY = {'detector': 'rtdetr', 'model_dir': 'C:/models/rtdetr', 'link': True}
+
+    def test_link_without_enemy_marker_is_a_card_problem(self):
+        data = small(one('enemy', dict(self.ENTRY)))
+        self.assertNotIn('enemy_marker', data['perception'])
+        self.assertEqual(validate_card(data), ['perception.concepts.enemy: rtdetr의 link는 enemy_marker가 필요함'])
+
+    def test_link_with_enemy_marker_or_without_link_passes(self):
+        data = raw_card()                                       # 사이버펑크 카드는 hsv_marker가 있다
+        data['perception']['concepts']['enemy']['detectors'].append(dict(self.ENTRY))
+        self.assertEqual(validate_card(data), [])
+        self.assertEqual(validate_card(small(one('enemy', {**self.ENTRY, 'link': False}))), [])
+
+
 class PluginTest(unittest.TestCase):
     def setUp(self):
         registry.register('fake_box', ('enemy', 'ally'),

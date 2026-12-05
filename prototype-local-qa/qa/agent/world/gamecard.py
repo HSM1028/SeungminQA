@@ -333,6 +333,10 @@ def _check_perception(spec: Any, out: list[str], screen: Any = None, states: Any
         _check_combat(spec['hp_bar'], out, 'perception.hp_bar')
     if spec.get('enemy_marker') is not None:
         _check_enemy_marker(spec['enemy_marker'], out)
+    else:       # rtdetr의 link는 적 표시와 잇는다. 없으면 Agent를 만들 때에야 ValueError가 난다
+        for concept, section in (spec.get('concepts') or {}).items():
+            if any(e.get('detector') == 'rtdetr' and e.get('link') is True for e in section['detectors']):
+                out.append(f'perception.concepts.{concept}: rtdetr의 link는 enemy_marker가 필요함')
     if spec.get('prompt_cue') is not None:
         _check_prompt_cue(spec['prompt_cue'], out)
     if spec.get('talk_cue') is not None:
