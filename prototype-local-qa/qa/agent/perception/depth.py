@@ -162,6 +162,89 @@ def _ref(d: np.ndarray) -> float:
     return float(np.median(d[r0:max(int(h * 0.97), r0 + 1), c0:max(int(w * 0.65), c0 + 1)])) + _EPS
 
 
+def _pack(groups: list) -> tuple:
+    """평평한 색인 묶음 목록을 (색인[n, 최대 길이], 빈칸 마스크, 묶음 길이)로 채운다."""
+    cnt = np.array([len(g) for g in groups], dtype=np.int64)
+    ix = np.zeros((len(groups), int(cnt.max())), dtype=np.int64)
+    for i, g in enumerate(groups):
+        ix[i, :len(g)] = g
+    return ix, np.arange(ix.shape[1])[None, :] >= cnt[:, None], cnt
+
+
+def _rows_quantile(d, group: tuple, q: float):
+    """d(1차원 float64 텐서)에서 묶음마다 q 분위수를 정렬 한 번으로 구한다. 정의는 np.median(q=0.5)·np.quantile(선형 보간)과 같다."""
+    ix, mask, cnt = group
+    v = d[ix].masked_fill(mask, float('inf')).sort(dim=1).values
+    pos = (cnt - 1).double() * q                    # numpy 선형 방식의 가상 색인 (n - 1) * q와 같은 식·같은 연산 순서
+    lo = pos.floor().long()
+    hi = pos.ceil().long()
+    a = v.gather(1, lo[:, None])[:, 0]
+    b = v.gather(1, hi[:, None])[:, 0]
+    if q == 0.5:
+        return (a + b) * 0.5
+    gamma = pos - lo.double()
+    diff = b - a
+    import torch
+    return torch.where(gamma < 0.5, a + diff * gamma, b - diff * (1.0 - gamma))
+
+
+class ViewPost:
+    """strips_from_disparity + grid_from_disparity를 텐서 위에서(GPU면 GPU에서) 한 번에 하는 후처리.
+
+    (h, w) 2차원 텐서를 받아 (strips, grid)를 낸다. 두 CPU 함수와 같은 정의다(띠·칸 경계, 낮은 5 % 분위수, ref 중앙값 + _EPS,
+    NaN·inf는 0, float64 계산, grid는 _EPS 아래로 내린 ref로 나눠 0..GRID_MAX로 자르고 소수 셋째 자리까지 반올림, strips는 0..1).
+    칸·띠·ref의 색인은 만들 때 한 번 정하고, 텐서를 처음 받은 장치에 한 번 올린다. CPU로 돌아오는 것은 strips + rows*cols개의 수뿐이다.
+    torch는 호출할 때 가져온다.
+    """
+
+    def __init__(self, h: int, w: int, strips: int = 16, cols: int = GRID[0], rows: int = GRID[1],
+                 top: float = 0.12, bottom: float = 0.90) -> None:
+        self.h, self.w, self.strips, self.cols, self.rows = h, w, strips, cols, rows
+        flat = np.arange(h * w).reshape(h, w)
+        cells = []
+        for r in range(rows):
+            r0 = min(int(h * r / rows), h - 1)
+            band = flat[r0:max(int(h * (r + 1) / rows), r0 + 1)]
+            for c in range(cols):
+                c0 = min(int(w * c / cols), w - 1)
+                cells.append(band[:, c0:max(int(w * (c + 1) / cols), c0 + 1)].ravel())
+        t0 = min(int(h * top), h - 1)
+        body = flat[t0:max(int(h * bottom), t0 + 1)]
+        bands = []
+        for k in range(strips):
+            lo = min(int(w * k / strips), w - 1)
+            bands.append(body[:, lo:max(int(w * (k + 1) / strips), lo + 1)].ravel())
+        r0 = min(int(h * 0.85), h - 1)
+        c0 = min(int(w * 0.35), w - 1)
+        ref = [flat[r0:max(int(h * 0.97), r0 + 1), c0:max(int(w * 0.65), c0 + 1)].ravel()]
+        self._host = {'cells': _pack(cells), 'strips': _pack(bands), 'ref': _pack(ref)}
+        self._on: dict = {}
+
+    def _groups(self, device) -> dict:
+        got = self._on.get(device)
+        if got is None:
+            import torch
+            got = {k: tuple(torch.as_tensor(a, device=device) for a in v) for k, v in self._host.items()}
+            self._on[device] = got
+        return got
+
+    def __call__(self, disp) -> tuple[list[float], list[list[float]]]:
+        import torch
+        if tuple(disp.shape) != (self.h, self.w):
+            raise ValueError(f'ViewPost는 {(self.h, self.w)} 텐서용이다: {tuple(disp.shape)}')
+        g = self._groups(disp.device)
+        d = torch.nan_to_num(disp.reshape(-1).double(), nan=0.0, posinf=0.0, neginf=0.0)
+        ref = _rows_quantile(d, g['ref'], 0.5)[0] + _EPS
+        grid = (_rows_quantile(d, g['cells'], 0.5) / torch.clamp(ref, min=_EPS)).clamp(0.0, GRID_MAX)
+        strips = (1.0 - _rows_quantile(d, g['strips'], 0.05) / ref).clamp(0.0, 1.0)
+        out = torch.cat([strips, grid, ref.reshape(1)]).cpu().numpy()   # ref도 한 번에 가져와 동기화를 늘리지 않는다
+        if out[-1] == 0.0:
+            raise ValueError('ref가 0이다(CPU 경로의 ZeroDivisionError와 같은 경우)')
+        n, cols = self.strips, self.cols
+        return ([float(x) for x in out[:n]],
+                [[round(float(x), 3) for x in out[n + r * cols:n + (r + 1) * cols]] for r in range(self.rows)])
+
+
 class DepthModel:
     """Depth Anything V2 계열 깊이 모델. 처음 infer()(또는 load())를 부를 때 적재한다.
 
@@ -169,12 +252,24 @@ class DepthModel:
     전처리(줄이기·정규화)는 HF 이미지 처리기(PIL·CPU) 대신 GPU 텐서로 하고, 모델은 fp16이면 .half()로 직접 돌린다
     (autocast는 쓰지 않는다. 오프라인 추론 15.5 -> 6.0 ms, 출력은 거의 같다). 정규화 평균·표준편차만 처리기 설정에서 읽는다.
     GPU가 없거나 가져오기·적재에 실패하면 DepthUnavailable을 던진다.
+
+    infer_view(image, strips, cols, rows)는 같은 전처리·모델 뒤에 후처리(ViewPost)까지 GPU에서 하고 (strips, grid)만 CPU로 가져온다.
+    cuda_graph가 True이면 모델 순전파를 CUDA 그래프로 한 번 잡아 두고 되풀이한다(입력 모양이 바뀌면 다시 잡는다).
+    잡기가 실패하면 그 뒤로는 늘 즉시 실행으로 돌고 graph_fallback_reason에 이유가 남는다. infer()(오프라인 재생용)는 늘 즉시 실행이다.
     """
 
-    def __init__(self, model_name: str = MODEL_NAME, short_side: int = SHORT_SIDE, fp16: bool = True) -> None:
+    def __init__(self, model_name: str = MODEL_NAME, short_side: int = SHORT_SIDE, fp16: bool = True,
+                 cuda_graph: bool = True) -> None:
         self._name = model_name
         self._short_side = int(short_side)
         self._fp16 = fp16
+        self._cuda_graph = bool(cuda_graph)
+        self.graph_fallback_reason: Optional[str] = None
+        self._graph: Any = None
+        self._graph_shape: Optional[tuple] = None
+        self._static_in: Any = None
+        self._static_out: Any = None
+        self._posts: dict = {}
         self._torch: Any = None
         self._mean: Any = None
         self._std: Any = None
@@ -208,8 +303,17 @@ class DepthModel:
         self._torch, self._mean, self._std, self._model = torch, mean, std, model
         self.load_ms = (time.perf_counter() - began) * 1000
 
-    def infer(self, image: np.ndarray) -> np.ndarray:
-        self.load()
+    @property
+    def graph_active(self) -> Optional[bool]:
+        """True: 잡아 둔 CUDA 그래프를 되풀이 중. False: 꺼졌거나 즉시 실행으로 물러났다. None: 아직 돌지 않았다."""
+        if self._graph is not None:
+            return True
+        if not self._cuda_graph or self.graph_fallback_reason is not None:
+            return False
+        return None
+
+    def _preprocess(self, image: np.ndarray):
+        """RGB uint8 프레임을 모델 입력 텐서(1, 3, th, tw. fp16이면 half)로 만든다. 전처리는 GPU에서 한다."""
         torch = self._torch
         img = np.asarray(image)
         if img.dtype != np.uint8:
@@ -226,14 +330,63 @@ class DepthModel:
             x = (x - self._mean) / self._std
             if self._fp16:
                 x = x.half()
+        return x
+
+    def infer(self, image: np.ndarray) -> np.ndarray:
+        self.load()
+        with self._torch.inference_mode():
+            x = self._preprocess(image)
             out = self._model(pixel_values=x).predicted_depth
             return out[0].float().cpu().numpy()
+
+    def infer_view(self, image: np.ndarray, strips: int, cols: int, rows: int) -> tuple[list[float], list[list[float]]]:
+        """infer()와 같은 전처리·순전파 뒤 ViewPost까지 GPU에서 하고 (strips, grid)를 낸다(strips_from_disparity·grid_from_disparity와 같은 값)."""
+        self.load()
+        with self._torch.inference_mode():
+            d = self._forward(self._preprocess(image))[0].float()
+            key = (int(d.shape[0]), int(d.shape[1]), strips, cols, rows)
+            post = self._posts.get(key)
+            if post is None:
+                post = self._posts[key] = ViewPost(key[0], key[1], strips, cols, rows)
+            return post(d)
+
+    def _forward(self, x):
+        """모델 순전파(1, th, tw 출력). CUDA 그래프가 켜져 있고 안 깨졌으면 그래프로, 아니면 즉시 실행으로 돈다. 절대 던지지 않는 쪽으로 물러난다."""
+        if self._cuda_graph and self.graph_fallback_reason is None:
+            try:
+                if self._graph is None or self._graph_shape != tuple(x.shape):
+                    self._capture(x)
+                self._static_in.copy_(x)
+                self._graph.replay()
+                return self._static_out
+            except Exception as ex:
+                self._graph = self._static_in = self._static_out = self._graph_shape = None
+                self.graph_fallback_reason = f'{type(ex).__name__}: {ex}'
+        return self._model(pixel_values=x).predicted_depth
+
+    def _capture(self, x) -> None:
+        """x와 같은 모양의 정적 입력으로 곁 스트림에서 몇 번 돌려 데운 뒤 순전파를 CUDA 그래프로 잡는다."""
+        torch = self._torch
+        self._graph = self._static_in = self._static_out = self._graph_shape = None  # 이전 그래프의 메모리를 먼저 놓는다
+        static_in = torch.zeros(tuple(x.shape), dtype=torch.half if self._fp16 else torch.float32, device=x.device)
+        static_in.copy_(x)
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            for _ in range(3):
+                self._model(pixel_values=static_in)
+        torch.cuda.current_stream().wait_stream(side)
+        graph = torch.cuda.CUDAGraph()
+        # thread_local: 잡는 동안 다른 스레드(장소 인코더 등)의 CUDA 호출이 잡기를 깨뜨리거나 실패시키지 않게 한다
+        with torch.cuda.graph(graph, capture_error_mode='thread_local'):
+            out = self._model(pixel_values=static_in).predicted_depth
+        self._graph, self._static_in, self._static_out, self._graph_shape = graph, static_in, out, tuple(x.shape)
 
 
 class DepthPerception:
     """최신 프레임에 깊이 모델을 돌려 세로 띠마다 먼 정도를 블랙보드 `view`에 쓴다.
 
-    model은 infer(image) -> 2차원 배열을 가진 것이다. None이면 DepthModel(model_name, short_side, fp16)을 쓰고,
+    model은 infer(image) -> 2차원 배열을 가진 것이다(infer_view(image, strips, cols, rows) -> (strips, grid)도 있으면 그것을 쓴다). None이면 DepthModel(model_name, short_side, fp16)을 쓰고,
     그 적재는 스레드 안에서 처음 step()이 할 때 한 번 한다. 모델이 DepthUnavailable을 던지면
     available이 False가 되고 그 뒤로 step()은 None, start()는 스레드를 시작하지 않는다.
     step()은 그 밖의 예외를 밖으로 던지지 않고 오류 수만 센다.
@@ -303,9 +456,13 @@ class DepthPerception:
             self._last_frame_id = frame.frame_id
             began = self._clock()
             try:
-                disp = self._model.infer(np.asarray(frame.image))
-                values = strips_from_disparity(disp, self._strips)
-                cells = grid_from_disparity(disp, *self._grid)
+                infer_view = getattr(self._model, 'infer_view', None)
+                if callable(infer_view):
+                    values, cells = infer_view(np.asarray(frame.image), self._strips, *self._grid)
+                else:
+                    disp = self._model.infer(np.asarray(frame.image))
+                    values = strips_from_disparity(disp, self._strips)
+                    cells = grid_from_disparity(disp, *self._grid)
             except DepthUnavailable as ex:
                 self._available = False
                 self._last_error = f'{type(ex).__name__}: {ex}'
@@ -366,4 +523,6 @@ class DepthPerception:
             p50, p95 = (np.percentile(times, [50, 95]) if times else (0.0, 0.0))
             return {'processed': self._processed, 'errors': self._errors,
                     'last_error': self._last_error, 'available': self._available,
-                    'ms_p50': float(p50), 'ms_p95': float(p95)}
+                    'ms_p50': float(p50), 'ms_p95': float(p95),
+                    'graph': getattr(self._model, 'graph_active', None),
+                    'graph_fallback_reason': getattr(self._model, 'graph_fallback_reason', None)}
