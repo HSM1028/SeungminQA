@@ -13,7 +13,14 @@
   무시한다(ignored_reads). 후보와 확정 상태는 건드리지 않는다.
 - 편집거리 비율 = 레벤슈타인 거리 / 두 글자 중 긴 쪽 길이 (0이면 같음, 1이면 완전히 다름).
 - 직전 후보와 비율 <= STABLE_JITTER(와 min_change 중 작은 값)면 연속 수 +1, 아니면 1로 새 후보. 연속 수가 stable_reads에
-  닿고, 확정 글자가 없거나 확정 글자와의 비율 > min_change면 목표가 바뀐 것이다(한 번 튄 오독은 연속 수가 닿기 전에 끊긴다).
+  닿고, 확정 글자가 없거나 확정 글자와 글자 묶음 어느 것과도 가깝지 않으면(_close: 공백을 센 비율과 공백을 뺀 비율 중 작은 쪽
+  > min_change) 목표가 바뀐 것이다(한 번 튄 오독은 연속 수가 닿기 전에 끊긴다). 글자 묶음은 확정 뒤 연속 수가 닿았는데 같은
+  목표로 본 글자 가운데 확정 글자와도 2 * min_change 안인 것(최근 FAMILY_KEEP개)이다. 확정 글자가 기준이라 묶음이 연쇄로
+  멀리 번지지 않는다. 묶음을 두는 이유: 확정 글자 자체가 오독일 수 있다(39차 20261205-165235: 'griter the mall.'이 네 번 읽혀
+  확정된 뒤 'enterthe mall.'은 확정 글자와 공백을 센 비율 0.27이라 7.5초에 목표가 바뀐 것으로 잡혔다. 공백을 빼면 0.23이다.
+  'enterithe mall.'은 확정 글자와 0.27(공백을 빼면 0.31)이지만 먼저 묶음에 든 'enter the mall.'(0.20)과 0.07이다). 공백을 뺀 비율도 보는 이유:
+  OCR이 'enterthe'·'enter the'처럼 띄어쓰기를 흔든다. 공백을 센 비율도 남기는 이유: 띄어쓰기는 맞고 글자만 틀린 오독은 공백을
+  빼면 짧아져 비율이 커진다('mcet wlth plaeibe’s pcopie' 0.23 -> 0.27).
   연속 판정을 min_change보다 좁히는 이유: 밝은 배경에서 깨진 읽기들('meet wit i', 'meet wi a')은 서로 0.2쯤 달라
   0.25 문턱이면 같은 새 문구로 이어져 목표가 바뀐 것으로 잡혔다(main-live 11차 20261205-040056 382.8초).
 - 잘린 문구: 연속 수가 닿은 글자가 확정 글자보다 짧고 확정 글자 안에 들어 있으면(부분 비율 <= STABLE_JITTER) 같은
@@ -51,6 +58,8 @@ _DEFAULT_MIN_CHANGE = 0.25
 _DEFAULT_MIN_CHARS = 6
 STABLE_JITTER = 0.1
 """연달은 두 읽기를 같은 글자로 보는 편집거리 비율 상한. 같은 문구를 다시 읽은 OCR 흔들림은 이 안이다."""
+FAMILY_KEEP = 8
+"""지금 목표의 글자 묶음에 남기는 글자 수(최근 것부터, 확정 글자는 따로 늘 본다). 새 목표가 확정되면 비운다."""
 GROW_READS = 10
 """잘려 확정된 글자를 사건 없이 긴 글자로 바꿀 수 있는, 확정 뒤 받아들인 읽기 수(2 Hz에서 5초쯤). 시간이 아니라 읽기로 재야
 gameplay가 아니어서 버린 동안 창이 닳지 않는다. 16차에서 잘린 읽기는 1~2초 안에 온전한 읽기로 돌아왔다."""
@@ -60,6 +69,16 @@ def _normalize(text: Any) -> str:
     """소문자, 글자·숫자·공백만, 연속 공백은 하나로."""
     s = ''.join(c if c.isalnum() else ' ' for c in str(text).lower())
     return ' '.join(s.split())
+
+
+def _squash(norm: str) -> str:
+    """정규화한 글자에서 공백을 뺀다(목표가 같은지 볼 때 띄어쓰기 흔들림을 무시한다)."""
+    return norm.replace(' ', '')
+
+
+def _close(a: str, b: str, limit: float) -> bool:
+    """정규화한 두 글자가 limit 안인가: 공백을 센 편집거리 비율과 공백을 뺀 비율 중 작은 쪽으로 본다."""
+    return min(edit_ratio(a, b), edit_ratio(_squash(a), _squash(b))) <= limit
 
 
 def edit_ratio(a: str, b: str) -> float:
@@ -120,6 +139,7 @@ class MissionMonitor:
         self._cand = ''                             # 후보 글자(정규화)
         self._run = 0
         self._confirmed: Optional[str] = None       # 확정 글자(정규화)
+        self._family: list[str] = []               # 확정 뒤 같은 목표로 본 글자들(정규화, 최근 FAMILY_KEEP개)
         self._n = 0                                 # 확정한 목표 수(id 번호)
         self._cur: Optional[dict] = None            # 현재 목표 {'id', 't_ns'}
         self._last_text = ''
@@ -191,7 +211,6 @@ class MissionMonitor:
         text = ' '.join(raw.split())
         confirmed = self._confirmed
         if confirmed is not None:
-            ratio = edit_ratio(norm, confirmed)
             # 늘리기를 같은 글자 판정보다 먼저 본다: 조금 잘린 확정 글자(비율 <= min_change)도 온전한 글자로 고쳐야
             # 반대쪽이 잘린 다음 읽기가 부분 문자열로 걸린다
             if len(confirmed) < len(norm) and self._reads_since_confirm <= GROW_READS \
@@ -200,12 +219,21 @@ class MissionMonitor:
                 self._confirmed, self._last_text = norm, text
                 bb.set('objective', {'id': self._cur['id'], 'type': 'quest', 'text': text, 't_ns': self._cur['t_ns']})
                 return
-            if ratio <= q['change']:
+            if any(_close(norm, f, q['change']) for f in (confirmed, *self._family)):
+                if _close(norm, confirmed, 2 * q['change']):
+                    self._remember(norm)
                 return
             if len(norm) < len(confirmed) and partial_ratio(norm, confirmed) <= STABLE_JITTER:
                 self._partial += 1
                 return
         self._confirm(norm, text, now_ns, bb)
+
+    def _remember(self, norm: str) -> None:
+        """같은 목표로 본 글자를 묶음에 더한다(이미 있으면 맨 뒤로 옮긴다)."""
+        if norm in self._family:
+            self._family.remove(norm)
+        self._family.append(norm)
+        del self._family[:-FAMILY_KEEP]
 
     def _confirm(self, norm: str, text: str, now_ns: int, bb) -> None:
         if self._cur is not None:
@@ -215,6 +243,7 @@ class MissionMonitor:
         oid = f'quest:{self._n}'
         self._reads_since_confirm = 0
         self._confirmed = norm
+        self._family = []
         self._cur = {'id': oid, 't_ns': now_ns}
         self._last_text = text
         self._emit(SRC, 'objective_start', {'id': oid, 'type': 'quest', 'text': text})
