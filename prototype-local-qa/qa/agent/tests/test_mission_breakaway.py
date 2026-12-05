@@ -4,6 +4,8 @@
 사망 뒤 다음 전투까지 45~90초). R15: 54·62차 진전은 전투에서 풀린 뒤 경로를 따라갈 때 났다.
 R17: 65차 20261206-005108은 15 -> 10 m까지 간 직후 전투가 시작되자 물러나기가 돌아 나와 죽었다(close). 실게임 012037은
 breakaway_start 12.5초 뒤 bb.stuck이 서자 루트 unstuck이 돌파를 halt했다.
+R19: 71차 20261206-020737은 돌파 2번을 다 써 83.8초에 목표 10 m 틈 안(경로 +27도)에서 못 켜졌고 85.1초 피격 돌기(-178도)로 죽었다
+(close 전용 상한·간격). 70~79초에는 목표 10 m 앞에서 0.8초 옆걸음이 서로 상쇄됐다(근거리 옆걸음은 점점 길게).
 시험: python -m unittest agent.tests.test_mission_breakaway"""
 import unittest
 
@@ -20,10 +22,12 @@ from agent.runtime.mission_trees import mission_library
 from agent.runtime.route_leaves import register_route_leaves
 from agent.runtime.skills import register_skill_leaves
 from agent.runtime.trees import act, cond, guard, subtree, timeout
+from agent.tests.test_combat_card import combat_card
+from agent.tests.test_mission_hitturn import HIT
 from agent.tests.test_mission_relocate import RELOCATE
 from agent.tests.test_mission_retreat import RCard, RetreatRig
 from agent.tests.test_mission_combat import GAMES, MS, F, R, S, fire_intents
-from agent.world.gamecard import GameCard
+from agent.world.gamecard import GameCard, validate_card
 
 MALL = 'Enter the mall.'
 BA = {'deaths': 2, 'run_ms': 10000, 'reset_ms': 120000, 'death_ms': 15000}
@@ -533,19 +537,102 @@ class ReadyTest(unittest.TestCase):
         rig.begin()
         self.assertEqual(rig.kinds('breakaway_start')[0]['why'], 'close')
 
-    def test_close_still_waits_for_the_gap_and_max_per_combat(self):
-        rig = BaRig(deaths=0, close_m=15)
-        rig.started(dist=15)
-        rig.leaf.halt(rig.make_ctx())
-        self.assertFalse(rig.can())
-        rig.see(19_900, dist=15)
-        self.assertFalse(rig.can())
-        rig.see(100, dist=15)
+    def broke_away(self, rig, why, dt_ms=100, **sig) -> None:
+        """dt_ms 뒤 관측에서 돌파 하나를 까닭 why로 시작하고 바로 끝낸다."""
+        rig.see(dt_ms, **sig)
         self.assertTrue(rig.can())
         rig.begin()
+        self.assertEqual(rig.kinds('breakaway_start')[-1]['why'], why)
         rig.leaf.halt(rig.make_ctx())
-        rig.see(60_000, dist=15)
-        self.assertFalse(rig.can())                      # 전투마다 2번
+
+    @staticmethod
+    def counts(rig) -> tuple:
+        state = rig.bb.get('combat_breakaway')
+        return state['count'], state['close_count'], state['n']
+
+    def test_close_starts_after_close_gap_ms_when_the_general_cap_is_spent(self):
+        # 71차: 돌파 2번을 다 쓴 뒤 목표 10 m, 경로 +27도
+        rig = BaRig(deaths=1, close_m=15)
+        self.broke_away(rig, 'death')
+        self.broke_away(rig, 'death', 20_000)
+        rig.see(2900, dist=10, route_bearing=27.0)
+        self.assertFalse(rig.can())
+        rig.see(100, dist=10, route_bearing=27.0)
+        self.assertTrue(rig.can())
+        rig.begin()
+        self.assertEqual(rig.kinds('breakaway_start')[-1], {'n': 3, 'why': 'close', 'bearing': 27.0, 'dist_m': 10})
+        self.assertEqual(self.counts(rig), (2, 1, 3))
+
+    def test_close_stops_at_close_max_until_the_next_combat(self):
+        rig = BaRig(deaths=0, close_m=15)
+        for dt in (100, 3000, 3000):
+            self.broke_away(rig, 'close', dt, dist=10)
+        rig.see(60_000, dist=10)
+        self.assertFalse(rig.can())
+        rig.bb.set('combat_since_ns', rig.now())         # 다음 전투
+        self.assertTrue(rig.can())
+        rig.begin()
+        self.assertEqual(self.counts(rig), (0, 1, 4))
+
+    def test_close_max_carries_over_a_flickering_combat_signal(self):
+        rig = BaRig(deaths=0, close_m=15)
+        for dt in (100, 3000, 3000):
+            self.broke_away(rig, 'close', dt, dist=10)
+        rig.see(1000, dist=10)
+        rig.bb.set('combat_since_ns', rig.now())         # 마지막 끝에서 gap_ms 안에 새로 잡힌 전투
+        rig.see(3000, dist=10)
+        self.assertFalse(rig.can())
+        self.assertEqual(self.counts(rig), (0, 3, 3))
+
+    def test_close_gap_holds_across_a_new_combat(self):
+        rig = BaRig(deaths=0, close_m=15)
+        self.broke_away(rig, 'close', dist=10)
+        rig.see(1000, dist=10)
+        rig.bb.set('combat_since_ns', rig.now())
+        self.assertFalse(rig.can())
+        rig.see(1900, dist=10)
+        self.assertFalse(rig.can())
+        rig.see(100, dist=10)
+        self.assertTrue(rig.can())
+
+    def test_close_does_not_use_the_general_cap_and_the_general_gap_stays(self):
+        rig = BaRig(deaths=1, close_m=15)
+        self.broke_away(rig, 'close', dist=10)
+        for _ in range(2):                               # 일반 까닭은 close 돌파의 끝에서도 gap_ms 20초를 잰다
+            rig.see(19_900)
+            self.assertFalse(rig.can())
+            self.broke_away(rig, 'death')
+        rig.see(60_000)
+        self.assertFalse(rig.can())                      # 일반 까닭은 전투마다 2번
+        self.assertEqual(self.counts(rig), (2, 1, 3))
+
+    def test_a_general_reason_starts_in_close_range_once_close_max_is_spent(self):
+        rig = BaRig(deaths=1, close_m=15, close_max=1)
+        self.broke_away(rig, 'close', dist=10)
+        rig.see(3000, dist=10)
+        self.assertFalse(rig.can())                      # close 상한은 다했고 일반 까닭은 20초 안이다
+        self.broke_away(rig, 'death', 17_000, dist=10)
+        self.assertEqual(self.counts(rig), (1, 1, 2))
+
+    def test_the_card_sets_close_gap_ms(self):
+        rig = BaRig(deaths=0, close_m=15, close_gap_ms=500)
+        self.broke_away(rig, 'close', dist=10)
+        rig.see(400, dist=10)
+        self.assertFalse(rig.can())
+        rig.see(100, dist=10)
+        self.assertTrue(rig.can())
+
+    def test_wrong_close_max_and_close_gap_ms_take_the_defaults(self):
+        for max_, gap in ((0, 0), (-1, -1), ('x', 'x'), (True, True), (1.5, None)):
+            with self.subTest(max=max_, gap=gap):
+                rig = BaRig(deaths=0, close_m=15, close_max=max_, close_gap_ms=gap)
+                self.broke_away(rig, 'close', dist=10)
+                rig.see(2900, dist=10)
+                self.assertFalse(rig.can())
+                self.broke_away(rig, 'close', dist=10)
+                self.broke_away(rig, 'close', 3000, dist=10)
+                rig.see(3000, dist=10)
+                self.assertFalse(rig.can())
 
     def test_no_retreat_in_a_combat_that_broke_away(self):
         rig = BaRig()
@@ -766,6 +853,98 @@ class BreakawayLeafTest(unittest.TestCase):
                 self.assertIn(('hold', 'a'), log[3000])
                 self.assertIn(('hold', 'd'), log[6800])
 
+    def strafes(self, rig, dist=10, **kw) -> list:
+        """돌파 하나를 시작해 계속 막힌 채 stalled까지 돌리고 옆걸음 (키, 누른 ms) 목록을 준다."""
+        rig.started(dist=dist)
+        out, held, status = [], None, R
+        while status is R:
+            status, sent = rig.stalled(dist=dist, **kw)
+            for kind, key in sent:
+                if key in ('a', 'd'):
+                    if kind == 'hold' and held is None:
+                        held = (key, rig.now())
+                    elif kind == 'release':
+                        out.append((held[0], int((rig.now() - held[1]) / MS)))
+                        held = None
+        self.assertEqual(rig.kinds('breakaway_end')[-1]['reason'], 'stalled')
+        return out
+
+    def test_near_strafes_grow_and_alternate_across_the_breakaways_of_a_combat(self):
+        rig = BaRig(deaths=0, close_m=15, stall_max=2)       # 돌파마다 점프 한 번, 옆걸음 한 번
+        for want in (('a', 800), ('d', 1600)):
+            self.assertEqual(self.strafes(rig), [want])
+            rig.see(3000, dist=10)
+        rig.bb.set('combat_since_ns', rig.now())             # 깜박임(마지막 끝에서 gap_ms 안): 이어진다
+        self.assertEqual(self.strafes(rig), [('a', 2400)])
+        rig.see(20_000, dist=10)
+        rig.bb.set('combat_since_ns', rig.now())             # gap_ms가 지난 새 전투: 처음부터
+        self.assertEqual(self.strafes(rig), [('a', 800)])
+
+    def test_a_new_combat_after_gap_ms_starts_the_close_record_anew(self):
+        for gap, want in ((19_900, (1, 2, 'right')), (20_000, (0, 0, None))):
+            with self.subTest(gap=gap):
+                rig = BaRig(deaths=0, close_m=15)
+                self.assertEqual(self.strafes(rig), [('a', 800), ('d', 1600)])
+                rig.see(gap, dist=10)
+                rig.bb.set('combat_since_ns', rig.now())
+                rig.can()
+                state = rig.bb.get('combat_breakaway')
+                self.assertEqual((state['close_count'], state['close_strafes'], state['close_side']), want)
+                self.assertEqual((state['episode'], state['count']), (rig.now(), 0))
+
+    def test_a_strafe_after_the_combat_changed_midrun_does_not_overwrite_the_new_record(self):
+        rig = BaRig(deaths=0, close_m=15)
+        rig.started(dist=10)
+        rig.bb.set('combat_since_ns', rig.now())             # 도는 중에 전투가 바뀐다
+        self.assertTrue(rig.can())
+        record = rig.bb.get('combat_breakaway')
+        sent = [rig.stalled(dist=10)[1] for _ in range(30)]  # 1500 점프, 3000 옆걸음
+        self.assertIn(('hold', 'a'), sent[-1])
+        self.assertEqual(rig.bb.get('combat_breakaway'), record)
+
+    def test_near_strafes_past_the_list_keep_the_last_length(self):
+        rig = BaRig(deaths=0, close_m=15)
+        self.assertEqual(self.strafes(rig), [('a', 800), ('d', 1600)])
+        rig.see(3000, dist=10)
+        self.assertEqual(self.strafes(rig), [('a', 2400), ('d', 2400)])
+
+    def test_the_first_near_strafe_takes_the_open_side_then_strictly_alternates(self):
+        rig = BaRig(deaths=0, close_m=15)
+        self.assertEqual(self.strafes(rig, left=0.2, right=0.8), [('d', 800), ('a', 1600)])
+        rig.see(3000, dist=10)
+        self.assertEqual(self.strafes(rig, left=0.2, right=0.8), [('d', 2400), ('a', 2400)])
+
+    def test_beyond_close_m_or_without_it_the_strafes_stay_as_before(self):
+        for over, dist in (({'close_m': 15}, 16), ({}, 10)):
+            with self.subTest(over=over, dist=dist):
+                self.assertEqual(self.strafes(BaRig(**over), dist=dist, left=0.2, right=0.8), [('d', 800), ('d', 800)])
+                self.assertEqual(self.strafes(BaRig(**over), dist=dist), [('a', 800), ('d', 800)])
+
+    def test_far_strafes_do_not_advance_the_near_sequence(self):
+        rig = BaRig(close_m=15)
+        self.assertEqual(self.strafes(rig, dist=40), [('a', 800), ('d', 800)])
+        rig.see(3000, dist=10)
+        self.assertEqual(self.strafes(rig), [('a', 800), ('d', 1600)])
+
+    def test_the_distance_at_the_strafe_decides_not_the_one_at_the_start(self):
+        rig = BaRig(close_m=15)
+        rig.started(dist=40)
+        t0 = rig.now()
+        log = {}
+        for _ in range(84):
+            sent = rig.stalled(dist=10)[1]
+            log[int((rig.now() - t0) / MS)] = sent
+        self.assertIn(('hold', 'd'), log[6800])
+        self.assertEqual(log[8300], [('hold', 'd')])         # 두 번째 근거리 옆걸음은 1600 ms
+        self.assertIn(('release', 'd'), log[8400])
+
+    def test_the_card_sets_close_strafes_ms_and_a_wrong_list_takes_the_default(self):
+        self.assertEqual(self.strafes(BaRig(deaths=0, close_m=15, close_strafes_ms=[500])), [('a', 500), ('d', 500)])
+        for bad in (None, 800, 'x', [], [0], [500, -1], [500, True], ['500']):
+            with self.subTest(bad=bad):
+                rig = BaRig(deaths=0, close_m=15, close_strafes_ms=bad)
+                self.assertEqual(self.strafes(rig), [('a', 800), ('d', 1600)])
+
     def test_no_jump_or_strafe_without_a_long_enough_stall_or_the_keys(self):
         cases = {'short': ((), {'ms': 900}), 'moving': ((), {'flag': False}), 'unknown': ((), {'ms': None}),
                  'no_keys': (('left', 'right', 'jump'), {})}
@@ -856,9 +1035,11 @@ class FireHoldTest(unittest.TestCase):
 class TaskMissionTreeTest(unittest.TestCase):
     """실제 task_mission 트리: 돌파는 교전·물러나기·자리 옮기기보다 앞이다. 전투 시작 0 ms, 무기는 이미 꺼냈다."""
 
-    def make(self, retreats_used=False, **over) -> BaRig:
+    def make(self, retreats_used=False, hit=False, **over) -> BaRig:
         rig = BaRig(deaths=0, run_ms=2000, **over)
         rig.card._mission['retreat']['relocate'] = dict(RELOCATE)
+        if hit:
+            rig.card._mission['combat']['hit_turn'] = dict(HIT)
         registry = default_registry()
         register_runtime_leaves(registry)
         register_combat_leaves(registry)
@@ -936,6 +1117,49 @@ class TaskMissionTreeTest(unittest.TestCase):
         self.go(rig, **near)
         self.assertEqual(rig.kinds('breakaway_start'), [])
         self.assertEqual(len(rig.kinds('retreat_start')), 1)
+
+    def spent(self) -> BaRig:
+        """71차: 같은 전투에서 일반 돌파 2번(death)을 다 쓰고 마지막이 지금 끝났다. 트리에는 맞은 쪽 돌기 가지가 있다."""
+        rig = self.make(hit=True, close_m=15)
+        self.lose_once(rig)
+        rig.started()
+        rig.leaf.halt(rig.make_ctx())
+        rig.see(20_000)
+        assert rig.can()
+        rig.begin()
+        rig.leaf.halt(rig.make_ctx())
+        return rig
+
+    @staticmethod
+    def hit_from_behind(rig, dt_ms=100):
+        """목표 10 m, 경로 +27도 관측 하나와 새 피격, 등 뒤 호(-178도) 연속 2관측을 올리고 트리를 한 번 돌린다."""
+        rig.see(dt_ms, dist=10, route_bearing=27.0, enemy_count=0, hit_direction_deg=-178.0)
+        now = rig.now()
+        rig.bb.set('hit_ns', now)
+        rig.bb.set('hit_dir_streak', {'n': 2, 'sign': -1, 'deg': -178.0, 'frame_id': rig.frame, 't0_ns': now - 100 * MS,
+                                      't_ns': now, 'recent_ns': [now - 100 * MS, now], 'behind_n': 2})
+        rig.sent.clear()
+        status = rig.node.tick(rig.make_ctx())
+        return status, [(i.kind, i.key, i.tag) for i in rig.sent]
+
+    def test_run71_the_close_breakaway_starts_after_the_cap_and_a_hit_from_behind_does_not_turn(self):
+        rig = self.spent()
+        self.assertIs(self.hit_from_behind(rig, 4000)[0], R)
+        self.assertEqual([d['why'] for d in rig.kinds('breakaway_start')], ['death', 'death', 'close'])
+        t0 = rig.now()
+        for _ in range(13):                              # 71차: 83.8초 뒤 1.3초(85.1초)의 피격
+            status, sent = self.hit_from_behind(rig)
+            self.assertIs(status, R)
+            self.assertEqual([i for i in sent if i[0] == 'hold'], self.HOLDS)
+        self.assertEqual(rig.now() - t0, 1300 * MS)
+        through = rig.bb.get('breakthrough')
+        self.assertIs(through['active'], True)
+        self.assertLess(rig.now(), through['until_ns'])
+        self.assertEqual(rig.kinds('hit_turn'), [])
+        rig = self.spent()                               # 대조군: close_gap_ms 안이면 돌파가 없고 같은 호에 돌아선다
+        self.hit_from_behind(rig, 2900)
+        self.assertEqual(len(rig.kinds('breakaway_start')), 2)
+        self.assertEqual(len(rig.kinds('hit_turn')), 1)
 
     def test_the_first_ticks_of_a_combat_go_to_the_close_breakaway_not_the_retreat(self):
         # 65차: combat_start 직후. 첫 틱은 앞선 무기 꺼내기 가지이고 그다음 틱부터 돌파다
@@ -1028,13 +1252,30 @@ class RootStuckTest(unittest.TestCase):
         self.assertEqual(stuck_branch(card), guard('stuck', cond('bb_true', path='stuck'), subtree('unstuck')))
 
 
+class CardCheckTest(unittest.TestCase):
+    def test_close_keys_are_checked(self):
+        def problems(breakaway):
+            data = combat_card()
+            data['mission']['retreat'] = {'breakaway': breakaway}
+            return [p for p in validate_card(data) if 'breakaway' in p]
+
+        self.assertEqual(problems({'close_max': 3, 'close_gap_ms': 3000, 'close_strafes_ms': [800, 1600, 2400]}), [])
+        for key, bad in (('close_max', 0), ('close_max', 1.5), ('close_gap_ms', 0), ('close_gap_ms', 'x'),
+                         ('close_strafes_ms', []), ('close_strafes_ms', 800), ('close_strafes_ms', [800, 0]),
+                         ('close_strafes_ms', [True])):
+            with self.subTest(key=key, bad=bad):
+                got = problems({key: bad})
+                self.assertTrue(any(f'mission.retreat.breakaway.{key}' in p for p in got), got)
+
+
 class WiringTest(unittest.TestCase):
     def test_cyberpunk_card_has_the_route_breakaway_branch_before_combat(self):
         card = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
         section = dict(card.mission()['retreat']['breakaway'])
         section.pop('note')
         self.assertEqual(section, {'near_m': 80, 'run_ms': 15000, 'max_per_combat': 2,
-                                   'close_m': 15, 'close_deg': 60, 'stall_max': 4})   # deaths 없음: combat_death만. R17
+                                   'close_m': 15, 'close_deg': 60, 'stall_max': 4,   # deaths 없음: combat_death만. R17
+                                   'close_max': 3, 'close_gap_ms': 3000, 'close_strafes_ms': [800, 1600, 2400]})   # R19
         children = mission_library(card)['task_mission']['children']
         by_name = {c['name']: c for c in children}
         self.assertEqual(by_name['mission_breakaway'],

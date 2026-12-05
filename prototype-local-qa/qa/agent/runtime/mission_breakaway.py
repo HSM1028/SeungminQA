@@ -24,20 +24,30 @@ DeathStreak 규칙(읽는 것: snap['belief'].state_class, bb.combat_since_ns(Mi
 돌파 조건(breakaway_ready, 값은 BREAKAWAY_DEFAULTS이고 카드 절이 덮는다. 타입이 틀리면 기본값):
 - 도는 중이면 전투 중(신호 combat True, 게임 화면)이기만 하면 참이다.
 - 새로 시작은 모두 참일 때: 전투 유지 중(combat_on), 프레임 신선, 체력 죽음 아님, 목표 확정 거리(objective_dist.stable_m) <= near_m이고
-  dist_fresh_ms 안, route_visible이고 route_bearing이 수, 이 전투의 돌파가 max_per_combat번 미만, 앞 돌파가 끝난 지 gap_ms(20초.
-  전투 신호가 깜박여 새 전투가 돼도 끝 시각을 이어받는다),
-  그리고 까닭(why) 하나: close(카드 절에 close_m이 있을 때만. 목표 확정 거리 <= close_m이고 |route_bearing| <= close_deg(기본 60)면
-  피격·사망·갈매기표 없이 바로. 가장 먼저 본다) | hp(hp_window_ms 안에 서로 다른 bb.hit_ns가 hp_hits개) |
-  death(bb.breakaway.objective_deaths >= min_deaths) |
-  chevron(해골 없이 갈매기표가 chevron_ms 이어짐. enemy_seen, 시작보다 새 bb.aim_good_ns·bb.hit_ns, 갈매기표가 chevron_gap_ms
-  넘게 안 보임이면 다시 센다). 피격·갈매기표 기록은 전투마다 새로이고 앞 돌파 끝 뒤부터 센다.
+  dist_fresh_ms 안, route_visible이고 route_bearing이 수, 그리고 까닭(why) 하나가 그 까닭의 상한·간격 안이다. 간격은 어느 까닭이든 앞
+  돌파가 끝난 시각부터 잰다(전투 신호가 깜박여 새 전투가 돼도 끝 시각을 이어받는다).
+  * close(카드 절에 close_m이 있을 때만. 목표 확정 거리 <= close_m이고 |route_bearing| <= close_deg(기본 60)면 피격·사망·갈매기표 없이
+    바로. 가장 먼저 본다): 이 전투의 close 돌파가 close_max(기본 3)번 미만이고 간격이 close_gap_ms(기본 3000) 이상. max_per_combat·gap_ms에
+    막히지 않고 그 수에 들지도 않는다. 앞 돌파 끝에서 gap_ms 안에 새로 잡힌 전투(신호 깜박임)는 close 돌파 수를 이어받는다(깜박임마다
+    close_max가 다시 차면 close_gap_ms 간격으로 끝없이 되풀이된다). gap_ms 이상 지난 새 전투는 새로 센다.
+  * hp(hp_window_ms 안에 서로 다른 bb.hit_ns가 hp_hits개) | death(bb.breakaway.objective_deaths >= min_deaths) |
+    chevron(해골 없이 갈매기표가 chevron_ms 이어짐. enemy_seen, 시작보다 새 bb.aim_good_ns·bb.hit_ns, 갈매기표가 chevron_gap_ms
+    넘게 안 보임이면 다시 센다): 이 전투의 close가 아닌 돌파가 max_per_combat번 미만이고 간격이 gap_ms(20초) 이상. close 거리 안에서 close
+    상한이 다했어도 이 까닭이 있고 이 상한이 남았으면 그 까닭으로 시작한다(why는 실제로 쓴 상한의 까닭).
+  피격·갈매기표 기록은 전투마다 새로이고 앞 돌파 끝 뒤부터 센다.
   65차 20261206-005108은 15 -> 10 m까지 간 직후 전투가 시작되자 물러나기가 180도 돌아 나와 죽었다(close의 까닭).
+  71차 20261206-020737은 돌파 2번을 다 써 83.8초에 목표 10 m 틈 안(경로 +27도)에서 못 켜졌고 85.1초 피격 돌기(-178도)가 돌려세워
+  죽었다(close 전용 상한·간격).
 
 돌파(combat_breakaway): 새 관측마다 경로 조향(route_leaves.RouteSteer)으로 돌고, 경로가 앞이면 forward + sprint를 누른다(뒤면 먼저
 돈다). 경로가 안 보이는 동안은 돌지 않고 마지막 걷기를 이어간다. 깊이 motion_stalled가 stall_ms 이상이면(걷기 시작·점프·옆걸음 끝에서
 stall_rearm_ms 뒤) 먼저 달리기 키를 누른 채 점프(카드 controls.jump를 tap, ms는 카드 jump ms)하고, 그 뒤에도 막히면 strafe_ms
-옆걸음(side_open 차가 mission_relocate.SIDE_MARGIN 이상이면 트인 쪽, 아니면 번갈아 왼쪽부터)을 한다. 이후 점프와 옆걸음을 번갈아
-하고, stall_rearm_ms 뒤 motion_stalled False(None 아님)가 stall_ms 이상 끊김 없이 이어지면(True나 None이 끼면 다시 센다. 새 점프·
+옆걸음(side_open 차가 mission_relocate.SIDE_MARGIN 이상이면 트인 쪽, 아니면 번갈아 왼쪽부터)을 한다.
+옆걸음을 시작할 때 목표 확정 거리가 close_m 이하면(근거리) 길이는 close_strafes_ms(기본 800·1600·2400)에서 이 전투의 근거리 옆걸음 순번의
+값(목록을 넘으면 마지막)이고 좌우를 엄격히 번갈아 한다(첫 쪽은 트인 쪽, 아니면 왼쪽. 그 뒤는 트임과 상관없이 직전 근거리 옆걸음의 반대).
+순번과 직전 쪽은 같은 전투의 돌파 사이에 이어진다(앞 돌파 끝에서 gap_ms 안에 새로 잡힌 전투도 이어받는다). 71차 70~79초에는 목표 10 m 앞 기둥에서 0.8초 옆걸음을 번갈아 해 서로 상쇄됐고 왼쪽
+몇 m의 틈에 닿지 못했다.
+이후 점프와 옆걸음을 번갈아 하고, stall_rearm_ms 뒤 motion_stalled False(None 아님)가 stall_ms 이상 끊김 없이 이어지면(True나 None이 끼면 다시 센다. 새 점프·
 옆걸음도 이 셈을 지운다) 다음 막힘은 다시 점프부터다: 시점 회전·점프 흔들림의 순간 False로 난간 앞에서 점프만 되풀이하지 않는다.
 점프 키가 없으면 바로 옆걸음이다.
 한 돌파의 막힘 대응(점프 + 옆걸음)은 stall_max번까지다(풀림이 보여도 지우지 않는다). 그 뒤 다시 막힘 판정이 서면 돌파를 끝낸다
@@ -51,7 +61,9 @@ stalled(막힘 대응 상한 뒤 또 막힘) | refused(입력 거절) | halted. 
 - 무기 꺼내기·회복 가지보다 뒤, 교전 가지보다 앞이다: 달리는 동안 해골이 보여도 서서 쏘지 않는다. 회복 탭은 그대로 나간다.
 - 돌파한 전투에서는 물러나기(retreat_ready)가 거짓이다(done): 돌아서 되돌아가지 않는다.
 블랙보드(이 잎들만 쓴다): bb['combat_breakaway'] {'episode', 'done'(이 전투에서 한 번이라도 했다), 'running', 'n'(누적 횟수),
-'count'(이 전투의 횟수), 'end_ns'(마지막 돌파 끝. n처럼 다음 전투가 이어받는다), 'hits', 'chevron_ns', 'chevron_last_ns'}.
+'count'(이 전투의 close가 아닌 돌파 수), 'close_count'(이 전투의 close 돌파 수), 'end_ns'(마지막 돌파 끝. n처럼 다음 전투가 이어받는다),
+'hits', 'chevron_ns', 'chevron_last_ns', 'close_strafes'(이 전투의 근거리 옆걸음 수), 'close_side'(직전 근거리 옆걸음 쪽 'left'|'right'|None)}.
+다음 전투의 기록은 end_ns에서 gap_ms 안에 만들면 close_count·close_strafes·close_side도 이어받고, 그 뒤면 0·0·None이다.
 bb['breakthrough'](다른 잎과 합의한 모양, 루트 stuck 가지도 읽는다): 돌파가 시작되면 {'active': True, 'until_ns': 시작 +
 (run_ms + 1000) ms}, 어느 까닭으로든 끝나면 {'active': False, 'until_ns': 끝난 시각}. active가 True이고 지금이 until_ns 전이면 켜져 있다.
 한계: 실게임 미측정. 카드 sprint 'shift'(LShift, 게임 설정 sprintToggle)가 누름 갱신 동안 질주를 유지하는지는 재지 않았다.
@@ -81,8 +93,9 @@ BREAKAWAY_DEATH_MS = 15_000
 BREAKAWAY_DEFAULTS = {'near_m': 80, 'dist_fresh_ms': 30_000, 'hp_hits': 2, 'hp_window_ms': 8000, 'min_deaths': 1,
                       'chevron_ms': 20_000, 'chevron_gap_ms': 5000, 'run_ms': BREAKAWAY_RUN_MS, 'max_per_combat': 2,
                       'gap_ms': 20_000, 'lost_ms': 3000, 'stall_ms': 1000, 'strafe_ms': 800, 'stall_rearm_ms': 1500,
-                      'close_deg': 60, 'stall_max': 4}
-_COUNTS = ('hp_hits', 'min_deaths', 'max_per_combat', 'stall_max')   # 1 이상 정수. 나머지는 양수
+                      'close_deg': 60, 'stall_max': 4, 'close_max': 3, 'close_gap_ms': 3000}
+_COUNTS = ('hp_hits', 'min_deaths', 'max_per_combat', 'stall_max', 'close_max')   # 1 이상 정수. 나머지는 양수
+CLOSE_STRAFES_MS = (800, 1600, 2400)                  # 카드 close_strafes_ms의 기본값: 근거리 옆걸음의 순번별 길이
 
 
 def _card_spec(card) -> Optional[dict]:
@@ -181,7 +194,8 @@ def _is_int(v: Any) -> bool:
 
 
 def _values(section: Any) -> dict:
-    """카드 breakaway 절의 값. 빠졌거나 타입이 틀리면(횟수는 1 이상 정수, 나머지는 양수) 기본값. close_m은 기본값이 없다(없으면 None)."""
+    """카드 breakaway 절의 값. 빠졌거나 타입이 틀리면(횟수는 1 이상 정수, close_strafes_ms는 비어 있지 않은 양수 목록, 나머지는 양수) 기본값.
+    close_m은 기본값이 없다(없으면 None)."""
     section = section if isinstance(section, dict) else {}
     out: dict = {}
     for name, default in BREAKAWAY_DEFAULTS.items():
@@ -192,6 +206,9 @@ def _values(section: Any) -> dict:
             out[name] = _pos(section, name, default)
     close = section.get('close_m')
     out['close_m'] = float(close) if _finite(close) and close > 0 else None
+    steps = section.get('close_strafes_ms')
+    good = isinstance(steps, list) and steps and all(_finite(v) and v > 0 for v in steps)
+    out['close_strafes_ms'] = tuple(steps) if good else CLOSE_STRAFES_MS
     return out
 
 
@@ -202,13 +219,17 @@ def _config_values(ctx) -> Optional[dict]:
 
 
 def _state(ctx, episode: int) -> dict:
-    """지금 전투의 기록. 다른 전투의 기록이면 누적 횟수(n)와 마지막 돌파 끝(end_ns)만 이어받아 새로 시작한다."""
+    """지금 전투의 기록. 다른 전투의 기록이면 누적 횟수(n)와 마지막 돌파 끝(end_ns)을 이어받아 새로 시작한다. 그 끝이 지금부터 gap_ms
+    안이면(전투 신호 깜박임) close 돌파 수와 근거리 옆걸음 순번·쪽(close_count, close_strafes, close_side)도 이어받는다."""
     stored = ctx.bb.get('combat_breakaway')
     stored = stored if isinstance(stored, dict) else {}
-    state = {'episode': episode, 'done': False, 'running': False, 'n': stored.get('n', 0), 'count': 0,
-             'end_ns': stored.get('end_ns'), 'hits': (), 'chevron_ns': None, 'chevron_last_ns': None}
+    end = stored.get('end_ns')
+    state = {'episode': episode, 'done': False, 'running': False, 'n': stored.get('n', 0), 'count': 0, 'close_count': 0,
+             'end_ns': end, 'hits': (), 'chevron_ns': None, 'chevron_last_ns': None, 'close_strafes': 0, 'close_side': None}
     if stored.get('episode') == episode:
         state.update(stored)
+    elif end is not None and (ctx.now_ns - end) / 1e6 < _config_values(ctx)['gap_ms']:
+        state.update({k: stored[k] for k in ('close_count', 'close_strafes', 'close_side') if k in stored})
     return state
 
 
@@ -236,11 +257,16 @@ def _track(ctx, state: dict, cfg: dict) -> None:
 
 
 def _why(ctx, state: dict, cfg: dict) -> Optional[str]:
-    """돌파할 까닭 'close'|'hp'|'death'|'chevron'. 없으면 None."""
-    if cfg['close_m'] is not None:
-        dist, bearing = _near_dist(ctx, cfg), _route_bearing(_signals(ctx))
-        if dist is not None and dist <= cfg['close_m'] and bearing is not None and abs(bearing) <= cfg['close_deg']:
-            return 'close'
+    """지금 새로 돌파할 까닭 'close'|'hp'|'death'|'chevron'. 까닭이 없거나 그 까닭의 상한·간격에 걸리면 None. close는 close_max·
+    close_gap_ms, 나머지는 max_per_combat·gap_ms를 따른다(간격은 어느 돌파든 마지막 끝부터)."""
+    end = state['end_ns']
+    since_ms = float('inf') if end is None else (ctx.now_ns - end) / 1e6
+    bearing = _route_bearing(_signals(ctx))
+    if (_within_close(_near_dist(ctx, cfg), cfg) and bearing is not None and abs(bearing) <= cfg['close_deg']
+            and state['close_count'] < cfg['close_max'] and since_ms >= cfg['close_gap_ms']):
+        return 'close'
+    if state['count'] >= cfg['max_per_combat'] or since_ms < cfg['gap_ms']:
+        return None
     if len(state['hits']) >= cfg['hp_hits']:
         return 'hp'
     flag = ctx.bb.get('breakaway')
@@ -264,6 +290,11 @@ def _near_dist(ctx, cfg: dict) -> Optional[int]:
     return m
 
 
+def _within_close(dist: Optional[int], cfg: dict) -> bool:
+    """목표 확정 거리(_near_dist)가 있고 카드의 close_m 이하이다."""
+    return cfg['close_m'] is not None and dist is not None and dist <= cfg['close_m']
+
+
 def _route_bearing(signals: dict) -> Optional[float]:
     bearing = signals.get('route_bearing')
     return float(bearing) if signals.get('route_visible') and _finite(bearing) else None
@@ -280,9 +311,6 @@ def breakaway_ready(ctx) -> bool:
     if state['running']:
         return _can_fire(ctx)
     if not combat_on(ctx) or not _frame_fresh(ctx) or _hp_dead(ctx):
-        return False
-    end = state['end_ns']
-    if state['count'] >= cfg['max_per_combat'] or (end is not None and (ctx.now_ns - end) / 1e6 < cfg['gap_ms']):
         return False
     if _near_dist(ctx, cfg) is None or _route_bearing(_signals(ctx)) is None:
         return False
@@ -329,7 +357,7 @@ class CombatBreakaway:
         state['done'] = True                              # 거절·halt돼도 이 전투에서 한 번 한 것으로 친다
         state['running'] = True
         state['n'] += 1
-        state['count'] += 1
+        state['close_count' if why == 'close' else 'count'] += 1
         ctx.bb.set('combat_breakaway', state)
         card = ctx.services.get('card')
         route_fn = getattr(card, 'minimap_route', None)
@@ -429,13 +457,13 @@ class CombatBreakaway:
         if self._jump_key is not None and self._jump_next:
             return self._jump(ctx, left_ms)
         self._jump_next = True                             # 옆걸음 차례를 썼다(옆걸음 키가 없어도)
-        side = self._open_key(ctx)
+        side, ms = self._next_strafe(ctx)
         if side is None:
             return self._hold(ctx, self._run_keys, left_ms)
         self._release(ctx)
-        self._strafe = (side, now + int(self._cfg['strafe_ms'] * 1e6))
+        self._strafe = (side, now + int(ms * 1e6))
         self._strafes += 1
-        return self._hold(ctx, [side], min(self._cfg['strafe_ms'], left_ms))
+        return self._hold(ctx, [side], min(ms, left_ms))
 
     def _stalled(self, ctx) -> bool:
         """막힘 판정이 성립한다. 재무장 시간 뒤 안 막힘(False)이 stall_ms 이상 끊김 없이 이어지면 다음 막힘은 다시 점프부터다."""
@@ -461,16 +489,31 @@ class CombatBreakaway:
             reason = 'refused'
         return reason
 
-    def _open_key(self, ctx) -> Optional[str]:
-        """옆걸음할 쪽의 키. 그 키가 없으면 None."""
-        depth = depth_cues(ctx.snap, ctx.now_ns)
-        side = _open_side(depth['side_open_left'], depth['side_open_right'])
-        if side is None:                                   # 신호 없음·차이 작음: 번갈아, 왼쪽부터
-            side = 'right' if self._last_side == 'left' else 'left'
+    def _next_strafe(self, ctx) -> tuple[Optional[str], float]:
+        """이번 옆걸음의 (키, 길이 ms). 그 쪽 키가 없으면 키는 None. 근거리(목표 확정 거리 <= close_m)면 이 전투의 근거리 옆걸음 순번으로
+        길이를 고르고 직전 근거리 옆걸음의 반대쪽이며, 그 순번과 쪽을 bb.combat_breakaway에 남긴다(모듈 설명). 도는 동안 전투가 바뀌어
+        그 기록이 다른 전투의 것이면 남기지 않는다."""
+        near = _within_close(_near_dist(ctx, self._cfg), self._cfg)
+        state = _state(ctx, self._episode)
+        ms, side = self._cfg['strafe_ms'], None
+        if near:
+            steps = self._cfg['close_strafes_ms']
+            ms = steps[min(state['close_strafes'], len(steps) - 1)]
+            if state['close_side'] is not None:
+                side = 'right' if state['close_side'] == 'left' else 'left'
+        if side is None:
+            depth = depth_cues(ctx.snap, ctx.now_ns)
+            side = _open_side(depth['side_open_left'], depth['side_open_right'])
+        if side is None:                                   # 신호 없음·차이 작음: 번갈아, 왼쪽부터(근거리 첫 옆걸음은 왼쪽)
+            side = 'right' if not near and self._last_side == 'left' else 'left'
         key = self._side_keys[side]
         if key is not None:
             self._last_side = side
-        return key
+            stored = ctx.bb.get('combat_breakaway')
+            if near and not (isinstance(stored, dict) and stored.get('episode') != self._episode):
+                state.update(close_strafes=state['close_strafes'] + 1, close_side=side)
+                ctx.bb.set('combat_breakaway', state)
+        return key, ms
 
     def _hold(self, ctx, keys: list, left_ms: float) -> Optional[str]:
         """keys를 누른다. 입력이 거절되면 'refused'."""
