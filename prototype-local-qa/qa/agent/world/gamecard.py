@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from agent.contracts import MAX_HOLD_MS, MAX_MOVE, MOUSE_KEYS, STATE_CLASSES, UNKNOWN_STATE
+from agent.perception.registry import flatten
 
 REQUIRED_FIELDS = ('game', 'build', 'controls', 'states', 'transitions', 'default_actions', 'rules')
 """없으면 카드가 아니다. title, capabilities, objective_types는 없어도 된다."""
@@ -1638,7 +1639,7 @@ def validate_card(data: Any) -> list[str]:
     """카드의 문제 목록. 비어 있으면 올바른 카드다. 어떤 입력에도 예외를 던지지 않는다."""
     if not isinstance(data, dict):
         return ['카드가 객체(dict)가 아님']
-    out: list[str] = []
+    data, out = flatten(data)           # perception.concepts의 내장 탐지기 절은 평평한 자리에서 검사한다
     for f in REQUIRED_FIELDS:
         if f not in data:
             out.append(f'필수 필드 없음: {f}')
@@ -1713,7 +1714,7 @@ class GameCard:
         problems = validate_card(d)
         if problems:
             raise CardError(problems)
-        return cls(copy.deepcopy(d), Path(base_dir) if base_dir is not None else None)
+        return cls(copy.deepcopy(flatten(d)[0]), Path(base_dir) if base_dir is not None else None)
 
     @classmethod
     def load(cls, path: Any) -> 'GameCard':

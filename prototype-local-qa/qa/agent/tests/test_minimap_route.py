@@ -12,6 +12,7 @@ import numpy as np
 
 from agent.perception.minimap_route import (THUMB_N, RouteParams, detect_route, make_signals, route_thumb,
                                               threat_alerts, threat_icons)
+from agent.perception.registry import flatten
 from agent.runtime.route_leaves import thumb_diff
 from agent.tests.test_gamecard import VIRTUAL_CARD
 from agent.world.gamecard import validate_card
@@ -537,7 +538,7 @@ class BranchRingTest(unittest.TestCase):
                     self.assertEqual(len(got), 1, got)
                     self.assertIn(f'detour.{key}', got[0])
         path = Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json'
-        data = json.loads(path.read_text(encoding='utf-8'))
+        data = flatten(json.loads(path.read_text(encoding='utf-8')))[0]
         detour = data['perception']['minimap_route']['detour']
         self.assertEqual((detour['jump_max'], detour['jump_cut_ms']), (3, 1000))
         self.assertEqual(validate_card(data), [])
@@ -879,7 +880,7 @@ class ThreatIconsTest(unittest.TestCase):
 
     def test_real_cyberpunk_card_threat_is_valid_and_documented(self):
         path = Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json'
-        data = json.loads(path.read_text(encoding='utf-8'))
+        data = flatten(json.loads(path.read_text(encoding='utf-8')))[0]
         th = data['perception']['minimap_route']['threat']
         # 재생 보정값(R7, 39–46차): 넓이 하한 10(경로선 가장자리 4–6 px 제외), hold_px 35. 나머지는 THREAT와 같다
         # R7b(12-05 Head): alert(51차 실측 빨간 표시 · 긴 쪽 상한 16)·watch
@@ -1124,7 +1125,7 @@ class ThreatAlertTest(unittest.TestCase):
 
     def test_real_cyberpunk_card_scan_is_valid_and_documented(self):
         path = Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json'
-        data = json.loads(path.read_text(encoding='utf-8'))
+        data = flatten(json.loads(path.read_text(encoding='utf-8')))[0]
         sc = data['perception']['minimap_route']['scan']
         self.assertEqual({k: v for k, v in sc.items() if k != 'note'},
                          {'near_m': 15, 'marker_deg': 20, 'offsets_deg': [45, 90, 135], 'walk_ms': 2500, 'max_ms': 30000})
