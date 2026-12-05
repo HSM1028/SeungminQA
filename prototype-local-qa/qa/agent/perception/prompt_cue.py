@@ -1,7 +1,10 @@
 """상호작용 안내의 키 상자(예: 사이버펑크 화면 가운데 아래 '[F] Continue conversation'의 [F])를 템플릿으로 찾는 빠른 지각 신호.
 
 게임 카드의 perception.prompt_cue {template, rect, gt, ref_width, deny_ranges?, deny_gt}가 값을 주고, 이 모듈은 값을 인자로만 받는다.
-make_signals(spec, base_dir)가 프레임 -> {'prompt_cue': bool, 'prompt_cue_score': float, 'prompt_cue_deny': float} 함수를 만든다(상태 없음).
+make_signals(spec, base_dir)가 프레임 -> {'prompt_cue': bool, 'prompt_cue_score': float, 'prompt_cue_deny': float, 'prompt_cue_x': float}
+함수를 만든다(상태 없음). prompt_cue_x는 맞춘 자리 왼쪽 끝의 프레임 폭 비율이다(영역이 템플릿보다 작으면 -1.0). 사이버펑크 안내 줄은
+가운데 정렬이라 F 상자 x가 글자 길이를 나타낸다: '[F] Talk' 0.497(x 636), '[F] Continue conversation' 0.431(x 552)
+(27·28·30차 프레임). 미션 쪽이 이 값으로 안내를 갈라 막는다(mission.prompt.cue_x).
 rect(비율 사각형) 안을 회색조로 바꿔 템플릿(ref_width 폭 기준, 프레임 폭에 비례해 늘린다)과 TM_CCOEFF_NORMED로 맞춘
 최댓값이 score이고 score > gt면 prompt_cue가 참이다(perception.classifier의 template 조건과 같은 계산).
 deny_ranges(HSV 범위 목록)가 있으면 맞춘 자리(템플릿 크기 상자)의 화소 가운데 그 색인 비율이 deny이고, deny > deny_gt면
@@ -45,6 +48,12 @@ def load_template(path: Any, base_dir: Optional[Path] = None) -> np.ndarray:
 def cue_match(image: np.ndarray, template: np.ndarray, rect, ref_width: int, cache: dict):
     """(score, box): rect 안 회색조와 (프레임 폭에 맞춘) 템플릿의 정규화 상관 최댓값과 그 자리의 원본 화소 상자.
     영역이 템플릿보다 작으면 (0.0, None)."""
+    score, box, _ = cue_find(image, template, rect, ref_width, cache)
+    return score, box
+
+
+def cue_find(image: np.ndarray, template: np.ndarray, rect, ref_width: int, cache: dict):
+    """(score, box, x): cue_match에 맞춘 자리 왼쪽 끝의 프레임 폭 비율 x를 더한다. 영역이 템플릿보다 작으면 (0.0, None, -1.0)."""
     w = image.shape[1]
     if w not in cache:
         s = w / ref_width
@@ -56,9 +65,10 @@ def cue_match(image: np.ndarray, template: np.ndarray, rect, ref_width: int, cac
     crop = np.ascontiguousarray(roi(image, rect), dtype=np.uint8)
     area = crop if crop.ndim == 2 else cv2.cvtColor(crop[..., :3], cv2.COLOR_RGB2GRAY)
     if tmpl.shape[0] > area.shape[0] or tmpl.shape[1] > area.shape[1]:
-        return 0.0, None
+        return 0.0, None, -1.0
     _, score, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(area, tmpl, cv2.TM_CCOEFF_NORMED))
-    return float(score), crop[y:y + tmpl.shape[0], x:x + tmpl.shape[1]]
+    px0 = min(int(np.floor(min(1.0, max(0.0, float(rect[0]))) * w)), w - 1)     # signals.roi와 같은 왼쪽 끝
+    return float(score), crop[y:y + tmpl.shape[0], x:x + tmpl.shape[1]], (px0 + x) / w
 
 
 def cue_score(image: np.ndarray, template: np.ndarray, rect, ref_width: int, cache: dict) -> float:
@@ -80,7 +90,7 @@ def color_frac(box: Optional[np.ndarray], ranges) -> float:
 def make_signals(spec: Mapping, base_dir: Optional[Path] = None,
                  name: str = 'prompt_cue') -> Callable[[np.ndarray], dict]:
     """카드 perception.prompt_cue spec(GameCard.prompt_cue())으로 프레임 -> 신호 dict 함수를 만든다.
-    신호 이름은 name, name_score, name_deny다(perception.talk_cue는 name='talk_cue')."""
+    신호 이름은 name, name_score, name_deny, name_x다(perception.talk_cue는 name='talk_cue')."""
     template = load_template(spec['template'], base_dir)
     rect = tuple(float(v) for v in spec['rect'])
     gt = float(spec['gt'])
@@ -90,9 +100,9 @@ def make_signals(spec: Mapping, base_dir: Optional[Path] = None,
     cache: dict = {}
 
     def signals(image: np.ndarray) -> dict:
-        score, box = cue_match(np.asarray(image), template, rect, ref_width, cache)
+        score, box, x = cue_find(np.asarray(image), template, rect, ref_width, cache)
         deny = color_frac(box, deny_ranges)
         return {name: score > gt and not deny > deny_gt, f'{name}_score': round(score, 3),
-                f'{name}_deny': round(deny, 3)}
+                f'{name}_deny': round(deny, 3), f'{name}_x': round(x, 4)}
 
     return signals

@@ -777,6 +777,10 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                 pos(name, sec, k, False)
             if sec.get('cue_m') is not None and (not isinstance(perception, dict) or perception.get('prompt_cue') is None):
                 out.append(f'{w}.prompt.cue_m: perception.prompt_cue가 필요함')
+            cx = sec.get('cue_x')
+            if cx is not None and not (isinstance(cx, dict) and _num(cx.get('origin')) and 0 <= cx['origin'] <= 1
+                                       and _num(cx.get('step')) and cx['step'] > 0):
+                out.append(f'{w}.prompt.cue_x: {{"origin": 0..1, "step": 양수}}여야 함(F 상자 x 구간으로 안내 차단 키를 가른다)')
         elif name == 'quest':
             for k in ('stable_reads', 'min_chars'):
                 pos(name, sec, k, True)

@@ -116,7 +116,7 @@ class PromptCueTest(unittest.TestCase):
 
     def test_signal_name_is_an_argument(self):
         out = make_signals(self.spec, self.base, name='talk_cue')(frame())
-        self.assertEqual(set(out), {'talk_cue', 'talk_cue_score', 'talk_cue_deny'})
+        self.assertEqual(set(out), {'talk_cue', 'talk_cue_score', 'talk_cue_deny', 'talk_cue_x'})
         self.assertTrue(out['talk_cue'])
 
     def test_cyberpunk_talk_cue_spec_loads(self):
@@ -147,6 +147,20 @@ class PromptCueTest(unittest.TestCase):
                 self.assertIs(make_signals(spec, card.base_dir)(img)['prompt_cue'], want)
                 old = make_signals(dict(spec, rect=[0.4, 0.77, 0.5, 0.87]), card.base_dir)(img)['prompt_cue']
                 self.assertIs(old, x == 552)
+
+    def test_cue_x_is_the_left_edge_of_the_match(self):
+        # 27·28·30차 프레임의 F 상자 x: 'Continue conversation' 552(0.431), 'Talk' 636(0.497). 1920 폭에서도 같은 비율이다
+        from agent.world.gamecard import GameCard
+        card = GameCard.load(Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json')
+        spec = card.prompt_cue()
+        key = load_template(spec['template'], card.base_dir)
+        for x, want in ((552, 0.4313), (636, 0.4969)):
+            with self.subTest(x=x):
+                img = np.full((720, 1280, 3), 25, np.uint8)
+                img[580:580 + key.shape[0], x:x + key.shape[1]] = key[..., None]
+                self.assertAlmostEqual(make_signals(spec, card.base_dir)(img)['prompt_cue_x'], want, places=3)
+        img = np.full((20, 1280, 3), 25, np.uint8)                       # 영역(높이 2 px)이 템플릿보다 작다
+        self.assertEqual(make_signals(spec, card.base_dir)(img)['prompt_cue_x'], -1.0)
 
 
 if __name__ == '__main__':

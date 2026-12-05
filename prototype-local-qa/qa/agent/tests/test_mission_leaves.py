@@ -457,6 +457,62 @@ class TestPressPrompt(unittest.TestCase):
 
 
 CUE_MISSION = {'prompt': {**MISSION['prompt'], 'cue_m': 50}}
+CUE_X_MISSION = {'prompt': {**MISSION['prompt'], 'cue_m': 50, 'cue_x': {'origin': 0.431, 'step': 0.066}}}
+CONTINUE_X = (0.431, 0.4313)        # 27차 3706, 30차 5465·5481장의 F 상자 x / 1280, 합성 시험(test_prompt_cue)의 값
+TALK_X = (0.497, 0.4969)            # 28차 3898, 30차 663·5088·6235장
+
+
+class TestPromptCueX(unittest.TestCase):
+    """30차 20261205-101106: 서 있는 NPC '[F] Talk' 실패의 '(cue)' 차단이 181.9~183초 보닛 NPC '[F] Continue conversation'을 막았다.
+    F 상자 x 구간으로 차단 키를 가른다."""
+
+    def setUp(self):
+        self.h = Harness(FakeCard(mission=CUE_X_MISSION))
+        self.h.bb.set('objective_dist', {'m': None, 'raw': '', 'valid': False, 't_ns': 0, 'stable_m': 10, 'stable_t_ns': 0,
+                                         'reads': 1})
+
+    def obs(self, t_ms, x):
+        self.h.bb.set('obs', Observation(ns(t_ms), 1, 'play', 1.0, {'prompt_cue': True, 'prompt_cue_x': x, 'combat': False}))
+
+    def key(self, x):
+        from agent.runtime.mission_leaves import _cue_key
+        return _cue_key(CUE_X_MISSION['prompt'], Observation(0, 1, 'play', 1.0, {'prompt_cue_x': x}))
+
+    def test_measured_x_fall_in_two_buckets_with_margin(self):
+        for x in CONTINUE_X:
+            self.assertEqual(self.key(x), '(cue@43)')
+            self.assertEqual(self.key(x + 0.03), '(cue@43)')                # 흔들림 0.03(38 px)에도 쪼개지지 않는다
+            self.assertEqual(self.key(x - 0.03), '(cue@43)')
+        for x in TALK_X:
+            self.assertEqual(self.key(x), '(cue@50)')
+            self.assertEqual(self.key(x + 0.03), '(cue@50)')
+            self.assertEqual(self.key(x - 0.03), '(cue@50)')
+        for bad in (-1.0, None, True, 1.5):                                  # 못 맞췄거나 잘못된 값은 예전 키
+            self.assertEqual(self.key(bad), '(cue)')
+        from agent.runtime.mission_leaves import _cue_key
+        self.assertEqual(_cue_key(MISSION['prompt'], Observation(0, 1, 'play', 1.0, {'prompt_cue_x': 0.431})), '(cue)')
+
+    def test_talk_block_does_not_block_continue_conversation(self):
+        self.h.bb.set('talk_hold', {'active': False, 'block': {'text': '(cue@50)', 'until_ns': ns(200_000)}})
+        self.obs(1000, TALK_X[0])
+        self.assertFalse(cond(self.h, 'prompt_cue_near', 1000))
+        self.obs(1000, CONTINUE_X[0])
+        self.assertTrue(cond(self.h, 'prompt_cue_near', 1000))
+
+    def test_press_records_and_blocks_the_bucket_key(self):
+        self.obs(1000, TALK_X[0])
+        leaf = REG.get_action('press_prompt_cue').impl()
+        leaf.start(self.h.ctx(1000))
+        self.obs(1100, TALK_X[0])
+        self.assertEqual(tick(leaf, self.h, 1100), R)
+        self.assertEqual(self.h.bb.get('mission_prompt')['text'], '(cue@50)')
+        self.assertEqual(self.h.events[-1][2], {'text': '(cue@50)', 'tries': 1})
+        for t in (2700, 4300):                                               # 남아 있으면 다시 누르고, tries를 넘으면 그 구간만 막는다
+            self.obs(t, TALK_X[0])
+            tick(leaf, self.h, t)
+        self.assertEqual(set(self.h.bb.get('mission_prompt')['blocked']), {'(cue@50)'})
+        self.obs(4400, CONTINUE_X[0])
+        self.assertTrue(cond(self.h, 'prompt_cue_near', 4400))
 
 
 class TestPromptCue(unittest.TestCase):

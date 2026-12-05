@@ -16,6 +16,10 @@
 금지 화면으로 가지 않는다(빨간 안내 'Break in'·'(Disabled)'는 지각이 deny_ranges로 걸러 prompt_cue가 거짓이다). 차단 키는 '(cue)'다.
 차단은 두 곳에서 온다: bb.mission_prompt.blocked(누른 뒤에도 안내가 남음, 이 잎들이 쓴다)와 bb.talk_hold.block(누름 뒤 대화가 확인되지
 않음, mission_talk.TalkHold가 쓴다: 29차 서 있는 NPC의 '[F] Talk' bark).
+prompt.cue_x {origin, step}이 있으면 차단 키에 F 상자 x 구간을 넣는다('(cue@50)': 구간 가운데 x의 100배). 안내 줄이 가운데 정렬이라
+x가 글자 길이를 나타낸다. 30차 20261205-101106: 서 있는 NPC '[F] Talk'(x 0.497)의 실패가 '(cue)'를 막아 181.9~183초 보닛 NPC의
+'[F] Continue conversation'(x 0.431)을 누르지 못했다. 사이버펑크 카드는 origin 0.431, step 0.066이라 두 값이 구간 가운데에 오고
+경계(0.464)까지 0.033(1280 폭에서 42 px) 남는다. 없으면 키는 '(cue)' 하나다.
 Enter 키(enter·return이 이름에 든 키)는 어떤 경우에도 누르지 않는다.
 """
 from __future__ import annotations
@@ -175,6 +179,16 @@ def _cue_seen(obs) -> bool:
     return signals.get('prompt_cue') is True
 
 
+def _cue_key(cfg: Optional[dict], obs) -> str:
+    """차단·누름 기록에 쓰는 안내 키 상자 키. prompt.cue_x가 있고 obs.signals.prompt_cue_x가 0..1이면 x 구간을 붙인다."""
+    spec = cfg.get('cue_x') if isinstance(cfg, dict) else None
+    x = (getattr(obs, 'signals', None) or {}).get('prompt_cue_x')
+    if (not isinstance(spec, dict) or not isinstance(x, (int, float)) or isinstance(x, bool) or not 0.0 <= x <= 1.0):
+        return CUE
+    k = round((x - spec['origin']) / spec['step'])
+    return f"(cue@{round((spec['origin'] + k * spec['step']) * 100)})"
+
+
 def prompt_cue_near(ctx) -> bool:
     """안내 키 상자가 보이고(obs.signals.prompt_cue) 확정 목표 거리가 prompt.cue_m 이하다. gameplay·비전투, '(cue)' 차단 아님."""
     cfg = _section(ctx, 'prompt')
@@ -191,7 +205,7 @@ def prompt_cue_near(ctx) -> bool:
     m = dist.get('stable_m') if isinstance(dist, dict) else None
     if not isinstance(m, int) or isinstance(m, bool) or m > cue_m:
         return False
-    return not _is_blocked(ctx, CUE)
+    return not _is_blocked(ctx, _cue_key(cfg, obs))
 
 
 def dialog_text_denied(ctx) -> bool:
@@ -368,6 +382,7 @@ class PressPromptCue:
         self._t0 = 0
         self._tries = 0
         self._tapped_ns = 0
+        self._text = CUE
 
     def start(self, ctx) -> None:
         self.__init__()
@@ -399,6 +414,7 @@ class PressPromptCue:
         if self._tries == 0:
             obs = self._obs_after(ctx, self._t0)
             if obs is not None and _cue_seen(obs):
+                self._text = _cue_key(self._cfg, obs)
                 return self._press(ctx)
             return FAILURE if ctx.now_ns - self._t0 >= fresh_ns else RUNNING
         retry_ns = _num(self._cfg, 'retry_ms', RETRY_MS) * 1_000_000
@@ -413,9 +429,9 @@ class PressPromptCue:
             block_ms = _num(self._cfg, 'block_ms', BLOCK_MS)
             state = ctx.bb.get('mission_prompt')
             blocked = dict(state.get('blocked') or {}) if isinstance(state, dict) else {}
-            blocked[CUE] = ctx.now_ns + int(block_ms * 1_000_000)
-            ctx.bb.set('mission_prompt', {'text': CUE, 'tries': self._tries, 'blocked': blocked})
-            ctx.emit('bt', 'prompt_blocked', {'text': CUE, 'tries': self._tries, 'block_ms': block_ms})
+            blocked[self._text] = ctx.now_ns + int(block_ms * 1_000_000)
+            ctx.bb.set('mission_prompt', {'text': self._text, 'tries': self._tries, 'blocked': blocked})
+            ctx.emit('bt', 'prompt_blocked', {'text': self._text, 'tries': self._tries, 'block_ms': block_ms})
             return FAILURE
         return self._press(ctx)
 
@@ -426,8 +442,8 @@ class PressPromptCue:
         self._tapped_ns = ctx.now_ns
         state = ctx.bb.get('mission_prompt')
         blocked = dict(state.get('blocked') or {}) if isinstance(state, dict) else {}
-        ctx.bb.set('mission_prompt', {'text': CUE, 'tries': self._tries, 'blocked': blocked})
-        ctx.emit('bt', 'prompt_pressed', {'text': CUE, 'tries': self._tries})
+        ctx.bb.set('mission_prompt', {'text': self._text, 'tries': self._tries, 'blocked': blocked})
+        ctx.emit('bt', 'prompt_pressed', {'text': self._text, 'tries': self._tries})
         return RUNNING
 
 
