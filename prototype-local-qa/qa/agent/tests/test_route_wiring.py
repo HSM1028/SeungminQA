@@ -335,9 +335,9 @@ class FollowRouteTimeoutTest(unittest.TestCase):
 
     def test_both_follow_route_shapes_get_the_same_value(self):
         with_detour = self.ms()
-        without_detour = self.ms(lambda s: s.pop('detour'))
+        without_detour = self.ms(lambda s: (s.pop('detour'), s.pop('scan', None)))   # scan은 detour가 있어야 한다(R9)
         self.assertEqual(with_detour, without_detour)
-        self.assertEqual(self.ms(lambda s: (s.pop('detour'), s.pop('threat'))), 25_000)
+        self.assertEqual(self.ms(lambda s: (s.pop('detour'), s.pop('scan', None), s.pop('threat'))), 25_000)
 
 
 if __name__ == '__main__':

@@ -65,6 +65,7 @@ EVENT_KINDS = frozenset({
     'route_detour', 'route_detour_end', 'route_bias', 'route_reanchor', 'route_end', 'route_end_switch',
     'route_heading', 'route_heading_end', 'route_stall', 'route_stall_veto', 'route_detour_marker',
     'route_threat_hold', 'route_threat_hold_end', 'route_watch_start', 'route_watch_end',
+    'route_scan_start', 'route_scan_try', 'route_scan_walk', 'route_scan_end',
     # 미션 행동(안내 누르기, 전투 감시, 전투 대응)
     'prompt_pressed', 'prompt_blocked', 'combat_start', 'combat_end', 'engage_start', 'engage_end',
     'talk_hold_start', 'talk_hold_end', 'damage_reflex_start', 'damage_reflex_end', 'weapon_draw', 'retreat_start', 'retreat_end', 'combat_hold_timeout', 'heal_tap',
@@ -130,6 +131,10 @@ EVENT_DATA = {
     'route_threat_hold_end': 'reason, ms',                 # 멈춤이 끝났다(src bt). reason: timeout(hold_ms 경과, 다시 걷는다. 카드에 threat.watch가 있으면 route_watch_start로 들어간다)|halted(잎이 멈췄다: halt·경로 잃음·gameplay 아님·입력 거절)|combat(잎이 스스로 combat True를 봤다)
     'route_watch_start': 'bearing, dist, alert',           # 멈춤이 timeout으로 끝나 지켜보기(R7b, 카드 threat.watch)를 시작했다(src bt). 대상(베이지 아이콘과 빨간 경보 중 가까운 것)의 방위(도)·거리(ROI px)·경보인가(bool). 대상이 없으면 bearing·dist None
     'route_watch_end': 'reason, ms, turns',                # 지켜보기가 끝났다(src bt). reason: combat|gone(대상이 1500 ms 넘게 안 보임)|far(거리 > exit_px)|max(max_ms 초과)|stall(썸네일 막힘)|halted(halt·경로 잃음·gameplay 아님·입력 거절). ms는 지켜본 시간, turns는 마우스를 돌린 횟수
+    'route_scan_start': 'dist, marker, side',              # 벽 훑기(R9, 카드 minimap_route.scan) 세션을 열었다(src bt). 확정 거리 m·마커 방위(도)·먼저 볼 쪽(+1 오른쪽, -1 왼쪽)
+    'route_scan_try': 'off, yaw, result',                  # 후보 방향을 돌아 앞을 봤다(src bt). off는 마커 월드 yaw 기준 각(도), yaw는 목표 월드 yaw(도). result: blocked|open|nodepth
+    'route_scan_walk': 'off, ms, reason',                  # 후보 방향 걸음이 끝났다(src bt). reason: walked|blocked
+    'route_scan_end': 'reason, ms, steps, tries',          # 세션이 끝났다(src bt). reason: max|far|exhausted|off. steps는 걸은 걸음 수, tries는 앞이 막혔다고 본 후보 수
     'route_stall_veto': 'ms, diff, front',                 # 썸네일 막힘이 났지만 깊이 front(가운데 grid 최댓값)가 트였다고 해 돌아가기를 하지 않았다(src bt)
     'prompt_pressed': 'text, tries',                       # press_prompt가 안내를 눌렀다(src bt). tries는 같은 글자를 누른 횟수. press_prompt_cue는 text '(cue)'
     'prompt_blocked': 'text, tries, block_ms',             # 눌러도 안내가 남아(src bt) 또는 누름 뒤 대화가 확인되지 않아(src mission, TalkHold no_talk) block_ms 동안 그 글자를 누르지 않는다
@@ -368,6 +373,11 @@ CARD_KEYS = {
         '선택 하위 절 "watch"?: {"face_deg": 0 초과 180 이하 숫자, "exit_px": 0보다 큰 숫자, "max_ms": 1000 이상 숫자}(있으면 세 키 모두 필수. 경로 잎(R7b)이 읽는다: '
         '멈춤이 시간이 다 차서 끝나면 가까운 대상(베이지 아이콘·빨간 경보)을 |방위| > face_deg일 때 정면으로 돌려 보며 w·a·s·d로 경로를 따라 걷고(달리지 않는다), '
         '대상 거리가 exit_px를 넘거나 max_ms가 지나거나 대상이 1.5초 넘게 안 보이거나 전투·막힘이 나면 끝낸다. 없으면 멈춤 뒤 평소처럼 걷는다)), '
+        '"scan"?: {"near_m": 0보다 큰 숫자, "marker_deg": 0 초과 90 이하 숫자, "offsets_deg": 비어 있지 않은 목록(원소 0 초과 180 미만 숫자), '
+        '"walk_ms": 200 이상 숫자, "max_ms": 1000 이상 숫자}(있으면 다섯 키 모두 필수이고 detour도 있어야 한다. 경로 잎(R9 벽 훑기)이 읽는다: '
+        '목표 확정 거리(bb objective_dist.stable_m)가 near_m 이하이고 마커가 정면 marker_deg 안인데 막혀 돌아가기를 시작할 자리에서, 돌아가기 걸음 대신 '
+        '마커 월드 yaw에서 offsets_deg(좌우 번갈아)만큼 벗어난 방향을 돌아 앞을 보고(막혔으면 기억하고 다음 후보) 트였으면 달리지 않고 walk_ms 걷고 마커를 다시 향해 본다. '
+        '시도한 방향은 월드 yaw로 기억해 남이 시점을 돌려도 이어지며 max_ms가 지나거나 목표가 멀어지면(near_m + 5 초과) 끝낸다. 없으면 평소 돌아가기), '
         '"roi"?: 사각형(기본 screen.hud_rois.minimap, 둘 다 없으면 오류)} '
         '있으면 지각이 신호 route_visible·route_bearing·route_arrow를 내고 BT 가지 follow_route가 켜진다 (minimap_route()). '
         '픽셀 값은 모두 ROI 안의 픽셀이다. 코어에 기본값이 없어(기본값이 곧 한 게임의 상수가 된다) '
@@ -650,6 +660,8 @@ class Blackboard:
                                    잎이 멈춰 있으면 다루지 않아 ack가 없다(다시 켜지면 다루고 until이 지났으면 expired). LoopHeading이 읽는다
       route_heading_end dict | None route 잎이 heading을 끝낼 때마다(halt 포함) 쓴다 {'id', 'reason': until|new_bias|halted|released|lost,
                                    'ms': 시작부터 걸린 시간, 't_ns': 잎의 now_ns}. bt/route_heading_end와 같은 값. LoopHeading이 읽는다
+      route_scan_active bool | None route 잎(follow_minimap_route)이 벽 훑기(R9) 세션을 열 때 True, 끝낼 때 False로 쓴다(bt/route_scan_start부터 bt/route_scan_end까지)
+      route_scan_until_ns int | None 세션 시작 관측 t_ns + scan.max_ms. 끝나면 None. 잎이 멈춰 있어 True가 낡게 남아도 읽는 쪽이 이 시각으로 무시할 수 있다
       target         dict | None   SLM이 답한 대상의 방향 {'target', 'where', 't_ns'}
       target_doubt   dict | None   그 답을 믿지 않는 기간 {'objective', 'fails', 'until_ns'}. doubt_target이 쓴다
       view           dict | None   깊이 지각이 쓰는 최신 깊이 {'t_ns', 'frame_id', 'strips': [float × 16], 'grid': [[float × 16] × 9], 'hfov_deg'}.

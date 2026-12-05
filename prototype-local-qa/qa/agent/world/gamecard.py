@@ -586,6 +586,25 @@ def _check_minimap_route(spec: Any, out: list[str], screen: Any = None, controls
                     for c in ('forward', 'back', 'left', 'right'):
                         if not isinstance(ctl.get(c), dict) or 'key' not in ctl[c]:
                             out.append(f'{ww}: controls.{c}.key가 있어야 함(w·a·s·d로 걷는다)')
+    if spec.get('scan') is not None:
+        wsc = f'{w}.scan'
+        sc = spec['scan']
+        if not isinstance(sc, dict):
+            out.append(f'{wsc}: 객체여야 함')
+        else:
+            if not _num(sc.get('near_m')) or sc['near_m'] <= 0:
+                out.append(f'{wsc}.near_m: 0보다 큰 숫자여야 함(필수)')
+            if not _num(sc.get('marker_deg')) or not 0 < sc['marker_deg'] <= 90:
+                out.append(f'{wsc}.marker_deg: 0 초과 90 이하 숫자여야 함(필수)')
+            offs = sc.get('offsets_deg')
+            if not (isinstance(offs, (list, tuple)) and offs and all(_num(o) and 0 < o < 180 for o in offs)):
+                out.append(f'{wsc}.offsets_deg: 비어 있지 않은 목록이고 원소가 모두 0 초과 180 미만 숫자여야 함(필수)')
+            if not _num(sc.get('walk_ms')) or sc['walk_ms'] < 200:
+                out.append(f'{wsc}.walk_ms: 200 이상 숫자여야 함(필수)')
+            if not _num(sc.get('max_ms')) or sc['max_ms'] < 1000:
+                out.append(f'{wsc}.max_ms: 1000 이상 숫자여야 함(필수)')
+        if spec.get('detour') is None:
+            out.append(f'{wsc}: detour가 있어야 함(벽 훑기가 돌아가기 걸음을 대신한다)')
     arrow = spec.get('arrow')
     if isinstance(arrow, dict):
         a = arrow.get('area_px')
