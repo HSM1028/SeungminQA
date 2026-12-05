@@ -25,6 +25,12 @@ stable_m <= keep_ref - step_m이면 keep(deg 0, keep_until_ms). 멀어짐 기준
 stable_m >= ref_m + step_m이 worse_hold_ms 넘게 이어지면 turn(deg 180, turn_until_ms)을 turn_cooldown_ms 간격으로 낸다.
 편향을 내면 두 기준을 지금 값으로 다시 잡는다. 그 사이면 늘어남 세기를 접고 ref_m = min(ref_m, stable_m).
 목표(bb.objective.id)가 바뀌면 둘 다 새로 잡는다.
+경유 지점 점프: 직전에 본 stable_m이 WAYPOINT_NEAR_M(50) 이하였는데 다음 확정이 WAYPOINT_JUMP_M(80) 이상이면 두 기준만 새 값으로
+잡고 편향은 내지 않는다(waypoint_jumps로 센다). 직전 값을 본 지 WAYPOINT_GAP_MS(15초)가 지났으면 점프로 보지 않는다(오래 쉰 뒤의 차이는
+걸어서 생길 수 있다). 12-05 Head: 'Enter the mall.'은 첫 경유 지점(10~15 M)을 지나면 마커가 하역장 안 100~125 M로
+옮겨 가는데, 이것을 멀어짐으로 읽어 목숨마다 'farther' 180도를 냈다(36차 20261205-155347 287.0초 dist:11, 대부분 채택 안 됨).
+Head 제안은 15 M였지만 2 Hz 읽기가 10~15 M를 놓치고 20·25·45·50 M에서 바로 125 M로 뛴 경우가 32~37차에 7번 있어 50 M로 넓혔다.
+걸어서는 확정 두 번 사이에 30 M 넘게 멀어지지 못한다(진짜 멀어짐은 60 -> 70 -> 80 -> 90 -> 100처럼 10 M씩, 32차 932초).
 다른 생산자(src가 'dist'가 아닌 SLM 등)의 편향이 아직 유효하면 덮어쓰지 않는다(yielded로 센다). 상태는 갱신해 매 틱 다시 시도하지 않는다.
 사건: route_bias_set{id, src, deg, reason, m, ref_m}(reason: closer|farther).
 카드 mission.dist_bias(양수 값, 모두 선택): step_m 25, worse_hold_ms 3000, turn_until_ms 8000, keep_until_ms 20000,
@@ -78,6 +84,10 @@ SRC = 'mission'
 BIAS_DEFAULTS = {'step_m': 25, 'worse_hold_ms': 3000, 'turn_until_ms': 8000, 'keep_until_ms': 20000,
                  'turn_cooldown_ms': 15000, 'fresh_ms': 5000}
 """mission.dist_bias에서 적지 않은(또는 양수가 아닌) 값."""
+WAYPOINT_NEAR_M = 50
+WAYPOINT_JUMP_M = 80
+WAYPOINT_GAP_MS = 15_000
+"""경유 지점 점프: 직전 stable_m <= WAYPOINT_NEAR_M에서 >= WAYPOINT_JUMP_M로 뛰면 편향 없이 기준만 다시 잡는다(모듈 설명)."""
 
 
 def _finite(v: Any) -> bool:
@@ -125,8 +135,11 @@ class DistBias:
         self._keep_ref: Optional[int] = None           # 가까워짐 기준: 마지막 편향(또는 초기화) 때 값(천천히 줄어도 누적된다)
         self._worse_since: Optional[int] = None
         self._last_turn: Optional[int] = None
+        self._last_m: Optional[int] = None             # 직전에 본 stable_m(경유 지점 점프 판정)
+        self._last_ns: Optional[int] = None            # 그것을 본 틱
         self._objective: Any = None
         self._n = 0
+        self._jumps = 0
         self._keeps = 0
         self._turns = 0
         self._yielded = 0
@@ -142,9 +155,18 @@ class DistBias:
             self._objective = oid
             self._ref_m = None
             self._worse_since = None
+            self._last_m = None
         m = dist['stable_m']
+        last, last_ns = self._last_m, self._last_ns
+        self._last_m, self._last_ns = m, now_ns
         if self._ref_m is None or self._keep_ref is None:
             self._ref_m = self._keep_ref = m
+            return
+        if (last is not None and last <= WAYPOINT_NEAR_M and m >= WAYPOINT_JUMP_M     # 경유 지점을 지나 마커가 옮겨 갔다
+                and _finite(last_ns) and (now_ns - last_ns) / 1e6 <= WAYPOINT_GAP_MS):
+            self._jumps += 1
+            self._ref_m = self._keep_ref = m
+            self._worse_since = None
             return
         ref, step, p = self._ref_m, self._p['step_m'], self._p
         if m <= self._keep_ref - step:
@@ -211,7 +233,7 @@ class DistBias:
 
     def stats(self) -> dict:
         return {'issued': self._n, 'keeps': self._keeps, 'turns': self._turns, 'yielded': self._yielded,
-                'ref_m': self._ref_m}
+                'ref_m': self._ref_m, 'waypoint_jumps': self._jumps}
 
 
 def register_dist_leaves(registry: Registry) -> None:
