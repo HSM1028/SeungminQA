@@ -53,14 +53,16 @@ class UpperEscapeTest(unittest.TestCase):
         self.t = 0
         self.total = 0
 
-    def tick(self, over=True, m=None, y=0.05, edge='none', combat=False, state='gameplay', dt_ms=500) -> None:
+    def tick(self, over=True, m=None, y=0.05, edge='none', combat=False, state='gameplay', dt_ms=500, seen=True,
+             talk=False) -> None:
         self.t += dt_ms
         now = NOW + self.t * MS
         self.bb.set('belief', Belief(state, state, 0, 1, 1.0))
+        self.bb.set('talk_hold', {'active': talk})
         self.bb.set('objective_dist', None if m is None else
                     {'m': m, 'stable_m': m, 'stable_t_ns': now, 't_ns': now, 'valid': True})
         self.bb.set('obs', Observation(now, self.t, state, 1.0, {
-            'combat': combat, 'objective_close': True if over else None, 'marker_seen': True, 'marker_edge': edge,
+            'combat': combat, 'objective_close': True if over else None, 'marker_seen': seen, 'marker_edge': edge,
             'marker_y': y}))
         self.u.update(self.bb.snapshot(), now, self.bb, look_total=self.total)
 
@@ -95,6 +97,24 @@ class UpperEscapeTest(unittest.TestCase):
                 self.make({})
                 self.hold(120_000, **kw)
                 self.assertIsNone(self.state())
+
+    def test_without_require_close_the_plain_marker_at_the_top_counts(self):
+        self.make({'require_close': False})
+        self.hold(61_000, over=False)                # objective_close 없음, 마커는 위 끝
+        self.assertTrue(self.state()['active'])
+        self.assertFalse(self.events[0][1]['close'])
+        for kw in ({'y': 0.5}, {'edge': 'behind'}, {'seen': False}, {'y': -1.0}, {'m': 80}, {'talk': True}):
+            with self.subTest(kw=kw):
+                self.make({'require_close': False})
+                self.hold(120_000, over=False, **kw)
+                self.assertIsNone(self.state())
+        self.make({'require_close': False})
+        self.hold(61_000, over=False, m=20)          # 가까운 거리가 읽혀도 센다
+        self.assertTrue(self.state()['active'])
+        self.make({})
+        self.hold(61_000, m=80)                      # 고리 아이콘은 거리를 따지지 않는다
+        self.assertTrue(self.state()['active'])
+        self.assertTrue(self.events[0][1]['close'])
 
     def test_gap_longer_than_hold_resets(self):
         self.hold(50_000)
@@ -217,6 +237,10 @@ class UnstickTest(unittest.TestCase):
             GameCard.from_dict(data, CARD_DIR)
         data = json.loads((CARD_DIR / 'gamecard.json').read_text(encoding='utf-8'))
         data['mission']['upper_escape']['unstick'] = 1
+        with self.assertRaises(ValueError):
+            GameCard.from_dict(data, CARD_DIR)
+        data = json.loads((CARD_DIR / 'gamecard.json').read_text(encoding='utf-8'))
+        data['mission']['upper_escape']['require_close'] = 0
         with self.assertRaises(ValueError):
             GameCard.from_dict(data, CARD_DIR)
 

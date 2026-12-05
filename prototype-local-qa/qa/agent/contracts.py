@@ -147,7 +147,7 @@ EVENT_DATA = {
     'engage_start': 'yaw, pitch, count',                   # engage_enemy가 교전을 시작했다(src bt). yaw·pitch는 도, count는 보인 적 수
     'engage_end': 'ms, shots, reason, by',                 # reason: budget|lost|combat_off|refused|halted|cyan (src bt). by는 halted일 때만: 닫힌 가드 절 이름 또는 preempted(mission_combat)
     'route_bias_set': 'id, src, deg, reason, m, ref_m',    # DistBias(src mission)가 bb.route_bias를 냈다. reason: closer(deg 0, 계속)|farther(deg 180, 돌아서기). m은 확정 거리, ref_m은 직전 기준
-    'upper_escape_start': 'n, stalled_ms, m',  # UpperEscape(src mission)가 벗어나기를 켰다. m은 정체 동안의 최저 확정 거리(못 읽었으면 null)
+    'upper_escape_start': 'n, stalled_ms, m, close',  # UpperEscape(src mission)가 벗어나기를 켰다. m은 정체 동안의 최저 확정 거리(못 읽었으면 null), close는 고리 아이콘 근거가 있었는지
     'upper_escape_seg': 'n, seg, offset',  # 벗어나기의 새 방향 구간. offset은 그때 시점 기준 각도(오른쪽 +)
     'upper_escape_end': 'n, reason',  # 벗어나기 끝(reason timeout|reset: 죽음·로딩)
     'upper_unstick': 'seg',  # 벗어나기 구간의 빠져나오기 걸음을 끝냈다

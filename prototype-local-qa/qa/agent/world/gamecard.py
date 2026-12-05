@@ -1534,10 +1534,11 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
             if 'offsets_deg' in sec and (not isinstance(offsets, list) or not offsets
                                          or not all(_num(o) and -180 <= o <= 180 for o in offsets)):
                 out.append(f'{w}.upper_escape.offsets_deg: -180..180 숫자의 비어 있지 않은 목록이어야 함')
-            for k in ('top_y', 'hold_ms', 'stall_ms', 'progress_m', 'fresh_ms', 'escape_ms', 'segment_ms', 'min_sep_deg'):
+            for k in ('top_y', 'hold_ms', 'stall_ms', 'progress_m', 'fresh_ms', 'escape_ms', 'segment_ms', 'min_sep_deg', 'plain_max_m'):
                 pos(name, sec, k, False)
-            if 'unstick' in sec and not isinstance(sec['unstick'], bool):
-                out.append(f'{w}.upper_escape.unstick: true/false여야 함')
+            for k in ('unstick', 'require_close'):
+                if k in sec and not isinstance(sec[k], bool):
+                    out.append(f'{w}.upper_escape.{k}: true/false여야 함')
             if sec.get('unstick') is True and any(not (isinstance(ctl.get(k), dict) and ctl[k].get('key')) for k in ('back', 'left', 'right', 'forward', 'jump')):
                 out.append(f'{w}.upper_escape.unstick: controls의 forward·back·left·right·jump가 필요함')
             if _num(sec.get('top_y')) and sec['top_y'] >= 1:
