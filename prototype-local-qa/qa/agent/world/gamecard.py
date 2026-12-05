@@ -342,6 +342,8 @@ def _check_perception(spec: Any, out: list[str], screen: Any = None, states: Any
         _check_hp_number(spec['hp_number'], out)
     if spec.get('stance') is not None:
         _check_stance(spec['stance'], out)
+    if spec.get('hit_direction') is not None:
+        _check_hit_direction(spec['hit_direction'], out)
 
 
 DEFAULT_KNN = {'k': 3, 'min_confidence': 0.6}
@@ -541,6 +543,10 @@ DEFAULT_HP_NUMBER = {'ref_width': 1280, 'level': 0.6, 'match_min': 0.75, 'tol': 
 DEFAULT_STANCE = {'ref_width': 1280, 'red_min': 140, 'max_w': 20, 'confirm': 2, 'stale_reads': 10}
 """perception.stance에서 적지 않은 값."""
 
+DEFAULT_HIT_DIRECTION = {'center': [0.5, 0.5], 'ref_width': 1280, 'red_min': 150, 'red_over': 80, 'bin_deg': 5,
+                         'edge_min': 8, 'conc': 0.8, 'min_bins': 4, 'min_px': 60}
+"""perception.hit_direction에서 적지 않은 값."""
+
 DEFAULT_COMBAT = {'on_frames': 3, 'off_frames': 10}
 """perception.combat에서 적지 않은 값."""
 
@@ -721,6 +727,38 @@ def _check_stance(spec: Any, out: list[str]) -> None:
         out.append(f'{w}.red_min: 0..255 정수여야 함')
     if 'max_w' in spec and (not _num(spec['max_w']) or spec['max_w'] <= 0):
         out.append(f'{w}.max_w: 양수여야 함')
+
+
+def _check_hit_direction(spec: Any, out: list[str]) -> None:
+    """perception.hit_direction: 조준선 둘레 피격 방향 호의 반지름 띠와 판정 값. edge_r·ring_r·window_r은 필수."""
+    w = 'perception.hit_direction'
+    if not isinstance(spec, dict):
+        out.append(f'{w}: 객체가 아님')
+        return
+    radii = {k: spec.get(k) for k in ('edge_r', 'ring_r', 'window_r')}
+    for k, v in radii.items():
+        if not _pair(v, lambda c: c > 0) or v[0] == v[1]:
+            out.append(f'{w}.{k}: 양수 [안, 밖](안 < 밖)이어야 함(필수, ref_width 폭 기준 px)')
+    if all(_pair(v, lambda c: c > 0) for v in radii.values()):
+        e, r, win = radii['edge_r'], radii['ring_r'], radii['window_r']
+        if not (win[0] <= r[0] <= e[0] and e[1] <= r[1] <= win[1]):
+            out.append(f'{w}.ring_r: edge_r을 품고 window_r 안에 있어야 함')
+    c = spec.get('center')
+    if 'center' in spec and not (isinstance(c, (list, tuple)) and len(c) == 2 and all(_num(v) and 0 < v < 1 for v in c)):
+        out.append(f'{w}.center: 비율 [x, y](0 초과 1 미만)여야 함')
+    for k in ('ref_width', 'min_bins'):
+        if k in spec and (not _int(spec[k]) or spec[k] < 1):
+            out.append(f'{w}.{k}: 1 이상 정수여야 함')
+    if 'bin_deg' in spec and (not _int(spec['bin_deg']) or not 1 <= spec['bin_deg'] <= 90 or 360 % spec['bin_deg']):
+        out.append(f'{w}.bin_deg: 360을 나누는 1..90 정수여야 함')
+    for k in ('red_min', 'red_over'):
+        if k in spec and (not _int(spec[k]) or not 0 <= spec[k] <= 255):
+            out.append(f'{w}.{k}: 0..255 정수여야 함')
+    for k in ('edge_min', 'min_px'):
+        if k in spec and (not _num(spec[k]) or spec[k] <= 0):
+            out.append(f'{w}.{k}: 양수여야 함')
+    if 'conc' in spec and (not _num(spec['conc']) or not 0 < spec['conc'] <= 1):
+        out.append(f'{w}.conc: 0 초과 1 이하여야 함')
 
 
 def _check_prompt_cue(spec: Any, out: list[str], w: str = 'perception.prompt_cue') -> None:
@@ -1354,6 +1392,16 @@ class GameCard:
         if spec is None:
             return None
         out = copy.deepcopy(DEFAULT_HP_NUMBER)
+        out.update(copy.deepcopy(spec))
+        return out
+
+    def hit_direction(self) -> Optional[dict]:
+        """피격 방향 호 지각 설정. perception.hit_direction 깊은 사본에 적지 않은 값을 DEFAULT_HIT_DIRECTION으로 채운다.
+        없거나 null이면 None(hit_direction_deg 신호를 내지 않는다)."""
+        spec = (self.data.get('perception') or {}).get('hit_direction')
+        if spec is None:
+            return None
+        out = copy.deepcopy(DEFAULT_HIT_DIRECTION)
         out.update(copy.deepcopy(spec))
         return out
 

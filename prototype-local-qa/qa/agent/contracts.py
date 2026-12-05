@@ -440,6 +440,12 @@ CARD_KEYS = {
         '{"rect": 비율 사각형, "stand_h": [최소, 최대], "crouch_h": [최소, 최대](crouch_h 최대 < stand_h 최소), "ref_width"?: 기본 1280, "red_min"?: 0..255 기본 140, '
         '"max_w"?: 기본 20, "confirm"?: 정수 기본 2, "stale_reads"?: 정수 기본 10} 자세 아이콘(사이버펑크: 오른쪽 아래 빨간 사람)의 가장 큰 빨간 성분 높이로 '
         '신호 stance_read(stand|crouch|None)·stance(같은 읽기 confirm번이면 확정, stale_reads번 어긋나면 None)를 낸다(stance()). mission.stealth가 웅크리기 탭을 가른다',
+    'perception.hit_direction':
+        '{"edge_r": [안, 밖], "ring_r": [안, 밖](edge_r을 품는다), "window_r": [안, 밖](ring_r을 품는다), "center"?: 비율 [x, y](0 초과 1 미만) 기본 [0.5, 0.5], '
+        '"ref_width"?: 기본 1280, "red_min"?: 0..255 기본 150, "red_over"?: 0..255 기본 80, "bin_deg"?: 360을 나누는 정수 기본 5, "edge_min"?: 기본 8, '
+        '"conc"?: 0..1 기본 0.8, "min_bins"?: 정수 기본 4, "min_px"?: 기본 60} 조준선 둘레 피격 방향 호(사이버펑크: 화면 중심 둘레 빨간 호)를 bin_deg도 칸마다 세어 '
+        '안쪽 가장자리(edge_r)가 밝고 빨강이 ring_r에 몰린 칸이 min_bins 이상 이어진 가장 큰 덩어리의 방향으로 신호 hit_direction_deg(정면 0, 시계 방향 +, -180..180, '
+        '없으면 None)를 낸다(hit_direction()). 반지름·개수는 ref_width 폭 기준',
     'perception.burn_cue':
         'perception.prompt_cue와 같은 꼴. 화상 상태 아이콘(사이버펑크: 체력 막대 오른쪽 청록 불꽃)을 찾아 신호 burn_cue·burn_cue_score·'
         'burn_cue_deny를 낸다 (burn_cue()). mission.damage가 피해 근거로 쓴다',
@@ -493,6 +499,7 @@ class Observation:
                burn_cue(bool)·burn_cue_score·burn_cue_deny  카드에 perception.burn_cue가 있을 때만. 화상 아이콘이 보인다,
                hp_read(int|None, 이번 프레임 읽기)·hp(int|None, 확정 체력)·hp_frac(hp/max_hp|None)  카드에 perception.hp_number가 있을 때만,
                stance_read·stance('stand'|'crouch'|None, 자세 아이콘)  카드에 perception.stance가 있을 때만,
+               hit_direction_deg(float|None, 피격 방향 호. 정면 0, 시계 방향 +, -180..180)  카드에 perception.hit_direction이 있을 때만,
                self_motion(0..1, 카드에 perception.motion_roi가 있을 때만. 미니맵·HUD 같은 가림 영역을 뺀
                화면 변화다. 막힘·부딪힘·진행 판정은 이 값이 있으면 motion보다 먼저 쓴다).
     landmarks  {kind: {'u','v','area','width'}}. 화면에서 찾은 색 단서. u는 오른쪽이 +, v는 아래가 +(-1..1),
