@@ -495,8 +495,14 @@ CARD_KEYS = {
         'perception.quest_marker가 있어야 한다 (marker_dist())',
     'perception.combat':
         '{"checks": [{"rect": 사각형, "ranges": [[[h, s, v], [h, s, v]], ...] 색 범위 목록(합집합), "gt": 0..1}, ...] 1개 이상, 모두 참이어야 원신호 참, '
-        '"on_frames"?: 기본 3, "off_frames"?: 기본 10} '
-        '있으면 지각이 신호 combat(히스테리시스)·combat_frac(첫 check의 비율)를 낸다 (combat_hud())',
+        '"on_frames"?: 기본 3, "off_frames"?: 기본 10, '
+        '"banner"?: {"ref_size": [폭, 높이], "search_px": ref_size 안의 [x0, y0, x1, y1], "hostile_template": 그림 경로, "combat_template": 그림 경로, '
+        '"match_min": 0 초과 1 이하, "margin": 0..1, "hostile_max_frac": 0 초과 1 이하}(절이 있으면 모두 필수, perception.combat에만 둔다)} '
+        '있으면 지각이 신호 combat(히스테리시스)·combat_frac(첫 check의 비율)를 낸다 (combat_hud()). '
+        'banner가 있으면 ref_size 회색조의 search_px 영역에서 두 템플릿의 TM_CCOEFF_NORMED 최댓값을 구해, 높은 쪽이 match_min 이상이고 '
+        '다른 쪽과 차가 margin 이상일 때만 띠 글자를 읽은 것으로 친다. hostile은 첫 check 비율이 hostile_max_frac 미만일 때만 인정하고, '
+        '그 프레임은 off_frames를 기다리지 않고 combat=False(on 카운트 0)이며 이어지는 흐린 띠의 못 읽은 프레임도 False로 둔다(combat 읽음·진한 띠·띠 없음에서 풀림). '
+        '신호 area_hostile(hostile 인정·붙잡음 True, combat 읽음 False, 그 밖 None)도 낸다. 템플릿 상대 경로는 카드 폴더 기준이고 읽지 못하면 조립이 ValueError로 실패한다',
     'perception.prompt_cue':
         '{"template": 상호작용 안내 키 상자 그림, "rect": 찾을 영역, "gt"?: 0..1 기본 0.7, "ref_width"?: 기본 1280, '
         '"deny_ranges"?: HSV 범위 목록, "deny_gt"?: 0..1 기본 0.1} '
@@ -587,8 +593,11 @@ class Observation:
                marker_seen(bool, 카드에 perception.quest_marker가 있을 때만. 목표 마커가 보인다),
                marker_x·marker_y(0..1, 마커가 없으면 -1.0), marker_bearing(도, 오른쪽 양수, 없으면 0.0),
                marker_edge('none'|'left'|'right'|'behind'),
-               combat(bool, 카드에 perception.combat이 있을 때만. 연달아 on_frames장 참이면 True, off_frames장 거짓이면 False),
+               combat(bool, 카드에 perception.combat이 있을 때만. 연달아 on_frames장 참이면 True, off_frames장 거짓이면 False.
+               banner 절이 있으면 띠 글자가 hostile로 읽힌 프레임은 바로 False),
                combat_frac(0..1, 첫 check의 색 비율),
+               area_hostile(bool|None, 카드에 perception.combat.banner가 있을 때만. 띠 글자 hostile을 인정한 프레임과 이어서 같은 흐린 띠의
+               글자를 놓친 프레임은 True, combat을 읽으면 False, 그 밖은 None),
                enemy_seen(bool)·enemy_count(int)·enemy_x·enemy_y(0..1 해골 중심, 없으면 -1.0)·enemy_yaw·enemy_pitch(도, 오른쪽·아래 양수,
                없으면 0.0)  카드에 perception.enemy_marker가 있을 때만. 조준점이 화면 중심에 가장 가까운 해골이 대상이다,
                enemy_cover(bool)·enemy_cover_yaw(도, 오른쪽 양수, 없으면 0.0)  카드에 perception.enemy_marker.cover가 있을 때만.

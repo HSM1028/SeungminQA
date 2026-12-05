@@ -793,6 +793,37 @@ def _check_combat(spec: Any, out: list[str], w: str = 'perception.combat') -> No
     for k in DEFAULT_COMBAT:
         if k in spec and (not _int(spec[k]) or spec[k] < 1):
             out.append(f'{w}.{k}: 1 이상 정수여야 함')
+    if spec.get('banner') is not None:
+        if w != 'perception.combat':
+            out.append(f'{w}.banner: perception.combat에만 둘 수 있음')
+        else:
+            _check_combat_banner(spec['banner'], out)
+
+
+def _check_combat_banner(spec: Any, out: list[str]) -> None:
+    """perception.combat.banner: 띠 글자를 템플릿으로 읽어 적대 구역과 전투를 가르는 값. 절이 있으면 모두 필수."""
+    w = 'perception.combat.banner'
+    if not isinstance(spec, dict):
+        out.append(f'{w}: 객체가 아님')
+        return
+    size = spec.get('ref_size')
+    size_ok = isinstance(size, (list, tuple)) and len(size) == 2 and all(_int(v) and v > 0 for v in size)
+    if not size_ok:
+        out.append(f'{w}.ref_size: [폭, 높이] 1 이상 정수 두 개여야 함(필수)')
+    box = spec.get('search_px')
+    if (not isinstance(box, (list, tuple)) or len(box) != 4 or not all(_int(v) and v >= 0 for v in box)
+            or not box[0] < box[2] or not box[1] < box[3]
+            or (size_ok and (box[2] > size[0] or box[3] > size[1]))):
+        out.append(f'{w}.search_px: ref_size 안의 [x0, y0, x1, y1] 정수 네 개여야 함(필수, x0 < x1, y0 < y1)')
+    for k in ('hostile_template', 'combat_template'):
+        if not _text(spec.get(k)):
+            out.append(f'{w}.{k}: 템플릿 그림 경로(비어 있지 않은 문자열)여야 함(필수)')
+    if not _num(spec.get('match_min')) or not 0 < spec['match_min'] <= 1:
+        out.append(f'{w}.match_min: 0 초과 1 이하여야 함(필수)')
+    if not _num(spec.get('hostile_max_frac')) or not 0 < spec['hostile_max_frac'] <= 1:
+        out.append(f'{w}.hostile_max_frac: 0 초과 1 이하여야 함(필수)')
+    if not _num(spec.get('margin')) or not 0 <= spec['margin'] <= 1:
+        out.append(f'{w}.margin: 0..1이어야 함(필수)')
 
 
 def _check_hp_number(spec: Any, out: list[str]) -> None:
@@ -1667,7 +1698,7 @@ class GameCard:
 
     def combat_hud(self) -> Optional[dict]:
         """전투 HUD 지각 설정. 카드의 perception.combat 깊은 사본에 on_frames·off_frames 기본값을 채운다.
-        없거나 null이면 None(combat 신호를 내지 않는다)."""
+        없거나 null이면 None(combat 신호를 내지 않는다). banner의 템플릿 상대 경로는 base_dir 기준이다."""
         spec = (self.data.get('perception') or {}).get('combat')
         if spec is None:
             return None
