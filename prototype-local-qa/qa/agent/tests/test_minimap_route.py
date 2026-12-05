@@ -517,6 +517,31 @@ class BranchRingTest(unittest.TestCase):
         d['perception'] = {'minimap_route': dict(copy.deepcopy(SPEC), detour=[1])}
         self.assertEqual(len([p for p in validate_card(d) if 'detour' in p]), 1)
 
+    def test_card_check_for_detour_jump_keys(self):
+        good = {'bout_ms': 5000, 'step_deg': 40, 'max_deg': 120, 'flip_deg': 500, 'walk_ms': 1000}
+
+        def problems(**over):
+            d = copy.deepcopy(VIRTUAL_CARD)
+            d['perception'] = {'minimap_route': dict(copy.deepcopy(SPEC), detour=dict(good, **over))}
+            return [p for p in validate_card(d) if 'perception.minimap_route.detour' in p]
+
+        for ok in ({}, dict(jump_max=1), dict(jump_max=3, jump_cut_ms=1000), dict(jump_cut_ms=0), dict(jump_cut_ms=999.5),
+                   dict(jump_cut_ms=10000)):
+            with self.subTest(ok=ok):
+                self.assertEqual(problems(**ok), [])
+        for key, values in (('jump_max', (0, -1, True, 2.0, '3')),
+                            ('jump_cut_ms', (-1, 10001, True, '1000', float('nan'), float('inf')))):
+            for bad in values:
+                with self.subTest(key=key, bad=bad):
+                    got = problems(**{key: bad})
+                    self.assertEqual(len(got), 1, got)
+                    self.assertIn(f'detour.{key}', got[0])
+        path = Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json'
+        data = json.loads(path.read_text(encoding='utf-8'))
+        detour = data['perception']['minimap_route']['detour']
+        self.assertEqual((detour['jump_max'], detour['jump_cut_ms']), (3, 1000))
+        self.assertEqual(validate_card(data), [])
+
 
 STALL = {'top_band': 0.1, 'arrow_r_px': 20, 'lag_ms': 1000, 'still_max': 0.5, 'stall_ms': 4000}
 SPEC_STALL = dict(SPEC, stall=STALL)

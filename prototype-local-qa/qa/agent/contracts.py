@@ -117,7 +117,7 @@ EVENT_DATA = {
     'route_stuck': 'count, still_ms, angle',
     'route_action': 'action, ms',                          # route_slm이 실행한 SLM 행동
     'action_blocked': 'action, ms, repeats',
-    'route_detour': 'kind, bout, step, side, turn_deg, flip, side_src',  # 경로 잎의 막힘 돌아가기 걸음(src bt). kind jump|turn. side·turn_deg·flip·side_src는 turn일 때만(side_src depth|track: 도는 쪽을 깊이로 골랐는가)
+    'route_detour': 'kind, bout, step, side, turn_deg, flip, side_src, why',  # 경로 잎의 막힘 돌아가기 걸음(src bt). kind jump|turn. side·turn_deg·flip·side_src는 turn일 때만(side_src depth|track: 도는 쪽을 깊이로 골랐는가). why는 묶음 안에서 더 한 점프에만(retry: 직전 점프가 끊겼다, flip: 쪽을 바꿀 차례라 돌기 전에 점프)
     'route_detour_end': 'reason, ms',                      # reason: walked|blocked|aborted|halted|still_blocked(돈 뒤 깊이가 아직 앞이 막혔다고 해 다음 걸음으로 간다)
     'route_detour_marker': 'marker, route',               # 돌아가는 걸음을 마커 쪽으로 더 걷기 시작했다(마커 정면, 경로가 마커와 크게 갈린다)
     'route_bias': 'id, src, applied, reason, deg, pick',   # bb route_bias를 다뤘다. reason: ok|no_frame|far|lost|expired
@@ -357,8 +357,10 @@ CARD_KEYS = {
         '"branch_ring_px"?: 정수 0..200(화살표 둘레 이 반지름의 원과 만나는 갈래를 신호 route_branches로 낸다, 없거나 0이면 내지 않는다), '
         '"turn_deadzone_deg"?: 숫자 0..45(경로 잎이 이보다 작은 각도는 돌지 않는다, 기본 4), '
         '"detour"?: {"bout_ms": 0..60000 정수, "step_deg": 1..180, "max_deg": step_deg..180, "flip_deg": 30..1080, '
-        '"walk_ms": 100..10000 정수}(있으면 다섯 키 모두 필수. 경로 잎이 막히면 제자리에서 한쪽으로 돌고 걷는다. 이어 막히면 같은 쪽으로 '
-        'step_deg씩 늘려 돌고 누적이 flip_deg를 넘으면 반대쪽으로 바꾼다. 없으면 BT의 explore_roam 돌아가기), '
+        '"walk_ms": 100..10000 정수, "jump_max"?: 1 이상 정수, "jump_cut_ms"?: 0..10000 숫자}(있으면 앞의 다섯 키 모두 필수. 경로 잎이 막히면 제자리에서 한쪽으로 돌고 걷는다. 이어 막히면 같은 쪽으로 '
+        'step_deg씩 늘려 돌고 누적이 flip_deg를 넘으면 반대쪽으로 바꾼다. controls에 jump가 있으면 새 묶음의 첫 걸음은 점프다. '
+        'jump_max가 있으면 점프가 jump_cut_ms(없으면 1000) 안에 halted·aborted로 끊긴 때와 쪽을 바꿀 차례에 점프를 더 하고, '
+        '한 묶음에서 센 점프와 끊긴 점프의 다시 하기를 각각 jump_max번으로 막는다. 없으면 BT의 explore_roam 돌아가기), '
         '"stall"?: {"top_band": 0 이상 1 미만(미니맵 위에서 뺄 비율, 시계), "arrow_r_px": 0..100 정수(화살표 둘레에서 뺄 반지름), '
         '"lag_ms": 200..5000 정수(비교할 이전 그림과의 간격), "still_max": 0..15(이 이하면 같은 그림, 칸당 평균 자릿수 차), '
         '"stall_ms": 500..60000 정수}(있으면 다섯 키 모두 필수. 지각이 미니맵 16x16 4비트 축소 그림을 신호 route_thumb으로 내고, '
