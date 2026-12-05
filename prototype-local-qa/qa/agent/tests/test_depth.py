@@ -328,7 +328,10 @@ class TestStep(unittest.TestCase):
             self.assertEqual(snap[key], value)
         self.assertEqual(depth_cues(snap, 1_000_000_000 + 100_000_000), {**want, 'front': front_score(view['grid'])})
         self.assertEqual(set(view), {'t_ns', 'frame_id', 'strips', 'grid', 'hfov_deg'})   # view 모양은 그대로
-        self.assertEqual(set(r.events[0][2]), {'frame_id', 'strips', 'ms'})               # 사건 data도 그대로
+        self.assertEqual(set(r.events[0][2]) - set(want), {'frame_id', 'strips', 'ms', 'cover_bearing_deg', 'cover_dist_rel',
+                                                            'retreat_open_deg', 'retreat_open', 'depth_yaw_deg'})   # 사건 data는 깊이 신호를 함께 싣는다
+        for key, value in want.items():
+            self.assertEqual(r.events[0][2][key], value)
 
     def test_blackboard_format(self):
         r = Rig(hfov_deg=100.0)
@@ -456,9 +459,47 @@ class TestEvents(unittest.TestCase):
         self.assertEqual(len(r.events), 1)
         src, kind, data = r.events[0]
         self.assertEqual((src, kind), ('perception', 'view'))
-        self.assertEqual(set(data), {'frame_id', 'strips', 'ms'})
+        self.assertEqual(set(data), {'frame_id', 'strips', 'ms', 'front_blocked', 'side_open_left', 'side_open_right',
+                                     'cover_bearing_deg', 'cover_dist_rel', 'retreat_open_deg', 'retreat_open',
+                                     'depth_yaw_deg'})
         self.assertEqual(data['frame_id'], 3)
         self.assertEqual(len(data['strips']), 16)
+
+    def test_event_carries_the_depth_cues_written_to_bb_without_yaw(self):
+        r = Rig(model=FakeViewModel([0.0] * 16, col_grid({3: (2.0, 2.5), 8: (1.0, 1.0)})), hfov_deg=80.0)
+        r.source.put(1, t_ns=ms_ns(10_000))
+        r.dp.step()
+        data = r.events[0][2]
+        snap = r.bb.snapshot()
+        for key in ('front_blocked', 'side_open_left', 'side_open_right', 'cover_bearing_deg', 'cover_dist_rel',
+                    'retreat_open_deg', 'retreat_open', 'depth_yaw_deg'):
+            self.assertEqual(data[key], snap[key], key)
+        self.assertEqual(data['cover_bearing_deg'], -22.5)
+        self.assertEqual(data['cover_dist_rel'], 0.5)
+        self.assertIsNone(data['retreat_open_deg'])
+        self.assertIsNone(data['retreat_open'])
+        self.assertIsNone(data['depth_yaw_deg'])
+
+    def test_event_carries_the_depth_cues_written_to_bb_with_yaw(self):
+        yaw = FakeYaw((30.0, 0))
+        r = Rig(model=FakeViewModel([0.0] * 16, col_grid({8: (1.0, 1.0)})), hfov_deg=80.0, yaw=yaw)
+        t = ms_ns(10_000)
+        r.source.put(1, t_ns=t)
+        r.dp.step()
+        yaw.val = (210.0, t + ms_ns(1000) - ms_ns(100))        # 프레임 100 ms 앞에 돌았다(뒤쪽 칸이 보인다)
+        r.clock.now_ms = 1000                                   # 이벤트 간격(500 ms)을 넘긴다
+        r.source.put(2, t_ns=t + ms_ns(1000))
+        r.dp.step()
+        self.assertEqual([e[2]['frame_id'] for e in r.events], [1, 2])
+        data = r.events[1][2]
+        snap = r.bb.snapshot()
+        for key in ('front_blocked', 'side_open_left', 'side_open_right', 'cover_bearing_deg', 'cover_dist_rel',
+                    'retreat_open_deg', 'retreat_open', 'depth_yaw_deg'):
+            self.assertEqual(data[key], snap[key], key)
+        self.assertEqual(data['cover_bearing_deg'], -175.0)
+        self.assertEqual(data['retreat_open_deg'], 175.0)
+        self.assertEqual(data['retreat_open'], 1.0)
+        self.assertEqual(data['depth_yaw_deg'], 210.0)
 
     def test_events_are_throttled_to_event_hz(self):
         r = Rig(event_hz=2.0)                          # 500 ms에 한 번

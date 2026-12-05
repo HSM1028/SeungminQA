@@ -116,12 +116,19 @@ def _follow_route(card) -> dict:
     미니맵 경로는 벽을 모른다. 경로 쪽이 벽이면 잎이 같은 벽으로 계속 걷고, 막힘 사다리는 뒤로 한 걸음에 풀려
     첫 단계만 되풀이한다(12-04 실측). 돌아가는 동안에는 경로를 보지 않고(Sequence가 이어 간다), 또 막히면
     explore_roam이 다시 방향을 튼다. 1.5초 직진으로는 같은 구석을 벗어나지 못했다(12-04 실행 151534).
-    카드 perception.minimap_route.detour가 있으면 돌아가기를 잎(follow_minimap_route)이 맡는다(벽을 한쪽으로 끼고 돈다)."""
-    if (card.minimap_route() or {}).get('detour'):
-        return timeout(25_000, {'type': 'ReactiveFallback', 'name': 'follow_route', 'children': [
+    카드 perception.minimap_route.detour가 있으면 돌아가기를 잎(follow_minimap_route)이 맡는다(벽을 한쪽으로 끼고 돈다).
+    카드에 minimap_route.threat가 있으면 잎이 멈춤·지켜보기 동안 RUNNING을 내므로 Timeout에 hold_ms(와 watch가 있으면 max_ms)를 더한다
+    (51차에서 R7 멈춤이 서브트리 진입 25.0초에 잘렸다)."""
+    spec = card.minimap_route() or {}
+    limit = 25_000
+    threat = spec.get('threat')
+    if threat:
+        limit += threat['hold_ms'] + (threat['watch']['max_ms'] if threat.get('watch') else 0)
+    if spec.get('detour'):
+        return timeout(limit, {'type': 'ReactiveFallback', 'name': 'follow_route', 'children': [
             act('follow_minimap_route', ms=20_000),
         ]})
-    return timeout(25_000, {'type': 'ReactiveFallback', 'name': 'follow_route', 'children': [
+    return timeout(limit, {'type': 'ReactiveFallback', 'name': 'follow_route', 'children': [
         seq('route_detour', cond('bb_true', path='blocked'),
             timeout(ROUTE_DETOUR_MS, {'type': 'Repeat', 'child': subtree('explore_roam')})),
         act('follow_minimap_route', ms=20_000),
