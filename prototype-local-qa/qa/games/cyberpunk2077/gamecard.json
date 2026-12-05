@@ -608,6 +608,51 @@
         }
       ]
     },
+    "dying": {
+      "class": "dead",
+      "detect": [
+        {
+          "template": {
+            "path": "templates/death_attention.png",
+            "rect": [
+              0.45,
+              0.3,
+              0.55,
+              0.42
+            ],
+            "gt": 0.8,
+            "ref_width": 1280
+          }
+        },
+        {
+          "template": {
+            "path": "templates/death_flatlined.png",
+            "rect": [
+              0.33,
+              0.33,
+              0.58,
+              0.44
+            ],
+            "gt": 0.8,
+            "ref_width": 1280
+          }
+        },
+        {
+          "template": {
+            "path": "templates/death_skull.png",
+            "rect": [
+              0.13,
+              0.31,
+              0.32,
+              0.45
+            ],
+            "gt": 0.8,
+            "ref_width": 1280
+          }
+        }
+      ],
+      "note": "12-05 더함: HP 0 뒤 FLATLINED 메뉴가 뜨기 전 약 2.2~2.7초 동안 나오는 화면을 사망 부류로 읽는다. 가운데 ATTENTION 삼각형 위 'CRITICAL SYSTEM FAILURE' 막대 화면(템플릿 death_attention.png, 38차 20261205-163408 26.35초 프레임 x 618~662, y 238~282)과 그 뒤 가운데에 뜨는 FATAL BRAIN DAMAGE·FLATLINED(death_flatlined.png를 가운데 영역에서), 그 사이와 FLATLINED가 왼쪽 메뉴 자리로 미끄러지는 동안 보이는 해골(death_skull.png, 38차 275.72초 x 300~358, y 239~306, 영역 x 0.13~0.32라 메뉴의 해골 x 약 0.07~0.11은 빠진다)이다. 해골 규칙이 없으면 그 틈의 기본 gameplay(0.5)가 3장 이어져 믿음이 dying → gameplay → death로 사망을 두 번 셌다(재생 17번 중 5번). 전에는 규칙이 없어 gameplay 0.5로 읽혀 전투 신호가 켜진 채 게임 화면으로 다뤄졌다. death와 따로 두는 것은 death의 전이(LOAD LAST CHECKPOINT 클릭)를 메뉴가 뜨기 전에 보내지 않기 위해서다. 점수: 32~39차·91606·000857의 사망 53번(세션 시작 때 이미 메뉴였던 2번 제외) 모두 이 화면에서 0.87~1.0(적중 프레임은 모두 사망 믿음 앞 8초~뒤 0.5초 안, 사망 믿음 2.1~2.7초 앞당김), 사망 없는 세션 39개 전체 프레임 최댓값은 ATTENTION 0.453, 가운데 FLATLINED 0.338, 해골 0.443. 재생(저장 프레임, 규칙+kNN 체인, 믿음 3장 확정): 32~38차·91606 사망 50번 모두 gameplay → dying → death → loading. 남는 것: HP 0 뒤 HUD가 남은 채 흔들리는 래그돌 화면(사망마다 약 1~1.5초)은 미니맵이 보여 gameplay 0.9로 남는다"
+    },
     "main_menu": {
       "class": "menu",
       "detect": [
@@ -978,6 +1023,14 @@
       ],
       "expect_ms": 10000,
       "note": "사망 화면(FLATLINED)의 첫 칸 LOAD LAST CHECKPOINT를 가리키고 누른다. 좌표 (0.16, 0.527)은 수집 세션 20261204-000857의 사망 프레임(1280x720)에서 그 글자의 중심이다(x 126~287, y 379). 바로 아래 칸(y 418)이 LOAD GAME, 그 아래가 SETTINGS, EXIT TO MAIN MENU다. 틀리면 load_list나 quit_confirm(금지 상태)으로 간다 point(SetCursorPos)만으로는 게임 커서가 움직이지 않는다. 마우스 이동 사건이 와야 위치를 읽으므로 1픽셀 왕복 move를 붙인다(12-04 실측: point만 보내면 커서가 제자리, 왕복을 붙이면 항목이 강조된다)."
+    },
+    {
+      "from": "dying",
+      "to": "death",
+      "action": "wait_flatline",
+      "macro": [],
+      "expect_ms": 10000,
+      "note": "입력 없이 FLATLINED 메뉴(death)가 뜨기를 기다린다. 38차 세 번 모두 CRITICAL SYSTEM FAILURE부터 메뉴까지 약 2.5초"
     },
     {
       "from": "cutscene",
