@@ -20,11 +20,11 @@ pitch_pending_units: 교전이 끝날 때 되돌리지 못한 세로 회전(게�
 사건: engage_start{yaw, pitch, count}, engage_end{ms, shots, reason}(reason: budget|lost|combat_off|refused|halted).
 
 죽음 가드: 1차는 카드 상태다(죽는 화면 dying·사망 화면 death는 게임 화면 부류가 아니라 _can_fire가 거짓). 2차로 체력으로 죽었다고
-보면(_hp_dead, MissionMonitor가 쓰는 bb.hp_dead) 어느 교전도 하지 않는다: tol보다 큰 체력에서 3초 안에 떨어진 0 읽기(hp_read)가
-1초 넘게 이어졌다(0 읽기 사이가 0.3초 넘게 벌어지면 다시 센다, 리스폰처럼 tol보다 큰 읽기가 올 때까지 유지). 처음 0 읽기부터 약 1초는 열려 있고
-그 사이 죽는 화면은 카드 상태 dying이 막는다. 38차 20261205-163408 145.2~145.8초: HP 0 확정 뒤 죽는 화면의 빨간
-글리치를 해골로 읽고 2발 쐈다. 39차 20261205-165235 291~300초에는 살아 싸우는 중 밝은 하늘 앞에서 확정 HP가 0·1·3·5·8로 읽혀
-"HP 0이면 막기"로는 살아서 못 쏘게 되어 0 한 번이 아니라 이어진 0만 친다(12-05 Head).
+보면(_hp_dead) 어느 교전도 하지 않는다: 확정 체력 hp가 0 이하이거나, MissionMonitor의 bb.hp_dead(tol보다 큰 체력에서 3초 안에
+떨어진 0 읽기 hp_read가 1초 넘게 이어짐, 0.3초 넘는 틈·0보다 큰 읽기는 다시 셈, tol보다 큰 읽기까지 유지)가 참이다.
+38차 20261205-163408 145.2~145.8초: HP 0 확정 뒤 죽는 화면의 빨간 글리치를 해골로 읽고 2발 쐈다. 39차 20261205-165235 291~300초의
+살아서 0 확정(앞자리를 잃은 읽기)은 hp_number 180b741이 없앴다: main-detect가 32~39차 저장 프레임을 새 HpStabilizer로 다시 센
+확정 hp == 0 구간 51개는 모두 사망 믿음 앞에서 끝났고 살아 있는데 0인 구간은 0개였다(12-05 Head가 "hp == 0이면 닫기" 허용).
 
 엄폐물 뒤 적(Head 12-05 U2): 카드 perception.enemy_marker.cover가 있으면 지각이 갈매기표 없는 마름모를 신호 enemy_cover·
 enemy_cover_yaw로 낸다. 38차 전투 프레임 45장에서 근거리 적이 이 마름모로만 보였고 해골(갈매기표)이 없어 교전이 끝나자 물러나기가
@@ -38,8 +38,8 @@ last_seen_ns)이 참일 때 engage_enemy에서만 나온다. enemy_cover는 그 
 고립 갈매기표(Head 12-05 U3): 39차 20261205-165235(쉬움) 근접 갱 머리 위에는 해골·마름모 없이 갈매기표만 있어 전투 35초 동안 사격 0이었다.
 카드 perception.enemy_marker.lone_chevron이 있으면 지각이 해골에 딸리지 않은 고립 갈매기표를 enemy_chevron·_yaw·_pitch 등으로 낸다.
 chevron_engageable → engage_chevron은 engage_enemy와 같이 겨누고 쏘되 문이 더 좁다(모두 참이어야 한다): 설정이 다 있고, 발사 조건
-(combat is True, 게임 화면: 카드의 dying·death 상태는 게임 화면이 아니다), 확정 체력 hp가 있고 체력으로 죽지 않았고(_hp_dead,
-0 한 번 오독으로는 막지 않는다), 해골이 안 보이고(해골은 engage_enemy),
+(combat is True, 게임 화면: 카드의 dying·death 상태는 게임 화면이 아니다), 확정 체력 hp가 있고 체력으로 죽지 않았고(_hp_dead:
+hp 0 이하·bb.hp_dead), 해골이 안 보이고(해골은 engage_enemy),
 양보 시간이 지났고, 최근 CHEVRON_HIT_MS 안에 체력이 깎였고(bb.hit_ns, MissionMonitor), 지금 관측의 고립 갈매기표가 같은 자리에서
 CHEVRON_STREAK 관측 이어졌다(bb.chevron_track). 교전 중에는 갈매기표를 lost_ms 안에 보았으면 이어 간다. 쏠 때는 그 관측의 갈매기표가
 위 조건을 다시 채워야 하고(연속 관측), 쏠 때마다 사건 fire_chevron{x, y, w, h, ring, yaw, pitch}을 낸다. 본 시각은
@@ -270,14 +270,17 @@ def _chevron_target(ctx) -> Optional[tuple[float, float]]:
 
 
 def _hp_dead(ctx) -> bool:
-    """체력으로 죽었다고 본다(MissionMonitor의 bb.hp_dead가 True 그 자체). 0 한 번·짧은 0(밝은 배경 오독)은 아니다."""
+    """체력으로 죽었다고 본다: 확정 체력 hp가 유한하고 0 이하이거나, MissionMonitor의 bb.hp_dead가 True 그 자체."""
+    hp = _signals(ctx).get('hp')
+    if _finite(hp) and hp <= 0:
+        return True
     bb = getattr(ctx, 'bb', None)
     return bb is not None and bb.get('hp_dead') is True
 
 
 def _chevron_armed(ctx) -> bool:
-    """갈매기표 발사의 몸 쪽 문: 확정 체력 hp가 유한하고 체력으로 죽지 않았고(_hp_dead), 해골이 보이지 않음, CHEVRON_HIT_MS 안에
-    피격(bb.hit_ns). 0 한 번(오독)으로는 막지 않는다. 죽는 화면은 카드 상태 dying(게임 화면 아님)이 막는다."""
+    """갈매기표 발사의 몸 쪽 문: 확정 체력 hp가 유한하고 체력으로 죽지 않았고(_hp_dead: hp 0 이하·bb.hp_dead), 해골이 보이지 않음,
+    CHEVRON_HIT_MS 안에 피격(bb.hit_ns)."""
     signals = _signals(ctx)
     if not _finite(signals.get('hp')) or _hp_dead(ctx) or signals.get('enemy_seen') is True:
         return False
