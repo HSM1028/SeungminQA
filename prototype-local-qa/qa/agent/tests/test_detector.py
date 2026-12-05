@@ -1,4 +1,5 @@
 """perception.detector 단위 시험. torch·GPU 없이 돈다. 가짜 모델·가짜 소스·가짜 시계로 step()을 직접 부른다."""
+import contextlib
 import json
 import math
 import subprocess
@@ -7,6 +8,7 @@ import time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -219,7 +221,7 @@ class SignalsTest(unittest.TestCase):
     def test_check_and_hfov_from_card(self):
         self.assertEqual(check({'model_dir': 'm', 'max_age_ms': 300}), [])
         self.assertTrue(check({'max_age_ms': 0}))
-        self.assertTrue(check({'model_dir': '${SQA_NO_SUCH_VAR}/m'}))
+        self.assertIn('model_dir', check({'model_dir': '${SQA_NO_SUCH_VAR}/m'})[0])
         card = type('C', (), {'camera': lambda self: {'hfov_deg': 70}})()
         fn = make_signals({'model_dir': 'm'}, card, model=FakeModel(), start=False)
         self.assertEqual(fn.perception.params.hfov_deg, 70)
@@ -250,7 +252,7 @@ class LinkTest(unittest.TestCase):
 
     def test_unlinked_targets_are_unconfirmed(self):
         clock = FakeClock()
-        seen = {'markers': [], 'hit': 60.0}
+        seen = {'markers': [], 'hit': 40.0}
         model = FakeModel([det(0.95, 600, 300, 680, 500), det(0.6, 100, 200, 180, 500)])
         fn = make_signals({**SPEC, 'link': True}, model=model, clock=clock, start=False,
                           evidence=lambda image: (seen['markers'], 'cyan', seen['hit']))
@@ -267,6 +269,43 @@ class LinkTest(unittest.TestCase):
         s = fn(image)
         self.assertEqual([t['link'] for t in s['targets']['items']], [[], ['marker']])
         self.assertLess(s['target_x'], 0.2)
+
+    def test_left_arc_and_front_limit(self):
+        items = self.items((200, 300, 280, 500), (960, 300, 1040, 500))
+        self.assertEqual(self.why(items, hits=[-60.0]), [['hit'], []])
+        self.assertEqual(self.why(items, hits=[-90.0]), [['hit'], []])               # 방위 -45와 -26: 30 안
+        self.assertEqual(self.why(items, hits=[-91.0]), [[], []])                    # 앞쪽 호가 아니다
+
+    def test_pixel_margins_scale_with_frame(self):
+        items = targets_from([det(0.9, 1200, 900, 1360, 1300)], 2560, 1440, DetectorParams.from_spec(SPEC))
+        for center, expected in (((1170.0, 800.0), ['marker']), ((1150.0, 800.0), []), ((1250.0, 710.0), ['marker']),
+                                 ((1250.0, 690.0), [])):
+            with self.subTest(center=center):
+                self.assertEqual(link_targets(items, 2560, 1440, [center], None, [])[0]['link'], expected)
+        near = targets_from([det(0.9, 1310, 750, 1400, 1200)], 2560, 1440, DetectorParams.from_spec(SPEC))   # 중심에서 30 px (여유 40)
+        self.assertEqual(link_targets(near, 2560, 1440, [], 'red', [])[0]['link'], ['reticle'])
+
+    def test_newer_arc_replaces_older(self):
+        hit = {'deg': 60.0}
+        clock = FakeClock()
+        fn = make_signals({**SPEC, 'link': True}, model=FakeModel([det(0.9, 960, 300, 1040, 500)]), clock=clock, start=False,
+                          evidence=lambda image: ([], None, hit['deg']))
+        image = np.zeros((H, W, 3), dtype=np.uint8)
+        for deg, expected in ((60.0, ['hit']), (None, ['hit']), (-60.0, [])):
+            hit['deg'] = deg
+            clock.now_ms += 100
+            fn(image)
+            fn.perception.step()
+            self.assertEqual(fn(image)['targets']['items'][0]['link'], expected)
+
+    def test_evidence_error_is_counted_and_nothing_is_written(self):
+        def broken(image):
+            raise RuntimeError('boom')
+        fn = make_signals({**SPEC, 'link': True}, model=FakeModel([]), clock=FakeClock(), start=False, evidence=broken)
+        image = np.zeros((H, W, 3), dtype=np.uint8)
+        fn(image)
+        self.assertIsNone(fn.perception.step())
+        self.assertEqual((fn.perception.stats()['errors'], fn(image)), (1, {}))
 
     def test_no_candidate_means_not_seen(self):
         fn = make_signals({**SPEC, 'link': True}, model=FakeModel([det(0.9, 600, 300, 680, 500)]), clock=FakeClock(),
@@ -321,6 +360,53 @@ class HostShapesTest(unittest.TestCase):
         self.assertEqual(proxy.empty((2, 2), device='meta', dtype=torch.long).device.type, 'cpu')
         self.assertEqual(proxy.empty((2, 2), device='meta', dtype=torch.float32).device.type, 'meta')
         self.assertIs(proxy.long, torch.long)
+
+
+class GraphPatchTest(unittest.TestCase):
+    """CUDA 없이: 잡기가 실패해도 모델 파일의 torch가 돌아오고 즉시 실행으로 물러난다."""
+
+    def run_forward(self, module_torch):
+        seen = []
+
+        class Boom:
+            def __enter__(self):
+                raise RuntimeError('capture failed')
+
+            def __exit__(self, *a):
+                return False
+
+        cuda = types.SimpleNamespace(Stream=lambda: types.SimpleNamespace(wait_stream=lambda s: None),
+                                     current_stream=lambda: types.SimpleNamespace(wait_stream=lambda s: None),
+                                     stream=lambda s: contextlib.nullcontext(), CUDAGraph=object, graph=lambda g, **kw: Boom())
+        fake = types.SimpleNamespace(cuda=cuda, long='long')
+        module = types.ModuleType('sqa_fake_model_file')
+        module.torch = fake if module_torch is None else module_torch
+
+        class Model:
+            def __call__(self, pixel_values):
+                seen.append(module.torch)
+                return types.SimpleNamespace(logits='l', pred_boxes='b')
+
+        Model.__module__ = module.__name__
+        model = DetectorModel(DetectorParams.from_spec(SPEC))
+        model._torch, model._model = fake, Model()
+        with mock.patch.dict(sys.modules, {module.__name__: module}):
+            out = model._forward(types.SimpleNamespace(clone=lambda: 'x'))
+        return fake, module, model, seen, out
+
+    def test_failed_capture_restores_torch_and_falls_back(self):
+        fake, module, model, seen, out = self.run_forward(None)
+        self.assertIs(module.torch, fake)
+        self.assertEqual(out, ('l', 'b'))
+        self.assertEqual((model.graph_active, 'capture failed' in model.graph_fallback_reason), (False, True))
+        self.assertIsInstance(seen[0], _HostShapes)                  # 데우는 동안은 감싼 것
+        self.assertIs(seen[-1], fake)                                # 물러난 즉시 실행은 원래 것
+
+    def test_other_torch_is_left_alone(self):
+        other = object()
+        _, module, _, seen, _ = self.run_forward(other)
+        self.assertIs(module.torch, other)
+        self.assertTrue(all(t is other for t in seen))
 
 
 class ImportTest(unittest.TestCase):

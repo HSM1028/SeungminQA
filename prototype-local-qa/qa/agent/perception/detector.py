@@ -19,7 +19,8 @@ top 이상인 박스는 플레이어 자신의 손으로 보고 버린다}, fp16
 
 link가 True이면 조준 후보를 게임 신호와 연관된 박스로 좁힌다. 같은 프레임에서 읽어 items에 'link': ['marker'|'reticle'|'hit', ...]를 붙이고
 target_* 묶음은 link가 빈 목록이 아닌 것만 센다(빈 것은 '미확인'으로 targets에 남는다). marker = 적 표시(해골·마름모·갈매기표)가 박스
-머리 위나 안, reticle = 조준선이 빨강이고 화면 중심이 박스 안, hit = 최근 HIT_MS 안의 피격 방향 호 쪽. 게임 카드의 enemy_marker·hit_direction을 쓴다.
+머리 위나 안, reticle = 조준선이 빨강이고 화면 중심이 박스 안, hit = 마지막으로 본 피격 방향 호(HIT_MS 안) 쪽. 호는 화면 기준 각이고 그 뒤의 시점
+회전은 보정하지 않는다. 게임 카드의 enemy_marker·hit_direction을 쓴다.
 
 torch와 transformers는 DetectorModel 안에서만 늦게 가져온다. 이 모듈을 가져오는 것만으로는 올라오지 않는다.
 시험: python -m unittest agent.tests.test_detector
@@ -48,7 +49,7 @@ AIM_Y = 0.25
 EVENT_KIND = 'detect'
 _WINDOW = 600
 # link(조준 후보) 규칙. px는 1280x720 기준
-LINK_X_PX = 20          # 표시·조준선과 박스 좌우의 여유
+LINK_PAD_PX = 20        # 표시(좌우)·조준선(상하좌우)과 박스 사이의 여유
 LINK_ABOVE_PX = 100     # 표시는 박스 위 이 거리부터 박스 아래 변 사이
 HIT_MS = 2000
 HIT_FRONT_DEG = 90      # 이보다 뒤쪽 호는 화면 안 박스와 잇지 않는다
@@ -169,11 +170,11 @@ def link_targets(items: list, width: int, height: int, markers: list, reticle: O
     out = []
     for item in items:
         x1, y1, x2, y2 = item['box']
-        x1, x2, y1, y2 = x1 * width - LINK_X_PX * sx, x2 * width + LINK_X_PX * sx, y1 * height, y2 * height
+        x1, x2, y1, y2 = x1 * width - LINK_PAD_PX * sx, x2 * width + LINK_PAD_PX * sx, y1 * height, y2 * height
         why = []
         if any(x1 <= mx <= x2 and y1 - LINK_ABOVE_PX * sy <= my <= y2 for mx, my in markers):
             why.append('marker')
-        if reticle == 'red' and x1 <= width / 2.0 <= x2 and y1 - LINK_X_PX * sy <= height / 2.0 <= y2 + LINK_X_PX * sy:
+        if reticle == 'red' and x1 <= width / 2.0 <= x2 and y1 - LINK_PAD_PX * sy <= height / 2.0 <= y2 + LINK_PAD_PX * sy:
             why.append('reticle')
         if any(abs(h) <= HIT_FRONT_DEG and abs(item['yaw_deg'] - h / 2.0) <= HIT_TOL_DEG for h in hits):
             why.append('hit')
@@ -196,11 +197,14 @@ def card_evidence(card: Any) -> Callable[[np.ndarray], tuple]:
         hit_fn = hit_direction.make_signals(hit_spec)
 
     def evidence(image: np.ndarray) -> tuple:
-        found = list(em.find_enemies(image, params))
+        comps = em._components(image, params)          # 마스크·성분은 한 번만(enemy_marker.make_signals와 같은 길)
+        scale = image.shape[1] / params.ref_width
+        skulls = em._skulls(comps, scale, params)
+        found = list(skulls)
         if params.cover is not None:
-            found += em.find_cover(image, params)
+            found += em._cover(comps, skulls, scale, params)
         if params.lone_chevron is not None:
-            found += em.find_lone_chevrons(image, params)
+            found += em._lone(np.asarray(image), comps, skulls, scale, params)
         xh = em.find_crosshair(image, params) if params.crosshair is not None else None
         hit = hit_fn(image).get('hit_direction_deg') if hit_fn is not None else None
         return [(c.cx, c.cy) for c in found], xh[0] if xh else None, hit
@@ -371,7 +375,7 @@ class DetectorPerception:
         if self.params.link and evidence is None:
             raise ValueError('link에는 evidence(card_evidence)가 필요하다')
         self._evidence = evidence
-        self._hits: deque = deque()                    # (t_ns, 호 각)
+        self._hit: Optional[tuple] = None              # 마지막으로 본 호 (t_ns, 각)
         self._source = source
         self._bb = bb
         self._model = model if model is not None else DetectorModel(self.params)
@@ -411,10 +415,10 @@ class DetectorPerception:
                 image = np.asarray(frame.image)
                 began = self._clock()
                 dets = self._model.infer(image)
-                now = self._clock()
                 items = targets_from(dets, image.shape[1], image.shape[0], self.params)
                 if self.params.link:
                     items = self._link(items, image, int(frame.t_ns))
+                now = self._clock()                    # ms는 link 증거 읽기까지다
             except DetectorUnavailable as ex:
                 self._available = False
                 self._last_error = f'{type(ex).__name__}: {ex}'
@@ -438,11 +442,10 @@ class DetectorPerception:
 
     def _link(self, items: list, image: np.ndarray, t_ns: int) -> list[dict]:
         markers, reticle, hit = self._evidence(image)  # 호는 박스가 없는 프레임에서도 기억한다
-        if hit is not None:
-            self._hits.append((t_ns, float(hit)))
-        while self._hits and t_ns - self._hits[0][0] > HIT_MS * 1e6:
-            self._hits.popleft()
-        return link_targets(items, image.shape[1], image.shape[0], markers, reticle, [h for _, h in self._hits])
+        if hit is not None:                            # 새 호가 옛 호를 대신한다(그 사이 시점이 돌았을 수 있다)
+            self._hit = (t_ns, float(hit))
+        hits = [self._hit[1]] if self._hit is not None and t_ns - self._hit[0] <= HIT_MS * 1e6 else []
+        return link_targets(items, image.shape[1], image.shape[0], markers, reticle, hits)
 
     def start(self) -> None:
         if not self._available:
