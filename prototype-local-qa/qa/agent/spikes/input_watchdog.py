@@ -4,8 +4,8 @@
 - 발사: fire_chevron·fire_reticle_red나 macro 아닌 mouse_left가 전투 신호 켜진 gameplay 밖이면 위반.
 - x(회복), 1·2·3(무기 바꾸기): 전투 신호 켜진 gameplay 밖이면 위반. 4~9·0은 늘 위반.
 - s(뒷걸음), r(재장전): 믿음이 gameplay 밖이면 위반.
-- c(웅크리기): 전투 신호 켜진 gameplay 밖이면 위반. 예외: 교전이 끝난 뒤 3초 안, 웅크린 상태에서 일어서려는 누름 한 번은 gameplay이면 허용.
-  웅크린 상태는 c 누름 수의 홀짝으로 셈하고 사망·로딩 믿음에서 서기로 되돌린다(자세 화면 읽기는 보지 않는다).
+- c(웅크리기): 모두 gameplay에서만. 허용은 (1) 전투 신호가 켜져 있을 때, (2) 전투 신호가 꺼져 있어도 mission.stealth 잎의 c(tag=crouch),
+  (3) 교전이 끝난 뒤 3초 안, 웅크린 상태에서 일어서려는 누름 한 번. 그 밖의 c는 위반. 웅크린 상태는 c 누름 수의 홀짝으로 셈하고 사망·로딩 믿음에서 서기로 되돌린다(자세 화면 읽기는 보지 않는다).
 - mouse_right(조준 확대): 누름이 전투 신호 켜진 gameplay 밖이면 위반. 눌린 채로 전투 gameplay를 벗어나 0.5초 안에 놓이지 않아도 위반.
 - dying 믿음 뒤 gameplay 복귀는 위반(살아 있는 전투 중 dying 오분류).
 
@@ -20,6 +20,7 @@ S = 1_000_000_000
 CROUCH_STAND_WINDOW_NS = 3 * S
 ADS_RELEASE_NS = S // 2
 ADS_SLACK_NS = 3 * S // 10          # 늦게 쓰이는 release 사건을 기다리는 여유
+STEALTH_TAG = 'crouch'             # mission.stealth 잎(runtime/mission_stealth.py)의 c
 ADS_WALL_S = 1.5                    # 뒤 사건이 없을 때 벽시계로 판정
 STAND_BELIEFS = ('dying', 'death', 'loading')
 RELEASE_KEYS = ('w', 'a', 's', 'd', 'left_shift', 'shift', 'lshift', 'x', 'c', 'r', 'f', 'space', '1', '2', '3')
@@ -124,13 +125,16 @@ class Watch:
 
     def _crouch(self, data: dict, t: int):
         self.counts['c'] += 1
-        if not self.fighting():
-            stand = (self.belief == 'gameplay' and self.crouched and self.stand_from_ns is not None
+        if self.belief != 'gameplay':
+            return f'gameplay 밖 c intent {data}'
+        if not self.combat:
+            stand = (self.crouched and self.stand_from_ns is not None
                      and t - self.stand_from_ns <= CROUCH_STAND_WINDOW_NS)
-            if not stand:
+            if stand:
+                self.counts['c_stand'] += 1
+                self.stand_from_ns = None
+            elif data.get('tag') != STEALTH_TAG:
                 return f'전투 밖 c intent {data}'
-            self.counts['c_stand'] += 1
-            self.stand_from_ns = None
         self.crouched = not self.crouched
         return None
 

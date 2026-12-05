@@ -32,7 +32,24 @@ class CrouchTest(unittest.TestCase):
     def test_out_of_combat_press_violates(self):
         w = Watch()
         feed(w, ev(0, 'belief_change', **{'from': 'unknown', 'to': 'gameplay'}))
-        self.assertIsNotNone(feed(w, intent(1, 'c', tag='crouch')))
+        self.assertIsNotNone(feed(w, intent(1, 'c')))
+
+    def test_stealth_press_allowed_out_of_combat_in_gameplay(self):
+        w = Watch()
+        feed(w, ev(0, 'belief_change', **{'from': 'unknown', 'to': 'gameplay'}))
+        self.assertIsNone(feed(w, intent(1, 'c', tag='crouch')))
+        self.assertTrue(w.crouched)
+
+    def test_stealth_press_outside_gameplay_violates(self):
+        self.assertIsNotNone(feed(Watch(), intent(1, 'c', tag='crouch')))
+        self.assertIsNotNone(feed(fighting(), ev(2, 'belief_change', **{'from': 'gameplay', 'to': 'death'}),
+                                  intent(3, 'c', tag='crouch')))
+
+    def test_stealth_crouch_then_combat_stand_up(self):
+        w = Watch()
+        self.assertIsNone(feed(w, ev(0, 'belief_change', **{'from': 'unknown', 'to': 'gameplay'}),
+                               intent(1, 'c', tag='crouch'), ev(2, 'combat_start'), ev(10, 'combat_end'), intent(11, 'c')))
+        self.assertFalse(w.crouched)
 
     def test_combat_menu_press_violates(self):
         self.assertIsNotNone(feed(fighting(), ev(2, 'belief_change', **{'from': 'gameplay', 'to': 'pause_menu'}),
