@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>D60 결과 — 2026-12-06 16:00 (초안)</title>
+<title>D60 결과 — 2026-12-06</title>
 <style>
   :root {
     --bg: #fbfaf7; --fg: #1f2328; --muted: #5f6670; --line: #e3e0d8; --card: #ffffff;
@@ -39,7 +39,6 @@
   .warn { color: var(--warn); background: var(--warn-bg); }
   .bad { color: var(--bad); background: var(--bad-bg); }
   .acc { color: var(--accent); background: var(--accent-bg); }
-  .pend { border: 1px dashed var(--warn); color: var(--warn); background: var(--warn-bg); border-radius: 4px; padding: 0 6px; }
   .src { color: var(--muted); font-size: 12.5px; }
   ol li, ul li { margin: 3px 0; }
 </style>
@@ -48,7 +47,7 @@
 <main>
 
 <h1>D60 결과: 12-06 04:00~16:00, 사용자 무개입 실행</h1>
-<div class="meta">초안(작성 12-06 오전). <span class="pend">확인 중</span> 자리는 15:00 뒤 최종 수치로 채운다. 계획: <code>D60_검토_2026-12-06.html</code>(v2). 기준선 main <code>67b1769</code>(전체 시험 5159 OK). 모든 병합은 로컬이며 원격 push는 없다.</div>
+<div class="meta">수치 기준: 12-06 08:20. 오늘 실게임은 08:07에 끝났고 16:00까지 다시 켜지 않는다. 계획: <code>D60_검토_2026-12-06.html</code>(v2). 기준선 main <code>67b1769</code>(전체 시험 5159 OK), 최종 코드 main <code>9776a22</code>(전체 시험 5436 OK). 모든 병합은 로컬이며 원격 push는 없다.</div>
 
 <div class="lead">
   <p><b>1.</b> 범위는 사이버펑크 2077 + 공통 코어 개선. 30분 무인 완주는 3회(사람 입력 0)지만 사전 기준 C1은 <b>FAIL 0/3</b>(모두 120초 진행 가뭄 있음).</p>
@@ -92,6 +91,7 @@
 <ul>
   <li><b>진행 지표의 한계:</b> <code>self_motion</code>은 시점 회전·화면 변화를 진행으로 셀 수 있다. 직전 2초 안에 시점 입력이 있던 self_motion 진행은 base1 134/152, upper30 112/113, unstick30 67/104(상관일 뿐, 건별 원인 미확인). 위치가 안 바뀐 구간에도 진행이 났으므로 가뭄 수는 실제 막힘보다 적게 센다. 판정 방향(FAIL)은 같다.</li>
   <li>세 실행은 빌드가 서로 다르고 사전 등록한 판정 실행(EXP-011)이 아니다. <code>position_stuck</code>은 실행 때 없던 탐지기이고 값은 main <code>9ffa8fd</code> 재생이다.</li>
+  <li><code>position_stuck</code>의 놓침: d60unstick10(10분)은 창의 새 장면 비율 최소가 0.042로 문턱 0.04 바로 위라 발화하지 않았다.</li>
 </ul>
 
 <h2>3. G1 지각 측정</h2>
@@ -140,12 +140,14 @@
   <tr><td>d60unstick30 (07:37~08:07, <code>ab5ee00</code>)</td><td>30분 완주</td><td>갇힘 거의 그대로. 1140초부터 목표 마커가 "!"로 바뀌어 <code>objective_close</code>가 늘 거짓, 1228초 뒤 위층 벗어나기 0회. 교전 0, 사망 0, 끝 일시정지 확인. 사건 handle_growth S3 1</td><td><span class="tag ok">오염 0</span></td></tr>
 </table></div>
 
+<p><b>게임 끝 상태:</b> d60unstick30이 끝난 08:07에 <code>esc_once</code>로 일시정지를 확인했다. 그 뒤 실게임은 없고 <code>heavy.lock</code>은 없다.</p>
+
 <h3>사용자가 직접 본 문제</h3>
 <div class="quote">“현재 미니맵에 위로 올라가야한다는 표시가 있음에도 지속적으로 한 공간(아랫공간)만 멤돈다.” — 사용자, 06:10경</div>
 <ul>
   <li>분석(추정, 계단은 확인하지 않음): 화면 목표 고리가 위 끝에 붙은 채 방위만 보고 아이콘 아래로 곧게 걷고, 미니맵 경로는 아이콘 반대쪽 꺾임점을 거친다. 두 가지가 번갈아 서로를 되돌린다.</li>
   <li>대응: <code>mission.upper_escape</code>(목표 ▲ 대리 신호 + 60초 정체 → 안 가 본 몸 방향 탐색, <code>fb49f15</code>), 갇힘 빠져나오기(<code>ab5ee00</code>). 한계: ▲를 직접 읽지 않고, 계단 단서가 없고, 방문 구역이 아니라 방향만 기억한다.</li>
-  <li>결과: d60unstick30까지 위층에 올라간 실행은 없다.</li>
+  <li>결과: d60unstick30까지 위층에 올라간 실행은 없다. 마지막으로 병합한 <code>require_close</code>는 재생만 확인했다(먼 마커 제외 조건 <code>plain_max_m</code>을 넣기 전 코드의 재생. 12-05 이후 marker_y 관측 200개 이상인 저장 세션 75개에서 달라진 것은 d60unstick30의 구석 구간 추가 4번뿐. 짧은 세션과 한 장소가 많다).</li>
 </ul>
 
 <h3>사람 개입 오염</h3>
@@ -166,10 +168,10 @@
   <tr><td><code>fb49f15</code></td><td>06:35</td><td>위층 목표 맴돎 대응 + 일시정지 거부 보정</td><td>브랜치 전체 5414 OK</td></tr>
   <tr><td><code>51a2f96</code></td><td>07:09</td><td>일시정지 거부 보정 후속(새 허용 경로는 실게임 미확인)</td><td>브랜치 전체 5425 OK</td></tr>
   <tr><td><code>ab5ee00</code></td><td>07:17</td><td>갇힘 빠져나오기</td><td>브랜치 전체 5427 OK</td></tr>
-  <tr><td><code>9ffa8fd</code></td><td>08:08</td><td>R0 끼임 탐지 <code>position_stuck</code> S2</td><td>브랜치 파일별 OK. 전체 시험 <span class="pend">확인 중</span></td></tr>
-  <tr><td>최종 main</td><td></td><td><span class="pend">확인 중</span></td><td>최종 전체 시험 <span class="pend">확인 중</span></td></tr>
+  <tr><td><code>9ffa8fd</code></td><td>08:08</td><td>R0 끼임 탐지 <code>position_stuck</code> S2</td><td>main 전체 5435 OK(08:12)</td></tr>
+  <tr><td><code>9776a22</code> (최종 코드)</td><td>08:18</td><td>위층 벗어나기 <code>upper_escape.require_close</code>(<code>840d3af</code>, 사이버펑크만 끔), 대화 유지 중에는 정체 시간을 세지 않음(모든 카드). <b>둘 다 실게임 미검증</b></td><td>전체 5436 OK(08:14~08:18, 병합 직전 브랜치 <code>f1c8f72</code>, <code>9776a22</code>와 파일 차이 없음)</td></tr>
 </table></div>
-<p class="src">"브랜치 전체"는 병합 전 작업 브랜치에서 돈 전체 시험이다.</p>
+<p class="src">"브랜치 전체"는 병합 전 작업 브랜치에서 돈 전체 시험이다. 이 문서와 STATUS를 올리는 병합은 문서만 바꾼다.</p>
 
 <h2>7. 사용자 없이 내린 결정</h2>
 <div class="wrap"><table>
@@ -186,6 +188,7 @@
   <tr><td>C1은 무인 완주 수가 아니라 <code>92</code> §2 기준 전부로 판정(앞의 "30분 무인 3회" 표기 정정)</td><td>시작 세션의 요청. 사전 기준으로 판정하고 실제 진척·<code>position_stuck</code>은 나눠 적음</td></tr>
   <tr><td>갇힘 빠져나오기를 만들어 10분 재확인, 09:05까지 안 되면 실게임 종료</td><td>d60upper30에서 30분 내내 같은 모서리에 갇힘</td></tr>
   <tr><td>R0 끼임 탐지를 새 단위로 배정</td><td>R0가 30분 끼임을 사건으로 잡지 못함</td></tr>
+  <tr><td>화면 위쪽 목표 마커만으로도 위층 근거로 인정하는 <code>require_close</code>를 실게임 확인 없이 병합(<code>require_close</code> 기본값 true의 근거 판정은 이전과 같음, 사이버펑크 카드만 끔. 같은 커밋의 대화 유지 중 시간 제외는 모든 카드에 적용)</td><td>d60unstick30에서 마커가 "!"로 바뀌며 벗어나기가 꺼짐</td></tr>
   <tr><td>미병합 R20·A2-1·U8d는 손대지 않음</td><td>BT 전투 가지 동결</td></tr>
 </table></div>
 
@@ -196,9 +199,10 @@
   <tr><td>G2 미측정</td><td>실게임이 교전 위치에 닿지 못함. 로비에는 교전이 거의 없음. 하역장 교전 앞 세이브(SP3-dock)가 필요</td><td>사용자 세이브 필요. 없으면 계속 미측정</td></tr>
   <tr><td>G1 공식 미달</td><td>사람 클래스 탐지기가 민간인을 적과 가르지 못함</td><td>운영 조건: 제어기가 전투 신호가 참일 때만 조준 후보로 써야 함. 실게임 확인은 G2에서</td></tr>
   <tr><td>로비에서 27분 멈춤(d60base1)</td><td>미니맵 경로선 조각이 최소 크기(14px) 미만, 얇은 고리형 목표 아이콘을 채운 원 검출기가 버림, 거리 없음</td><td>고리 아이콘 대응 병합. 짧은 경로선은 고치지 않음</td></tr>
-  <tr><td>▲ 위층 목표 맴돎(사용자 확인)</td><td>방위만 보고 아이콘 아래로 걸음(추정). 올라가는 수단 없음</td><td>미해결</td></tr>
+  <tr><td>▲ 위층 목표 맴돎(사용자 확인)</td><td>방위만 보고 아이콘 아래로 걸음(추정). 올라가는 수단 없음. 벗어나기의 걷기는 경로가 안 보일 때만 타는데, 벗어나기 중 경로가 보인 비율은 d60upper30 0.20, d60unstick10 0.69, d60unstick30 0.76</td><td>미해결</td></tr>
+  <tr><td>d60unstick30 1228초 뒤 벗어나기 0회</td><td>1140초부터 목표 마커가 꽉 찬 "!"로 바뀌어 <code>objective_close</code>가 거짓(모양이 바뀐 원인 미확인)</td><td><code>require_close</code> 병합, 실게임 미검증. 거리를 못 읽는 먼 높은 마커를 위층으로 오인할 수 있음</td></tr>
   <tr><td>같은 모서리에 갇힘(d60upper30)</td><td>좁은 틈에 물리적으로 갇힌 것으로 추정. 잦은 시점 회전이 막힘 판정 시계를 계속 풀어 기존 막힘 대응 사다리가 첫 단계에서 끊김</td><td>d60unstick10에서 부분 개선, d60unstick30에서는 거의 그대로. 미해결</td></tr>
-  <tr><td>R0가 끼임을 못 잡음</td><td>30분 끼임에 handle_growth 1건뿐. 위치 정체를 보는 탐지기가 없었던 탓으로 추정. d60base1의 27분 목표 정체에도 목표 막힘 사건 없음(판정 조건 미확인)</td><td><code>position_stuck</code> 추가(main <code>9ffa8fd</code>). 재생 95개 중 11개 발화(프레임상 모두 끼임·맴돎), 문턱은 이 기록에 맞춘 사후 값</td></tr>
+  <tr><td>R0가 끼임을 못 잡음</td><td>30분 끼임에 handle_growth 1건뿐. 위치 정체를 보는 탐지기가 없었던 탓으로 추정. d60base1의 27분 목표 정체에도 목표 막힘 사건 없음(판정 조건 미확인)</td><td><code>position_stuck</code> 추가(main <code>9ffa8fd</code>). 재생 95개 중 11개 발화(프레임상 모두 끼임·맴돎), 문턱은 이 기록에 맞춘 사후 값(d60unstick10은 0.042로 놓침)</td></tr>
   <tr><td>일시정지 도구 거부</td><td>HOSTILE 띠 글자에 미니맵 시야 원뿔이 겹쳐 점수 0.674 &lt; 0.70</td><td>보정 병합. 새 경로의 실게임 확인 없음</td></tr>
   <tr><td>첫 실행의 감시기 표준출력 유실</td><td>실행 스크립트가 출력을 넘기지 않음</td><td>판정은 타임라인 재생으로 대신</td></tr>
   <tr><td>규칙 이탈</td><td>시스템 python 사용(live 1회, control의 Main·worker·reviewer 몇 차례), control architect가 heavy.lock 확인 전 .venv python 1회</td><td>노트에 기록</td></tr>
@@ -206,11 +210,12 @@
 
 <h2>9. 19:00 뒤 실게임 창에서 할 일</h2>
 <ol>
-  <li>main HEAD 전체 단위 시험(CPU 16–31).</li>
+  <li><b><code>require_close</code> 실게임 확인</b>: 같은 로비 세이브에서 10분(<code>QA_THREAT=1</code>). 꽉 찬 마커 상태의 벗어나기, 구석 탈출, 헛켜짐, <code>position_stuck</code> 발화를 함께 본다.</li>
+  <li>경로가 보일 때도 벗어나기가 걷게 할지 검토(지금은 경로 가지가 맡아 구석 쪽으로 되끌린다). 설계 결정.</li>
   <li><b>G2</b>: 사용자가 만든 SP3-dock 세이브에서 교전 5회. 첫 교전에서 <code>ctrl_start</code> 확인, 탐지기 없이 1~2교전 뒤 켜서 비교. 제어기가 전투 신호가 참일 때만 탐지 박스를 조준에 쓰는지 확인. 비적대·민간인 발사가 한 번이라도 나오면 끈다.</li>
   <li>전투 장면·사람이 많은 장면의 게임 동시 측정(게임 프레임 p95, 탐지 p95, VRAM). r50 coco+o365도 함께.</li>
   <li>민간인이 섞인 전투 프레임 새 표본의 라벨과 사람 검수(기존 200장 포함).</li>
-  <li>▲ 위층 대응과 끼임 탈출의 실게임 확인, <code>position_stuck</code> 문턱 확인, 새 일시정지 경로 확인.</li>
+  <li>끼임 탈출의 실게임 확인, <code>position_stuck</code> 문턱 확인, 새 일시정지 경로 확인.</li>
   <li>전략 전환 LM Studio 실측(사망 요약 10건 × 3회, 규칙 대안과 비교). 런타임 배선은 별도 단위.</li>
   <li>세이브 지점 SP1~SP5(사용자, 12-07 20시 전 권장)로 지점별 30분.</li>
   <li>12-10 사람 검토 1시간(C3) 전에 <code>review.html</code>을 실제 브라우저에서 확인.</li>
