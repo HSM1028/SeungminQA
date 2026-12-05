@@ -7,9 +7,11 @@
 from __future__ import annotations
 
 import bisect
+import difflib
 import math
 import statistics
 from collections import defaultdict, deque
+from types import MappingProxyType
 from typing import Any, Iterable, Optional
 
 _NS = 1_000_000_000
@@ -209,41 +211,80 @@ def _progress_times(evs: list, progress: str = 'v1') -> list:
 # v1의 progress(self_motion)는 이동 키가 눌린 채 화면이 변하면 난다. 제자리에서 시점이 돌거나 벽에 걸려 화면이
 # 흔들려도 진행이 된다(실측: 12-06 30분 실행 세 개는 위치가 거의 안 바뀌었는데 progress가 100~150번 났다).
 # v2는 "새로운 곳이 보인다"를 진행으로 센다. 문턱은 12-06 오전 기록에 맞춘 값이고, 판정에 쓰기 전에 사전 등록한다.
-PROGRESS_V2 = {
+PROGRESS_V2 = MappingProxyType({
     'look_gap_s': 0.4,     # 마지막 시점 입력이 이보다 가까운 관측은 세지 않는다(v1의 turned 400 ms와 같다)
     'window_s': 60.0,      # 이 창 안에
     'new_scenes': 5,       # 자격 있는 새 장면이 이만큼 모이면 그 관측은 진행
-    'scene_bits': 10,      # 세션에서 앞서 본 모든 장면 해시와 이 비트 수보다 많이 다르면 새 장면
-}
+    'scene_bits': 10,      # 세션에서 앞서 본 모든 장면 해시(64비트)와 이 비트 수보다 많이 다르면 새 장면
+    'same_text': 0.75,     # 앞선 목표 글과 이만큼 닮았거나 한쪽이 다른 쪽을 담으면 새 목표가 아니다
+})
 _V2_MOVE_KEYS = frozenset('wasd')
-_V2_KEPT = ('objective', 'route_remaining')   # 화면 움직임이 아닌 근거의 v1 진행은 그대로 센다
+
+
+class NoSceneHashes(ValueError):
+    """gameplay 관측에 장면 해시(signals.place)가 없어 진행 v2를 계산할 수 없다."""
+
+
+def _scene(data: dict) -> Optional[int]:
+    signals = data.get('signals')
+    try:
+        return int(signals.get('place'), 16)
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _squash(text: Any) -> str:
+    return ''.join(ch for ch in str(text or '').lower() if ch.isalnum())
+
+
+def _seen_text(text: str, earlier: list, same: float) -> bool:
+    return any(text in old or old in text or difflib.SequenceMatcher(None, old, text).ratio() >= same
+               for old in earlier)
 
 
 def progress_v2_times(events: list, look_gap_s: float = PROGRESS_V2['look_gap_s'],
                       window_s: float = PROGRESS_V2['window_s'], new_scenes: int = PROGRESS_V2['new_scenes'],
-                      scene_bits: int = PROGRESS_V2['scene_bits']) -> list:
+                      scene_bits: int = PROGRESS_V2['scene_bits'], same_text: float = PROGRESS_V2['same_text']) -> list:
     """진행 v2의 시각 목록(ns, 오름차순).
 
-    (1) v1 progress 가운데 signal이 objective·route_remaining인 것, (2) gameplay 관측 가운데 장면 해시
-    (signals.place)가 새것이고, 이동 키(w·a·s·d)가 눌려 있고, 마지막 시점 입력(dx·dy)이 look_gap_s 이상 전인
-    "자격 있는 새 장면"이 최근 window_s 안에 new_scenes개 이상이 된 관측. 장면은 자격과 상관없이 모두 기억한다
-    (돌아보다 본 곳은 나중에 새것이 아니다). 탐침 중 관측도 기억한다. 장면 해시가 없는 기록에서는 (1)만 남는다.
+    (1) 기록된 progress 가운데 signal이 route_remaining인 것.
+    (2) objective_start 가운데 글이 세션의 앞선 어느 목표 글과도 닮지 않은 것. v1의 objective 진행은 쓰지 않는다:
+        목표 글 OCR이 흔들리거나 A→B→A로 돌아오면 확정할 때마다 진행이 나서 가뭄을 가린다.
+    (3) gameplay 관측 가운데 장면 해시(signals.place)가 새것이고, 이동 키(w·a·s·d)가 눌려 있고, 마지막 시점
+        입력(dx·dy)이 look_gap_s 이상 전이며, 탐침 중이 아닌 "자격 있는 새 장면"이 최근 window_s 안에 new_scenes개
+        이상이 된 관측. 장면은 자격과 상관없이 gameplay에서 본 것을 모두 기억한다(돌아보다 본 곳은 나중에 새것이
+        아니다). 기억은 세션 내내 남는다: 사망 뒤 같은 길을 다시 걷는 것은 앞서 간 곳을 넘기 전까지 진행이 아니다.
+
+    gameplay 관측이 있는데 장면 해시가 하나도 없으면 NoSceneHashes를 낸다(모든 구간이 가뭄으로 보이므로).
     """
     out = []
     seen: list = []
+    texts: list = []
     held: set = set()
     last_look = None
     cls = None
+    probes = 0
+    played = hashed = False
     recent: deque = deque()
     for e in events:
         k = e.get('kind')
         d = _data(e)
         t = e.get('t_ns')
         if k == 'progress':
-            if d.get('signal') in _V2_KEPT:
+            if d.get('signal') == 'route_remaining':
                 out.append(t)
+        elif k == 'objective_start':
+            text = _squash(d.get('text'))
+            if text:
+                if not _seen_text(text, texts, same_text):
+                    out.append(t)
+                texts.append(text)
         elif k == 'belief_change':
             cls = d.get('state_class')
+        elif k == 'probe_start':
+            probes += 1
+        elif k == 'probe_end':
+            probes = max(0, probes - 1)
         elif k == 'input_sent':
             key = d.get('key')
             if key is None:
@@ -258,31 +299,24 @@ def progress_v2_times(events: list, look_gap_s: float = PROGRESS_V2['look_gap_s'
             keys = d.get('keys') or ()
             held.difference_update((keys,) if isinstance(keys, str) else keys)
         elif k == 'observation' and cls == 'gameplay':
+            played = True
             scene = _scene(d)
-            if scene is None or not all(bin(scene ^ old).count('1') > scene_bits for old in seen):
+            if scene is None:
+                continue
+            hashed = True
+            if not all((scene ^ old).bit_count() > scene_bits for old in seen):
                 continue
             seen.append(scene)
-            if not held or (last_look is not None and t - last_look < look_gap_s * _NS):
+            if probes or not held or (last_look is not None and t - last_look < look_gap_s * _NS):
                 continue
             recent.append(t)
             while t - recent[0] > window_s * _NS:
                 recent.popleft()
             if len(recent) >= new_scenes:
                 out.append(t)
+    if played and not hashed:
+        raise NoSceneHashes('장면 해시(signals.place)가 없는 기록이라 진행 v2를 계산할 수 없습니다')
     return sorted(out)
-
-
-def _scene(data: dict) -> Optional[int]:
-    signals = data.get('signals')
-    try:
-        return int(signals.get('place'), 16)
-    except (AttributeError, TypeError, ValueError):
-        return None
-
-
-def has_scene_hashes(events: list) -> bool:
-    """진행 v2를 계산할 근거(관측의 장면 해시)가 있는가."""
-    return any(e.get('kind') == 'observation' and _scene(_data(e)) is not None for e in events)
 
 
 # ---------------------------------------------------------------- M1 무개입 연속 진행
@@ -544,11 +578,9 @@ def probe_stats(events: list) -> dict:
 def summarize(events: list, drought_s: float = 120, gap_s: float = 30, progress: str = 'v1') -> dict:
     """모든 지표를 한 번에. 빈 입력이어도 같은 키를 돌려준다.
 
-    progress='v2'면 M1·M2의 진행을 progress_v2_times로 바꾸고 progress_def를 더한다. 장면 해시가 없는 기록에서
-    v2를 달라고 하면 모든 구간이 가뭄으로 보이므로 ValueError를 낸다."""
+    progress='v2'면 M1·M2의 진행을 progress_v2_times로 바꾸고 progress_def(정의와 drought_s·gap_s)를 더한다.
+    장면 해시가 없는 기록에서는 NoSceneHashes(ValueError)를 낸다."""
     events = list(events)
-    if progress == 'v2' and events and not has_scene_hashes(events):
-        raise ValueError('장면 해시(signals.place)가 없는 기록이라 진행 v2를 계산할 수 없습니다')
     evs, t0, t1 = _scope(events)
     out = {
         'span': {'events': len(evs), 'start_ns': t0, 'end_ns': t1, 'seconds': (t1 - t0) / _NS},
@@ -562,5 +594,5 @@ def summarize(events: list, drought_s: float = 120, gap_s: float = 30, progress:
         'probe': probe_stats(events),
     }
     if progress == 'v2':
-        out['progress_def'] = {'version': 'v2', **PROGRESS_V2}
+        out['progress_def'] = {'version': 'v2', **PROGRESS_V2, 'drought_s': drought_s, 'gap_s': gap_s}
     return out

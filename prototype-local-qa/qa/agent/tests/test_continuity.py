@@ -1,8 +1,13 @@
 """metrics.continuity 시험. 합성 사건 목록으로 M1~M8, B1~B3를 검증한다. 시각은 초 단위로 적는다."""
+import contextlib
 import hashlib
+import io
 import json
+import tempfile
 import unittest
+from pathlib import Path
 
+from agent import __main__ as agent_main
 from agent.metrics import continuity as c
 
 NS = 1_000_000_000
@@ -80,10 +85,45 @@ class ProgressV2Test(unittest.TestCase):
         rel = [E(0.6, 'input_released', {'keys': ['w'], 'reason': 'release'})]
         self.assertEqual(self.times(run([w(0.5)], rel, obs)), [])
 
-    def test_keeps_objective_progress_and_drops_motion(self):
+    def test_route_progress_kept_and_motion_dropped(self):
         ev = run([prog(5), E(6, 'progress', {'signal': 'self_motion', 'value': 1}),
                   E(7, 'progress', {'signal': 'route_remaining', 'value': 0.5})])
-        self.assertEqual(self.times(ev), [5.0, 7.0])
+        self.assertEqual(self.times(ev), [7.0])
+
+    def test_only_unseen_objective_text_counts(self):
+        texts = ['Enter the mall.', 'Find the van in the lobby.', 'Enter the mall.', 'Enter the maII', 'the mall',
+                 'Talk to Placide.']
+        ev = run([E(10 * k, 'objective_start', {'id': f'q{k}', 'text': x}) for k, x in enumerate(texts, 1)],
+                 [E(70, 'objective_start', {'id': 'q7', 'text': ''})])
+        self.assertEqual(self.times(ev), [10.0, 20.0, 60.0])
+
+    def test_scene_bits_boundary_and_window_edge(self):
+        def at(t, value):
+            return E(t, 'observation', {'signals': {'place': f'{value:016x}'}})
+        ten, eleven = (1 << 10) - 1, ((1 << 11) - 1) << 20
+        ev = run([w(0.5)], [at(1, 0), at(2, ten), at(3, eleven)])
+        self.assertEqual(self.times(ev, new_scenes=1), [1.0, 3.0])          # 10비트 차이는 같은 장면
+        ev = run([w(0.5)], [scene(1, 1), scene(61, 2)])
+        self.assertEqual(self.times(ev, new_scenes=2), [61.0])              # 정확히 60초는 창 안
+        ev = run([w(0.5)], [scene(1, 1), scene(61.5, 2)])
+        self.assertEqual(self.times(ev, new_scenes=2), [])
+
+    def test_non_gameplay_is_neither_counted_nor_remembered(self):
+        ev = run([w(0.5), cls(1, 'menu'), scene(2, 1), play(3), scene(4, 1)])
+        self.assertEqual(self.times(ev, new_scenes=1), [4.0])
+
+    def test_key_release_forms_and_vertical_look(self):
+        obs = [scene(10, 1)]
+        base = [w(0.5), E(0.6, 'input_sent', {'key': 'a', 'down': True, 'dx': 0, 'dy': 0})]
+        self.assertEqual(self.times(run(base, [w(1, down=False)], obs), new_scenes=1), [10.0])   # a는 눌린 채
+        gone = [w(1, down=False), E(2, 'input_released', {'keys': 'a'})]
+        self.assertEqual(self.times(run(base, gone, obs), new_scenes=1), [])
+        dy = [E(9.9, 'input_sent', {'key': None, 'dx': 0, 'dy': 40})]
+        self.assertEqual(self.times(run(base, dy, obs), new_scenes=1), [])
+
+    def test_probe_scenes_do_not_qualify(self):
+        ev = run([w(0.5), scene(5, 1), scene(15, 1), scene(25, 2)], probe(4, 10, 'p1'))
+        self.assertEqual(self.times(ev, new_scenes=1), [25.0])
 
     def test_drought_differs_from_v1_when_only_screen_moves(self):
         # 같은 장면 셋을 맴돌며 v1 progress가 계속 난다
@@ -99,13 +139,37 @@ class ProgressV2Test(unittest.TestCase):
         ev = run([w(0.5)], [scene(k, k) for k in range(1, 400)])
         self.assertNotIn('progress_def', c.summarize(ev))
         out = c.summarize(ev, progress='v2')
-        self.assertEqual((out['progress_def']['version'], out['progress_def']['new_scenes']), ('v2', 5))
+        got = out['progress_def']
+        self.assertEqual((got['version'], got['new_scenes'], got['drought_s'], got['gap_s']), ('v2', 5, 120, 30))
+        json.dumps(out)
         self.assertEqual(out['m1']['terminations'], 0)
-        with self.assertRaises(ValueError):
-            c.summarize(run([prog(5)]), progress='v2')                 # 장면 해시가 없다
+        bare = run([E(5, 'observation', {'signals': {}})])             # gameplay 관측에 장면 해시가 없다
+        for call in (c.summarize, c.m1_summary, c.stall_ratio, c.uninterrupted_segments):
+            with self.assertRaises(c.NoSceneHashes):
+                call(bare, progress='v2')
         with self.assertRaises(ValueError):
             c.uninterrupted_segments(ev, progress='v3')
         self.assertEqual(set(c.summarize([], progress='v2')) - {'progress_def'}, set(c.summarize([])))
+
+
+class SummarizeCliTest(unittest.TestCase):
+    def call(self, events, *args):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, 'timeline.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in events), encoding='utf-8')
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = agent_main.main(['summarize', tmp, *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_progress_flag_and_exit_code(self):
+        ev = run([w(0.5)], [scene(k, k) for k in range(1, 8)])
+        code, out, _ = self.call(ev)
+        self.assertEqual((code, 'progress_def' in json.loads(out)), (0, False))
+        code, out, _ = self.call(ev, '--progress', 'v2')
+        self.assertEqual((code, json.loads(out)['progress_def']['version']), (0, 'v2'))
+        code, out, err = self.call(run([E(5, 'observation', {'signals': {}})]), '--progress', 'v2')
+        self.assertEqual((code, out), (2, ''))
+        self.assertIn('장면 해시', err)
 
 
 class MathTest(unittest.TestCase):

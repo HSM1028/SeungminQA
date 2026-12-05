@@ -94,8 +94,8 @@ def main(argv=None) -> int:
         events = read_events(str(Path(args.session_dir) / 'timeline.jsonl'))
         try:
             result = continuity.summarize(events, progress=args.progress)
-        except ValueError as exc:
-            print(str(exc))
+        except continuity.NoSceneHashes as exc:
+            print(str(exc), file=sys.stderr)
             return 2
         print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
         return 0
