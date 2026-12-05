@@ -5,7 +5,7 @@ task_mission: 과제 가지(bb.goal.type == 'mission')의 본문. 할 일이 없
   - 전투 신호가 켜져 있고 적 해골 표시가 보이면(enemy_engageable) 잠깐 서서 겨누고 쏜다(engage_enemy, 최대 engage_ms).
     끝나면 yield_ms 동안 조건이 거짓이라 이동(prompt·마커·route)이 돈다. 발사는 이 가지에서만 나온다.
   - 카드 mission.retreat이 있으면(mission.combat과 함께) 전투 가지 앞에 무기 꺼내기(weapon_draw_pending → draw_weapon: 전투마다
-    fire_key 한 번)와 회복(heal이 있으면 heal_due → tap_heal: 전투 신호가 켜진 뒤 at_ms 시각마다 한 번), 뒤에 물러나기(retreat_ready → combat_retreat: 겨눌 적이 없으면 180도 돌아 run_ms 달리고 다시 돌아 선다,
+    fire_key 한 번)와 회복(heal이 있으면 heal_ready → tap_heal: 체력 숫자가 문턱 아래일 때, 못 읽으면 전투 시작 뒤 at_ms 시각에), 뒤에 물러나기(retreat_ready → combat_retreat: 겨눌 적이 없으면 180도 돌아 run_ms 달리고 다시 돌아 선다,
     전투마다 max_retreats번)와 전투 중 제자리 서기(combat_on → noop)를 넣는다. 전투 신호가 켜진 동안 task_mission이 이겨
     route의 경로 달리기·우회가 돌지 않는다(27차 20261205-091606 253~256·258~260초에 무기를 넣은 채 적에게 달려가 죽었다).
   - 카드 mission.damage가 있으면 피해 반사(bb.damage_reflex.active, mission_damage.DamageReflex) 동안 뒤로 물러나(back_ms)
@@ -50,7 +50,7 @@ def mission_library(card) -> dict[str, dict]:
         if 'retreat' in spec:
             branches.append(guard('mission_draw', cond('weapon_draw_pending'), act('draw_weapon')))
             if 'heal' in spec['retreat']:                     # tap_heal은 늘 FAILURE라 뒤 가지를 끊지 않는다
-                branches.append(guard('mission_heal', cond('heal_due'), act('tap_heal')))
+                branches.append(guard('mission_heal', cond('heal_ready'), act('tap_heal')))
         branches.append(guard('mission_combat', cond('enemy_engageable'),
                               timeout(engage_ms + 500, act('engage_enemy'))))
         if 'retreat' in spec:

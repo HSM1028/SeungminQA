@@ -1,0 +1,120 @@
+"""hp_number 시험: 숫자 템플릿으로 체력 숫자 읽기와 확정 규칙. 그림은 카드의 숫자 템플릿 띠로 만든 가짜 HUD다
+(빨간 글자, 어두운 바탕, 왼쪽 가장자리에 막대 끝 삼각형). 실제 프레임 정확도는 모듈 설명과 카드 노트에 있다.
+시험: python -m unittest agent.tests.test_hp_number"""
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from agent.perception.hp_number import (HpStabilizer, NARROW, WIDE, crop_hp, load_digits, make_signals, read_number,
+                                        width_splits)
+
+GAME = Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077'
+DIGITS = load_digits('templates/hp_digits.png', GAME)
+SPEC = {'template': 'templates/hp_digits.png', 'rect': [0.0, 0.0, 1.0, 1.0], 'ref_width': 64, 'level': 0.6,
+        'match_min': 0.75, 'max_hp': 200, 'tol': 3, 'stale_reads': 3}
+
+
+def hud(text: str, gap: int = 1, bg=(20, 10, 10), fg=(235, 80, 80)) -> np.ndarray:
+    """64x29 RGB 상자: 템플릿 숫자를 x 10부터 gap px 띄워 그린다. 왼쪽 가장자리에 삼각형 덩어리를 붙인다."""
+    img = np.zeros((29, 64, 3), np.uint8)
+    img[:] = bg
+    x = 10
+    for ch in text:
+        d = int(ch)
+        w = NARROW if d == 1 else WIDE
+        m = DIGITS[d][:, :w] > 0.5
+        img[7:7 + m.shape[0], x:x + w][m] = fg
+        x += w + gap
+    img[12:20, 0:4] = fg                                  # 막대 끝 삼각형(가장자리에 닿아 지워진다)
+    return img
+
+
+class ReadTest(unittest.TestCase):
+    def test_template_strip_has_ten_digits(self):
+        self.assertEqual(DIGITS.shape, (10, 15, WIDE))
+        self.assertEqual(float(DIGITS[1][:, NARROW:].max()), 0.0)          # '1'은 왼쪽 5 px만 쓴다
+
+    def test_reads_numbers_with_gaps(self):
+        for text in ('200', '78', '102', '0', '13', '65', '90', '163', '111'):
+            with self.subTest(text=text):
+                v, raw, score = read_number(hud(text), DIGITS, 0.6, 0.75)
+                self.assertEqual((v, raw), (int(text), text))
+                self.assertGreaterEqual(score, 0.75)
+
+    def test_reads_touching_digits(self):
+        # 32차 '200'은 글리치 번짐으로 '20'이 한 덩어리였다
+        for text in ('200', '86', '104'):
+            with self.subTest(text=text):
+                self.assertEqual(read_number(hud(text, gap=0), DIGITS, 0.6, 0.75)[0], int(text))
+
+    def test_no_text_or_low_contrast_is_none(self):
+        self.assertEqual(read_number(np.full((29, 64, 3), 30, np.uint8), DIGITS, 0.6, 0.75)[0], None)
+        self.assertIsNone(read_number(hud('78', fg=(40, 15, 15)), DIGITS, 0.6, 0.75)[0])
+
+    def test_shapes_that_are_not_digits_fall_below_match_min(self):
+        img = np.zeros((29, 64, 3), np.uint8)
+        img[7:22, 10:19] = (235, 80, 80)                   # 꽉 찬 사각형
+        self.assertIsNone(read_number(img, DIGITS, 0.6, 0.75)[0])
+
+    def test_width_splits(self):
+        self.assertIn((1,), width_splits(5))
+        self.assertIn((0, 0), width_splits(18))
+        self.assertIn((1, 0, 0), width_splits(23))
+        self.assertEqual(width_splits(2), [])
+
+    def test_crop_scales_to_the_reference_width(self):
+        big = np.repeat(np.repeat(hud('78'), 2, axis=0), 2, axis=1)       # 128 폭 프레임
+        self.assertEqual(crop_hp(big, (0.0, 0.0, 1.0, 1.0), 64).shape[1], 64)
+        self.assertEqual(read_number(crop_hp(big, (0.0, 0.0, 1.0, 1.0), 64), DIGITS, 0.6, 0.75)[0], 78)
+
+
+class StabilizerTest(unittest.TestCase):
+    def test_two_agreeing_reads_confirm(self):
+        s = HpStabilizer(200, 3, 5)
+        self.assertIsNone(s.feed(163))
+        self.assertEqual(s.feed(163), 163)
+        self.assertEqual(s.feed(125), 163)                  # 한 번은 확정하지 않는다
+        self.assertEqual(s.feed(126), 126)                  # tol 안이면 같은 값으로 본다
+
+    def test_none_breaks_the_pair_but_keeps_the_value(self):
+        s = HpStabilizer(200, 3, 5)
+        s.feed(90), s.feed(90)
+        self.assertEqual(s.feed(None), 90)
+        self.assertEqual(s.feed(156), 90)
+        self.assertEqual(s.feed(None), 90)
+        self.assertEqual(s.feed(156), 90)                   # 사이에 None이 끼면 짝이 아니다
+        self.assertEqual(s.feed(156), 156)
+
+    def test_out_of_range_and_dropped_digits_are_not_used(self):
+        s = HpStabilizer(200, 3, 30)
+        s.feed(112), s.feed(112)
+        self.assertEqual([s.feed(1) for _ in range(8)], [112] * 8)   # 33차 157초 밝은 하늘 앞 '112' -> '1'(한 자리는 늘 거른다)
+        self.assertEqual((s.feed(250), s.feed(250)), (112, 112))     # max_hp를 넘는다
+        self.assertEqual((s.feed(12), s.feed(12)), (112, 112))       # 자리가 빠진 꼴
+        self.assertEqual((s.feed(13), s.feed(13)), (112, 13))        # '13'은 '112' 안에 없다
+
+    def test_a_real_drop_that_looks_like_dropped_digits_is_taken_after_repeated_reads(self):
+        # 12-05 reviewer: 150 -> 15는 자리 빠짐과 같은 꼴이다. 같은 두 자리 읽기가 DROP_READS(5)번 잇따르면 받는다
+        s = HpStabilizer(200, 3, 20)
+        s.feed(150), s.feed(150)
+        self.assertEqual([s.feed(15) for _ in range(5)], [150, 150, 150, 150, 15])
+        s = HpStabilizer(200, 3, 20)
+        s.feed(150), s.feed(150)
+        self.assertEqual([s.feed(v) for v in (15, 15, None, 15, 15, 15)], [150] * 6)   # 사이에 끊기면 다시 센다
+
+    def test_stale_after_unconfirmed_reads(self):
+        s = HpStabilizer(200, 3, 3)
+        s.feed(70), s.feed(70)
+        self.assertEqual((s.feed(None), s.feed(None)), (70, 70))
+        self.assertIsNone(s.feed(None))
+
+    def test_signals(self):
+        fn = make_signals(SPEC, GAME)
+        self.assertEqual(fn(hud('78')), {'hp_read': 78, 'hp': None, 'hp_frac': None})
+        self.assertEqual(fn(hud('78')), {'hp_read': 78, 'hp': 78, 'hp_frac': 0.39})
+        self.assertEqual(fn(np.zeros((29, 64, 3), np.uint8))['hp'], 78)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -6,7 +6,7 @@ import copy
 import unittest
 
 from agent.runtime.leaves import look_units
-from agent.runtime.mission_retreat import (CombatRetreat, combat_on, draw_weapon, heal_due, retreat_ready, tap_heal,
+from agent.runtime.mission_retreat import (CombatRetreat, combat_on, draw_weapon, heal_ready, retreat_ready, tap_heal,
                                            weapon_draw_pending)
 from agent.tests.test_mission_combat import MS, FakeCard, Rig, S, F, R
 
@@ -14,13 +14,17 @@ RETREAT = {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 
 
 
 class RCard(FakeCard):
-    def __init__(self, retreat=True, heal=None, **kw) -> None:
+    def __init__(self, retreat=True, heal=None, hp_number=None, **kw) -> None:
         super().__init__(**kw)
+        self._hp_number = hp_number
         if retreat and self._mission is not None:
             self._mission['retreat'] = copy.deepcopy(RETREAT)
             if heal is not None:
                 self._mission['retreat']['heal'] = heal
         self._controls['sprint'] = {'key': 'shift'}
+
+    def hp_number(self):
+        return self._hp_number
 
 
 class RetreatRig(Rig):
@@ -180,8 +184,12 @@ class HealTest(unittest.TestCase):
 
     def step(self, rig, t_ms):
         rig.t_ms = t_ms
+        n = len(rig.kinds('heal_tap'))
         ctx = rig.make_ctx()
-        return tap_heal(ctx) if heal_due(ctx) else None
+        if not heal_ready(ctx):
+            return None
+        status = tap_heal(ctx)
+        return status if len(rig.kinds('heal_tap')) > n or rig.refuse else None
 
     def test_taps_at_each_time_after_combat_start(self):
         rig = RetreatRig(RCard(heal=self.HEAL))
@@ -189,18 +197,19 @@ class HealTest(unittest.TestCase):
         for t in range(0, 6000, 100):
             self.step(rig, t)
         self.assertEqual(self.taps(rig), [('x', 150, 'heal')] * 2)
-        self.assertEqual(rig.kinds('heal_tap'), [{'n': 1, 'ms': 1500}, {'n': 2, 'ms': 3000}])
+        self.assertEqual(rig.kinds('heal_tap'), [{'n': 1, 'ms': 1500, 'by': 'time', 'hp': None},
+                                                 {'n': 2, 'ms': 3000, 'by': 'time', 'hp': None}])
         rig.bb.set('combat_since_ns', 10_000 * MS)                              # 새 전투는 다시 센다
         self.assertIsNone(self.step(rig, 11_000))
         self.assertIs(self.step(rig, 11_500), F)                                 # 보내도 FAILURE(뒤 가지를 끊지 않는다)
-        self.assertEqual(rig.kinds('heal_tap')[-1], {'n': 1, 'ms': 1500})
+        self.assertEqual(rig.kinds('heal_tap')[-1], {'n': 1, 'ms': 1500, 'by': 'time', 'hp': None})
 
     def test_late_tick_taps_once_and_skips_the_passed_time(self):
         rig = RetreatRig(RCard(heal=self.HEAL))
         rig.observe(enemy_seen=False)
         self.assertIs(self.step(rig, 3200), F)                                   # 두 시각이 한꺼번에 지났다
         self.assertIsNone(self.step(rig, 3300))                                  # 연달아 두 번 누르지 않는다
-        self.assertEqual(rig.kinds('heal_tap'), [{'n': 1, 'ms': 3200}])
+        self.assertEqual(rig.kinds('heal_tap'), [{'n': 1, 'ms': 3200, 'by': 'time', 'hp': None}])
 
     def test_max_taps_caps_and_defaults(self):
         rig = RetreatRig(RCard(heal={'key': 'x', 'max_taps': 1, 'at_ms': [100, 200, 300]}))
@@ -244,9 +253,93 @@ class HealTest(unittest.TestCase):
         rig.refuse = {'tap'}
         rig.observe(enemy_seen=False)
         self.assertIs(self.step(rig, 1500), F)
+        rig.refuse = set()
         self.assertIsNone(self.step(rig, 1600))
         self.assertEqual(rig.kinds('heal_tap'), [])
         self.assertEqual(rig.bb.get('combat_retreat')['heals'], 1)
+
+
+class HpHealTest(unittest.TestCase):
+    """12-05 Head(F): 체력 숫자를 읽으면 HP 120(200의 60%) 이하일 때 한 번, 다시 120 이하로 떨어지면 한 번 더(탭 사이 2초 이상)."""
+    HEAL = {'key': 'x', 'max_taps': 2, 'at_ms': [1500, 3000], 'tap_ms': 150, 'hp_frac': 0.6, 'min_gap_ms': 2000}
+    HPN = {'max_hp': 200}
+
+    def run_hp(self, seq, heal=None):
+        """seq: [(t_ms, hp|None)]. 각 시각에 관측을 올리고 회복 가지를 한 번 돈다."""
+        rig = RetreatRig(RCard(heal=heal or self.HEAL, hp_number=self.HPN))
+        for t, hp in seq:
+            rig.t_ms = t
+            rig.observe(dt_ms=0, enemy_seen=True, hp=hp)
+            ctx = rig.make_ctx()
+            if heal_ready(ctx):
+                self.assertIs(tap_heal(ctx), F)              # 늘 FAILURE(뒤 가지를 끊지 않는다)
+        return rig
+
+    def taps(self, rig):
+        return [(d['ms'], d['by'], d['hp']) for d in rig.kinds('heal_tap')]
+
+    def test_no_tap_at_full_hp_then_tap_at_the_threshold(self):
+        # 33차 20261205-110337 전투1: 200 -> 163 -> 125 -> 89(탭) -> 156(+66) -> 103(다시 탭)
+        rig = self.run_hp([(100, 200), (600, 163), (1200, 125), (1800, 89), (2400, 89), (2800, 156), (3400, 156),
+                           (4000, 103), (4400, 103)])
+        self.assertEqual(self.taps(rig), [(1800, 'hp', 89), (4000, 'hp', 103)])
+        self.assertEqual([i.ms for i in rig.all_sent if i.tag == 'heal'], [150, 150])
+
+    def test_second_tap_waits_min_gap(self):
+        rig = self.run_hp([(1000, 100), (1500, 150), (2000, 90), (2900, 80), (3100, 70)])
+        self.assertEqual(self.taps(rig), [(1000, 'hp', 100), (3100, 'hp', 70)])
+
+    def test_second_tap_when_the_heal_did_not_lift_over_the_threshold_but_hp_fell_again(self):
+        # 40 + 66 = 106: 문턱 위로 못 올라갔지만 다시 맞아 앞 탭 때 HP(40)보다 낮아졌다
+        rig = self.run_hp([(1000, 40), (2000, 106), (3200, 106), (3600, 30)])
+        self.assertEqual(self.taps(rig), [(1000, 'hp', 40), (3600, 'hp', 30)])
+
+    def test_no_second_tap_while_hp_stays_at_the_healed_level_under_the_threshold(self):
+        rig = self.run_hp([(1000, 40), (2000, 106), (3200, 106), (5000, 100)])
+        self.assertEqual(self.taps(rig), [(1000, 'hp', 40)])
+
+    def test_unreadable_hp_falls_back_to_the_time_schedule(self):
+        rig = self.run_hp([(t, None) for t in range(0, 4000, 100)])
+        self.assertEqual(self.taps(rig), [(1500, 'time', None), (3000, 'time', None)])
+
+    def test_hp_rule_then_unreadable_uses_only_the_time_slots_not_yet_passed(self):
+        rig = self.run_hp([(1000, 100), (1600, None), (2000, None), (3000, None)])
+        self.assertEqual(self.taps(rig), [(1000, 'hp', 100), (3000, 'time', None)])
+
+    def test_time_fallback_also_waits_min_gap_after_an_hp_tap(self):
+        # 12-05 reviewer: HP 탭 바로 뒤 못 읽게 되면 시각 칸이 곧바로 두 번째 충전을 쓰던 틈
+        rig = self.run_hp([(1400, 100), (3000, None), (3200, None), (3400, None)])
+        self.assertEqual(self.taps(rig), [(1400, 'hp', 100), (3400, 'time', None)])
+
+    def test_hp_zero_does_not_tap(self):
+        rig = self.run_hp([(1000, 0), (1600, 0), (3200, 0)])
+        self.assertEqual(self.taps(rig), [])
+
+    def test_slots_passed_while_hp_was_readable_are_not_used_by_the_fallback(self):
+        # 가득 찬 HP를 읽는 동안 +1.5·+3.0초가 지났으면 못 읽게 돼도 가득 찬 HP에서 시각 탭을 내지 않는다
+        rig = self.run_hp([(100, 200), (1600, 200), (3100, 200), (3200, None), (3300, None), (6000, None)])
+        self.assertEqual(self.taps(rig), [])
+
+    def test_max_taps_and_safety_still_hold(self):
+        rig = self.run_hp([(1000, 50), (3500, 40), (6000, 20), (9000, 10)])
+        self.assertEqual(len(rig.kinds('heal_tap')), 2)
+        rig = RetreatRig(RCard(heal=self.HEAL, hp_number=self.HPN))
+        rig.set_class('menu')
+        rig.observe(hp=50)
+        self.assertFalse(heal_ready(rig.make_ctx()))
+        rig = RetreatRig(RCard(heal=self.HEAL, hp_number=self.HPN))
+        rig.observe(combat=False, hp=50)
+        self.assertFalse(heal_ready(rig.make_ctx()))
+
+    def test_without_the_hp_number_section_the_signal_is_ignored(self):
+        rig = RetreatRig(RCard(heal=self.HEAL))
+        for t in range(0, 2000, 100):
+            rig.t_ms = t
+            rig.observe(dt_ms=0, hp=50)
+            ctx = rig.make_ctx()
+            if heal_ready(ctx):
+                tap_heal(ctx)
+        self.assertEqual([d['by'] for d in rig.kinds('heal_tap')], ['time'])
 
 
 if __name__ == '__main__':
