@@ -107,7 +107,7 @@ _THRESHOLDS = {
     'motion_gt': ('motion', lambda s, v: s > v),
 }
 _ROI_KEYS = ('roi_dark_gt', 'roi_bright_gt')
-_BOOL_SIGNALS = ('letterbox', 'route_visible')    # 같은 이름의 신호가 그 불리언과 같으면 참
+_BOOL_SIGNALS = ('letterbox', 'route_visible', 'route_arrow')    # 같은 이름의 신호가 그 불리언과 같으면 참
 _DEFAULT_CONF = 0.5
 _RULE_CONF = 0.9
 _FULL = (0.0, 0.0, 1.0, 1.0)
@@ -262,8 +262,8 @@ class RuleClassifier:
 
     규칙 하나는 조건 dict이고 조건이 모두 참이어야 맞는다. 상태는 규칙이 하나라도 맞으면 선택된다.
     default만 있는 규칙({"default": true})은 다른 규칙이 모두 틀렸을 때만 쓰인다.
-    신호(dark, motion, letterbox, route_visible)가 signals에 없으면 그 조건은 거짓이다. route_visible은 카드에
-    perception.minimap_route가 있을 때 지각이 낸다(미니맵에 경로가 보이면 참).
+    신호(dark, motion, letterbox, route_visible, route_arrow)가 signals에 없으면 그 조건은 거짓이다. route_visible·
+    route_arrow는 카드에 perception.minimap_route가 있을 때 지각이 낸다(미니맵에 경로가 보이면, 플레이어 화살표가 보이면 참).
     신뢰도: default가 아닌 규칙이 맞으면 0.9, default로 고르면 0.5, 아무것도 안 맞으면 (unknown, 0).
 
     화면을 직접 보는 조건(RGB 입력 기준, 영역은 비율 사각형 rect, 없으면 화면 전체):
