@@ -644,7 +644,8 @@ DEFAULT_HIT_DIRECTION = {'center': [0.5, 0.5], 'ref_width': 1280, 'red_min': 150
 """perception.hit_direction에서 적지 않은 값."""
 
 DEFAULT_AMMO = {'ref_width': 1280, 'cyan': [110, 110, 40], 'glyph_h': [14, 26], 'glyph_w': [3, 18], 'match_min': 0.7,
-                'margin': 0.02, 'low_total': 10}
+                'margin': 0.02, 'low_total': 10, 'red': [170, 100, 90], 'red_glyph_h': [11, 24],
+                'red_glyph_w': [3, 16], 'red_margin': 0.04, 'red_gap': 20, 'red_inner': 8}
 """perception.ammo에서 적지 않은 값. rect는 적지 않으면 screen.hud_rois.ammo다."""
 
 DEFAULT_COMBAT = {'on_frames': 3, 'off_frames': 10}
@@ -865,7 +866,7 @@ def _check_hit_direction(spec: Any, out: list[str]) -> None:
 
 
 def _check_ammo(spec: Any, out: list[str], screen: Any = None) -> None:
-    """perception.ammo: 탄약 HUD '탄창 | 예비'를 숫자 템플릿으로 읽는 청록 글자 판정 값. template은 필수, rect는 없으면 screen.hud_rois.ammo."""
+    """perception.ammo: 탄약 HUD(청록 탄창, 빨간 예비)를 숫자 템플릿으로 읽는 판정 값. template·red_template은 필수, rect는 없으면 screen.hud_rois.ammo."""
     w = 'perception.ammo'
     if not isinstance(spec, dict):
         out.append(f'{w}: 객체가 아님')
@@ -884,15 +885,22 @@ def _check_ammo(spec: Any, out: list[str], screen: Any = None) -> None:
     c = spec.get('cyan')
     if 'cyan' in spec and not (isinstance(c, (list, tuple)) and len(c) == 3 and all(_int(v) and 0 <= v <= 255 for v in c)):
         out.append(f'{w}.cyan: [G 하한, B 하한, G-R 하한] 0..255 정수 셋이어야 함')
-    for k in ('glyph_h', 'glyph_w'):
+    if not _text(spec.get('red_template')):
+        out.append(f'{w}.red_template: 빨간 숫자 템플릿 그림 경로(비어 있지 않은 문자열)여야 함(필수)')
+    c = spec.get('red')
+    if 'red' in spec and not (isinstance(c, (list, tuple)) and len(c) == 3 and all(_int(v) and 0 <= v <= 255 for v in c)):
+        out.append(f'{w}.red: [R 하한, R-G 하한, R-B 하한] 0..255 정수 셋이어야 함')
+    for k in ('glyph_h', 'glyph_w', 'red_glyph_h', 'red_glyph_w'):
         if k in spec and (not _pair(spec[k], lambda v: v > 0) or not all(_int(v) for v in spec[k])):
             out.append(f'{w}.{k}: 양의 정수 [최소, 최대]여야 함(ref_width 폭 기준 px)')
     if 'match_min' in spec and (not _num(spec['match_min']) or not 0 < spec['match_min'] < 1):
         out.append(f'{w}.match_min: 0 초과 1 미만이어야 함')
-    if 'margin' in spec and (not _num(spec['margin']) or not 0 <= spec['margin'] < 1):
-        out.append(f'{w}.margin: 0 이상 1 미만이어야 함')
-    if 'low_total' in spec and (not _int(spec['low_total']) or spec['low_total'] < 0):
-        out.append(f'{w}.low_total: 0 이상 정수여야 함')
+    for k in ('margin', 'red_margin'):
+        if k in spec and (not _num(spec[k]) or not 0 <= spec[k] < 1):
+            out.append(f'{w}.{k}: 0 이상 1 미만이어야 함')
+    for k in ('low_total', 'red_gap', 'red_inner'):
+        if k in spec and (not _int(spec[k]) or spec[k] < 0):
+            out.append(f'{w}.{k}: 0 이상 정수여야 함')
 
 
 def _check_prompt_cue(spec: Any, out: list[str], w: str = 'perception.prompt_cue') -> None:
