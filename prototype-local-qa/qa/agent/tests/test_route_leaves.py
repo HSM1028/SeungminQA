@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from agent.bt import default_registry, load_tree, validate_tree
 from agent.contracts import EVENT_DATA, EVENT_KINDS, MAX_MOVE, Observation, Status
 from agent.runtime.leaves import look_units
-from agent.runtime.route_leaves import (END_HOLD_MS, LOOK_SETTLE_MS, MATCH_DEG, MAX_SHIFT_DEG, REANCHOR_DEG,
+from agent.runtime.route_leaves import (END_HOLD_MS, LOOK_SETTLE_MS, MARKER_WALK_MS, MATCH_DEG, MAX_SHIFT_DEG, REANCHOR_DEG,
                                         RESYNC_MS, SWITCH_N, YAW_MEMORY_MS, FollowMinimapRoute, RouteDetour, RouteSteer, StallWatch,
                                         _diff, register_route_leaves, thumb_diff)
 from agent.tests.simgame import sim_card
@@ -1006,6 +1006,151 @@ class DetourLeafTest(unittest.TestCase):
         rig.snap['blocked'] = True
         rig.step(2.0, marker=(True, 20.0))
         self.assertEqual([(e['side'], e['bout']) for e in kinds(rig, 'route_detour')], [(-1, 1), (-1, 1)])
+
+    def walk_out(self, route, marker, combat=False, then=None, after_ms=None, steps=60, jump=False, stuck=False):
+        """경로 route·마커 marker로 막힘 돌아가기 한 걸음(jump면 점프, 아니면 40도 돌기. walk_ms 1000)을 하고 걸음이 끝날 때까지
+        관측을 올린다. then이 있으면 막힘 틱 뒤 after_ms부터 마커를 then으로 바꾼다. stuck이면 막힘이 끝까지 안 풀린다."""
+        rig = detour_rig(detour_card(jump=jump))
+        rig.step(route, marker=marker)
+        rig.snap['blocked'] = True
+        rig.step(route, marker=marker)
+        rig.snap['blocked'] = stuck
+        start = rig.t_ms
+        for _ in range(steps):
+            now = then if then is not None and rig.t_ms + 100 - start >= after_ms else marker
+            rig.observe(route, marker=now)
+            if combat:
+                rig.snap['obs'].signals['combat'] = True
+            _, sent = rig.tick()
+            if kinds(rig, 'route_detour_end'):
+                break
+            self.assertNotIn(('move', 'route'), tags(rig))     # 걷는 동안(더 걷는 동안도) 경로 조향이 없다
+        return rig
+
+    def test_walk_goes_on_toward_a_marker_ahead_when_the_route_turns_back(self):
+        # 40차 20261205-181721 297초: 상자 수레를 돌아 마커 -5도 정면인데 경로 -64도로 되돌아 밴 옆면에 붙었다
+        rig = self.walk_out(-60.0, (True, -5.0))
+        self.assertEqual(kinds(rig, 'route_detour_marker'), [{'marker': -5.0, 'route': -60.0}])
+        end = kinds(rig, 'route_detour_end')
+        self.assertEqual(end[0]['reason'], 'walked')
+        self.assertGreaterEqual(end[0]['ms'], 1000 + MARKER_WALK_MS)          # walk_ms + MARKER_WALK_MS에서 끊는다
+        self.assertLess(end[0]['ms'], 1000 + MARKER_WALK_MS + 300)
+
+    def test_extra_walk_ends_when_the_marker_leaves_the_front(self):
+        rig = self.walk_out(-60.0, (True, -5.0), then=(True, -30.0), after_ms=1800)
+        self.assertEqual(len(kinds(rig, 'route_detour_marker')), 1)
+        ms = kinds(rig, 'route_detour_end')[0]['ms']
+        self.assertGreaterEqual(ms, 1800)
+        self.assertLess(ms, 2100)
+
+    def test_no_extra_walk_without_a_front_marker_or_a_split_route(self):
+        for route, marker, combat in ((-60.0, None, False), (-60.0, (False, -5.0), False), (-60.0, (True, -25.0), False),
+                                      (-40.0, (True, -5.0), False),     # 경로와 마커 차 35도 < 45
+                                      (-120.0, (True, -5.0), False),    # 경로가 등 뒤(되돌아가기)
+                                      (-60.0, (True, float('nan')), False), (-60.0, (True, True), False),
+                                      (-60.0, (True, -5.0), True)):    # 전투 중
+            with self.subTest(route=route, marker=marker, combat=combat):
+                rig = self.walk_out(route, marker, combat=combat)
+                self.assertEqual(kinds(rig, 'route_detour_marker'), [])
+                self.assertLess(kinds(rig, 'route_detour_end')[0]['ms'], 1300)
+
+    def test_new_block_during_the_extra_walk_ends_it_and_starts_the_next_step(self):
+        rig = detour_rig(detour_card())
+        rig.step(-60.0, marker=(True, -5.0))
+        rig.snap['blocked'] = True
+        rig.step(-60.0, marker=(True, -5.0))
+        rig.snap['blocked'] = False
+        for _ in range(15):                                # 1.5초: walk_ms를 넘겨 더 걷는 중
+            rig.step(-60.0, marker=(True, -5.0))
+        self.assertEqual(len(kinds(rig, 'route_detour_marker')), 1)
+        self.assertEqual(kinds(rig, 'route_detour_end'), [])
+        rig.snap['blocked'] = True
+        rig.step(-60.0, marker=(True, -5.0))
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_detour_end')], ['blocked'])
+        self.assertEqual([e['step'] for e in kinds(rig, 'route_detour')], [1, 2])
+
+    def test_block_that_never_clears_does_not_walk_on(self):
+        # 리뷰 P1: 점프 걸음은 시점을 안 돌려 막힘이 남는다. 안 풀리면 마커가 정면이어도 walk_ms에 끝낸다
+        for jump in (True, False):
+            with self.subTest(jump=jump):
+                rig = self.walk_out(-60.0, (True, -5.0), jump=jump, stuck=True)
+                self.assertEqual(kinds(rig, 'route_detour_marker'), [])
+                end = kinds(rig, 'route_detour_end')[0]
+                self.assertEqual(end['reason'], 'walked')
+                self.assertLess(end['ms'], 1300)
+
+    def test_jump_step_walks_on_toward_a_front_marker_once_the_block_clears(self):
+        rig = self.walk_out(-60.0, (True, -5.0), jump=True)
+        self.assertEqual([e['kind'] for e in kinds(rig, 'route_detour')], ['jump'])
+        self.assertEqual(len(kinds(rig, 'route_detour_marker')), 1)
+        self.assertGreaterEqual(kinds(rig, 'route_detour_end')[0]['ms'], 1000 + MARKER_WALK_MS)
+
+    def test_marker_walk_bounds_are_inclusive(self):
+        for route, marker, on in ((70.0, (True, 20.0), True), (65.0, (True, 20.0), True),     # 마커 20, 차 45
+                                  (90.0, (True, 20.0), True), (-90.0, (True, -20.0), True),   # 경로 90
+                                  (90.5, (True, 20.0), False), (70.0, (True, 20.5), False), (64.5, (True, 20.0), False)):
+            with self.subTest(route=route, marker=marker):
+                rig = self.walk_out(route, marker)
+                self.assertEqual(len(kinds(rig, 'route_detour_marker')), int(on))
+
+    def test_leaf_time_up_waits_for_the_extra_walk(self):
+        rig = detour_rig(detour_card())
+        rig.leaf.ms = 500
+        rig.step(-60.0, marker=(True, -5.0))
+        rig.snap['blocked'] = True
+        rig.step(-60.0, marker=(True, -5.0))
+        rig.snap['blocked'] = False
+        statuses = []
+        for _ in range(60):
+            statuses.append(rig.step(-60.0, marker=(True, -5.0))[0])
+            if kinds(rig, 'route_detour_end'):
+                break
+        self.assertEqual(len(kinds(rig, 'route_detour_marker')), 1)
+        self.assertTrue(all(s == R for s in statuses[:-1]))     # ms가 지나도 더 걷는 동안은 RUNNING
+        self.assertEqual(statuses[-1], S)                        # 걸음이 끝난 틱에 SUCCESS
+
+    def test_halt_during_the_extra_walk_ends_it_once_and_the_next_walk_can_extend_again(self):
+        rig = detour_rig(detour_card())
+        rig.step(-60.0, marker=(True, -5.0))
+        rig.snap['blocked'] = True
+        rig.step(-60.0, marker=(True, -5.0))
+        rig.snap['blocked'] = False
+        for _ in range(15):
+            rig.step(-60.0, marker=(True, -5.0))
+        rig.halt()
+        rig.halt()
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_detour_end')], ['halted'])
+        rig.leaf.start(rig.ctx)
+        rig.step(-60.0, marker=(True, -5.0))
+        rig.snap['blocked'] = True
+        rig.step(-60.0, marker=(True, -5.0))
+        rig.snap['blocked'] = False
+        for _ in range(15):
+            rig.step(-60.0, marker=(True, -5.0))
+        self.assertEqual(len(kinds(rig, 'route_detour_marker')), 2)
+
+    def test_stale_route_or_heading_does_not_walk_on(self):
+        for case in ('stale', 'none', 'heading'):
+            with self.subTest(case=case):
+                rig = detour_rig(detour_card())
+                rig.step(-60.0, marker=(True, -5.0))
+                rig.snap['blocked'] = True
+                rig.step(-60.0, marker=(True, -5.0))
+                rig.snap['blocked'] = False
+                for _ in range(9):                         # walk_ms 직전까지
+                    rig.step(-60.0, marker=(True, -5.0))
+                steer = rig.leaf._steer
+                if case == 'heading':
+                    rig.leaf._hd = {'id': 'h', 'target': 0, 'until_ns': FAR_FUTURE, 'release': None, 't0_ns': 0, 'front': True}
+                for _ in range(5):
+                    rig.observe(-60.0, marker=(True, -5.0))
+                    if case == 'stale':
+                        steer._track_ns = rig.snap['obs'].t_ns - int((RESYNC_MS + 1) * MS)
+                    elif case == 'none':
+                        steer._prev = None
+                    rig.leaf._detour_tick(rig.ctx, True)   # 조향(step) 없이 걸음만 본다: 경로 기억이 그대로 남는다
+                self.assertEqual(kinds(rig, 'route_detour_marker'), [])
+                self.assertEqual([e['reason'] for e in kinds(rig, 'route_detour_end')], ['walked'])
 
 
 TWO = (-25.0, 60.0)                          # 편향 시험의 두 갈래(첫 원소가 주 판독)

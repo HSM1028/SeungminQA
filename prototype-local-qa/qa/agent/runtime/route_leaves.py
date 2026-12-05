@@ -58,6 +58,15 @@ REANCHOR_DEG = JUMP_DEG
 """다시 잡을 때 돌린 기대각과 가장 가까운 갈래가 이 안이어야 잡는다. 밖이면 기억을 놓는다."""
 LOOK_SETTLE_MS = 100.0
 """남이 보낸 마지막 look(actuator.last_look_ns)이 관측 시각에서 이 안이면 그 화면은 아직 안 돌았다(캡처 지연). 다시 잡기를 다음 관측으로 미룬다."""
+MARKER_AHEAD_DEG = 20.0
+MARKER_SPLIT_DEG = 45.0
+MARKER_ROUTE_MAX_DEG = 90.0
+MARKER_WALK_MS = 3000.0
+"""돌아가는 걸음이 walk_ms를 다 걸었을 때 화면 목표 마커가 정면(|marker_bearing| <= MARKER_AHEAD_DEG)이고 따르는 경로 각(RouteSteer._prev, 관측 시각에서
+RESYNC_MS 안에 받아들인 것)이 마커와 MARKER_SPLIT_DEG 이상 갈리되 옆(|각| <= MARKER_ROUTE_MAX_DEG)이면(경로가 방금 피한 장애물 쪽으로
+되돌린다. 경로가 등 뒤인 되돌아가기는 아니다: 12-05 06–07시 세션들에서 |경로| 107–160도, 마커 정면인 walked 끝이 150번 넘게 있었다)
+마커 쪽으로 이만큼 더 걷는다. 37–41차(160311·163408·165235·181721·182609) 하역장 앞 80 m에서 상자 수레를 오른쪽으로 돌아
+마커가 -5~-13도 정면인데 경로 -64~-83도로 되돌아 밴 옆면에 붙었다(11번)."""
 
 
 def _diff(a: float, b: float) -> float:
@@ -427,6 +436,8 @@ class FollowMinimapRoute:
     RouteSteer._track의 부호가 묶음의 첫 방향. |_track|이 deadzone 이하이거나 없으면 화면 목표 마커 쪽(marker_seen이 참이고
     marker_bearing이 0이 아닌 수일 때, 36차 20261205-155347 278초에 _track +2·마커 -20인데 오른쪽 벽으로 돌았다)). 걷는 동안 새로 막히면(걷기 시작 뒤 blocked가 한 번 False였다가 다시 True) 걸음을 일찍 끝내고(blocked) 다음 걸음을
     바로 시작한다. 점프는 시점을 돌리지 않아 막힘 신호가 그대로 남으므로, 안 풀리면 walk_ms를 다 걷고(walked) 다음 걸음으로 간다.
+    walk_ms를 다 걸었을 때 마커가 정면이고 경로가 마커와 크게 갈리되 등 뒤는 아니면(heading·전투·막힘 중이 아닐 때) 그 조건이 이어지는 동안 MARKER_WALK_MS까지
+    더 걷는다(사건 bt/route_detour_marker(marker, route), 끝나면 reason은 그대로 walked).
     돌아가는 동안에도 RouteSteer는 관측마다 돌려 경로를 놓치지 않지만 그 조향은 쓰지 않는다. 사건 bt/route_detour
     (kind jump|turn, bout, step, turn이면 side·turn_deg·flip), bt/route_detour_end(reason walked|blocked|aborted|halted, ms).
     돌아가는 걸음이 끝나기 전에는 ms가 지나도 SUCCESS로 끝내지 않는다. 기억(RouteDetour)은 halt를 거쳐도 남긴다.
@@ -489,6 +500,7 @@ class FollowMinimapRoute:
         self._dt_t0 = 0                               # 걸음 시작 시각
         self._dt_walk_t0 = 0                          # 걷기 시작 시각
         self._dt_clear = False                        # 걷기 시작 뒤 막힘 신호가 한 번이라도 False였다
+        self._dt_marker = False                       # 이 걸음이 마커 쪽으로 더 걷기 시작했다(사건을 냈다)
         self._sw = StallWatch()
         self._sw_on = False                           # 카드에 stall이 있고 detour도 켜져 있다(갇힘의 대응이 돌아가기다)
         self._stall = False                           # 이번 틱에 갇힘이 감지됐다(_detour_tick이 읽고 지운다)
@@ -830,7 +842,9 @@ class FollowMinimapRoute:
                 self._detour_end(ctx, 'blocked')
                 return self._detour_begin(ctx, new_frame)
             ok = self._walk_inputs(ctx, True, False, False)
-            if ok and (ctx.now_ns - self._dt_walk_t0) / 1e6 >= self._dt.walk_ms:
+            walked_ms = (ctx.now_ns - self._dt_walk_t0) / 1e6
+            if ok and walked_ms >= self._dt.walk_ms and not (     # 막힘이 안 풀린 채면 더 걷지 않는다(점프 걸음 등)
+                    not blocked and walked_ms < self._dt.walk_ms + MARKER_WALK_MS and self._marker_lead(ctx)):
                 self._detour_end(ctx, 'walked')
             return ok
         return self._detour_turn(ctx, new_frame)
@@ -846,13 +860,38 @@ class FollowMinimapRoute:
                     return err
         track = self._steer._track
         if track is None or abs(track) <= self._steer.deadzone_deg:
-            obs = ctx.snap.get('obs')
-            signals = obs.signals if obs is not None else {}
-            bearing = signals.get('marker_bearing')
-            if (signals.get('marker_seen') is True and isinstance(bearing, Real) and not isinstance(bearing, bool)
-                    and math.isfinite(bearing) and bearing):
-                return float(bearing)
+            bearing = self._marker(ctx)
+            if bearing:
+                return bearing
         return track
+
+    @staticmethod
+    def _marker(ctx) -> Optional[float]:
+        """화면 목표 마커 각도(오른쪽 +). marker_seen이 참이고 marker_bearing이 유한한 수(bool 아님)일 때만, 아니면 None."""
+        obs = ctx.snap.get('obs')
+        signals = getattr(obs, 'signals', None) or {}
+        bearing = signals.get('marker_bearing')
+        if (signals.get('marker_seen') is True and isinstance(bearing, Real) and not isinstance(bearing, bool)
+                and math.isfinite(bearing)):
+            return float(bearing)
+        return None
+
+    def _marker_lead(self, ctx) -> bool:
+        """walk_ms를 다 걸은 돌아가는 걸음을 마커 쪽으로 더 걸을까(MARKER_WALK_MS 참고). heading 중이거나 전투 중이면 아니다.
+        더 걷기 시작하는 틱에 사건 bt/route_detour_marker(marker, route)를 한 번 낸다."""
+        obs = ctx.snap.get('obs')
+        signals = getattr(obs, 'signals', None) or {}
+        steer = self._steer
+        marker, route = self._marker(ctx), steer._prev
+        fresh = (route is not None and steer._track_ns is not None and obs is not None
+                 and 0 <= (obs.t_ns - steer._track_ns) / 1e6 <= RESYNC_MS)
+        lead = (self._hd is None and signals.get('combat') is not True and marker is not None and fresh
+                and abs(marker) <= MARKER_AHEAD_DEG and _diff(route, marker) >= MARKER_SPLIT_DEG
+                and abs(route) <= MARKER_ROUTE_MAX_DEG)
+        if lead and not self._dt_marker:
+            self._dt_marker = True
+            ctx.emit('bt', 'route_detour_marker', {'marker': round(marker, 1), 'route': round(route, 1)})
+        return lead
 
     def _detour_begin(self, ctx, new_frame: bool) -> bool:
         self._sw.reset()
@@ -890,6 +929,7 @@ class FollowMinimapRoute:
         self._dt_phase = 'walk'
         self._dt_walk_t0 = ctx.now_ns
         self._dt_clear = ctx.snap.get('blocked') is not True   # 막힘이 풀린 뒤에 다시 서야 걸음을 일찍 끝낸다
+        self._dt_marker = False
         self._walk = (True, False)
 
     def _detour_end(self, ctx, reason: str) -> None:
