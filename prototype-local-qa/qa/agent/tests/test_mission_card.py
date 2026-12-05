@@ -575,7 +575,7 @@ class MarkerDistCardTest(unittest.TestCase):
     # ---------------------------------------------------------- retreat
 
     def test_retreat_events_and_keys_registered(self):
-        for kind, keys in (('weapon_draw', 'ms'), ('retreat_start', 'n'), ('retreat_end', 'reason, ms')):
+        for kind, keys in (('weapon_draw', 'ms'), ('retreat_start', 'n'), ('retreat_end', 'reason, ms'), ('combat_hold_timeout', 'ms')):
             with self.subTest(kind=kind):
                 self.assertIn(kind, EVENT_KINDS)
                 self.assertEqual(EVENT_DATA[kind], keys)
@@ -584,17 +584,19 @@ class MarkerDistCardTest(unittest.TestCase):
     def test_retreat_passes_with_combat_and_takes_defaults(self):
         d = card({'combat': {'fire_key': 'mouse_left'}, 'retreat': {}}, combat=COMBAT, enemy_marker=ENEMY_MARKER)
         self.assertEqual(validate_card(d), [])
-        self.assertEqual(GameCard.from_dict(d).mission()['retreat'], {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3})
+        self.assertEqual(GameCard.from_dict(d).mission()['retreat'], {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3,
+                                                                      'hold_max_ms': 45000})
 
     def test_retreat_needs_combat_and_positive_values(self):
         self.assertProblem(card({'retreat': {}}), 'mission.retreat: mission.combat이 필요함')
-        for key, bad in (('run_ms', 0), ('settle_ms', 'x'), ('max_retreats', 1.5), ('max_retreats', 0)):
+        for key, bad in (('run_ms', 0), ('settle_ms', 'x'), ('max_retreats', 1.5), ('max_retreats', 0), ('hold_max_ms', 0)):
             with self.subTest(key=key, bad=bad):
                 self.assertProblem(card({'retreat': {key: bad}}), f'mission.retreat.{key}')
 
     def test_cyberpunk_card_retreats_in_combat(self):
         c = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
-        self.assertEqual(c.mission()['retreat'], {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3})
+        self.assertEqual(c.mission()['retreat'], {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000})
+        self.assertEqual(c.mission()['combat']['yield_ms'], 800)
         self.assertEqual(c.control('sprint')['key'], 'shift')
 
     def test_cue_m_needs_prompt_cue_and_a_positive_number(self):

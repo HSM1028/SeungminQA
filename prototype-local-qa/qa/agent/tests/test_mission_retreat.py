@@ -9,7 +9,7 @@ from agent.runtime.leaves import look_units
 from agent.runtime.mission_retreat import CombatRetreat, combat_on, draw_weapon, retreat_ready, weapon_draw_pending
 from agent.tests.test_mission_combat import MS, FakeCard, Rig, S, F, R
 
-RETREAT = {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3}
+RETREAT = {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000}
 
 
 class RCard(FakeCard):
@@ -76,6 +76,32 @@ class RetreatTest(unittest.TestCase):
         rig.observe(enemy_seen=False)
         rig.bb.set('frame_age_ms', 500)
         self.assertFalse(retreat_ready(rig.make_ctx()))
+
+    def test_a_visible_skull_during_the_yield_is_faced_not_fled(self):
+        # Head 12-05: 교전 뒤 양보 중에도 해골이 보이면 등을 돌리지 않고 선다(combat_on)
+        rig = RetreatRig()
+        rig.observe(enemy_seen=True)
+        rig.bb.set('combat_engage', {'last_seen_ns': None, 'yield_until_ns': (rig.t_ms + 800) * MS, 'shots': 0,
+                                     'reason': 'budget'})
+        ctx = rig.make_ctx()
+        self.assertFalse(retreat_ready(ctx))
+        self.assertTrue(combat_on(ctx))
+        rig.observe(enemy_seen=False)                         # 양보 중 해골이 사라지면 물러난다
+        self.assertTrue(retreat_ready(rig.make_ctx()))
+
+    def test_hold_ends_after_hold_max_ms_without_the_skull(self):
+        rig = RetreatRig()
+        rig.observe(enemy_seen=False)
+        now = int(rig.t_ms * MS)
+        rig.bb.set('combat_seen_ns', now - 44_900 * MS)
+        self.assertTrue(combat_on(rig.make_ctx()))
+        self.assertTrue(retreat_ready(rig.make_ctx()))
+        rig.bb.set('combat_seen_ns', now - 45_000 * MS)                          # 경로·대화·마커 가지가 다시 돈다
+        self.assertFalse(combat_on(rig.make_ctx()))
+        self.assertFalse(retreat_ready(rig.make_ctx()))
+        self.assertFalse(weapon_draw_pending(rig.make_ctx()))
+        rig.bb.set('combat_seen_ns', now)                                        # 해골을 다시 보면 서기로 돌아간다
+        self.assertTrue(combat_on(rig.make_ctx()))
 
     def test_turn_run_turn_settle(self):
         rig = RetreatRig()
