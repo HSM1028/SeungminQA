@@ -411,7 +411,7 @@ CARD_KEYS = {
         '"quest"?: {"roi": text_rois 이름, "stable_reads"?: 기본 2, "min_change"?: 0..1 기본 0.25, "min_chars"?: 기본 6} '
         '퀘스트 추적 문구가 바뀌면 목표 사건을 낸다, '
         '"choice"?: {"control": 조작 이름, "cooldown_ms"?: 기본 1200, "repeat_max"?: 기본 4} 대화 선택지의 강조 칸을 고른다, '
-        '"marker"?: {"align_deg"?: 기본 30, "turn_gain"?: 기본 0.8, "forward_ms"?: 기본 700, "near_m"?: 양수, 없으면 끔(마커까지 이 거리(m) 안이면 가깝다고 본다. '
+        '"marker"?: {"align_deg"?: 기본 30, "turn_gain"?: 기본 0.8, "forward_ms"?: 기본 700, "near_m"?: 양수, 없으면 끔(마커까지 이 거리(m) 안이거나 신호 objective_close가 참이면 가깝다고 본다. '
         'perception.marker_dist가 있어야 한다)} 경로가 안 보이면 목표 마커 쪽으로 걷는다, '
         '"combat"?: {"fire_key": MOUSE_KEYS 중 하나(controls에 넣지 않는다), "fire_ms"?: 20..6000 기본 80, "fire_interval_ms"?: 기본 250, '
         '"align_deg"?: 기본 2.0, "turn_gain"?: 기본 0.7, "pitch_scale"?: 0이 아닌 수 기본 1.0, "max_pitch_deg"?: 기본 20, '
@@ -506,7 +506,7 @@ CARD_KEYS = {
         '"hfov_deg": 화면 안 마커의 방위 = (x-0.5)*hfov_deg, "ref_width"?: 기본 1280, "aspect"?: [최소, 최대] w/h 기본 [0.75, 1.33], '
         '"min_fill"?: 0..1 기본 0.6, "min_hole"?: 0..1 기본 0(끔, "!" 구멍 비율 하한), "exclude"?: 사각형 목록 기본 [](HUD), '
         '"edge_margin"?: 0..0.5 기본 0.035, "behind_y"?: 0..1 기본 0.9, '
-        '"ring"?: {"template": 카드 폴더 기준 경로, "hsv_lo", "hsv_hi", "gt": 0..1} 채운 마커가 없을 때만 찾는 고리 아이콘 템플릿} '
+        '"ring"?: {"template": 카드 폴더 기준 경로, "hsv_lo", "hsv_hi", "gt": 0..1, "near"?: 기본 false, 참이면 고리로 찾은 관측에 신호 objective_close(mission.marker.near_m의 가까움으로 침)} 채운 마커가 없을 때만 찾는 고리 아이콘 템플릿} '
         '있으면 지각이 신호 marker_seen·marker_x·marker_y·marker_bearing·marker_edge를 낸다 (quest_marker()). '
         '채널마다 lo <= hi, 색상은 돌아 넘지 않는다',
     'perception.marker_dist':
@@ -610,6 +610,7 @@ class Observation:
     confidence 0..1.
     signals    숫자·불리언·문자열 신호. 약속된 이름:
                motion(0..1 화면 변화), dark(0..1), letterbox(bool),
+               objective_close(bool, 카드 perception.quest_marker.ring.near가 참일 때만. 가까울 때만 뜨는 목표 아이콘),
                route_visible(bool, 카드에 perception.minimap_route가 있을 때만. 미니맵에서 경로를 찾았다),
                route_bearing(도, 왼쪽 음수. 경로가 안 보이면 0.0), route_remaining(0..1), prompt(str),
                route_arrow(bool, route_visible과 같은 조건. 미니맵에서 플레이어 화살표를 찾았다 = 미니맵 HUD가 보인다),

@@ -768,7 +768,7 @@ def _check_quest_marker(spec: Any, out: list[str]) -> None:
 
 
 def _check_marker_ring(spec: Any, out: list[str]) -> None:
-    """perception.quest_marker.ring: 고리 아이콘 템플릿·색·문턱. 넷 모두 필수."""
+    """perception.quest_marker.ring: 고리 아이콘 템플릿·색·문턱(필수 넷), near(선택 bool)."""
     w = 'perception.quest_marker.ring'
     if not isinstance(spec, dict):
         out.append(f'{w}: 객체가 아님')
@@ -784,6 +784,8 @@ def _check_marker_ring(spec: Any, out: list[str]) -> None:
         out.append(f'{w}: hsv_lo가 hsv_hi보다 큰 채널이 있음(색상은 돌아 넘지 않는다)')
     if not _num(spec.get('gt')) or not 0 < spec['gt'] < 1:
         out.append(f'{w}.gt: 0 초과 1 미만이어야 함(필수)')
+    if 'near' in spec and not isinstance(spec['near'], bool):
+        out.append(f'{w}.near: true·false여야 함')
 
 
 def _check_marker_dist(spec: Any, out: list[str]) -> None:

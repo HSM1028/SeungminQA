@@ -11,8 +11,8 @@
 stable_m은 연속 두 번 같게 읽힌 거리(미터), stable_t_ns는 그 확인을 낸 프레임의 시각이다. 한 번만 읽힌 값(m)은 쓰지 않는다.
 
 규칙: 카드에 mission.marker가 없거나 marker.near_m이 없으면 True(문턱 없음, 예전 동작).
-near_m이 있으면 objective_dist가 있고, stable_m이 정수이고, DIST_FRESH_MS 안에 확인됐고, stable_m <= near_m일 때만 True.
-신호가 없거나 낡았거나 멀면 False(신호 없음은 멀다고 본다).
+near_m이 있으면 지금 관측의 신호 objective_close가 참이거나, objective_dist가 있고 stable_m이 정수이고 DIST_FRESH_MS 안에
+확인됐고 stable_m <= near_m일 때만 True. 그 밖에 신호가 없거나 낡았거나 멀면 False(신호 없음은 멀다고 본다).
 
 생산자 DistBias(틱 스레드): 확정 거리(stable_m)의 변화로 route 쪽 편향 bb['route_bias']를 낸다.
 왜 있나: 사람 플레이어도 처음엔 틀린 쪽으로 걸었고, 거리가 500 -> 550으로 늘어나는 걸 보고 돌아섰다. 거리가 줄면 지금 방향이 맞으니
@@ -63,12 +63,16 @@ def _is_int(v) -> bool:
 
 
 def marker_near(ctx) -> bool:
-    """목표가 가깝다(또는 문턱이 없다). 문턱이 있으면 신선하게 확인된 거리가 near_m 이하일 때만 True."""
+    """목표가 가깝다(또는 문턱이 없다). 문턱이 있으면 지금 관측의 objective_close(가까울 때만 뜨는 목표 아이콘)가 참이거나
+    신선하게 확인된 거리가 near_m 이하일 때만 True."""
     near = _near_m(ctx)
     if near is None:
         return True
     if not isinstance(near, Real) or isinstance(near, bool):
         return False
+    signals = getattr(ctx.snap.get('obs'), 'signals', None)
+    if isinstance(signals, Mapping) and signals.get('objective_close') is True:
+        return True
     dist = ctx.snap.get('objective_dist')
     if not isinstance(dist, dict):
         return False

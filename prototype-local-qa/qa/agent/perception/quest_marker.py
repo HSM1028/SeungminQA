@@ -15,13 +15,14 @@
 5. ring 절이 있으면 3의 마커가 없을 때만 템플릿으로 고리 아이콘(채움이 낮아 2를 못 넘는 모양)을 찾는다: ring의
    HSV 마스크(exclude는 같다)를 한 번 팽창한 성분 가운데 템플릿 크기에 견줄 만한 것의 둘레에서 회색조
    TM_CCOEFF_NORMED가 gt를 넘고, 맞춘 자리에 그 색이 RING_MIN_FRAC 이상인 것 가운데 점수가 가장 높은 것.
-   위치(템플릿 중심)와 bearing·edge는 4와 같다.
+   위치(템플릿 중심)와 bearing·edge는 4와 같다. ring.near가 참이면 고리로 찾은 관측(behind는 빼고)은 close다(게임이 가까운 목표에만
+   그 아이콘을 띄운다는 카드의 주장). 신호 objective_close는 ring.near가 참일 때만 낸다(mission의 marker_near가 읽는다).
 
 시험: python -m unittest agent.tests.test_quest_marker
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Mapping, Optional, Sequence
 
 import cv2
@@ -40,6 +41,7 @@ class RingParams:
     hsv_lo: tuple[int, int, int]
     hsv_hi: tuple[int, int, int]
     gt: float
+    near: bool = False
 
     @classmethod
     def from_spec(cls, spec: Mapping) -> "RingParams":
@@ -47,7 +49,7 @@ class RingParams:
         return cls(template=load_template(spec['template']),
                    hsv_lo=tuple(int(v) for v in spec['hsv_lo']),
                    hsv_hi=tuple(int(v) for v in spec['hsv_hi']),
-                   gt=float(spec['gt']))
+                   gt=float(spec['gt']), near=bool(spec.get('near', False)))
 
 
 @dataclass(frozen=True)
@@ -97,6 +99,7 @@ class MarkerObs:
     y: float = -1.0
     bearing_deg: float = 0.0   # + 오른쪽, 없으면 0.0
     edge: str = 'none'         # 'none' | 'left' | 'right' | 'behind'
+    close: bool = False        # ring.near인 고리 아이콘으로 찾았다
 
 
 def _in_hsv(hsv: np.ndarray, lo: Sequence[int], hi: Sequence[int]) -> np.ndarray:
@@ -198,7 +201,9 @@ def detect_marker(image_rgb: np.ndarray, params: MarkerParams) -> MarkerObs:
         found = None if params.ring is None else _find_ring(rgb, hsv, params)
         if found is None:
             return MarkerObs(False)
-        return _place(found[0] / w_img, found[1] / h_img, params)
+        obs = _place(found[0] / w_img, found[1] / h_img, params)
+        # 아래에 붙은 것(behind)은 close로 치지 않는다: 목표가 발아래면 돌아도 아래에 남아 되풀이해 돌게 된다
+        return replace(obs, close=params.ring.near and obs.edge != 'behind')
     return _place(best[2] / w_img, best[3] / h_img, params)
 
 
@@ -212,12 +217,15 @@ def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
 
     def signals(image: np.ndarray) -> dict:
         obs = detect_marker(image, params)
-        return {
+        out = {
             'marker_seen': bool(obs.seen),
             'marker_x': float(obs.x),
             'marker_y': float(obs.y),
             'marker_bearing': float(obs.bearing_deg),
             'marker_edge': obs.edge,
         }
+        if params.ring is not None and params.ring.near:
+            out['objective_close'] = bool(obs.close)
+        return out
 
     return signals
