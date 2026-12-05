@@ -694,13 +694,13 @@ class MarkerDistCardTest(unittest.TestCase):
         self.assertNotIn('breakaway', retreat)                 # 12-05 Head: 35차 생존 0으로 G를 껐다
         self.assertEqual(retreat, {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000})
         self.assertEqual((heal['key'], heal['max_taps'], heal['at_ms'], heal['tap_ms']), ('x', 2, [1500, 3000], 150))
-        self.assertEqual((heal['hp_frac'], heal['min_gap_ms']), (0.6, 2000))
+        self.assertEqual((heal['hp_frac'], heal['min_gap_ms']), (0.75, 2000))        # 12-05 Head WU-1 0.6→0.75: 확정이 늦다
         hpn = c.hp_number()
         self.assertEqual((hpn['max_hp'], hpn['rect'], hpn['template']), (200, [0.192, 0.045, 0.24, 0.085], 'templates/hp_digits.png'))
         self.assertTrue((GAMES / 'cyberpunk2077' / hpn['template']).is_file())
         self.assertEqual(c.mission()['combat']['align_deg'], 5)                 # 12-05 2→5: 32차 교전 4번 사격 0발
         self.assertIsNone(c.control('heal'))                                    # SLM 기준선 행동 목록에 끼지 않는다
-        self.assertEqual(c.mission()['combat']['yield_ms'], 800)
+        self.assertEqual((c.mission()['combat']['engage_ms'], c.mission()['combat']['yield_ms']), (6000, 50))   # 12-05 Head WU-1
         self.assertEqual(c.control('sprint')['key'], 'shift')
 
     def test_cue_m_needs_prompt_cue_and_a_positive_number(self):
