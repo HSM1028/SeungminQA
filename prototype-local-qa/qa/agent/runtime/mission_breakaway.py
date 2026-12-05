@@ -1,59 +1,72 @@
-"""죽음 반복 적응: 같은 목표에서 전투 뒤 사망이 이어지면 다음 전투부터 '빠져나가기'를 한다(카드 mission.retreat.breakaway).
+"""전투 중 '경로 쪽 돌파'(카드 mission.retreat.breakaway)와 같은 목표에서 전투 뒤 사망을 세는 감시자.
 
   감시자  DeathStreak(틱 스레드, bb['breakaway']를 쓴다)
   조건    breakaway_ready
   행동    combat_breakaway(지속형)
 
-왜 있나(12-05 Head G): 32차 20261205-103036은 목표 'Enter the mall.' 하나에서 상가 뒤 하역장 전투로 25번 죽었다(처치 0).
-전투 시작 → 8~21초 뒤 사망 → 약 2초 recover_dead → 다시 걸어가 45~90초 뒤 같은 전투. QA 도구가 60초짜리 죽음 고리에
-30분을 쓰지 않게, 같은 목표에서 전투 뒤 사망이 deaths번 잇따르면 다음 전투부터 전투 신호가 켜질 때 180도 돌아 온 쪽으로
-run_ms 달리고 다시 돌아서지 않는다. 그 뒤(같은 전투의 나머지)는 기존 가지(교전·물러나기·서기)가 맡는다.
-근거는 화면뿐이다(노트 main-mission-mall-fight-1205.md): 32차 사망 직전 23장 중 9장이 근접 난투, 8장이 화면 밖 피격이다.
-사람 근거는 없다(사람 녹화 20261204-000857에 이 구간이 없다).
+왜 있나: 12-05 32차 20261205-103036은 목표 'Enter the mall.' 하나에서 상가 뒤 하역장 전투로 25번 죽었다(처치 0).
+앞선 방식(180도 돌아 10초 질주)은 35차 20261205-114609에서 6번 모두 halted·생존 0이라 카드에서 껐고 지웠다(적이 양쪽이라
+등지지 못했고 턱·밴에 막혔다). R14: 54·62차의 진전은 전투에서 풀린 뒤 경로를 따라갈 때 났다. 그래서 전투 중에도 미니맵 경로 쪽으로
+돌파한다(R15).
 
 DeathStreak 규칙(읽는 것: snap['belief'].state_class, bb.combat_since_ns(MissionMonitor), bb.objective.text):
 - 전투 뒤 사망: belief 부류가 dead로 바뀐 틱에 전투 신호가 켜져 있거나 꺼진 지 death_ms 안이면 그 전투를 '진 전투'로 센다
   (전투마다 한 번). 32차는 combat_end가 사망(dead)보다 1.3~1.7초 앞섰다.
-- 이긴 전투: 전투가 끝나고 death_ms가 지나도록 죽지 않았으면 연속 수를 0으로 한다(켜진 빠져나가기는 그대로 둔다).
-- 켜짐: 연속 수가 deaths에 닿으면 bb.breakaway.active를 켠다(breakaway_on{deaths, objective}). 사건 combat_death{n, objective}.
+- 이긴 전투: 전투가 끝나고 death_ms가 지나도록 죽지 않았으면 연속 수를 0으로 한다(켜진 표시는 그대로 둔다).
+- 켜짐: 카드 절에 deaths 키가 있고 연속 수가 deaths에 닿으면 bb.breakaway.active를 켠다(breakaway_on{deaths, objective}).
+  사건 combat_death{n, objective}. 절이 없거나 deaths 키가 없으면 combat_death만 낸다(연속 수 bb.breakaway.deaths는 늘 쓴다).
 - 풀림(breakaway_off{reason}): 목표가 바뀜(objective: bb.objective.id가 바뀜, 잘린 읽기를 온전한 글로 고친 것은 같은 id),
   마지막 전투 신호 뒤 reset_ms(quiet). 연속 수도 0이 된다. 전투가 아닌 사망(불 등)은 세지도 끊지도 않는다.
   목표를 못 읽는 동안(None·빈 문구)은 바뀐 것으로 보지 않는다. 32차 사망 뒤 다음 전투까지는 45~90초라 120초 안이다.
-쓰는 것: bb['breakaway'] {'active': bool, 'deaths': int, 'objective': str|None}
-카드에 mission.retreat만 있고 breakaway 절이 없으면 combat_death만 내고 켜지 않는다(12-05 Head: 35차 20261205-114609 생존 0으로
-사이버펑크 카드에서 절을 뺐다. 같은 목표 사망 반복 판정은 main-detect가 이 사건을 쓴다).
-35차 결과: 6번 모두 halted. 2번은 combat_end, 2번은 stuck 회복(벽·밴), 2번(155.8·266.7초)은 frame_age 120~155 ms 틱에서
-task_mission이 한 틱 FAILURE였다(지각 깜빡임 추정, 2 Hz 기록이라 확정 못 함). 적이 양쪽이라 180도로 등지지 못했다.
+- 목표 단위 누적 수(objective_deaths): 같은 목표에서 센 진 전투 수. 목표가 바뀌면 0이고 이긴 전투·quiet로는 지우지 않는다(돌파의 death 까닭).
+쓰는 것: bb['breakaway'] {'active': bool, 'deaths': int(연속 수), 'objective': str|None, 'objective_deaths': int}
 
-빠져나가기(breakaway_ready → combat_breakaway):
-- 조건: bb.breakaway.active이고 전투 중(신호 combat True, 게임 화면)이고 이 전투에서 아직 안 했거나(프레임 신선) 도는 중이다.
-- 행동: 180도 돌기 → run_ms 동안 forward + sprint(누름 갱신) → 끝(done, SUCCESS). 돌아서지 않는다. 전투마다 한 번.
-  전투 신호가 꺼지거나 게임 화면이 아니면 끝(combat_off), 입력 거절이면 끝(refused), 앞 가지가 이기면 halted.
-  사건 breakaway_start{n: 켜진 뒤 몇 번째 빠져나가기}, breakaway_end{reason, ms}.
+돌파 조건(breakaway_ready, 값은 BREAKAWAY_DEFAULTS이고 카드 절이 덮는다. 타입이 틀리면 기본값):
+- 도는 중이면 전투 중(신호 combat True, 게임 화면)이기만 하면 참이다.
+- 새로 시작은 모두 참일 때: 전투 유지 중(combat_on), 프레임 신선, 체력 죽음 아님, 목표 확정 거리(objective_dist.stable_m) <= near_m이고
+  dist_fresh_ms 안, route_visible이고 route_bearing이 수, 이 전투의 돌파가 max_per_combat번 미만, 앞 돌파가 끝난 지 gap_ms(20초.
+  전투 신호가 깜박여 새 전투가 돼도 끝 시각을 이어받는다),
+  그리고 까닭(why) 하나: hp(hp_window_ms 안에 서로 다른 bb.hit_ns가 hp_hits개) | death(bb.breakaway.objective_deaths >= min_deaths) |
+  chevron(해골 없이 갈매기표가 chevron_ms 이어짐. enemy_seen, 시작보다 새 bb.aim_good_ns·bb.hit_ns, 갈매기표가 chevron_gap_ms
+  넘게 안 보임이면 다시 센다). 피격·갈매기표 기록은 전투마다 새로이고 앞 돌파 끝 뒤부터 센다.
+
+돌파(combat_breakaway): 새 관측마다 경로 조향(route_leaves.RouteSteer)으로 돌고, 경로가 앞이면 forward + sprint를 누른다(뒤면 먼저
+돈다). 경로가 안 보이는 동안은 돌지 않고 마지막 걷기를 이어간다. 깊이 motion_stalled가 stall_ms 이상이면(걷기 시작·옆걸음 끝에서
+stall_rearm_ms 뒤) strafe_ms 옆걸음(side_open 차가 mission_relocate.SIDE_MARGIN 이상이면 트인 쪽, 아니면 번갈아 왼쪽부터)을 한다.
+사격 입력은 보내지 않는다.
+끝(breakaway_end reason): done(run_ms, SUCCESS) | combat_off | dead | objective(목표 바뀜) | route_lost(lost_ms 넘게 안 보임) |
+refused(입력 거절) | halted. 끝날 때 누른 이동 키를 뗀다.
 - 무기 꺼내기·회복 가지보다 뒤, 교전 가지보다 앞이다: 달리는 동안 해골이 보여도 서서 쏘지 않는다. 회복 탭은 그대로 나간다.
-- 끝난 뒤 같은 전투에서는 물러나기(retreat_ready)가 거짓이다: 적이 등 뒤라 해골이 안 보여 물러나기가 돌면 180도 돌아 적 쪽으로
-  3.5초씩 달려 빠져나간 거리를 되돌린다(12-05 reviewer). 해골이 보이면 교전, 아니면 제자리 서기(combat_on)다.
-블랙보드(이 잎들만 쓴다): bb['combat_breakaway'] {'episode': int, 'done': bool, 'running': bool, 'n': int}.
-한계: 몰 입구가 같은 적 무리 뒤라 살아도 목표가 나아가지 않을 수 있다. 근접형 적이 따라오는지, 카드 sprint 'shift'(LShift,
-게임 설정 sprintToggle)가 누름 갱신 동안 질주를 유지하는지는 재지 않았다. 180도는 지금 바라보는 쪽 기준이다(물러나기와 같다).
+- 돌파한 전투에서는 물러나기(retreat_ready)가 거짓이다(done): 돌아서 되돌아가지 않는다.
+블랙보드(이 잎들만 쓴다): bb['combat_breakaway'] {'episode', 'done'(이 전투에서 한 번이라도 했다), 'running', 'n'(누적 횟수),
+'count'(이 전투의 횟수), 'end_ns'(마지막 돌파 끝. n처럼 다음 전투가 이어받는다), 'hits', 'chevron_ns', 'chevron_last_ns'}.
+한계: 실게임 미측정. 카드 sprint 'shift'(LShift, 게임 설정 sprintToggle)가 누름 갱신 동안 질주를 유지하는지는 재지 않았다.
 """
 from __future__ import annotations
 
 from typing import Any, Mapping, Optional
 
 from agent.contracts import Emit, Intent, Status
+from agent.perception.depth import depth_cues, motion_cues
 from agent.runtime.leaves import _key, _send_look, look_units
-from agent.runtime.mission_combat import _can_fire, _finite, _frame_fresh
+from agent.runtime.mission_combat import _can_fire, _finite, _frame_fresh, _hp_dead, _pos, _signals
 from agent.runtime.mission_crouch import stand_before_move
-from agent.runtime.mission_retreat import LEASE_MS, TURN_DEG, _episode, _spec
+from agent.runtime.mission_relocate import _open_side
+from agent.runtime.mission_retreat import LEASE_MS, _body_yaw_deg, _episode, _spec, combat_on
+from agent.runtime.route_leaves import TURN_DEADZONE_DEG, RouteSteer, _branches
 
 SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
 
 SRC = 'mission'
+TAG = 'breakaway'
 BREAKAWAY_DEATHS = 2
-BREAKAWAY_RUN_MS = 10_000
+BREAKAWAY_RUN_MS = 15_000
 BREAKAWAY_RESET_MS = 120_000
 BREAKAWAY_DEATH_MS = 15_000
+BREAKAWAY_DEFAULTS = {'near_m': 80, 'dist_fresh_ms': 30_000, 'hp_hits': 2, 'hp_window_ms': 8000, 'min_deaths': 1,
+                      'chevron_ms': 20_000, 'chevron_gap_ms': 5000, 'run_ms': BREAKAWAY_RUN_MS, 'max_per_combat': 2,
+                      'gap_ms': 20_000, 'lost_ms': 3000, 'stall_ms': 1000, 'strafe_ms': 800, 'stall_rearm_ms': 1500}
+_COUNTS = ('hp_hits', 'min_deaths', 'max_per_combat')   # 1 이상 정수. 나머지는 양수
 
 
 def _card_spec(card) -> Optional[dict]:
@@ -78,7 +91,7 @@ def death_streak_enabled(card) -> bool:
 class DeathStreak:
     def __init__(self, card, emit: Emit) -> None:
         p = _card_spec(card) or {}
-        self._switch = _card_spec(card) is not None   # 없으면 combat_death만 내고 bb.breakaway를 켜지 않는다
+        self._switch = 'deaths' in p                  # 없으면 combat_death만 내고 bb.breakaway.active를 켜지 않는다
         self._need = int(p.get('deaths', BREAKAWAY_DEATHS))
         self._reset_ns = int(p.get('reset_ms', BREAKAWAY_RESET_MS) * 1e6)
         self._death_ns = int(p.get('death_ms', BREAKAWAY_DEATH_MS) * 1e6)
@@ -86,6 +99,7 @@ class DeathStreak:
         self._objective: Optional[str] = None
         self._key: Optional[str] = None             # bb.objective.id(없으면 글)
         self._streak = 0
+        self._objective_deaths = 0                  # 같은 목표의 진 전투 누적(이긴 전투·quiet로는 지우지 않는다)
         self._active = False
         self._episode: Optional[int] = None         # 지금이나 마지막 전투(combat_since_ns)
         self._settled: Optional[int] = None         # 진 전투·이긴 전투로 이미 센 전투
@@ -114,6 +128,7 @@ class DeathStreak:
         if isinstance(text, str) and text.strip():
             if self._key is not None and key != self._key:
                 self._off('objective')
+                self._objective_deaths = 0
             self._key = key
             self._objective = text
         died = cls == 'dead' and self._prev_cls != 'dead'
@@ -122,6 +137,7 @@ class DeathStreak:
         if died and self._episode is not None and self._settled != self._episode and recent:
             self._settled = self._episode
             self._streak += 1
+            self._objective_deaths += 1
             self._deaths_total += 1
             self._emit(SRC, 'combat_death', {'n': self._streak, 'objective': self._objective})
             if self._switch and not self._active and self._streak >= self._need:
@@ -135,66 +151,175 @@ class DeathStreak:
         if ((self._active or self._streak) and self._last_combat_ns is not None
                 and now_ns - self._last_combat_ns >= self._reset_ns):
             self._off('quiet')
-        bb.set('breakaway', {'active': self._active, 'deaths': self._streak, 'objective': self._objective})
+        bb.set('breakaway', {'active': self._active, 'deaths': self._streak, 'objective': self._objective,
+                             'objective_deaths': self._objective_deaths})
 
     def stats(self) -> dict:
         return {'deaths': self._deaths_total, 'ons': self._ons, 'offs': dict(self._offs), 'active': self._active}
 
 
-def _run_ms(ctx) -> Optional[float]:
+# ---------------------------------------------------------------- 돌파 조건
+
+def _is_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _values(section: Any) -> dict:
+    """카드 breakaway 절의 값. 빠졌거나 타입이 틀리면(횟수는 1 이상 정수, 나머지는 양수) 기본값."""
+    section = section if isinstance(section, dict) else {}
+    out: dict = {}
+    for name, default in BREAKAWAY_DEFAULTS.items():
+        if name in _COUNTS:
+            v = section.get(name)
+            out[name] = v if _is_int(v) and v >= 1 else default
+        else:
+            out[name] = _pos(section, name, default)
+    return out
+
+
+def _config_values(ctx) -> Optional[dict]:
     spec = _spec(ctx)
-    ba = spec.get('breakaway') if spec is not None else None
-    return float(ba.get('run_ms', BREAKAWAY_RUN_MS)) if isinstance(ba, dict) else None
+    section = spec.get('breakaway') if spec is not None else None
+    return _values(section) if isinstance(section, dict) else None
 
 
 def _state(ctx, episode: int) -> dict:
-    state = ctx.bb.get('combat_breakaway')
-    if not isinstance(state, dict) or state.get('episode') != episode:
-        n = state.get('n', 0) if isinstance(state, dict) else 0
-        state = {'episode': episode, 'done': False, 'running': False, 'n': n}
-    return dict(state)
+    """지금 전투의 기록. 다른 전투의 기록이면 누적 횟수(n)와 마지막 돌파 끝(end_ns)만 이어받아 새로 시작한다."""
+    stored = ctx.bb.get('combat_breakaway')
+    stored = stored if isinstance(stored, dict) else {}
+    state = {'episode': episode, 'done': False, 'running': False, 'n': stored.get('n', 0), 'count': 0,
+             'end_ns': stored.get('end_ns'), 'hits': (), 'chevron_ns': None, 'chevron_last_ns': None}
+    if stored.get('episode') == episode:
+        state.update(stored)
+    return state
+
+
+def _track(ctx, state: dict, cfg: dict) -> None:
+    """피격 시각과 이어진 갈매기표를 state에 갱신한다. 같은 틱에 여러 번 불러도 결과가 같다."""
+    now, end = ctx.now_ns, state['end_ns']
+    hit = ctx.bb.get('hit_ns')
+    hits = [t for t in state['hits'] if (now - t) / 1e6 <= cfg['hp_window_ms']]
+    if (_finite(hit) and hit >= state['episode'] and (end is None or hit > end) and hit not in hits
+            and (now - hit) / 1e6 <= cfg['hp_window_ms']):
+        hits.append(hit)
+    state['hits'] = tuple(hits)
+    start, last = state['chevron_ns'], state['chevron_last_ns']
+    aim = ctx.bb.get('aim_good_ns')
+    if start is not None and ((now - last) / 1e6 > cfg['chevron_gap_ms'] or any(_finite(t) and t > start for t in (aim, hit))):
+        start = last = None
+    if _can_fire(ctx) and _frame_fresh(ctx):
+        signals = _signals(ctx)
+        if signals.get('enemy_seen') is True:
+            start = last = None
+        elif signals.get('enemy_chevron') is True and (end is None or now > end):
+            start = now if start is None else start
+            last = now
+    state['chevron_ns'], state['chevron_last_ns'] = start, last
+
+
+def _why(ctx, state: dict, cfg: dict) -> Optional[str]:
+    """돌파할 까닭 'hp'|'death'|'chevron'. 없으면 None."""
+    if len(state['hits']) >= cfg['hp_hits']:
+        return 'hp'
+    flag = ctx.bb.get('breakaway')
+    deaths = flag.get('objective_deaths') if isinstance(flag, dict) else None
+    if _is_int(deaths) and deaths >= cfg['min_deaths']:
+        return 'death'
+    start = state['chevron_ns']
+    if start is not None and (ctx.now_ns - start) / 1e6 >= cfg['chevron_ms']:
+        return 'chevron'
+    return None
+
+
+def _near_dist(ctx, cfg: dict) -> Optional[int]:
+    """목표 확정 거리(m). near_m 안이고 확인한 지 dist_fresh_ms 안일 때만."""
+    dist = ctx.snap.get('objective_dist')
+    if not isinstance(dist, dict):
+        return None
+    m, t_ns = dist.get('stable_m'), dist.get('stable_t_ns')
+    if not _is_int(m) or not _is_int(t_ns) or (ctx.now_ns - t_ns) / 1e6 > cfg['dist_fresh_ms'] or m > cfg['near_m']:
+        return None
+    return m
+
+
+def _route_bearing(signals: dict) -> Optional[float]:
+    bearing = signals.get('route_bearing')
+    return float(bearing) if signals.get('route_visible') and _finite(bearing) else None
 
 
 def breakaway_ready(ctx) -> bool:
-    """bb.breakaway.active이고 전투 중(combat True, 게임 화면)이고, 이 전투의 빠져나가기가 도는 중이거나 아직 안 했다(프레임 신선)."""
-    episode = _episode(ctx)
-    if _run_ms(ctx) is None or episode is None or not _can_fire(ctx):
-        return False
-    flag = ctx.bb.get('breakaway')
-    if not (isinstance(flag, dict) and flag.get('active') is True):
+    """돌파가 도는 중이면 전투 중(combat True, 게임 화면)이다. 아니면 지금 새로 시작할 수 있다(모듈 설명). 부를 때마다 기록을 갱신한다."""
+    cfg, episode = _config_values(ctx), _episode(ctx)
+    if cfg is None or episode is None:
         return False
     state = _state(ctx, episode)
-    return bool(state['running']) or (not state['done'] and _frame_fresh(ctx))
+    _track(ctx, state, cfg)
+    ctx.bb.set('combat_breakaway', state)
+    if state['running']:
+        return _can_fire(ctx)
+    if not combat_on(ctx) or not _frame_fresh(ctx) or _hp_dead(ctx):
+        return False
+    end = state['end_ns']
+    if state['count'] >= cfg['max_per_combat'] or (end is not None and (ctx.now_ns - end) / 1e6 < cfg['gap_ms']):
+        return False
+    if _near_dist(ctx, cfg) is None or _route_bearing(_signals(ctx)) is None:
+        return False
+    return _why(ctx, state, cfg) is not None
+
+
+# ---------------------------------------------------------------- 돌파 행동
+
+def _objective(ctx) -> tuple[Optional[str], Optional[str]]:
+    """(bb.objective의 id(없으면 글), 글)."""
+    obj = ctx.bb.get('objective')
+    if not isinstance(obj, dict):
+        return None, None
+    return obj.get('id') or obj.get('text'), obj.get('text')
 
 
 class CombatBreakaway:
-    """180도 돌기 → run_ms 동안 forward + sprint → 끝. 돌아서지 않는다. 지속형이다(모듈 설명)."""
+    """미니맵 경로 쪽으로 돌며 run_ms 동안 forward + sprint, 막히면 옆걸음. 사격하지 않는다. 지속형이다(모듈 설명)."""
 
     def __init__(self) -> None:
         self._active = False
         self._result = FAILURE
-        self._keys: list = []
+        self._pressed: list = []
 
     def start(self, ctx) -> None:
         self._active = False
         self._result = FAILURE
-        run_ms, episode = _run_ms(ctx), _episode(ctx)
-        keys = [_key(ctx, 'forward'), _key(ctx, 'sprint')]
-        if run_ms is None or episode is None or keys[0] is None:
+        cfg, episode, forward = _config_values(ctx), _episode(ctx), _key(ctx, 'forward')
+        if cfg is None or episode is None or forward is None:
             return
         state = _state(ctx, episode)
-        state['done'] = True                              # 거절·halt돼도 이 전투에서 다시 하지 않는다
+        _track(ctx, state, cfg)
+        why = _why(ctx, state, cfg)
+        state['done'] = True                              # 거절·halt돼도 이 전투에서 한 번 한 것으로 친다
         state['running'] = True
         state['n'] += 1
+        state['count'] += 1
         ctx.bb.set('combat_breakaway', state)
+        card = ctx.services.get('card')
+        route_fn = getattr(card, 'minimap_route', None)
+        route = route_fn() if callable(route_fn) else None
+        deadzone = route.get('turn_deadzone_deg') if isinstance(route, dict) else None
+        self._steer = RouteSteer(TURN_DEADZONE_DEG if deadzone is None else float(deadzone))
+        self._cfg = cfg
         self._episode = episode
-        self._run_ms = run_ms
-        self._keys = [k for k in keys if k]
+        self._run_keys = [k for k in (forward, _key(ctx, 'sprint')) if k]
+        self._side_keys = {side: _key(ctx, side) for side in ('left', 'right')}
+        self._objective_key = _objective(ctx)[0]
         self._t0 = ctx.now_ns
-        self._phase = 'turn'
-        self._phase_t0 = ctx.now_ns
+        self._frame: Optional[int] = None                 # 마지막으로 조향한 관측
+        self._seen_ns = ctx.now_ns                        # 마지막으로 경로를 본 시각
+        self._walking = False
+        self._walk_ref: Optional[int] = None              # 걷기 시작이나 옆걸음 끝(막힘을 다시 보기 시작하는 기준)
+        self._strafe: Optional[tuple[str, int]] = None    # (키, 끝 시각)
+        self._strafes = 0
+        self._last_side: Optional[str] = None
         self._active = True
-        ctx.emit('bt', 'breakaway_start', {'n': state['n']})
+        ctx.emit('bt', 'breakaway_start', {'n': state['n'], 'why': why, 'bearing': _route_bearing(_signals(ctx)),
+                                           'dist_m': _near_dist(ctx, cfg)})
         stand_before_move(ctx)                             # 웅크렸으면 첫 이동 키보다 먼저 일어선다(U8a)
 
     def tick(self, ctx) -> Status:
@@ -202,41 +327,116 @@ class CombatBreakaway:
             return self._result
         if not _can_fire(ctx):
             return self._finish(ctx, 'combat_off', FAILURE)
-        if self._phase == 'turn':
-            if not _send_look(ctx, look_units(ctx.services.get('card'), TURN_DEG)):
-                return self._finish(ctx, 'refused', FAILURE)
-            self._phase = 'run'
-            self._phase_t0 = ctx.now_ns
-            return RUNNING
-        elapsed = (ctx.now_ns - self._phase_t0) / 1e6
-        if elapsed >= self._run_ms:
+        if _hp_dead(ctx):
+            return self._finish(ctx, 'dead', FAILURE)
+        key, text = _objective(ctx)
+        if isinstance(text, str) and text.strip():
+            if not self._objective_key:                    # 시작 때 못 읽었으면 처음 읽힌 것이 기준이다
+                self._objective_key = key
+            elif key != self._objective_key:
+                return self._finish(ctx, 'objective', FAILURE)
+        left_ms = self._cfg['run_ms'] - (ctx.now_ns - self._t0) / 1e6
+        if left_ms <= 0:
             return self._finish(ctx, 'done', SUCCESS)
-        lease = max(1, min(LEASE_MS, int(self._run_ms - elapsed)))
-        for key in self._keys:
-            if not ctx.actuator.send(Intent('hold', key=key, ms=lease, tag='breakaway')):
-                return self._finish(ctx, 'refused', FAILURE)
+        reason = self._follow(ctx)
+        if reason is not None:
+            return self._finish(ctx, reason, FAILURE)
+        if not self._move(ctx, left_ms):
+            return self._finish(ctx, 'refused', FAILURE)
         return RUNNING
 
     def halt(self, ctx) -> None:
         if self._active:
             self._finish(ctx, 'halted', FAILURE)
 
+    def _follow(self, ctx) -> Optional[str]:
+        """새 관측이면 경로 쪽으로 돌고 걷기를 정한다. 끝낼 까닭('route_lost'|'refused')이 있으면 돌려준다."""
+        obs = ctx.snap.get('obs')
+        if obs.frame_id == self._frame:
+            return None
+        self._frame = obs.frame_id
+        signals = _signals(ctx)
+        bearing = _route_bearing(signals)
+        if bearing is None:                                # 돌지 않고 마지막 걷기를 이어간다
+            return 'route_lost' if (ctx.now_ns - self._seen_ns) / 1e6 > self._cfg['lost_ms'] else None
+        self._seen_ns = ctx.now_ns
+        steer = self._steer.step(bearing, obs.t_ns, _branches(signals.get('route_branches')))
+        if steer is None:                                  # 튀는 판독
+            return None
+        if steer.turn_deg and not _send_look(ctx, look_units(ctx.services.get('card'), steer.turn_deg)):
+            return 'refused'
+        self._walking = steer.forward
+        return None
+
+    def _move(self, ctx, left_ms: float) -> bool:
+        """옆걸음이나 달리기 키를 누르거나 뗀다. 누름이 거절되면 False."""
+        now = ctx.now_ns
+        if self._strafe is not None:
+            key, until = self._strafe
+            if now < until:
+                return self._hold(ctx, [key], min((until - now) / 1e6, left_ms))
+            self._release(ctx)
+            self._strafe = None
+            self._walk_ref = now
+        if not self._walking:
+            self._release(ctx)
+            self._walk_ref = None
+            return True
+        if self._walk_ref is None:
+            self._walk_ref = now
+        side = self._stalled_side(ctx)
+        if side is None:
+            return self._hold(ctx, self._run_keys, left_ms)
+        self._release(ctx)
+        self._strafe = (side, now + int(self._cfg['strafe_ms'] * 1e6))
+        self._strafes += 1
+        return self._hold(ctx, [side], min(self._cfg['strafe_ms'], left_ms))
+
+    def _stalled_side(self, ctx) -> Optional[str]:
+        """지금 옆걸음을 시작해야 하면 그 키. 막히지 않았거나 키가 없으면 None."""
+        if (ctx.now_ns - self._walk_ref) / 1e6 < self._cfg['stall_rearm_ms']:
+            return None
+        cues = motion_cues(ctx.snap, ctx.now_ns, _body_yaw_deg(ctx))
+        if cues['motion_stalled'] is not True or cues['stalled_ms'] is None or cues['stalled_ms'] < self._cfg['stall_ms']:
+            return None
+        depth = depth_cues(ctx.snap, ctx.now_ns)
+        side = _open_side(depth['side_open_left'], depth['side_open_right'])
+        if side is None:                                   # 신호 없음·차이 작음: 번갈아, 왼쪽부터
+            side = 'right' if self._last_side == 'left' else 'left'
+        key = self._side_keys[side]
+        if key is not None:
+            self._last_side = side
+        return key
+
+    def _hold(self, ctx, keys: list, left_ms: float) -> bool:
+        lease = max(1, min(LEASE_MS, int(left_ms)))
+        for key in keys:
+            if key not in self._pressed:
+                self._pressed.append(key)
+            if not ctx.actuator.send(Intent('hold', key=key, ms=lease, tag=TAG)):
+                return False
+        return True
+
+    def _release(self, ctx) -> None:
+        for key in self._pressed:
+            ctx.actuator.send(Intent('release', key=key, tag=TAG))
+        self._pressed = []
+
     def _finish(self, ctx, reason: str, status: Status) -> Status:
         self._active = False
         self._result = status
-        for key in self._keys:
-            ctx.actuator.send(Intent('release', key=key, tag='breakaway'))
+        self._release(ctx)
         state = _state(ctx, self._episode)
-        state['running'] = False
+        state.update(running=False, end_ns=ctx.now_ns, hits=(), chevron_ns=None, chevron_last_ns=None)
         ctx.bb.set('combat_breakaway', state)
-        ctx.emit('bt', 'breakaway_end', {'reason': reason, 'ms': int((ctx.now_ns - self._t0) / 1e6)})
+        ctx.emit('bt', 'breakaway_end', {'reason': reason, 'ms': int((ctx.now_ns - self._t0) / 1e6),
+                                         'strafes': self._strafes})
         return status
 
 
 def breakaway_ms(spec: dict) -> float:
-    """빠져나가기 한 번을 감싸는 Timeout: run_ms + 돌기·끝 틱 여유 1초."""
-    ba = spec.get('breakaway') or {}
-    return float(ba.get('run_ms', BREAKAWAY_RUN_MS)) + 1000
+    """돌파 한 번을 감싸는 Timeout: run_ms + 끝 틱 여유 1초."""
+    return _values(spec.get('breakaway'))['run_ms'] + 1000
 
 
 def register_breakaway_leaves(registry: Any) -> None:
