@@ -21,6 +21,7 @@ CROSSHAIR = {'tick_half_px': 5, 'tick_dx_px': [6, 44], 'min_px': 5, 'mark_d_px':
              'red': [60, 45, 40], 'cyan': [90, 90, 40, 70]}
 ENEMY_XH = dict(ENEMY, crosshair=CROSSHAIR)
 HIT_DIRECTION = {'edge_r': [128, 132], 'ring_r': [128, 140], 'window_r': [112, 156]}
+AMMO = {'template': 'ammo_digits.png', 'rect': [0.8, 0.9, 0.95, 0.97]}
 
 
 def card(mission=None, **perception):
@@ -512,6 +513,106 @@ class CombatCardTest(unittest.TestCase):
         for path in paths:
             with self.subTest(game=path.parent.name):
                 GameCard.load(path)
+
+
+class WeaponCardTest(unittest.TestCase):
+    """12-05 Head U6: 카드 mission.weapon(switch·reload)의 검증, 새 사건·카드 키 등록, 사이버펑크 카드 값."""
+
+    @staticmethod
+    def weapon_card(clause, ammo=AMMO, combat=COMBAT):
+        perception = {}
+        if ammo is not None:
+            perception['ammo'] = ammo
+        if combat is not None:
+            perception['combat'] = combat
+        return card({'weapon': clause}, **perception)
+
+    def assertProblem(self, data, text):
+        problems = validate_card(data)
+        self.assertTrue(any(text in p for p in problems), f'{text!r} not in {problems}')
+
+    def test_events_and_card_key_registered(self):
+        for kind, keys in (('weapon_switch', 'from, to, mag, reserve'), ('reload', 'mag, reserve')):
+            with self.subTest(kind=kind):
+                self.assertIn(kind, EVENT_KINDS)
+                self.assertEqual(EVENT_DATA[kind], keys)
+                self.assertIsNone(validate_event({'t_ns': 1, 'src': 'bt', 'kind': kind, 'session': 's', 'data': {}}))
+        self.assertIn('mission.weapon', CARD_KEYS)
+        for key in ('switch', 'reload', 'wait_ms', 'gap_ms', 'mag_max', 'perception.ammo'):
+            self.assertIn(key, CARD_KEYS['mission.weapon'])
+
+    def test_accepted_clauses(self):
+        full = {'switch': {'keys': ['1', '2', '3'], 'wait_ms': 1500, 'tap_ms': 80},
+                'reload': {'key': 'r', 'gap_ms': 3000, 'tap_ms': 80, 'mag_max': 0}, 'note': '근거'}
+        for clause in (full, {}, {'switch': {}}, {'reload': {}}, {'switch': {'keys': ['2']}}, {'switch': {'keys': ['3', '1']}},
+                       {'switch': None, 'reload': {'mag_max': 2}}, {'reload': {'gap_ms': 0.5, 'tap_ms': 1}}):
+            with self.subTest(clause=clause):
+                d = self.weapon_card(clause)
+                self.assertEqual(validate_card(d), [])
+                GameCard.from_dict(d)
+        self.assertEqual(GameCard.from_dict(self.weapon_card(full)).mission()['weapon'], full)
+        self.assertNotIn('weapon', GameCard.from_dict(combat_card()).mission())
+
+    def test_switch_keys_only_1_2_3(self):
+        for bad in (['4'], ['0'], ['1', '4'], ['1', '1'], [], '1', [1], ['r'], ['mouse_right'], ['f'], [None], ['10']):
+            with self.subTest(keys=bad):
+                self.assertProblem(self.weapon_card({'switch': {'keys': bad}}), 'weapon.switch.keys')
+        with self.assertRaises(CardError):
+            GameCard.from_dict(self.weapon_card({'switch': {'keys': ['4']}}))
+
+    def test_reload_key_only_r(self):
+        for bad in ('e', 'f', 'R', '1', '', None, 1, ['r'], 'mouse_right'):
+            with self.subTest(key=bad):
+                self.assertProblem(self.weapon_card({'reload': {'key': bad}}), 'weapon.reload.key')
+        with self.assertRaises(CardError):
+            GameCard.from_dict(self.weapon_card({'reload': {'key': 'e'}}))
+
+    def test_numbers_must_be_positive(self):
+        for sub, keys in (('switch', ('wait_ms', 'tap_ms')), ('reload', ('gap_ms', 'tap_ms'))):
+            for key in keys:
+                for bad in (0, -1, '1500', True, None):
+                    with self.subTest(sub=sub, key=key, bad=bad):
+                        self.assertProblem(self.weapon_card({sub: {key: bad}}), f'weapon.{sub}.{key}')
+        for bad in (-1, 1.5, '0', True, None):
+            with self.subTest(mag_max=bad):
+                self.assertProblem(self.weapon_card({'reload': {'mag_max': bad}}), 'weapon.reload.mag_max')
+
+    def test_subclauses_must_be_objects(self):
+        for sub in ('switch', 'reload'):
+            for bad in (2, [2], 'x', True):
+                with self.subTest(sub=sub, bad=bad):
+                    self.assertProblem(self.weapon_card({sub: bad}), f'weapon.{sub}: 객체여야 함')
+        self.assertProblem(card({'weapon': 'x'}, ammo=AMMO, combat=COMBAT), 'mission.weapon: 객체가 아님')
+
+    def test_needs_the_ammo_perception_and_for_switch_the_combat_one(self):
+        self.assertProblem(self.weapon_card({}, ammo=None), 'weapon: perception.ammo가 필요함')
+        self.assertProblem(self.weapon_card({'reload': {}}, ammo=None), 'weapon: perception.ammo가 필요함')
+        self.assertProblem(self.weapon_card({'switch': {}}, combat=None), 'weapon.switch: perception.combat이 필요함')
+        self.assertEqual(validate_card(self.weapon_card({'reload': {}}, combat=None)), [])     # 재장전은 전투 신호가 필요 없다
+        with self.assertRaises(CardError):
+            GameCard.from_dict(self.weapon_card({}, ammo=None))
+
+    def test_default_mission_has_an_empty_weapon_section(self):
+        self.assertEqual(DEFAULT_MISSION['weapon'], {})
+        self.assertEqual(GameCard.from_dict(self.weapon_card({})).mission()['weapon'], {})
+
+    def test_cyberpunk_card_has_the_weapon_clause_and_its_note(self):
+        import json
+        base = json.loads((GAMES / 'cyberpunk2077' / 'gamecard.json').read_text(encoding='utf-8'))
+        weapon = base['mission']['weapon']
+        self.assertEqual(weapon['switch'], {'keys': ['1', '2', '3'], 'wait_ms': 1500, 'tap_ms': 80})
+        self.assertEqual(weapon['reload'], {'key': 'r', 'gap_ms': 3000, 'tap_ms': 80, 'mag_max': 0})
+        self.assertIn('43차', weapon['note'])
+        self.assertIn('163', weapon['note'])
+        self.assertEqual(validate_card(base), [])
+        for k in ('switch', 'reload'):                                         # 절을 지워도 카드는 통과한다(그 기능만 꺼진다)
+            d = json.loads(json.dumps(base))
+            del d['mission']['weapon'][k]
+            self.assertEqual(validate_card(d), [])
+        for c in (v['key'] for v in base['controls'].values() if isinstance(v, dict) and 'key' in v):
+            self.assertNotIn(c, ('1', '2', '3', 'r'))                           # 키는 controls에 두지 않는다(SLM 행동 목록에 새지 않게)
+        del base['perception']['ammo']
+        self.assertTrue(any('weapon: perception.ammo가 필요함' in p for p in validate_card(base)))
 
 
 if __name__ == '__main__':

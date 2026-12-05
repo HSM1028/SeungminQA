@@ -69,7 +69,7 @@ EVENT_KINDS = frozenset({
     'talk_hold_start', 'talk_hold_end', 'damage_reflex_start', 'damage_reflex_end', 'weapon_draw', 'retreat_start', 'retreat_end', 'combat_hold_timeout', 'heal_tap',
     'combat_death', 'breakaway_on', 'breakaway_off', 'breakaway_start', 'breakaway_end',
     'stealth_on', 'stealth_off', 'crouch_tap', 'crouch_skip', 'cover_turn', 'fire_chevron', 'relocate_start', 'relocate_end',
-    'fire_reticle_red', 'hit_turn',
+    'fire_reticle_red', 'hit_turn', 'weapon_switch', 'reload',
     # 거리 변화로 낸 route 편향(DistBias), 경로 끝 고리에서 낸 heading 편향(LoopHeading)
     'route_bias_set', 'loop_heading_set', 'loop_heading_result', 'loop_heading_retry', 'loop_heading_seek', 'loop_heading_unseen',
     'loop_heading_exhausted', 'loop_heading_rearm', 'loop_heading_stall',
@@ -156,6 +156,8 @@ EVENT_DATA = {
     'crouch_tap': 'life, ms, objective, reason, stance',   # tap_crouch(src bt)가 mission.stealth.key를 탭했다. reason first(목숨의 첫 탭)|restore(서기가 이어져 복구), stance는 그때 확정 자세. life는 은신 중 몇 번째 목숨, ms는 그 목숨 gameplay 시작부터
     'fire_chevron': 'x, y, w, h, ring, yaw, pitch',       # engage_chevron(src bt)이 고립 갈매기표를 보고 쐈다. x·y 0..1, w·h px, ring 고리 빨강 비율
     'fire_reticle_red': 'streak',                          # fire_reticle_red(src bt)가 조준선 빨강 연속 streak관측으로 쐈다(해골·갈매기표 없이도, 청록이면 쏘지 않는다). streak은 그때 빨강 연속 관측 수
+    'weapon_switch': 'from, to, mag, reserve',             # switch_weapon(src bt)가 탄약 없음(0, 0) 확정 + 전투 중에 다음 슬롯 키를 탭했다(mission.weapon.switch). from·to는 키 이름("1"·"2"·"3"), mag·reserve는 그때 확정 탄약
+    'reload': 'mag, reserve',                              # tap_reload(src bt)가 탄창 0·예비 > 0이고 게임 자동 재장전 대기가 지난 gameplay에서 mission.weapon.reload.key(r)를 탭했다. mag·reserve는 그때 확정 탄약
     'hit_turn': 'deg, units',                              # turn_to_hit(src bt)가 피격 방향 호 쪽으로 가로로 돌았다(쏘지 않는다). deg는 호 각(정면 0, 시계 방향 +), units는 보낸 가로 마우스 단위 합
     'cover_turn': 'yaw',                                   # turn_to_cover(src bt)가 갈매기표 없는 마름모(엄폐물 뒤 적) 쪽으로 돌았다. 쏘지 않는다
     'relocate_start': 'n, kind, key, bearing',             # combat_relocate(src bt)가 전투 중 진척 없이 stall_ms가 지나 자리를 옮기기 시작했다. kind strafe|advance, bearing은 마커 쪽으로 돈 각(안 돌았으면 0.0)
@@ -399,7 +401,7 @@ CARD_KEYS = {
         '은신(bb.stealth)을 켜고(deaths 0이면 첫 목숨부터 실행 내내), 목숨마다 gameplay가 settle_ms 이어지면 전투 밖에서 key를 tap_ms 탭한다(확정 자세 신호 stance가 이미 crouch면 건너뛴다). '
         '그 뒤 전투 밖에서 stance stand가 restore_ms 이어지면 다시 탭한다(앞 탭에서 cooldown_ms 뒤, 목숨당 max_taps번까지, stance를 못 읽으면 하지 않는다). '
         '은신 중 전투 밖에서는 block 조작의 누름을 보내지 않는다(전투가 켜지면 막지 않는다). deaths가 1 이상이면 목표가 바뀔 때 푼다(mission_stealth) '
-        '열한 절 가운데 하나 이상 있어야 하고, 절이 없으면 그 기능은 꺼진다. 숫자는 모두 양수다(pitch_scale은 0만 아니면 되고, stealth.deaths는 0이어도 된다). '
+        '열두 절 가운데 하나 이상 있어야 하고, 절이 없으면 그 기능은 꺼진다. 숫자는 모두 양수다(pitch_scale은 0만 아니면 되고, stealth.deaths는 0이어도 된다). '
         'marker는 perception.quest_marker가, combat은 perception.enemy_marker와 perception.combat이, dist_bias는 perception.marker_dist가, '
         'loop_heading은 perception.marker_dist와 perception.quest_marker가, damage는 perception.combat과 perception.hp_bar·burn_cue 중 하나 이상이, '
         'retreat은 mission.combat이, stealth는 perception.combat과 mission.quest가 있어야 한다 (mission())',
@@ -413,6 +415,15 @@ CARD_KEYS = {
         '정면 0·시계 방향 +)가 |각| > min_deg로 같은 부호 연속 streak관측이면 그쪽으로 마우스로 가로만 돈다(각 x gain, 세로·발사 없음, turn_to_hit, 사건 hit_turn). '
         '돌기는 gap_ms에 한 번까지이고, 돈 뒤 hold_ms 동안은 자리 옮기기·물러나기·제자리 서기·경로로 돌아가지 않고 제자리에 선다(교전·갈매기표·조준선 빨강 발사는 그 사이에도 먼저). '
         '연속을 이루는 관측은 마지막 돌기 뒤의 것이어야 한다. 체력 0·dying·게임 화면 밖·전투 꺼짐·물러나기·빠져나가기 중에는 돌지 않는다 (mission())',
+    'mission.weapon':
+        '{"switch"?: {"keys"?: "1"·"2"·"3" 가운데서만 고른 비어 있지 않은 중복 없는 목록 기본 ["1", "2", "3"], "wait_ms"?: 양수 기본 1500, "tap_ms"?: 양수 기본 80}, '
+        '"reload"?: {"key"?: "r"만, "gap_ms"?: 양수 기본 3000, "tap_ms"?: 양수 기본 80, "mag_max"?: 0 이상 정수 기본 0}, "note"?: 근거 글} '
+        '탄약 기반 무기 조작(12-05 Head U6: 43차 탄약 000|000에서 발사 163발, U5가 빈총 발사를 막았지만 쏠 수단이 없었다). perception.ammo가 있어야 하고 switch는 perception.combat도 있어야 한다. '
+        'switch가 있으면 확정 탄약이 (0, 0)이고 전투 신호가 True인 gameplay에서 체력이 0이 아닐 때 keys 순서로 다음 슬롯 키를 tap_ms 탭한다(지금 슬롯을 모르니 첫 키를 들고 있다고 본다). '
+        '탭 뒤 wait_ms 동안 다시 바꾸지 않고, 그 뒤 새 읽기가 여전히 (0, 0)이면 다음 슬롯이며, 한 전투에서 keys 수만큼 해 보고도 비면 멈춘다(switch_weapon, 사건 weapon_switch). '
+        'reload가 있으면 gameplay(전투 신호 필요 없음)에서 확정 탄창이 mag_max 이하이고 예비 > 0이고 게임 자동 재장전 대기가 지나고 지금 신호가 확정과 같을 때 key를 tap_ms 탭하고 '
+        '마지막 탭 뒤 gap_ms 안에는 다시 누르지 않는다(tap_reload, 사건 reload). switch·reload 하위 절을 지우면 그 기능만, weapon을 지우면 둘 다 꺼진다. '
+        '키는 controls에 두지 않는다. 4~9·0·마우스 오른쪽·교전 중 c·연사 hold·F는 쓰지 않는다 (mission())',
     'perception.quest_marker':
         '{"hsv_lo": [h, s, v], "hsv_hi": [h, s, v], "size_px": [최소, 최대] 연결 성분의 너비·높이 범위(ref_width 폭 기준 px), '
         '"hfov_deg": 화면 안 마커의 방위 = (x-0.5)*hfov_deg, "ref_width"?: 기본 1280, "aspect"?: [최소, 최대] w/h 기본 [0.75, 1.33], '

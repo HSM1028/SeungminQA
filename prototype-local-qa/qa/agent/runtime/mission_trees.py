@@ -4,6 +4,11 @@ task_mission: 과제 가지(bb.goal.type == 'mission')의 본문. 할 일이 없
   - 교전이 못 되돌린 세로 회전이 남았고 지금 되돌려도 되면(pitch_restore_pending) 되돌린다(restore_pitch). 전투 가지보다 앞이다.
   - 전투 신호가 켜져 있고 적 해골 표시가 보이면(enemy_engageable) 잠깐 서서 겨누고 쏜다(engage_enemy, 최대 engage_ms).
     끝나면 yield_ms 동안 조건이 거짓이라 이동(prompt·마커·route)이 돈다. 발사는 이 가지에서만 나온다.
+  - 카드 mission.weapon이 있으면 무기 꺼내기(mission.retreat이 없으면 세로 회전 되돌리기, mission.combat이 없으면 웅크리기) 바로 뒤·교전 앞에
+    무기 바꾸기(switch 절: weapon_switch_ready → switch_weapon: 탄약 없음 확정이고 전투 신호가 True인 gameplay에서 1·2·3 다음 슬롯 키)와 재장전(reload 절:
+    reload_ready → tap_reload: 탄창 0·예비 > 0이고 게임 자동 재장전 대기가 지난 gameplay에서 r)을 넣는다(mission_weapon, Head 12-05 U6: 43차 탄약 000|000에서
+    163발을 눌렀고 U5가 빈총 발사를 막았지만 쏠 수단이 없었다). 둘 다 즉시형이고 늘 FAILURE라 뒤 가지를 끊지 않는다(tap_heal 꼴). 재장전은 전투 신호가 필요 없어
+    mission.combat이 없어도 돈다(그때는 맨 앞 웅크리기 뒤). 하위 절을 지우면 그 가지만 없고 weapon을 지우면 둘 다 없다.
   - 카드 mission.retreat이 있으면(mission.combat과 함께) 전투 가지 앞에 무기 꺼내기(weapon_draw_pending → draw_weapon: 전투마다
     fire_key 한 번)와 회복(heal이 있으면 heal_ready → tap_heal: 체력 숫자가 문턱 아래일 때, 못 읽으면 전투 시작 뒤 at_ms 시각에), 뒤에 물러나기(retreat_ready → combat_retreat: 겨눌 적이 없으면 180도 돌아 run_ms 달리고 다시 돌아 선다, 이 전투에서 본 해골을 놓친 지
     RETREAT_SEEN_MS 안이면 물러나지 않고 선다, 전투마다 max_retreats번)와 전투 중 제자리 서기(combat_on → noop)를 넣는다. retreat.breakaway가 있으면 회복 뒤·교전 앞에
@@ -61,18 +66,36 @@ def _never() -> dict:
     return cond('bb_true', path='mission_never')
 
 
+def _weapon_branches(spec: dict) -> list[dict]:
+    """카드 mission.weapon의 하위 절마다 한 가지(U6). 둘 다 즉시형이고 늘 FAILURE라 뒤 가지를 끊지 않는다."""
+    weapon = spec.get('weapon')
+    out = []
+    if isinstance(weapon, dict):
+        if isinstance(weapon.get('switch'), dict):
+            out.append(guard('mission_weapon_switch', cond('weapon_switch_ready'), act('switch_weapon')))
+        if isinstance(weapon.get('reload'), dict):
+            out.append(guard('mission_reload', cond('reload_ready'), act('tap_reload')))
+    return out
+
+
 def mission_library(card) -> dict[str, dict]:
     spec = card.mission() if hasattr(card, 'mission') else None
     if not spec:
         return {}
     branches = []
+    weapon = _weapon_branches(spec)
     if 'stealth' in spec:                                     # tap_crouch는 늘 FAILURE라 뒤 가지(경로 따라가기)를 끊지 않는다
         branches.append(guard('mission_crouch', cond('crouch_due'), act('tap_crouch')))
+    if 'combat' not in spec:                                  # 재장전은 전투 신호가 필요 없다: 전투 가지가 없어도 웅크리기 뒤에서 돈다
+        branches += weapon
     if 'combat' in spec:
         branches.append(guard('mission_pitch', cond('pitch_restore_pending'), act('restore_pitch')))
         engage_ms = spec['combat'].get('engage_ms', COMBAT_ENGAGE_MS)
+        if 'retreat' not in spec:
+            branches += weapon
         if 'retreat' in spec:
             branches.append(guard('mission_draw', cond('weapon_draw_pending'), act('draw_weapon')))
+            branches += weapon                                # 무기 꺼내기 뒤, 회복·교전 앞(U6)
             if 'heal' in spec['retreat']:                     # tap_heal은 늘 FAILURE라 뒤 가지를 끊지 않는다
                 branches.append(guard('mission_heal', cond('heal_ready'), act('tap_heal')))
             if 'breakaway' in spec['retreat']:                # 교전보다 앞: 달리는 동안 해골이 보여도 서지 않는다

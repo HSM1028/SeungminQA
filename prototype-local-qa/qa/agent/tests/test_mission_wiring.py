@@ -116,8 +116,10 @@ class CyberpunkWiringTest(unittest.TestCase):
         # 12-05 Head U5: 자리 옮기기(mission_relocate)는 물러나기 뒤, 제자리 서기 앞이다
         # 12-05 Head U5c: 조준선 빨강 발사(mission_reticle_red)는 고립 갈매기표 교전 뒤, 엄폐물 돌기 앞이다
         # 12-05 Head U4b: 맞은 쪽으로 돌기(mission_hit_turn)와 돈 뒤 서기(mission_hit_hold)는 조준선 빨강 발사 바로 뒤, 엄폐물 돌기 앞이다
-        self.assertEqual(names(self.agent.library['task_mission']['children'])[:13],
-                         ['mission_crouch', 'mission_pitch', 'mission_draw', 'mission_heal', 'mission_combat',
+        # 12-05 Head U6: 무기 바꾸기(mission_weapon_switch)와 재장전(mission_reload)은 무기 꺼내기 뒤, 회복·교전 앞이다(늘 FAILURE)
+        self.assertEqual(names(self.agent.library['task_mission']['children'])[:15],
+                         ['mission_crouch', 'mission_pitch', 'mission_draw', 'mission_weapon_switch', 'mission_reload',
+                          'mission_heal', 'mission_combat',
                           'mission_chevron', 'mission_reticle_red', 'mission_hit_turn', 'mission_hit_hold', 'mission_cover',
                           'mission_retreat', 'mission_relocate', 'mission_combat_hold'])
 
@@ -154,6 +156,30 @@ class CyberpunkWiringTest(unittest.TestCase):
         self.assertNotIn('mission_hit_turn', without)
         self.assertNotIn('mission_hit_hold', without)
         self.assertEqual(without, [n for n in names(children) if n not in ('mission_hit_turn', 'mission_hit_hold')])
+
+    def test_weapon_branches_follow_the_card_clause(self):
+        # 12-05 Head U6: 카드 mission.weapon의 switch·reload 하위 절이 있을 때만 각 가지가 있다. 무기 꺼내기 뒤, 회복·교전 앞이다
+        children = self.agent.library['task_mission']['children']
+        by_name = dict(zip(names(children), children))
+        self.assertEqual(by_name['mission_weapon_switch'], trees.guard('mission_weapon_switch', trees.cond('weapon_switch_ready'),
+                                                                       trees.act('switch_weapon')))
+        self.assertEqual(by_name['mission_reload'], trees.guard('mission_reload', trees.cond('reload_ready'),
+                                                                trees.act('tap_reload')))
+        data = json.loads((GAMES / 'cyberpunk2077' / 'gamecard.json').read_text(encoding='utf-8'))
+        weapon = data['mission']['weapon']
+        self.assertEqual(weapon['switch'], {'keys': ['1', '2', '3'], 'wait_ms': 1500, 'tap_ms': 80})
+        self.assertEqual(weapon['reload'], {'key': 'r', 'gap_ms': 3000, 'tap_ms': 80, 'mag_max': 0})
+        full = names(children)
+        for drop, gone in (('switch', ('mission_weapon_switch',)), ('reload', ('mission_reload',))):
+            with self.subTest(drop=drop):
+                data = json.loads((GAMES / 'cyberpunk2077' / 'gamecard.json').read_text(encoding='utf-8'))
+                del data['mission']['weapon'][drop]
+                without = names(mission_library(GameCard.from_dict(data))['task_mission']['children'])
+                self.assertEqual(without, [n for n in full if n not in gone])
+        data = json.loads((GAMES / 'cyberpunk2077' / 'gamecard.json').read_text(encoding='utf-8'))
+        del data['mission']['weapon']
+        without = names(mission_library(GameCard.from_dict(data))['task_mission']['children'])
+        self.assertEqual(without, [n for n in full if n not in ('mission_weapon_switch', 'mission_reload')])
 
     def test_no_control_uses_a_mouse_key(self):
         # 발사 키는 mission.combat.fire_key에만 둔다. controls에 있으면 SLM 행동 목록과 이름으로 누르는 잎에 샌다
@@ -504,6 +530,78 @@ class HitTurnAgentLoopTest(unittest.TestCase):
         self.assertEqual(agent.bb.get('hit_dir_streak')['n'], 0)
         agent = self.run_agent(ticks=self.ARC_FROM + 1)                        # 호 관측이 하나뿐이다
         self.assertEqual(self.turns(), [])
+
+
+class WeaponAgentLoopTest(unittest.TestCase):
+    """Agent.tick 전체로 돈다. 12-05 Head U6, 43차: 탄약 000|000에서 163발을 눌렀다. 사이버펑크 카드 값(wait_ms 1500, gap_ms 3000)으로
+    탄약이 비면 전투 중 2 -> 3 -> 1을 1.5초 이상 띄워 누르고 멈추며, 탄창만 비면(전투 밖에서도) r을 같은 탄약 확정에 한 번만 누른다."""
+
+    def run_agent(self, mag, reserve, combat=True, ticks=80):
+        state = {'k': 0}
+
+        def fake(image):
+            state['k'] += 1
+            return {'combat': combat, 'enemy_seen': False, 'enemy_count': 0, 'hp': 200, 'hp_read': 200,
+                    'route_visible': False, 'marker_seen': True, 'marker_bearing': 0.0, 'marker_edge': 'none',
+                    'marker_x': 0.5, 'marker_y': 0.4, 'ammo_mag': mag, 'ammo_reserve': reserve,
+                    'ammo_empty': mag == 0 and reserve == 0, 'ammo_low': False}
+        self.events = []
+        self.stamped = []
+        self.per_tick = []
+
+        def emit(src, kind, data):
+            self.events.append((src, kind, data))
+            self.stamped.append((len(self.per_tick), kind, data))
+        agent = build_agent('cyberpunk2077', extra_signals=[fake], emit=emit)
+        game, clock = agent.source, agent.clock
+        for _ in range(ticks):
+            n = len(game.intents)
+            agent.tick()
+            clock.advance(100)
+            game.step()
+            self.per_tick.append(game.intents[n:])
+        return agent
+
+    def of(self, kind):
+        return [(k, d) for k, kind_, d in self.stamped if kind_ == kind]
+
+    def keys_sent(self, tag):
+        return [(k, i.key) for k, tick in enumerate(self.per_tick) for i in tick if i.kind == 'tap' and i.tag == tag]
+
+    def test_empty_ammo_in_combat_switches_2_3_1_then_stops(self):
+        self.run_agent(0, 0)
+        switches = self.of('weapon_switch')
+        self.assertEqual([(d['from'], d['to']) for k, d in switches], [('1', '2'), ('2', '3'), ('3', '1')])
+        self.assertTrue(all(d['mag'] == 0 and d['reserve'] == 0 for k, d in switches))
+        ticks = [k for k, d in switches]
+        self.assertGreaterEqual(ticks[1] - ticks[0], 15)                       # 틱 100 ms, wait_ms 1500
+        self.assertGreaterEqual(ticks[2] - ticks[1], 15)
+        self.assertEqual([key for k, key in self.keys_sent('weapon')], ['2', '3', '1'])
+        self.assertEqual(self.of('reload'), [])                                # (0, 0)은 재장전이 아니다
+        sent_keys = {i.key for tick in self.per_tick for i in tick}
+        self.assertFalse(sent_keys & (set('456789') | {'0', 'c', 'f', 'F', 'mouse_right'}))   # 그 밖의 키는 쓰지 않는다(c·f·F 포함)
+
+    def test_empty_ammo_outside_combat_never_switches(self):
+        self.run_agent(0, 0, combat=False)
+        self.assertEqual(self.of('weapon_switch'), [])
+        self.assertEqual(self.keys_sent('weapon'), [])
+
+    def test_empty_magazine_with_reserve_reloads_once_per_confirmation_even_outside_combat(self):
+        for combat in (True, False):
+            with self.subTest(combat=combat):
+                self.run_agent(0, 30, combat=combat)
+                reloads = self.of('reload')
+                self.assertEqual(len(reloads), 1)                               # 12-05 리뷰 P1: 탄약이 그대로(같은 확정)면 8초가 지나도 한 번뿐
+                self.assertTrue(all(d == {'mag': 0, 'reserve': 30} for k, d in reloads))
+                ticks = [k for k, d in reloads]
+                self.assertGreaterEqual(ticks[0], 15)                           # 게임 자동 재장전 대기 1.5초가 지난 뒤
+                self.assertEqual({key for k, key in self.keys_sent('reload')}, {'r'})
+                self.assertEqual(self.of('weapon_switch'), [])
+
+    def test_ammo_left_sends_neither(self):
+        self.run_agent(5, 30)
+        self.assertEqual(self.of('weapon_switch') + self.of('reload'), [])
+        self.assertEqual(self.keys_sent('weapon') + self.keys_sent('reload'), [])
 
 
 class ChevronAgentLoopTest(unittest.TestCase):

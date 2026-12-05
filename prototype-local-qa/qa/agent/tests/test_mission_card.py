@@ -930,5 +930,25 @@ class HitTurnCardTest(unittest.TestCase):
             self.assertTrue(m is None or 'hit_turn' not in m.get('combat', {}))
 
 
+class WeaponCardLookupTest(unittest.TestCase):
+    """12-05 Head U6: 사이버펑크 카드의 mission.weapon이 조회(mission())에서 그대로 나온다."""
+
+    def test_cyberpunk_card_lookup_keeps_the_clause(self):
+        c = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
+        weapon = c.mission()['weapon']
+        self.assertEqual(weapon['switch'], {'keys': ['1', '2', '3'], 'wait_ms': 1500, 'tap_ms': 80})
+        self.assertEqual(weapon['reload'], {'key': 'r', 'gap_ms': 3000, 'tap_ms': 80, 'mag_max': 0})
+        self.assertIsInstance(weapon['note'], str)
+        weapon['switch']['wait_ms'] = 1                                       # 조회는 깊은 사본이다
+        self.assertEqual(c.mission()['weapon']['switch']['wait_ms'], 1500)
+        self.assertIsNotNone(c.ammo())                                        # ammo_mag·ammo_reserve 신호는 이 지각이 낸다
+
+    def test_other_cards_have_no_weapon_clause(self):
+        for game in ('arena', 'unload'):
+            c = GameCard.load(GAMES / game / 'gamecard.json')
+            m = c.mission()
+            self.assertTrue(m is None or 'weapon' not in m)
+
+
 if __name__ == '__main__':
     unittest.main()

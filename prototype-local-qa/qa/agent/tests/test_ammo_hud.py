@@ -136,6 +136,7 @@ class CardTest(unittest.TestCase):
 
     def test_without_the_section_it_is_off(self):
         data = dict(CARD.data, perception={k: v for k, v in CARD.data['perception'].items() if k != 'ammo'})
+        data['mission'] = {k: v for k, v in data['mission'].items() if k != 'weapon'}   # mission.weapon은 perception.ammo를 요구
         self.assertIsNone(GameCard.from_dict(data, base_dir=CARD.base_dir).ammo())
 
     def test_accessor_returns_a_copy_and_keeps_own_values(self):
