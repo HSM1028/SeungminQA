@@ -13,6 +13,7 @@ from agent.runtime import trees
 from agent.runtime.agent import Agent
 from agent.runtime.landmark_leaves import register_landmark_leaves
 from agent.runtime.leaves import register_runtime_leaves
+from agent.runtime.mission_combat import register_combat_leaves
 from agent.runtime.route_leaves import register_route_leaves
 from agent.runtime.route_slm import RouteSlmAgent
 from agent.runtime.skills import register_skill_leaves
@@ -308,6 +309,7 @@ class CyberpunkCardTest(unittest.TestCase):
         register_skill_leaves(registry)
         register_landmark_leaves(registry)
         register_route_leaves(registry)
+        register_combat_leaves(registry)              # 카드의 돌파 절이 루트 stuck 가지 조건을 바꾼다(R17)
         self.assertEqual(validate_tree(spec, registry, library), [])
 
 

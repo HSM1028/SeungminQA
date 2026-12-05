@@ -1,19 +1,25 @@
 """mission_breakaway 시험: 같은 목표의 전투 뒤 사망을 세는 감시자(DeathStreak)와 전투 중 경로 쪽 돌파 잎
-(breakaway_ready, CombatBreakaway). 카드·블랙보드·입력은 가짜다.
+(breakaway_ready, CombatBreakaway), 루트 stuck 가지(stuck_outside_breakaway). 카드·블랙보드·입력은 가짜다.
 12-05 Head(G): 32차 20261205-103036은 목표 'Enter the mall.' 하나에서 25번 죽었다(combat_end가 사망보다 1.3~1.7초 앞섰고,
 사망 뒤 다음 전투까지 45~90초). R15: 54·62차 진전은 전투에서 풀린 뒤 경로를 따라갈 때 났다.
+R17: 65차 20261206-005108은 15 -> 10 m까지 간 직후 전투가 시작되자 물러나기가 돌아 나와 죽었다(close). 실게임 012037은
+breakaway_start 12.5초 뒤 bb.stuck이 서자 루트 unstuck이 돌파를 halt했다.
 시험: python -m unittest agent.tests.test_mission_breakaway"""
 import unittest
 
-from agent.bt import default_registry, load_tree
+from agent.bt import default_registry, load_tree, validate_tree
 from agent.contracts import Belief, Blackboard, EVENT_DATA, EVENT_KINDS
+from agent.runtime import trees
+from agent.runtime.landmark_leaves import register_landmark_leaves
 from agent.runtime.leaves import look_units, register_runtime_leaves
 from agent.runtime.mission_breakaway import (CombatBreakaway, DeathStreak, breakaway_enabled, breakaway_ms,
-                                             breakaway_ready)
+                                             breakaway_ready, stuck_outside_breakaway)
 from agent.runtime.mission_combat import enemy_engageable, register_combat_leaves
 from agent.runtime.mission_retreat import LEASE_MS, combat_on, retreat_ready
 from agent.runtime.mission_trees import mission_library
-from agent.runtime.trees import act, cond, guard, timeout
+from agent.runtime.route_leaves import register_route_leaves
+from agent.runtime.skills import register_skill_leaves
+from agent.runtime.trees import act, cond, guard, subtree, timeout
 from agent.tests.test_mission_relocate import RELOCATE
 from agent.tests.test_mission_retreat import RCard, RetreatRig
 from agent.tests.test_mission_combat import GAMES, MS, F, R, S, fire_intents
@@ -23,6 +29,7 @@ MALL = 'Enter the mall.'
 BA = {'deaths': 2, 'run_ms': 10000, 'reset_ms': 120000, 'death_ms': 15000}
 RUN = {('hold', 'w'), ('hold', 'shift')}
 RELEASE = {('release', 'w'), ('release', 'shift')}
+JUMP = [('hold', 'w'), ('hold', 'shift'), ('tap', 'space')]          # 달리기 키를 누른 채 점프
 
 
 class TCard:
@@ -234,11 +241,13 @@ class DeathStreakTest(unittest.TestCase):
 class BaRig(RetreatRig):
     """전투 시작 0 ms. see가 해골 없이 앞쪽 경로가 보이는 관측과 목표 거리를 올린다."""
 
-    def __init__(self, deaths=1, **over) -> None:
+    def __init__(self, deaths=1, jump=True, **over) -> None:
         card = RCard()
         card._mission['retreat']['breakaway'] = dict(over)
         card._controls['left'] = {'key': 'a'}
         card._controls['right'] = {'key': 'd'}
+        if jump:
+            card._controls['jump'] = {'key': 'space'}
         super().__init__(card)
         self.leaf = CombatBreakaway()
         self.bb.set('breakaway', {'active': False, 'deaths': 0, 'objective': MALL, 'objective_deaths': deaths})
@@ -286,7 +295,7 @@ class BaRig(RetreatRig):
         return self.run_tick()
 
     def assert_no_fire(self, case) -> None:
-        case.assertEqual([i for i in self.all_sent if i.kind == 'tap' or i.key == 'mouse_left'], [])
+        case.assertEqual([i for i in self.all_sent if (i.kind == 'tap' and i.key != 'space') or i.key == 'mouse_left'], [])
 
 
 class ReadyTest(unittest.TestCase):
@@ -491,6 +500,53 @@ class ReadyTest(unittest.TestCase):
         rig.see(100)
         self.assertTrue(rig.can())
 
+    def test_close_needs_only_the_distance_and_a_route_ahead(self):
+        for dist, bearing, want in ((15, 10.0, True), (15, 60.0, True), (15, -60.0, True), (16, 10.0, False),
+                                    (15, 61.0, False), (15, -61.0, False)):
+            with self.subTest(dist=dist, bearing=bearing):
+                rig = BaRig(deaths=0, close_m=15)                # 피격·사망·갈매기표 없음
+                rig.see(dist=dist, route_bearing=bearing)
+                self.assertIs(rig.can(), want)
+        rig = BaRig(deaths=0, close_m=15)
+        rig.see(dist=15, route_bearing=10.0)
+        self.assertTrue(rig.can())
+        rig.begin()
+        self.assertEqual(rig.kinds('breakaway_start'), [{'n': 1, 'why': 'close', 'bearing': 10.0, 'dist_m': 15}])
+
+    def test_close_is_off_without_close_m_and_the_card_can_narrow_it(self):
+        for over in ({}, {'close_m': 'x'}, {'close_m': True}, {'close_m': 0}):
+            with self.subTest(over=over):
+                rig = BaRig(deaths=0, **over)
+                rig.see(dist=1, route_bearing=0.0)
+                self.assertFalse(rig.can())
+        for over, dist, bearing, want in (({'close_deg': 30}, 15, 30.0, True), ({'close_deg': 30}, 15, 31.0, False),
+                                          ({'near_m': 10}, 12, 0.0, False)):    # near_m은 close에도 걸린다
+            with self.subTest(over=over, bearing=bearing):
+                rig = BaRig(deaths=0, close_m=15, **over)
+                rig.see(dist=dist, route_bearing=bearing)
+                self.assertIs(rig.can(), want)
+
+    def test_close_is_the_first_reason(self):
+        rig = BaRig(deaths=1, close_m=15)
+        rig.see(dist=15)
+        self.assertTrue(rig.can())
+        rig.begin()
+        self.assertEqual(rig.kinds('breakaway_start')[0]['why'], 'close')
+
+    def test_close_still_waits_for_the_gap_and_max_per_combat(self):
+        rig = BaRig(deaths=0, close_m=15)
+        rig.started(dist=15)
+        rig.leaf.halt(rig.make_ctx())
+        self.assertFalse(rig.can())
+        rig.see(19_900, dist=15)
+        self.assertFalse(rig.can())
+        rig.see(100, dist=15)
+        self.assertTrue(rig.can())
+        rig.begin()
+        rig.leaf.halt(rig.make_ctx())
+        rig.see(60_000, dist=15)
+        self.assertFalse(rig.can())                      # 전투마다 2번
+
     def test_no_retreat_in_a_combat_that_broke_away(self):
         rig = BaRig()
         rig.see()
@@ -519,9 +575,31 @@ class BreakawayLeafTest(unittest.TestCase):
         status, sent = rig.go(enemy_seen=True)
         self.assertIs(status, S)
         self.assertEqual(set(sent), RELEASE)
-        self.assertEqual(rig.kinds('breakaway_end'), [{'reason': 'done', 'ms': 3000, 'strafes': 0}])
+        self.assertEqual(rig.kinds('breakaway_end'), [{'reason': 'done', 'ms': 3000, 'strafes': 0, 'jumps': 0}])
         self.assertEqual({i.tag for i in rig.all_sent}, {'breakaway'})
         rig.assert_no_fire(self)
+
+    def test_breakthrough_on_the_blackboard_from_the_start_to_the_end(self):
+        rig = BaRig(run_ms=3000)
+        rig.see()
+        self.assertTrue(rig.can())
+        self.assertIsNone(rig.bb.get('breakthrough'))    # 조건만으로는 쓰지 않는다
+        t0 = rig.now()
+        rig.begin()
+        started = {'active': True, 'until_ns': t0 + 4000 * MS}       # 시작 + (run_ms + 1000) ms
+        self.assertEqual(rig.bb.get('breakthrough'), started)
+        self.assertIsInstance(rig.bb.get('breakthrough')['until_ns'], int)
+        status = rig.run_tick()[0]
+        while status is R:
+            self.assertEqual(rig.bb.get('breakthrough'), started)
+            status = rig.go()[0]
+        self.assertIs(status, S)
+        self.assertEqual(rig.bb.get('breakthrough'), {'active': False, 'until_ns': rig.now()})
+        rig = BaRig()
+        rig.started()
+        rig.see(500)
+        rig.leaf.halt(rig.make_ctx())
+        self.assertEqual(rig.bb.get('breakthrough'), {'active': False, 'until_ns': rig.now()})
 
     def test_a_route_behind_turns_first_and_runs_once_it_is_ahead(self):
         rig = BaRig()
@@ -557,6 +635,7 @@ class BreakawayLeafTest(unittest.TestCase):
         self.assertIs(status, F)
         self.assertEqual(set(sent), RELEASE)
         self.assertEqual(rig.kinds('breakaway_end')[-1]['reason'], 'route_lost')
+        self.assertEqual(rig.bb.get('breakthrough'), {'active': False, 'until_ns': rig.now()})
 
     def strafe_log(self, rig, ticks=40, **kw) -> list:
         """(시작 뒤 ms, 보낸 의도) 목록. 시작 틱이 0이다."""
@@ -569,46 +648,142 @@ class BreakawayLeafTest(unittest.TestCase):
             log.append((int((rig.now() - t0) / MS), sent))
         return log
 
-    def test_a_stall_strafes_toward_the_open_side_and_runs_again(self):
+    def test_a_stall_jumps_first_then_strafes_toward_the_open_side_and_jumps_again(self):
         for left, right, key in ((0.8, 0.2, 'a'), (0.2, 0.8, 'd'), (0.5, 0.7, 'd')):   # 차가 SIDE_MARGIN 0.2면 트인 쪽
             with self.subTest(key=key):
                 rig = BaRig()
-                log = dict(self.strafe_log(rig, left=left, right=right))
+                log = dict(self.strafe_log(rig, 70, left=left, right=right))
                 self.assertEqual(set(log[1400]), RUN)
-                self.assertEqual(log[1500], [('release', 'w'), ('release', 'shift'), ('hold', key)])
-                self.assertEqual(log[2200], [('hold', key)])
-                self.assertEqual(log[2300], [('release', key), ('hold', 'w'), ('hold', 'shift')])
-                self.assertEqual(set(log[3700]), RUN)    # 옆걸음 끝에서 stall_rearm_ms 안
-                self.assertIn(('hold', key), log[3800])
+                self.assertEqual(log[1500], JUMP)        # 전진·달리기 유지, 옆걸음 없음
+                self.assertEqual(set(log[1600]), RUN)
+                self.assertEqual(set(log[2900]), RUN)    # 점프에서 stall_rearm_ms 안
+                self.assertEqual(log[3000], [('release', 'w'), ('release', 'shift'), ('hold', key)])
+                self.assertEqual(log[3700], [('hold', key)])
+                self.assertEqual(log[3800], [('release', key), ('hold', 'w'), ('hold', 'shift')])
+                self.assertEqual(set(log[5200]), RUN)    # 옆걸음 끝에서 stall_rearm_ms 안
+                self.assertEqual(log[5300], JUMP)
+                self.assertEqual(set(log[6700]), RUN)
+                self.assertIn(('hold', key), log[6800])
                 rig.leaf.halt(rig.make_ctx())
-                self.assertEqual(rig.kinds('breakaway_end')[-1]['strafes'], 2)
+                end = rig.kinds('breakaway_end')[-1]
+                self.assertEqual((end['jumps'], end['strafes']), (2, 2))
+                self.assertEqual([(i.key, i.ms, i.tag) for i in rig.all_sent if i.kind == 'tap'],
+                                 [('space', 80, 'breakaway')] * 2)
                 rig.assert_no_fire(self)
+
+    def test_a_stall_at_a_low_obstacle_rail_or_drum_jumps_then_strafes_and_ends_stalled_after_stall_max(self):
+        # 67차 20261206-012037: 주황 난간 앞에서 돌파 두 번이 옆걸음 5번씩 하고도 목표 거리 60 m가 줄지 않았다
+        # 68차 20261206-012951: 첫 돌파가 50 -> 20 m까지 간 뒤 드럼통에 막혔다. 낮은 장애물을 점프로 넘는지는 실게임에서만 잰다
+        rig = BaRig()
+        log = dict(self.strafe_log(rig, 90))             # 계속 막힘
+        self.assertEqual(log[1500], JUMP)                                                # 막힘 -> 점프
+        self.assertEqual(log[3000], [('release', 'w'), ('release', 'shift'), ('hold', 'a')])    # 그래도 막힘 -> 옆걸음
+        self.assertEqual(log[5300], JUMP)
+        self.assertEqual(log[6800], [('release', 'w'), ('release', 'shift'), ('hold', 'd')])
+        status, sent = rig.stalled()                     # 9100: 상한 4번 뒤 또 막힘
+        self.assertIs(status, F)
+        self.assertEqual(set(sent), RELEASE)
+        self.assertEqual(rig.kinds('breakaway_end'), [{'reason': 'stalled', 'ms': 9100, 'strafes': 2, 'jumps': 2}])
+        self.assertEqual(rig.bb.get('breakthrough'), {'active': False, 'until_ns': rig.now()})
+        self.assertFalse(rig.bb.get('combat_breakaway')['running'])
+        self.assertIs(rig.run_tick()[0], F)
+        rig.assert_no_fire(self)
+
+    def test_a_seen_release_does_not_clear_the_stall_count(self):
+        rig = BaRig(stall_max=2)
+        rig.started()
+        for t in range(100, 5600, 100):                  # 1500 점프, 3000~4000 풀림, 4100 다시 점프부터
+            status, sent = rig.stalled(flag=not 3000 <= t <= 4000)
+            self.assertIs(status, R)
+            if t == 4100:
+                self.assertEqual(sent, JUMP)
+        self.assertIs(rig.stalled()[0], F)               # 5600
+        self.assertEqual(rig.kinds('breakaway_end'), [{'reason': 'stalled', 'ms': 5600, 'strafes': 0, 'jumps': 2}])
+
+    def test_a_wrong_stall_max_takes_the_default(self):
+        for bad in (0, 'x', True, 1.5):
+            with self.subTest(bad=bad):
+                log = dict(self.strafe_log(BaRig(stall_max=bad), 31))        # 두 번째 대응도 돈다
+                self.assertIn(('hold', 'a'), log[3000])
+
+    def test_the_jump_takes_the_card_ms(self):
+        rig = BaRig()
+        rig.card._controls['jump'] = {'key': 'space', 'ms': 120}
+        self.strafe_log(rig, 15)
+        self.assertEqual([i.ms for i in rig.all_sent if i.kind == 'tap'], [120])
+
+    def test_a_seen_release_after_the_rearm_starts_with_a_jump_again(self):
+        strafe = [('release', 'w'), ('release', 'shift'), ('hold', 'a')]
+        def free(first, last):
+            return {t: {'flag': False} for t in range(first, last + 100, 100)}
+
+        # 점프는 1500 ms, 재무장은 3000 ms에 끝난다. (그 시각의 신호(없으면 막힘), 다음 막힘의 시각, 그때 보내는 것)
+        cases = (('released', free(3000, 4000), 4100, JUMP),                 # stall_ms(1000) 이어진 False
+                 ('one_tick', free(3000, 3000), 3100, strafe),               # 흔들림의 순간 False
+                 ('too_short', free(3000, 3900), 4000, strafe),
+                 ('unknown_between', {**free(3000, 4600), 3600: {'flag': None}}, 4700, strafe),
+                 ('stalled_between', {**free(3000, 4600), 3600: {'ms': 100}}, 4700, strafe),   # True(짧은 막힘)
+                 ('within_rearm', free(1600, 2900), 3000, strafe))
+        for name, over, when, want in cases:
+            with self.subTest(name):
+                rig = BaRig()
+                rig.started()
+                log = {t: rig.stalled(**over.get(t, {}))[1] for t in range(100, when + 100, 100)}
+                self.assertEqual(log[1500], JUMP)
+                self.assertEqual(log[when], want)
+
+    def test_without_a_jump_key_it_strafes_at_once(self):
+        rig = BaRig(jump=False)
+        log = dict(self.strafe_log(rig))
+        self.assertEqual(log[1500], [('release', 'w'), ('release', 'shift'), ('hold', 'a')])
+        self.assertIn(('hold', 'd'), log[3800])
+        rig.leaf.halt(rig.make_ctx())
+        end = rig.kinds('breakaway_end')[-1]
+        self.assertEqual((end['jumps'], end['strafes']), (0, 2))
+
+    def test_without_strafe_keys_it_keeps_jumping(self):
+        rig = BaRig()
+        del rig.card._controls['left'], rig.card._controls['right']
+        log = dict(self.strafe_log(rig, 31))
+        self.assertEqual(log[1500], JUMP)
+        self.assertEqual(set(log[3000]), RUN)            # 옆걸음 차례: 키가 없어 달린다
+        self.assertEqual(log[3100], JUMP)
+
+    def test_a_refused_jump_ends_refused(self):
+        rig = BaRig()
+        self.strafe_log(rig, 14)
+        rig.refuse = {'tap'}
+        status, sent = rig.stalled()
+        self.assertIs(status, F)
+        self.assertEqual(sent[:3], JUMP)
+        self.assertEqual(set(sent[3:]), RELEASE)
+        self.assertEqual(rig.kinds('breakaway_end')[-1], {'reason': 'refused', 'ms': 1500, 'strafes': 0, 'jumps': 1})
 
     def test_unknown_or_close_sides_alternate_from_the_left(self):
         for left, right in ((None, None), (0.5, 0.5), (0.5, 0.65), (None, 0.9)):
             with self.subTest(left=left):
-                log = dict(self.strafe_log(BaRig(), left=left, right=right))
-                self.assertIn(('hold', 'a'), log[1500])
-                self.assertIn(('hold', 'd'), log[3800])
+                log = dict(self.strafe_log(BaRig(), 70, left=left, right=right))
+                self.assertIn(('hold', 'a'), log[3000])
+                self.assertIn(('hold', 'd'), log[6800])
 
-    def test_no_strafe_without_a_long_enough_stall_or_the_keys(self):
-        cases = {'short': ({}, {'ms': 900}), 'moving': ({}, {'flag': False}), 'unknown': ({}, {'ms': None}),
-                 'no_keys': ({'drop': True}, {})}
-        for name, (setup, kw) in cases.items():
+    def test_no_jump_or_strafe_without_a_long_enough_stall_or_the_keys(self):
+        cases = {'short': ((), {'ms': 900}), 'moving': ((), {'flag': False}), 'unknown': ((), {'ms': None}),
+                 'no_keys': (('left', 'right', 'jump'), {})}
+        for name, (drop, kw) in cases.items():
             with self.subTest(name):
                 rig = BaRig()
-                if setup:
-                    del rig.card._controls['left'], rig.card._controls['right']
-                for _, sent in self.strafe_log(rig, 25, **kw):
+                for control in drop:
+                    del rig.card._controls[control]
+                for _, sent in self.strafe_log(rig, 40, **kw):
                     self.assertEqual(set(sent), RUN)
 
     def test_end_conditions_apply_during_a_strafe(self):
         rig = BaRig()
-        self.strafe_log(rig, 16)
+        self.strafe_log(rig, 31)
         status, sent = rig.go(combat=False)
         self.assertIs(status, F)
         self.assertEqual(sent, [('release', 'a')])
-        self.assertEqual(rig.kinds('breakaway_end')[-1], {'reason': 'combat_off', 'ms': 1700, 'strafes': 1})
+        self.assertEqual(rig.kinds('breakaway_end')[-1], {'reason': 'combat_off', 'ms': 3200, 'strafes': 1, 'jumps': 1})
 
     def test_each_end_reason_releases(self):
         def objective(r):
@@ -636,6 +811,7 @@ class BreakawayLeafTest(unittest.TestCase):
                 self.assertTrue(RELEASE <= set(sent))
                 self.assertEqual(rig.kinds('breakaway_end')[-1]['reason'], reason)
                 self.assertFalse(rig.bb.get('combat_breakaway')['running'])
+                self.assertEqual(rig.bb.get('breakthrough'), {'active': False, 'until_ns': rig.now()})
                 self.assertIs(rig.run_tick()[0], F)
                 rig.assert_no_fire(self)
         rig = BaRig()
@@ -680,8 +856,8 @@ class FireHoldTest(unittest.TestCase):
 class TaskMissionTreeTest(unittest.TestCase):
     """실제 task_mission 트리: 돌파는 교전·물러나기·자리 옮기기보다 앞이다. 전투 시작 0 ms, 무기는 이미 꺼냈다."""
 
-    def make(self, retreats_used=False) -> BaRig:
-        rig = BaRig(deaths=0, run_ms=2000)
+    def make(self, retreats_used=False, **over) -> BaRig:
+        rig = BaRig(deaths=0, run_ms=2000, **over)
         rig.card._mission['retreat']['relocate'] = dict(RELOCATE)
         registry = default_registry()
         register_runtime_leaves(registry)
@@ -743,13 +919,122 @@ class TaskMissionTreeTest(unittest.TestCase):
                 for _ in range(3):                       # 다음 틱부터는 돌파의 달리기만 나간다
                     self.assertEqual(self.go(rig)[1], self.HOLDS)
 
+    def test_a_running_close_breakaway_is_not_replaced_by_the_retreat(self):
+        near = {'dist': 15, 'route_bearing': 10.0}
+        rig = self.make(close_m=15)
+        rig.see(**near)
+        self.assertTrue(retreat_ready(rig.make_ctx()))   # 해골·갈매기표·마름모가 없다: 돌파가 없으면 물러날 상황이다
+        for _ in range(15):
+            status, sent = self.go(rig, **near)
+            self.assertIs(status, R)
+            self.assertEqual([i for i in sent if i[0] == 'hold'], self.HOLDS)
+            self.assertFalse(retreat_ready(rig.make_ctx()))
+        self.assertEqual([d['why'] for d in rig.kinds('breakaway_start')], ['close'])
+        self.assertEqual(rig.kinds('breakaway_end'), [])
+        self.assertEqual(rig.kinds('retreat_start'), [])
+        rig = self.make()                                # 대조군: close_m이 없으면 물러나기가 잡는다
+        self.go(rig, **near)
+        self.assertEqual(rig.kinds('breakaway_start'), [])
+        self.assertEqual(len(rig.kinds('retreat_start')), 1)
+
+    def test_the_first_ticks_of_a_combat_go_to_the_close_breakaway_not_the_retreat(self):
+        # 65차: combat_start 직후. 첫 틱은 앞선 무기 꺼내기 가지이고 그다음 틱부터 돌파다
+        rig = self.make(close_m=15)
+        rig.bb.set('combat_retreat', None)
+        _, sent = self.go(rig, dist=10)
+        self.assertEqual(sent, [('tap', 'mouse_left', 'draw')])
+        for _ in range(5):
+            status, sent = self.go(rig, dist=10)
+            self.assertIs(status, R)
+            self.assertEqual(sent, self.HOLDS)
+        self.assertEqual([d['why'] for d in rig.kinds('breakaway_start')], ['close'])
+        self.assertEqual(rig.kinds('retreat_start'), [])
+
+
+class RootStuckTest(unittest.TestCase):
+    """실제 루트 트리(build_root): 돌파가 켜져 있는 동안 bb.stuck이 서도 unstuck이 돌파를 끊지 않는다(012037)."""
+
+    BACK = ('hold', 's', 'back')                         # unstuck 사다리의 첫 칸
+
+    def make(self):
+        rig = BaRig(deaths=0, run_ms=2000, close_m=15)
+        rig.card._controls['back'] = {'key': 's'}
+        rig.card.budget_ms = rig.card.default_action = lambda cls: None
+        rig.card.minimap_route = rig.card.explorer = lambda: None
+        rig.stopped = lambda: False
+        rig.bb.set('goal', {'type': 'mission'})
+        rig.bb.set('combat_retreat', {'episode': 0, 'retreats': 0, 'drawn': True, 'running': False, 'heals': 0,
+                                      'heal_slot': 0, 'heal_last_ns': None, 'heal_last_hp': None, 'heal_armed': False})
+        registry = default_registry()
+        for register in (register_runtime_leaves, register_skill_leaves, register_landmark_leaves,
+                         register_route_leaves, register_combat_leaves):
+            register(registry)
+        library = dict(trees.core_library(rig.card))
+        library.update(mission_library(rig.card))
+        spec = trees.build_root(rig.card, library, task_subtrees={'mission': 'task_mission'})
+        self.assertEqual(validate_tree(spec, registry, library), [])
+        rig.node = load_tree(spec, registry, library)
+        return rig
+
+    @staticmethod
+    def go(rig):
+        return TaskMissionTreeTest.go(rig, dist=15)
+
+    def test_a_running_breakaway_is_not_cut_and_unstuck_runs_after_it(self):
+        rig = self.make()
+        self.go(rig)
+        self.assertEqual(len(rig.kinds('breakaway_start')), 1)
+        rig.bb.set('stuck', True)
+        for _ in range(19):
+            status, sent = self.go(rig)
+            self.assertIs(status, R)
+            self.assertEqual(sent, TaskMissionTreeTest.HOLDS)
+        self.assertEqual(rig.kinds('breakaway_end'), [])
+        self.go(rig)
+        self.assertEqual([d['reason'] for d in rig.kinds('breakaway_end')], ['done'])
+        _, sent = self.go(rig)
+        self.assertIn(self.BACK, sent)
+
+    def test_unstuck_runs_once_until_ns_has_passed(self):
+        rig = self.make()
+        self.go(rig)
+        rig.bb.set('stuck', True)
+        rig.bb.set('breakthrough', {'active': True, 'until_ns': rig.now()})      # 다음 틱에는 지난 시각이다
+        _, sent = self.go(rig)
+        self.assertIn(self.BACK, sent)
+        self.assertEqual([d['reason'] for d in rig.kinds('breakaway_end')], ['halted'])
+
+    def test_the_condition_reads_stuck_and_breakthrough(self):
+        rig = BaRig()
+        rig.see()
+        now = rig.now()
+        for stuck, through, want in (
+                (False, None, False), (None, None, False), (True, None, True),
+                (True, {'active': False, 'until_ns': now + MS}, True), (True, {'active': True, 'until_ns': now + 1}, False),
+                (True, {'active': True, 'until_ns': now}, True), (False, {'active': True, 'until_ns': now + 1}, False)):
+            with self.subTest(stuck=stuck, through=through):
+                rig.bb.set('stuck', stuck)
+                rig.bb.set('breakthrough', through)
+                self.assertIs(stuck_outside_breakaway(rig.make_ctx()), want)
+
+    def test_only_a_card_with_the_section_changes_the_stuck_branch(self):
+        def stuck_branch(card):
+            children = trees.build_root(card, trees.core_library(card))['children']
+            return next(c for c in children if c.get('name') == 'stuck')
+
+        card = self.make().card
+        self.assertEqual(stuck_branch(card), guard('stuck', cond('stuck_outside_breakaway'), subtree('unstuck')))
+        del card._mission['retreat']['breakaway']
+        self.assertEqual(stuck_branch(card), guard('stuck', cond('bb_true', path='stuck'), subtree('unstuck')))
+
 
 class WiringTest(unittest.TestCase):
     def test_cyberpunk_card_has_the_route_breakaway_branch_before_combat(self):
         card = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
         section = dict(card.mission()['retreat']['breakaway'])
         section.pop('note')
-        self.assertEqual(section, {'near_m': 80, 'run_ms': 15000, 'max_per_combat': 2})   # deaths 없음: combat_death만
+        self.assertEqual(section, {'near_m': 80, 'run_ms': 15000, 'max_per_combat': 2,
+                                   'close_m': 15, 'close_deg': 60, 'stall_max': 4})   # deaths 없음: combat_death만. R17
         children = mission_library(card)['task_mission']['children']
         by_name = {c['name']: c for c in children}
         self.assertEqual(by_name['mission_breakaway'],
