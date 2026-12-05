@@ -888,7 +888,7 @@ class ReticleRedStreakTest(unittest.TestCase):
 
 class ReticleLastTest(unittest.TestCase):
     """12-05 Head U5d: 57차 20261205-224529는 조준선 청록이 프레임마다 깜박였다(243.10 청록, 243.20~243.53 모름, 243.63 청록, 243.73 모름).
-    bb.reticle_last는 마지막 청록·빨강 판독 {'state', 'frame_id', 't_ns'}이다. 모름·신호 없음은 앞 값을 두고, gameplay 밖·나쁜 frame_id는 지운다."""
+    bb.reticle_last는 마지막 청록·빨강 판독 {'state', 'frame_id', 't_ns', 'n'(빨강 연속 수, U5e)}이다. 모름·신호 없음은 앞 값을 두고, gameplay 밖·나쁜 frame_id는 지운다."""
 
     NEW, ABSENT = object(), object()
 
@@ -915,7 +915,15 @@ class ReticleLastTest(unittest.TestCase):
         for state in ('cyan', 'red'):
             with self.subTest(state=state):
                 self.feed(state=state)
-                self.assertEqual(self.last(), {'state': state, 'frame_id': self.frame, 't_ns': self.r.t})
+                self.assertEqual(self.last(), {'state': state, 'frame_id': self.frame, 't_ns': self.r.t, 'n': 0})
+
+    def test_n_is_the_red_run_at_that_reading(self):
+        # U5e: mission_combat이 교전 사이의 빨강이 이어졌는지 본다. 모름은 앞 판독을 두지만 연속은 끊는다
+        for state, n in (('red', 1), ('red', 2), ('unknown', 2), ('red', 1), ('cyan', 0), ('red', 1)):
+            self.feed(state=state, combat=True)
+            self.assertEqual(self.last()['n'], n, state)
+        self.feed(state='red', combat=False)                                # 전투 밖 빨강은 연속이 아니다
+        self.assertEqual(self.last()['n'], 0)
 
     def test_combat_signal_does_not_matter(self):
         for combat in (True, False, None):

@@ -1093,6 +1093,7 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
             for k in ('fire_interval_ms', 'align_deg', 'turn_gain', 'max_pitch_deg', 'engage_ms', 'yield_ms', 'lost_ms',
                       'cyan_grace_ms'):
                 pos(name, sec, k, False)
+            pos(name, sec, 'cyan_unlock_streak', True)
             if 'pitch_scale' in sec and (not _num(sec['pitch_scale']) or sec['pitch_scale'] == 0):
                 out.append(f'{w}.combat.pitch_scale: 0이 아닌 숫자여야 함(음수면 세로가 뒤집힘)')
             rr = sec.get('reticle_red')

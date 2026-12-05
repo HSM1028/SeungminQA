@@ -1,6 +1,7 @@
 """화면 탐색 연결 시험. 카드의 map.explorer가 visual일 때만 새 지각(신호·깊이)과 새 탐색 잎이 조립되는지 본다
 (깊이 지각만은 perception.depth 절이 있으면 지도 없이도 켜진다. DepthWithoutMapTest).
 가상 게임과 가짜 깊이 지각만 쓴다(torch 없이 돈다)."""
+import copy
 import json
 import threading
 import unittest
@@ -9,9 +10,11 @@ from pathlib import Path
 from agent.bt import validate_tree
 from agent.contracts import EVENT_DATA
 from agent.perception.depth import DepthPerception
+from agent.perception.motion import MotionTracker
 from agent.runtime import trees
 from agent.runtime.agent import Agent
 from agent.tests.simgame import FakeClock, SimGame, sim_card
+from agent.tests.test_minimap_route import SPEC as MINIMAP_SPEC
 from agent.timeline.bus import TimelineBus
 from agent.world.gamecard import GameCard, validate_card
 from agent.world.spatial import OPEN_MIN
@@ -230,7 +233,7 @@ class DepthWithoutMapTest(unittest.TestCase):
         rig = Rig(depth_only_card(), depth=None)
         act = rig.agent.actuator
         yaw = rig.agent.depth._yaw
-        self.assertEqual(yaw(), (0.0, act.last_look_ns, False))
+        self.assertEqual(yaw(), (0.0, act.last_look_ns, False, (None, False)))
         act._held['w'] = rig.clock() + 10 ** 9                       # forward 키를 누르고 있다
         act._look_dx_total = 200
         got = yaw()
@@ -264,6 +267,31 @@ class DepthWithoutMapTest(unittest.TestCase):
 
         act.held = always_fails
         self.assertIs(yaw()[2], False)                               # 다시 읽어도 실패하면 안 움직인다고 본다
+
+    def test_yaw_provider_maps_held_keys_to_the_move_direction(self):
+        card = sim_card()
+        card['perception'] = {'depth': {}}
+        card['controls']['sprint'] = {'key': 'shift'}
+        rig = Rig(GameCard.from_dict(card), depth=None)
+        act = rig.agent.actuator
+        yaw = rig.agent.depth._yaw
+        table = ((('d',), (90.0, False)), (('a',), (-90.0, False)), (('s',), (180.0, False)),
+                 (('w', 'd'), (45.0, False)), (('w', 's'), (None, False)), (('shift',), (None, True)),
+                 (('w', 'shift'), (0.0, True)))
+        for keys, want in table:
+            with self.subTest(keys=keys):
+                act._held.clear()
+                for key in keys:
+                    act._held[key] = rig.clock() + 10 ** 9
+                self.assertEqual(yaw()[3], want)
+
+    def test_a_minimap_route_section_adds_a_motion_tracker_with_its_roi(self):
+        card = sim_card()
+        card['perception'] = {'depth': {}, 'minimap_route': copy.deepcopy(MINIMAP_SPEC)}
+        motion = Rig(GameCard.from_dict(card), depth=None).agent.depth._motion
+        self.assertIsInstance(motion, MotionTracker)
+        self.assertEqual(motion._roi, tuple(MINIMAP_SPEC['roi']))
+        self.assertIsNone(Rig(depth_only_card(), depth=None).agent.depth._motion)
 
     def test_no_look_units_means_no_yaw_provider(self):
         card = sim_card()

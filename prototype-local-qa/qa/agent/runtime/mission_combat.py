@@ -76,12 +76,19 @@ EngageChevron도 같은 길이다.
 _judge가 _turn을 부른다. 진짜 적이 2~3도 비껴 있으면 조준을 마저 맞춰 빨강이 된 뒤 쏜다). FINE 안이면 지금처럼 cyan으로 끝난다(_finish의 cyan_halt도 같은
 기준). 엄폐물 판정(_at_cover의 FINE 안 닫기, _judge의 cyan 끝, _finish의 cyan_halt)은 지금 관측이 청록일 때만 한다(_cyan_now): 붙든 청록만으로 끝내면
 combat_cyan_end_ns가 찍혀 시점 회전 없이 걸어 들어온 정당한 표적까지 cyan_grace_ms 동안 막힌다(리뷰 P2). 교전 잎은 _cyan_lock을 둔다: _judge가 표적이 align_deg 안인 관측에서
-청록(지금 또는 붙든)을 한 번이라도 보면 켜지고(먼 표적으로 돌기 전 배경 청록은 표적과 무관해 잠그지 않는다) 지금 관측이 'red'일 때만 풀린다. 잎이 낸 회전(미세 조준·세로 되돌리기)은 last_look_ns를 청록 프레임보다 늦게 만들어 붙든
+청록(지금 또는 붙든)을 한 번이라도 보면 켜지고(먼 표적으로 돌기 전 배경 청록은 표적과 무관해 잠그지 않는다) 이어진 빨강(아래 U5e)일 때만 풀린다. 잎이 낸 회전(미세 조준·세로 되돌리기)은 last_look_ns를 청록 프레임보다 늦게 만들어 붙든
 청록을 풀므로(실제 런타임은 캡처 -> 판단 -> 송신이라 늘 그렇다, 리뷰 P1) 이 잠금이 그 뒤를 잇는다. 잠금은 bb.combat_cyan_lock{'episode', 't_ns'}에도 써서
 (_set_cyan_lock) 같은 전투 안에서 CYAN_HOLD_MS 동안 다음 교전에도 잇는다(_cyan_locked): 앞 교전이 cyan으로 끝나며 세로를 되돌리면 붙든 청록이 풀려 다음 교전
-첫 모름 틱에 쏘았다(리뷰 P1 교전 경계). 지금 'red'면 둘 다 풀린다. 지금 'cyan'이면 FINE 안은 cyan 끝, FINE 밖은 미세 조준하고
+첫 모름 틱에 쏘았다(리뷰 P1 교전 경계). 이어진 빨강이면 둘 다 풀린다. 지금 'cyan'이면 FINE 안은 cyan 끝, FINE 밖은 미세 조준하고
 보낼 move가 없으면(세로 상한 등) cyan 끝이다(리뷰 P2-1). 지금 모름·없음이고 잠금이나 붙든 청록이면 쏘지 않는다: FINE 밖은 미세 조준(보낼 move가 없으면 기다림),
-FINE 안은 기다린다(쏘지도 끝내지도 않고 budget·lost·가드가 끝을 정한다). 지금 'red'면 잠금을 풀고 쏜다. fire_chevron 사건은 끝에 발사 틱의 reticle_state('none'이면 신호 없음)를 낸다. fire_reticle_red는 지금 관측이 빨강일 때만 쏘므로 그대로다.
+FINE 안은 기다린다(쏘지도 끝내지도 않고 budget·lost·가드가 끝을 정한다). fire_chevron 사건은 끝에 발사 틱의 reticle_state('none'이면 신호 없음)를 낸다. fire_reticle_red는 지금 관측이 빨강일 때만 쏘므로 그대로다.
+이어진 빨강으로만 잠금 풀기(Head 12-05 U5e): 59차는 조준선이 100 ms 안에 빨강과 청록으로 깜박여 청록 잠금이 빨강 한 관측에 풀리고 갈매기표·교전 발사가
+청록 위로 나갔다. 잠금(_cyan_lock 또는 _cyan_locked)이 켜져 있으면 지금 관측이 'red'이고 bb.reticle_red_streak의 frame_id가 지금 obs.frame_id이며
+n이 카드 mission.combat.cyan_unlock_streak(기본 CYAN_UNLOCK_STREAK=2) 이상일 때(_red_unlocks)만 풀고 쏜다. 그에 못 미치는 빨강은 잠긴 모름과 같다
+(FINE 안은 기다리고 밖은 미세 조준). 교전 사이에는 bb.reticle_last가 잠근 뒤에 찍힌 'red'이고 그 판독의 연속 수 n이 같은 수 이상이어야 _cyan_locked가
+거짓이다(모름이 끼면 모니터의 연속 수가 다시 1부터다). 가드가 먼저 닫힌 cyan 끝(halt의 cyan_halt)도 잠금을 켠다: 트리에서는 FINE 안 청록이 잎의
+_judge에 닿지 않아, 켜지 않으면 다음 교전이 빨강 한 관측에 쏜다. 잠금이 없으면 지금처럼 빨강 한 관측에 쏜다. cyan_unlock_streak 1이면 U5d 동작
+그대로다(빨강 한 관측에 풀리고 cyan_halt는 잠그지 않는다).
 탄약 문(Head 12-05 U5 탄약): 43차 탄약이 빈 뒤에도 발사를 163발 눌렀고, 44차는 73발 중 64발이 청록이었다. 카드에 perception.ammo가
 있으면 지각이 ammo_mag·ammo_reserve·ammo_empty·ammo_low를 내고, MissionMonitor가 gameplay에서 같은 (mag, reserve) 읽기가 AMMO_CONFIRM_READS 관측
 이어지면 bb.ammo_confirmed {'mag','reserve','t_ns'}로 확정해 (0,0)이면 bb.ammo_empty=True(아니면 False)를, 확정이 mag 0·reserve > 0으로 새로
@@ -131,6 +138,7 @@ CYAN_GRACE_MS = 2500                                  # cyan으로 끝난 뒤 �
 CYAN_HOLD_MS = 2000                                   # 마지막 청록 판독을 이 안에서는 모름 틱에도 청록으로 붙든다(57차 20261205-224529 243.3·243.6·244.3·150.1초 청록-모름 깜박임)
 FINE_ALIGN_DEG = 1.0                                  # 청록에서 표적이 이 안이면 엄폐물로 보고 끝낸다, 밖이면 미세 조준한다(57차 2~3도 비킨 작은 적)
 RETICLE_STREAK = 2                                    # 조준선 빨강이 이어져야 쏘는 관측 수의 기본값(U5c, 카드 mission.combat.reticle_red.streak)
+CYAN_UNLOCK_STREAK = 2                                # 청록 잠금을 푸는 데 필요한 빨강 연속 관측 수의 기본값(U5e, 카드 mission.combat.cyan_unlock_streak)
 MIN_TAP_MS, MAX_TAP_MS = 20, 6000
 FRAME_FRESH_MS = 200                                  # 루트 blind 가지(trees.py frame_stale ms=200)와 같은 기준
 
@@ -175,6 +183,9 @@ def _config(ctx) -> Optional[dict]:
     if isinstance(reticle, dict):
         streak = reticle.get('streak', RETICLE_STREAK)
         reticle_streak = int(streak) if _finite(streak) and streak >= 1 and streak == int(streak) else RETICLE_STREAK
+    unlock = section.get('cyan_unlock_streak', CYAN_UNLOCK_STREAK)
+    if not _finite(unlock) or unlock < 1 or unlock != int(unlock):
+        unlock = CYAN_UNLOCK_STREAK
     pitch_scale = section.get('pitch_scale', DEFAULT_PITCH_SCALE)
     if not _finite(pitch_scale) or pitch_scale == 0:
         pitch_scale = DEFAULT_PITCH_SCALE
@@ -191,6 +202,7 @@ def _config(ctx) -> Optional[dict]:
         'lost_ms': _pos(section, 'lost_ms', DEFAULT_LOST_MS),
         'cyan_grace_ms': _pos(section, 'cyan_grace_ms', CYAN_GRACE_MS),
         'reticle_streak': reticle_streak,
+        'cyan_unlock_streak': int(unlock),
     }
 
 
@@ -280,9 +292,10 @@ def _cyan_held(ctx) -> bool:
     return not (_finite(looked) and looked > t_ns)
 
 
-def _cyan_locked(ctx) -> bool:
+def _cyan_locked(ctx, cfg: dict) -> bool:
     """전투 단위 청록 잠금(bb.combat_cyan_lock {'episode', 't_ns'}, 리뷰 P1 교전 경계): 같은 전투(bb.combat_since_ns)이고 마지막으로 잠근 뒤
-    CYAN_HOLD_MS가 안 지났고, 그 뒤에 찍힌 빨강 판독(bb.reticle_last)이 없다. 교전 잎의 _cyan_lock은 교전마다 지워지고 앞 교전의 세로 되돌리기가 붙든 청록을 풀므로, 다음 교전의 첫 모름 틱을 이것이 막는다."""
+    CYAN_HOLD_MS가 안 지났고, 마지막 판독(bb.reticle_last)이 그 뒤에 찍힌 이어진 빨강(연속 수 n이 cyan_unlock_streak 이상, 그 값이 1이면 빨강이면 된다, U5e)이
+    아니다. 교전 잎의 _cyan_lock은 교전마다 지워지고 앞 교전의 세로 되돌리기가 붙든 청록을 풀므로, 다음 교전의 첫 모름 틱을 이것이 막는다."""
     bb = getattr(ctx, 'bb', None)
     lock = bb.get('combat_cyan_lock') if bb is not None else None
     if not isinstance(lock, dict) or not _finite(lock.get('t_ns')):
@@ -291,8 +304,25 @@ def _cyan_locked(ctx) -> bool:
     episode = int(since) if _finite(since) else None
     if lock.get('episode') != episode or not 0 <= (ctx.now_ns - lock['t_ns']) / 1e6 <= CYAN_HOLD_MS:
         return False
-    last = bb.get('reticle_last')                     # 교전 사이에 모니터만 본 빨강도 잠금을 푼다(리뷰 P3)
-    return not (isinstance(last, dict) and last.get('state') == 'red' and _finite(last.get('t_ns')) and last['t_ns'] > lock['t_ns'])
+    last = bb.get('reticle_last')                     # 교전 사이에 모니터만 본 이어진 빨강도 잠금을 푼다(리뷰 P3, U5e)
+    need = cfg['cyan_unlock_streak']                  # 잠금은 빨강이 아닌 관측에서 켜지므로 그 뒤 빨강의 연속은 모두 잠근 뒤에 생겼다
+    return not (isinstance(last, dict) and last.get('state') == 'red' and _finite(last.get('t_ns')) and last['t_ns'] > lock['t_ns']
+                and (need <= 1 or (_finite(last.get('n')) and last['n'] >= need)))
+
+
+def _red_unlocks(ctx, cfg: dict) -> bool:
+    """지금 관측의 조준선 빨강이 청록 잠금을 풀 만하다(U5e): 지금 'red'이고, cyan_unlock_streak이 1보다 크면 bb.reticle_red_streak의 frame_id가
+    지금 obs.frame_id이고 n이 그 이상이다."""
+    if _signals(ctx).get('reticle_state') != 'red':
+        return False
+    need = cfg['cyan_unlock_streak']
+    if need <= 1:
+        return True
+    bb = getattr(ctx, 'bb', None)
+    streak = bb.get('reticle_red_streak') if bb is not None else None
+    obs = ctx.snap.get('obs')
+    return (obs is not None and isinstance(streak, dict) and streak.get('frame_id') == obs.frame_id
+            and _finite(streak.get('n')) and streak['n'] >= need)
 
 
 def _set_cyan_lock(ctx, on: bool) -> None:
@@ -539,13 +569,14 @@ class EngageEnemy:
        적이 보이면 last_seen을 갱신하고, |yaw|·|pitch|가 모두 align_deg 이내면 간격이 지났을 때 fire_key를 fire_ms 탭한다
        (간격 전이면 기다린다). 아니면 시점을 한 번 돌린다(세로 누적은 ±max_pitch_deg로 자른다). 한 관측에 하나만 한다.
        조준선 안인데 지금 청록이면(U5) 쏘지 않고, 표적이 FINE_ALIGN_DEG 안이면 끝(cyan, SUCCESS), 밖이면 미세 조준한다(보낼 move가 없으면 끝). 지금 모름인데
-       잠금(_cyan_lock)이나 붙든 청록이면 쏘지 않고 미세 조준하거나 기다린다(U5d, 모듈 설명). 탄약이 없거나(bb.ammo_empty) 재장전을 기다리는
+       잠금(_cyan_lock)이나 붙든 청록이면 쏘지 않고 미세 조준하거나 기다린다(U5d, 모듈 설명). 잠금은 이어진 빨강(_red_unlocks, U5e)만 풀고,
+       그에 못 미치는 빨강은 잠긴 모름과 같다. 탄약이 없거나(bb.ammo_empty) 재장전을 기다리는
        중이면(bb.ammo_reload_until_ns) 탭하지 않고 이어 간다(U5 탄약).
     4. 적이 lost_ms 넘게 안 보이면 끝(lost, SUCCESS). 입력 보내기가 거절되면 끝(refused, FAILURE).
     끝·halt 때 쏜 적이 있으면 fire_key를 떼고, 게임 화면이고 프레임이 신선하면 누적 세로 회전을 되돌리고(못 되돌린 남은 단위는
     bb pitch_pending_units에 두어 restore_pitch가 나중에 되돌린다), now + yield_ms까지 양보 시간을 두고, engage_end를 낸다.
     halt인데 지금 청록이고 표적이 FINE 안이면(표적이 안 보이면 마지막 판단 관측이 그랬을 때만) bb.combat_cyan_end_ns도 쓴다(가드가 먼저
-    닫힌 cyan 끝, P1).
+    닫힌 cyan 끝, P1). cyan_unlock_streak이 1보다 크면 이때 청록 잠금도 켠다(U5e).
     한 번 끝난 인스턴스는 더 보내지 않는다. 시작할 때 남은 pitch_pending_units가 있으면 자기 누적에 합치고 0으로 지운다.
     """
 
@@ -567,7 +598,8 @@ class EngageEnemy:
         self._cyan = False                            # 겨눈 곳이 엄폐물이라 쏘지 않았다(U5)
         self._last_aligned = False                    # 마지막으로 판단한 관측의 표적이 조준선 안이었다(표적이 없었으면 거짓)
         self._last_fine = False                       # 마지막으로 판단한 관측의 표적이 FINE 안이었다(U5d, cyan_halt용)
-        self._cyan_lock = False                       # 이 교전이 조준선 근처 표적에서 청록(지금 또는 붙든)을 본 뒤 아직 빨강을 못 봤다(U5d)
+        self._cyan_lock = False                       # 이 교전이 조준선 근처 표적에서 청록(지금 또는 붙든)을 본 뒤 아직 이어진 빨강을 못 봤다(U5d, U5e)
+        self._cyan_seen_ns: Optional[int] = None      # 이 교전이 조준선 근처에서 청록(지금 또는 붙든)을 마지막으로 본 시각(U5e)
         self._turn_sent = False                       # 마지막 _turn이 move를 실제로 보냈다(U5d)
 
     def start(self, ctx) -> None:
@@ -638,7 +670,10 @@ class EngageEnemy:
     def _judge(self, ctx, signals) -> bool:
         """새로 가라앉은 관측 하나로 쏘거나 돈다(둘 중 하나만). 입력이 거절되면 False."""
         state = signals.get('reticle_state')
-        if state == 'red':                                # 지금 빨강일 때만 청록 잠금이 풀린다(U5d)
+        unlocks = _red_unlocks(ctx, self._cfg) or (       # 잎 잠금도 청록을 CYAN_HOLD_MS 넘게 못 봤으면 빨강 한 관측에 푼다(리뷰 P2: 빨강-모름 깜박임 굶주림)
+            state == 'red' and self._cyan_lock and self._cyan_seen_ns is not None
+            and (ctx.now_ns - self._cyan_seen_ns) / 1e6 > CYAN_HOLD_MS)
+        if unlocks:                                       # 이어진 빨강일 때만 청록 잠금이 풀린다(U5d, U5e)
             self._cyan_lock = False
             _set_cyan_lock(ctx, False)
         target = self._target(ctx, signals)
@@ -656,6 +691,7 @@ class EngageEnemy:
             return self._turn(ctx, yaw, pitch)
         if state == 'cyan' or (state != 'red' and _cyan_held(ctx)):   # 표적이 조준선 근처일 때 본 청록만 잠근다(먼 표적으로 돌기 전 배경 청록은 표적과 무관): 잎이 낸 회전으로는 안 풀린다
             self._cyan_lock = True
+            self._cyan_seen_ns = ctx.now_ns
             _set_cyan_lock(ctx, True)                     # 다음 교전까지 CYAN_HOLD_MS 잇는다(리뷰 P1 교전 경계)
         if state == 'cyan':
             if self._last_fine:                           # 겨눈 곳이 엄폐물: 쏘지 않고 끝낸다(U5)
@@ -666,7 +702,7 @@ class EngageEnemy:
             if not self._turn_sent:                       # 보낼 move가 없다(세로 상한 등): 더 맞출 수 없으니 cyan으로 끝낸다
                 self._cyan = True
             return True
-        if state != 'red' and (self._cyan_lock or _cyan_locked(ctx)):   # 모름·없음: 잠긴 청록이면 쏘지 않는다. FINE 밖이면 미세 조준, 안이면 기다린다(끝내지 않는다)
+        if not unlocks and (self._cyan_lock or _cyan_locked(ctx, cfg)):   # 모름·없음·아직 안 이어진 빨강: 잠긴 청록이면 쏘지 않는다. FINE 밖이면 미세 조준, 안이면 기다린다(끝내지 않는다)
             return True if self._last_fine else self._turn(ctx, yaw, pitch)
         return self._fire(ctx, signals)
 
@@ -745,6 +781,8 @@ class EngageEnemy:
             self._publish(ctx, reason, yield_until_ns=ctx.now_ns + int(cfg['yield_ms'] * 1_000_000), pending=left + _pending(ctx))
         if (reason == 'cyan' or cyan_halt) and getattr(ctx, 'bb', None) is not None:
             ctx.bb.set('combat_cyan_end_ns', ctx.now_ns)  # _cyan_ended_recently(U5)
+        if cyan_halt and cfg['cyan_unlock_streak'] > 1:
+            _set_cyan_lock(ctx, True)                     # 가드가 먼저 닫힌 cyan 끝 뒤의 빨강 한 관측도 쏘지 않는다(U5e)
         ctx.emit('bt', 'engage_end', {'ms': int((ctx.now_ns - self._t0) / 1e6), 'shots': self._shots, 'reason': reason})
         return status
 
