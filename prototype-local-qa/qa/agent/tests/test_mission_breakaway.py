@@ -156,6 +156,21 @@ class DeathStreakTest(unittest.TestCase):
         rig.wait(2000, cls='dead')
         self.assertEqual(rig.kinds('combat_death'), [{'n': 1, 'objective': MALL}])
 
+    def test_without_the_breakaway_section_deaths_are_reported_but_never_switch_on(self):
+        # 12-05 Head: 사이버펑크 카드에서 절을 뺐어도 combat_death는 나와야 한다(main-detect가 쓴다)
+        from agent.runtime.mission_breakaway import death_streak_enabled
+        self.assertTrue(death_streak_enabled(TCard({'retreat': {}})))
+        self.assertFalse(death_streak_enabled(TCard({'combat': {}})))
+        self.assertFalse(death_streak_enabled(TCard(None)))
+        rig = StreakRig()
+        rig.d = DeathStreak(TCard({'retreat': {}}), lambda src, kind, data: rig.events.append((src, kind, data)))
+        for _ in range(3):
+            rig.lose()
+            rig.wait(40_000)
+        self.assertEqual([d['n'] for d in rig.kinds('combat_death')], [1, 2, 3])
+        self.assertEqual(rig.kinds('breakaway_on'), [])
+        self.assertFalse(rig.active())
+
     def test_quiet_reset_ms_without_combat_turns_it_off(self):
         rig = StreakRig()
         rig.lose()

@@ -20,6 +20,10 @@ DeathStreak 규칙(읽는 것: snap['belief'].state_class, bb.combat_since_ns(Mi
   마지막 전투 신호 뒤 reset_ms(quiet). 연속 수도 0이 된다. 전투가 아닌 사망(불 등)은 세지도 끊지도 않는다.
   목표를 못 읽는 동안(None·빈 문구)은 바뀐 것으로 보지 않는다. 32차 사망 뒤 다음 전투까지는 45~90초라 120초 안이다.
 쓰는 것: bb['breakaway'] {'active': bool, 'deaths': int, 'objective': str|None}
+카드에 mission.retreat만 있고 breakaway 절이 없으면 combat_death만 내고 켜지 않는다(12-05 Head: 35차 20261205-114609 생존 0으로
+사이버펑크 카드에서 절을 뺐다. 같은 목표 사망 반복 판정은 main-detect가 이 사건을 쓴다).
+35차 결과: 6번 모두 halted. 2번은 combat_end, 2번은 stuck 회복(벽·밴), 2번(155.8·266.7초)은 frame_age 120~155 ms 틱에서
+task_mission이 한 틱 FAILURE였다(지각 깜빡임 추정, 2 Hz 기록이라 확정 못 함). 적이 양쪽이라 180도로 등지지 못했다.
 
 빠져나가기(breakaway_ready → combat_breakaway):
 - 조건: bb.breakaway.active이고 전투 중(신호 combat True, 게임 화면)이고 이 전투에서 아직 안 했거나(프레임 신선) 도는 중이다.
@@ -63,9 +67,16 @@ def breakaway_enabled(card) -> bool:
     return _card_spec(card) is not None
 
 
+def death_streak_enabled(card) -> bool:
+    """카드에 mission.retreat이 있다: breakaway 절이 없어도 DeathStreak가 combat_death 사건을 낸다(켜기만 안 한다)."""
+    mission = card.mission() if hasattr(card, 'mission') else None
+    return isinstance(mission, dict) and isinstance(mission.get('retreat'), dict)
+
+
 class DeathStreak:
     def __init__(self, card, emit: Emit) -> None:
         p = _card_spec(card) or {}
+        self._switch = _card_spec(card) is not None   # 없으면 combat_death만 내고 bb.breakaway를 켜지 않는다
         self._need = int(p.get('deaths', BREAKAWAY_DEATHS))
         self._reset_ns = int(p.get('reset_ms', BREAKAWAY_RESET_MS) * 1e6)
         self._death_ns = int(p.get('death_ms', BREAKAWAY_DEATH_MS) * 1e6)
@@ -111,7 +122,7 @@ class DeathStreak:
             self._streak += 1
             self._deaths_total += 1
             self._emit(SRC, 'combat_death', {'n': self._streak, 'objective': self._objective})
-            if not self._active and self._streak >= self._need:
+            if self._switch and not self._active and self._streak >= self._need:
                 self._active = True
                 self._ons += 1
                 self._emit(SRC, 'breakaway_on', {'deaths': self._streak, 'objective': self._objective})
