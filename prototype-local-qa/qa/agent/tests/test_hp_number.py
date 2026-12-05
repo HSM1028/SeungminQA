@@ -3,6 +3,7 @@
 시험: python -m unittest agent.tests.test_hp_number"""
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -75,6 +76,39 @@ class ReadTest(unittest.TestCase):
                 self.assertEqual(read_number(img, DIGITS, 0.6, 0.75)[:2], (None, '106'))
                 img[rows, cols] = (80, 30, 30)                  # 가운데가 어두우면 진짜 0으로 읽는다
                 self.assertEqual(read_number(img, DIGITS, 0.6, 0.75)[:2], (106, '106'))
+
+    def test_bright_background_reads(self):
+        # 42차 20261205-184418 95~250초 베이지 벽, 40차 239~252초 흰 하늘 앞 색. 깨끗한 가짜 글자는 옛 읽기로도 읽혀서
+        # 이 시험은 밝은 바탕 길이 읽기를 망치지 않는지만 본다(실제 프레임 효과는 모듈 설명)
+        for bg in ((235, 215, 185), (240, 240, 235)):
+            for text in ('84', '4', '176'):
+                with self.subTest(bg=bg, text=text):
+                    img = hud(text, bg=bg, fg=(230, 90, 100))
+                    self.assertGreaterEqual(np.percentile(hp_number._feature(img, 'rg2'), 5), hp_number.BRIGHT_LO)
+                    self.assertEqual(read_number(img, DIGITS, 0.6, 0.75)[:2], (int(text), text))
+
+    def test_bright_background_takes_a_value_only_when_enough_reads_agree(self):
+        img = hud('84', bg=(235, 215, 185), fg=(230, 90, 100))
+        n = len(hp_number.BRIGHT_VOTES)
+        for votes, want in (([81, 81] + [None] * (n - 2), 81),        # 두 자리는 둘이면 받는다
+                            ([81] + [None] * (n - 1), None),
+                            ([81, 81, 61, 61] + [None] * (n - 4), None),  # 가장 많은 값이 둘이면 버린다
+                            ([81, 81, 81, 61, 61, 8][:n], 81),
+                            ([8, 8] + [None] * (n - 2), None),          # 한 자리는 셋이어야 한다
+                            ([8, 8, 8] + [None] * (n - 3), 8),
+                            ([0, 0] + [None] * (n - 2), None),          # 0도 한 자리다
+                            ([8, 8, 8, 81, 81, 81][:n], None),          # 한 자리와 두 자리가 비기면 버린다
+                            ([None] * n, None)):
+            with self.subTest(votes=votes):
+                it = iter(votes)
+                with mock.patch.object(hp_number, '_read', side_effect=lambda *a: (next(it), 'x', 0.8)):
+                    self.assertEqual(read_number(img, DIGITS, 0.6, 0.75)[0], want)
+        it = iter([None, 81] + [None] * (n - 2))                      # 못 받으면 첫 읽기(인자 level의 R - G/2)의 글자·점수
+        with mock.patch.object(hp_number, '_read', side_effect=lambda *a: (next(it), a[4], 0.5)):
+            self.assertEqual(read_number(img, DIGITS, 0.6, 0.75), (None, 'rg2', 0.5))
+        with mock.patch.object(hp_number, '_read', return_value=(84, '84', 0.9)) as r:   # 어두운 바탕은 한 번만 읽는다
+            self.assertEqual(read_number(hud('84'), DIGITS, 0.6, 0.75)[0], 84)
+            r.assert_called_once_with(mock.ANY, DIGITS, 0.6, 0.75, 'rg2')
 
     def test_no_text_or_low_contrast_is_none(self):
         self.assertEqual(read_number(np.full((29, 64, 3), 30, np.uint8), DIGITS, 0.6, 0.75)[0], None)
