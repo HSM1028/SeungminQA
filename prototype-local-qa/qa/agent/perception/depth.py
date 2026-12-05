@@ -5,15 +5,18 @@ bb['view'] = {'t_ns': 프레임 시각, 'frame_id': int, 'strips': [float × N],
 (통째로 바꿔 쓴다). strips[k]는 왼쪽부터 k번째 세로 띠에서 가장 먼 곳의 점수(0..1, 클수록 멀다)다.
 grid[r][c]는 위에서 r번째·왼쪽에서 c번째 칸의 상대 역깊이다(grid_from_disparity. 약 1이면 발밑 앞 바닥만큼 가깝고, 클수록 가깝고, 0에 가까우면 멀다).
 view와 함께 한 번에 쓰는 키: front_blocked(bool, 앞이 막혔다), side_open_left·side_open_right(0..1, 클수록 그쪽이 트였다). cues_from_grid가 만들고 depth_cues가 나이를 보며 읽는다.
-같은 때 쓰는 엄폐·후퇴 키: cover_bearing_deg·cover_dist_rel(가장 가까운 키 큰 장애물의 방향·상대 거리), retreat_open_deg(뒤쪽 반원에서 가장 트인 방향), retreat_open(그 칸의 트임 0..1), depth_yaw_deg(프레임 때의 몸 yaw). DepthRing이 마우스 yaw 칸에 5초 기억해 만들고 cover_cues가 나이를 보며 읽는다.
+같은 때 쓰는 엄폐·후퇴 키: cover_bearing_deg·cover_dist_rel(가장 가까운 낮은 엄폐 덩어리(cover_blobs)의 방향·상대 거리), retreat_open_deg(뒤쪽 반원에서 가장 트인 방향), retreat_open(그 칸의 트임 0..1), depth_yaw_deg(프레임 때의 몸 yaw). DepthRing이 마우스 yaw 칸에 5초 기억해 만들고 cover_cues가 나이를 보며 읽는다.
+at_cover(bool|None)는 화면 가운데에 가까운 낮은 엄폐 덩어리가 있고 위협(threat_bearing)이 앞쪽인가다(at_cover_from). DepthPerception이 같은 때 쓰고 cover_cues가 함께 읽는다.
 
 torch와 transformers는 DepthModel 안에서만 늦게 가져온다. 이 모듈을 가져오는 것만으로는 올라오지 않는다.
 """
 from __future__ import annotations
 
 import math
+import statistics
 import threading
 from collections import deque
+from collections.abc import Mapping
 from typing import Any, Callable, Optional
 
 import numpy as np
@@ -35,8 +38,29 @@ CUE_MAX_AGE_MS = 1000
 """view의 t_ns가 now에서 이보다 낡았으면 depth_cues는 None을 준다."""
 CUE_FUTURE_TOL_MS = 50
 """view의 t_ns가 now보다 이만큼까지 미래인 것은 신선하게 본다(스냅샷이 틱의 now 뒤에 찍혀 view가 조금 앞설 수 있다). 더 미래면 None이다."""
-COVER_MIN = 0.6
-"""가운데 행(rows // 2)과 그 윗행의 grid 값이 둘 다 이 이상인 열은 키 큰 장애물(엄폐 후보)이다."""
+COVER_BASE_MIN = 0.6
+"""cover_blobs: base 행(rows // 2 + 1)의 grid 값이 이 이상인 열만 엄폐 후보다. 아래 COVER_* 값과 COVER_NEAR의 근거: 54-58차 저장 프레임 4046장 눈 확인(R10, 12-05)."""
+COVER_BASE_MAX = 1.8
+"""cover_blobs: base 행 값이 이보다 크면 손·무기라 후보가 아니다. below 행 값이 이보다 크면 무기가 가린 것으로 보고 평평함 검사를 넘긴다."""
+COVER_TOP_DROP = 0.6
+"""cover_blobs: top 행(rows // 2 - 2) 값이 base 값의 이 배 이하(위가 훨씬 멀다 = 몸 높이쯤에서 끝난다)여야 한다."""
+COVER_FLAT = 1.25
+"""cover_blobs: below 행(rows // 2 + 2) 값이 base 값의 이 배보다 크면(아래가 급히 가까워진다 = 바닥·기운 몸) 뺀다."""
+COVER_MIN_COLS_16 = 4
+"""cover_blobs: 이어진 후보 열의 최소 폭(16열 기준, 다른 열 수는 비례). 3열 이하 덩어리는 대개 사람이었다."""
+COVER_NEAR = 0.75
+"""at_cover_from: 덩어리의 d가 이 이상이어야 몸을 가릴 만큼 가깝다고 본다."""
+AT_COVER_MAX = 1.15
+"""at_cover_from: 덩어리의 d가 이보다 크면 화면 아래 바닥보다 앞에 든 것(바짝 붙은 사람·손)이라 엄폐로 보지 않는다. 바닥에 선 장애물은 바짝 붙어도 d가 1 안팎이었다(54-58차 at_cover 표본: 오탐 사람 1.19~1.51, 정탐 0.95~1.09)."""
+AT_COVER_PERSIST_FRAMES = 2
+"""DepthPerception: at_cover가 True이려면 앞선 AT_COVER_PERSIST_LOOKBACK 걸음 가운데 이만큼에도 화면 가운데 가까운 덩어리가 있어야 한다(아니면 None). 달려든 사람은 대개 한두 걸음만 덩어리가 됐다(54-58차 at_cover 표본)."""
+AT_COVER_PERSIST_LOOKBACK = 3
+AT_COVER_PERSIST_MS = 1500
+"""앞 걸음은 프레임 시각이 지금보다 이만큼 안쪽인 것만 센다(hz 3에서 세 걸음은 약 1초)."""
+AT_COVER_THREAT_DEG = 45.0
+"""at_cover_from: 위협 방위의 절댓값이 이 이하면 화면 가운데 덩어리가 위협을 가린다고 본다."""
+THREAT_HOLD_MS = 3000
+"""DepthPerception이 위협의 world yaw를 마지막으로 본 프레임 시각부터 이만큼 기억한다(yaw가 있을 때만)."""
 RING_BIN_DEG = 10.0
 """DepthRing이 world yaw를 나누는 칸의 폭(도)."""
 RING_MAX_AGE_MS = 5000
@@ -49,7 +73,9 @@ LOOK_SETTLE_MS = 150
 
 _WINDOW = 200  # 추론 시간은 최근 이만큼만 남긴다
 _EVENT_CUE_KEYS = ('front_blocked', 'side_open_left', 'side_open_right', 'cover_bearing_deg', 'cover_dist_rel',
-                   'retreat_open_deg', 'retreat_open', 'depth_yaw_deg')  # view 이벤트에 같이 싣는 깊이 신호(bb에 쓴 값 그대로)
+                   'retreat_open_deg', 'retreat_open', 'depth_yaw_deg', 'at_cover')  # view 이벤트에 같이 싣는 깊이 신호(bb에 쓴 값 그대로)
+_THREAT_SOURCES = (('enemy_seen', 'enemy_yaw'), ('enemy_chevron', 'enemy_chevron_yaw'), ('enemy_cover', 'enemy_cover_yaw'),
+                   (None, 'hit_direction_deg'))  # threat_bearing의 (참이어야 하는 신호, 방위 신호) 우선순위
 _EPS = 1e-6
 _MULTIPLE = 14  # 모델 입력 변은 14의 배수여야 한다(ViT 패치 크기)
 
@@ -171,12 +197,12 @@ def _num(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
-def column_cues(grid, hfov_deg: float) -> list[tuple[float, float, float]]:
-    """grid의 열마다 (angle_deg, open, tall)을 낸다.
+def column_cues(grid, hfov_deg: float) -> list[tuple[float, float]]:
+    """grid의 열마다 (angle_deg, open)을 낸다.
 
     angle_deg = ((c + 0.5) / cols - 0.5) * hfov_deg라 0이 화면 가운데, 오른쪽이 양수다.
-    m = rows // 2일 때 near = max(grid[m][c], grid[m-1][c]), open = clip(1 - near, 0, 1), tall = min(grid[m][c], grid[m-1][c])다.
-    rows가 2보다 작으면 가운데 행 하나로 둘 다 구한다.
+    m = rows // 2일 때 near = max(grid[m][c], grid[m-1][c]), open = clip(1 - near, 0, 1)이다.
+    rows가 2보다 작으면 가운데 행 하나로 구한다.
     """
     rows = len(grid)
     m = rows // 2
@@ -186,36 +212,131 @@ def column_cues(grid, hfov_deg: float) -> list[tuple[float, float, float]]:
     out = []
     for c in range(cols):
         near = max(mid[c], up[c])
-        out.append((((c + 0.5) / cols - 0.5) * hfov_deg, min(1.0, max(0.0, 1.0 - near)), min(mid[c], up[c])))
+        out.append((((c + 0.5) / cols - 0.5) * hfov_deg, min(1.0, max(0.0, 1.0 - near))))
     return out
 
 
-class DepthRing:
-    """열 단서(트임·키 큰 정도)를 몸 yaw(world 각도) 칸에 짧게 기억한다. 카메라는 앞 hfov만 보므로 뒤쪽 반원은 돌아본 적이 있어야 채워진다.
+def cover_blobs(grid) -> list[tuple[int, int, float]]:
+    """grid에서 낮은 엄폐 덩어리 (c0, c1, d) 목록을 왼쪽부터 낸다. 열 범위는 c0..c1-1(c1은 배타적), d는 그 열들의 base 행 값 중앙값이다.
 
-    칸은 bin_deg 폭이고 칸 번호는 floor(world / bin_deg)다(world = wrap180(yaw + 열 각도), 정확히 180.0은 -180도 칸으로 접는다). 한 프레임에서 한 칸에 열이 여럿 들어오면 open은 최솟값, tall은 최댓값을 둔다.
-    칸에는 (t_ns, open, tall, 그때까지 누적 이동 ms)를 덮어쓴다. 스레드 안전하지 않다(DepthPerception.step의 잠금 안에서만 쓴다).
+    m = rows // 2일 때 base = m + 1, top = m - 2, below = m + 2행을 본다(9행이면 5, 2, 6). 이 행들이 없으면 []다.
+    열 c는 d = grid[base][c]가 COVER_BASE_MIN..COVER_BASE_MAX이고, grid[top][c] <= COVER_TOP_DROP * d이며,
+    grid[below][c]가 COVER_FLAT * d 이하이거나 COVER_BASE_MAX보다 크면 후보다.
+    이어진 후보 열의 폭이 max(1, cols * COVER_MIN_COLS_16 // 16) 이상인 것만 덩어리다.
+    """
+    rows = len(grid)
+    m = rows // 2
+    top, base, below = m - 2, m + 1, m + 2
+    if top < 0 or below >= rows:
+        return []
+    cols = len(grid[base])
+    min_cols = max(1, cols * COVER_MIN_COLS_16 // 16)
+    out: list[tuple[int, int, float]] = []
+    run: list[float] = []
+    for c in range(cols + 1):                            # c == cols는 오른쪽 끝의 덩어리를 닫는 자리다
+        if c < cols:
+            above, d, under = float(grid[top][c]), float(grid[base][c]), float(grid[below][c])
+            if (COVER_BASE_MIN <= d <= COVER_BASE_MAX and above <= COVER_TOP_DROP * d
+                    and (under <= COVER_FLAT * d or under > COVER_BASE_MAX)):
+                run.append(d)
+                continue
+        if len(run) >= min_cols:
+            out.append((c - len(run), c, float(statistics.median(run))))
+        run = []
+    return out
+
+
+def _blob_bearing(c0: int, c1: int, cols: int, hfov_deg: float) -> float:
+    """열 범위 c0..c1-1의 가운데 방위(도). 화면 가운데가 0, 오른쪽이 양수다."""
+    return ((c0 + c1) / 2 / cols - 0.5) * hfov_deg
+
+
+def threat_bearing(snap, now_ns: int, max_age_ms: float = CUE_MAX_AGE_MS) -> Optional[float]:
+    """snap(bb.snapshot())의 obs 신호에서 위협 방위(도, 정면 0·오른쪽 +, wrap180)를 낸다. 없으면 None이다.
+
+    obs.t_ns가 int(bool 아님)이고 나이가 -CUE_FUTURE_TOL_MS..max_age_ms이며 obs.signals가 Mapping이어야 한다.
+    우선순위는 enemy_seen이 True면 enemy_yaw, enemy_chevron이 True면 enemy_chevron_yaw, enemy_cover가 True면 enemy_cover_yaw,
+    그다음 hit_direction_deg다. 값이 유한한 수(bool 아님)가 아니면 다음 항목을 본다.
+    """
+    obs = snap.get('obs')
+    t_ns = getattr(obs, 't_ns', None)
+    if not isinstance(t_ns, int) or isinstance(t_ns, bool):
+        return None
+    age_ms = (now_ns - t_ns) / 1e6
+    if age_ms < -CUE_FUTURE_TOL_MS or age_ms > max_age_ms:
+        return None
+    signals = getattr(obs, 'signals', None)
+    if not isinstance(signals, Mapping):
+        return None
+    for flag, key in _THREAT_SOURCES:
+        if flag is not None and signals.get(flag) is not True:
+            continue
+        v = signals.get(key)
+        if _num(v):
+            return _wrap180(float(v))
+    return None
+
+
+def near_middle_blob(grid) -> bool:
+    """화면 가운데 열(front_score와 같은 cols의 6/16~10/16)과 한 열이라도 겹치고 COVER_NEAR <= d <= AT_COVER_MAX인 낮은 엄폐 덩어리가 있는가."""
+    blobs = cover_blobs(grid)
+    if not blobs:
+        return False
+    cols = len(grid[0])
+    lo = cols * 6 // 16
+    hi = max(cols * 10 // 16, lo + 1)
+    return any(COVER_NEAR <= d <= AT_COVER_MAX and c0 < hi and c1 > lo for c0, c1, d in blobs)
+
+
+def at_cover_from(grid, threat_deg: Optional[float]) -> Optional[bool]:
+    """화면 가운데의 가까운 낮은 엄폐 덩어리가 위협을 가리는가.
+
+    COVER_NEAR <= d <= AT_COVER_MAX이고 가운데 열(front_score와 같은 cols의 6/16~10/16)과 한 열이라도 겹치는 덩어리가 없으면 False(위협을 몰라도).
+    있는데 threat_deg가 None이면 None. 있고 |threat_deg| <= AT_COVER_THREAT_DEG면 True, 아니면 False.
+    """
+    if not near_middle_blob(grid):
+        return False
+    if threat_deg is None:
+        return None
+    return abs(threat_deg) <= AT_COVER_THREAT_DEG
+
+
+class DepthRing:
+    """열 단서(트임)와 낮은 엄폐 덩어리를 몸 yaw(world 각도) 칸에 짧게 기억한다. 카메라는 앞 hfov만 보므로 뒤쪽 반원은 돌아본 적이 있어야 채워진다.
+
+    칸은 bin_deg 폭이고 칸 번호는 floor(world / bin_deg)다(world = wrap180(yaw + 열 각도), 정확히 180.0은 -180도 칸으로 접는다). 한 프레임에서 한 칸에 열이 여럿 들어오면 open은 최솟값을 둔다.
+    cover는 덩어리(cover_blobs)에 속한 열이 들어간 칸의 (d, 덩어리 중심의 world yaw)이고 아니면 None이다. 한 프레임에서 한 칸에 여럿이면 d가 최댓값인 것을 둔다.
+    칸에는 (t_ns, open, cover, 그때까지 누적 이동 ms)를 덮어쓴다. 스레드 안전하지 않다(DepthPerception.step의 잠금 안에서만 쓴다).
     """
 
     def __init__(self, bin_deg: float = RING_BIN_DEG) -> None:
         self._bin = float(bin_deg)
-        self._bins: dict[int, tuple[int, float, float, float]] = {}
+        self._bins: dict[int, tuple[int, float, Optional[tuple[float, float]], float]] = {}
 
     def clear(self) -> None:
         self._bins.clear()
 
     def add(self, t_ns: int, yaw_deg: float, grid, hfov_deg: float, odo_ms: float = 0.0) -> None:
         """프레임 한 장(t_ns, 그때 몸 yaw_deg)의 열 단서를 칸에 덮어쓴다. odo_ms는 그때까지의 누적 이동 ms다."""
-        seen: dict[int, tuple[float, float]] = {}
-        for angle, open_, tall in column_cues(grid, hfov_deg):
+        columns = column_cues(grid, hfov_deg)
+        in_blob: dict[int, tuple[float, float]] = {}      # 열 -> (d, 덩어리 중심의 world yaw)
+        for c0, c1, d in cover_blobs(grid):
+            world = _wrap180(yaw_deg + _blob_bearing(c0, c1, len(columns), hfov_deg))
+            for c in range(c0, c1):
+                in_blob[c] = (d, world)
+        seen: dict[int, tuple[float, Optional[tuple[float, float]]]] = {}
+        for c, (angle, open_) in enumerate(columns):
             # _wrap180이 정확히 180.0을 줄 수 있어, 180도 칸이 -180도 칸과 따로 생기지 않게 [-180, 180)로 접어 번호를 매긴다
             k = math.floor(((_wrap180(yaw_deg + angle) + 180.0) % 360.0) / self._bin) - round(180.0 / self._bin)
+            cover = in_blob.get(c)
             if k in seen:
-                seen[k] = (min(seen[k][0], open_), max(seen[k][1], tall))
-            else:
-                seen[k] = (open_, tall)
-        for k, (open_, tall) in seen.items():
-            self._bins[k] = (int(t_ns), open_, tall, float(odo_ms))
+                prev_open, prev_cover = seen[k]
+                open_ = min(prev_open, open_)
+                if prev_cover is not None and (cover is None or prev_cover[0] >= cover[0]):
+                    cover = prev_cover
+            seen[k] = (open_, cover)
+        for k, (open_, cover) in seen.items():
+            self._bins[k] = (int(t_ns), open_, cover, float(odo_ms))
 
     def cues(self, t_ns: int, yaw_deg: float, max_age_ms: float = RING_MAX_AGE_MS,
              odo_ms: float = 0.0, move_max_ms: float = RING_MOVE_MAX_MS) -> dict:
@@ -223,38 +344,41 @@ class DepthRing:
 
         나이((t_ns - 칸 t_ns)/1e6)가 -CUE_FUTURE_TOL_MS..max_age_ms 안이고, 그 칸을 본 뒤 이동한 시간(odo_ms - 칸의 값)이 move_max_ms 이하인 칸만 쓴다.
         rel = wrap180(칸 가운데 - yaw_deg)(오른쪽 양수). retreat_open_deg는 |rel| >= 90인 칸 가운데 open이 가장 큰 칸의 rel이다(같으면 180도에 가까운 쪽). retreat_open은 그 칸의 open을 round(.., 3)한 값이다(뒤가 다 막혀도 방향은 나오지만 이 값이 낮다).
-        cover는 tall >= COVER_MIN인 칸 가운데 tall이 가장 큰(가장 가까운) 칸이고, cover_bearing_deg = rel, cover_dist_rel = 1 / tall이다.
+        cover는 같은 칸들의 덩어리 가운데 d가 가장 큰(가장 가까운) 것이고, cover_bearing_deg = wrap180(덩어리의 world yaw - yaw_deg), cover_dist_rel = 1 / d다.
         """
         retreat: Optional[tuple] = None
-        cover: Optional[tuple] = None
-        for k, (bin_t, open_, tall, bin_odo) in self._bins.items():
+        cover: Optional[tuple[float, float]] = None
+        for k, (bin_t, open_, bin_cover, bin_odo) in self._bins.items():
             age_ms = (t_ns - bin_t) / 1e6
             if age_ms < -CUE_FUTURE_TOL_MS or age_ms > max_age_ms or odo_ms - bin_odo > move_max_ms:
                 continue
             rel = _wrap180((k + 0.5) * self._bin - yaw_deg)
             if abs(rel) >= 90.0 and (retreat is None or (open_, abs(rel)) > retreat[0]):
                 retreat = ((open_, abs(rel)), rel, open_)
-            if tall >= COVER_MIN and (cover is None or tall > cover[0]):
-                cover = (tall, rel)
-        return {'cover_bearing_deg': round(cover[1], 1) if cover else None,
+            if bin_cover is not None and (cover is None or bin_cover[0] > cover[0]):
+                cover = bin_cover
+        return {'cover_bearing_deg': round(_wrap180(cover[1] - yaw_deg), 1) if cover else None,
                 'cover_dist_rel': round(1.0 / cover[0], 3) if cover else None,
                 'retreat_open_deg': round(retreat[1], 1) if retreat else None,
                 'retreat_open': round(retreat[2], 3) if retreat else None}
 
 
 def cover_cues(snap, now_ns: int, yaw_deg: Optional[float] = None, max_age_ms: float = CUE_MAX_AGE_MS) -> dict:
-    """snap(bb.snapshot())의 엄폐·후퇴 신호 {'cover_bearing_deg', 'cover_dist_rel', 'retreat_open_deg', 'retreat_open'}. 믿을 수 없으면 값이 None이다.
+    """snap(bb.snapshot())의 엄폐·후퇴 신호 {'cover_bearing_deg', 'cover_dist_rel', 'retreat_open_deg', 'retreat_open', 'at_cover'}. 믿을 수 없으면 값이 None이다.
 
-    view가 신선하지 않으면(depth_cues와 같은 규칙) 모두 None이다. 유한한 수(bool 아님)가 아닌 값은 None이다.
+    view가 신선하지 않으면(depth_cues와 같은 규칙) 모두 None이다. 유한한 수(bool 아님)가 아닌 값은 None이고, at_cover는 bool이 아니면 None이다.
     yaw_deg(지금 몸 yaw)가 유한한 수이고 snap['depth_yaw_deg']도 유한한 수면 두 방향(cover_bearing_deg, retreat_open_deg)에
-    wrap180(depth_yaw_deg - yaw_deg)를 더해 프레임 뒤에 돈 만큼 고친다. 거리·retreat_open은 방향이 아니라 옮기지 않는다.
+    wrap180(depth_yaw_deg - yaw_deg)를 더해 프레임 뒤에 돈 만큼 고친다. 거리·retreat_open은 방향이 아니라 옮기지 않고, at_cover는 다시 계산하지 않는다.
     """
-    out = {'cover_bearing_deg': None, 'cover_dist_rel': None, 'retreat_open_deg': None, 'retreat_open': None}
+    out = {'cover_bearing_deg': None, 'cover_dist_rel': None, 'retreat_open_deg': None, 'retreat_open': None,
+           'at_cover': None}
     if _fresh_view(snap, now_ns, max_age_ms) is None:
         return out
-    for key in out:
+    for key in ('cover_bearing_deg', 'cover_dist_rel', 'retreat_open_deg', 'retreat_open'):
         v = snap.get(key)
         out[key] = float(v) if _num(v) else None
+    at_cover = snap.get('at_cover')
+    out['at_cover'] = at_cover if isinstance(at_cover, bool) else None
     depth_yaw = snap.get('depth_yaw_deg')
     if _num(yaw_deg) and _num(depth_yaw):
         shift = _wrap180(depth_yaw - yaw_deg)
@@ -521,6 +645,8 @@ class DepthPerception:
     step()은 프레임을 받자마자(추론 전) 이것을 부르고, 던지면 None으로 보고 오류로 센다. yaw가 있고 프레임 앞 LOOK_SETTLE_MS 안에 회전이 없었으면
     그 프레임의 열 단서를 DepthRing에 넣고, 어느 쪽이든 링에서 엄폐·후퇴 신호를 뽑아 view와 같이 쓴다(cover_bearing_deg, cover_dist_rel, retreat_open_deg, retreat_open, depth_yaw_deg).
     yaw가 없으면 링 없이 지금 프레임만으로 cover를 내고 retreat_open_deg는 None이다.
+    at_cover도 같이 쓴다. 위협 방위는 블랙보드 obs에서 threat_bearing으로 읽고(나이는 clock 기준), yaw가 있으면 그 world yaw를 기억해
+    위협이 없는 걸음에도 THREAT_HOLD_MS 안이면 쓴다. yaw가 없는 걸음은 지금 읽은 위협만 쓰고 기억하지 않는다.
     이동 계수(_move_ms)는 yaw가 있는 연속한 두 걸음 사이에서 앞 걸음이 moving이었으면 그 프레임 간격(1000 ms로 자름)을 더한다.
     """
 
@@ -552,6 +678,8 @@ class DepthPerception:
         self._hfov_deg = float(hfov_deg)
         self._yaw = yaw
         self._ring = DepthRing()
+        self._near_hist: deque = deque(maxlen=AT_COVER_PERSIST_LOOKBACK)     # 앞 걸음들의 (프레임 t_ns, 가까운 가운데 덩어리 있음)
+        self._threat: Optional[tuple[int, float]] = None     # 마지막으로 본 위협의 (프레임 t_ns, world yaw)
         self._move_ms = 0.0
         self._prev_moving: Optional[bool] = None     # 앞 걸음에 yaw가 있었으면 그때의 moving, 없었으면 None
         self._prev_t_ns = 0
@@ -613,7 +741,8 @@ class DepthPerception:
             self._times.append(ms)
             view = {'t_ns': int(frame.t_ns), 'frame_id': int(frame.frame_id),
                     'strips': values, 'grid': cells, 'hfov_deg': self._hfov_deg}
-            written = {'view': view, **cues_from_grid(cells), **self._cover(frame, cells, yaw)}
+            written = {'view': view, **cues_from_grid(cells), **self._cover(frame, cells, yaw),
+                       'at_cover': self._at_cover(int(frame.t_ns), cells, yaw)}
             self._bb.update(written)
             self._processed += 1
             if self._last_event_ns is None or now - self._last_event_ns >= self._event_period_ns:
@@ -659,16 +788,31 @@ class DepthPerception:
                     self._ring.add(t_ns, yaw[0], cells, self._hfov_deg, self._move_ms)
                 out.update(self._ring.cues(t_ns, yaw[0], odo_ms=self._move_ms))
             else:
-                best = None
-                for angle, _open, tall in column_cues(cells, self._hfov_deg):
-                    if tall >= COVER_MIN and (best is None or tall > best[1]):
-                        best = (angle, tall)
-                if best is not None:
-                    out['cover_bearing_deg'] = round(best[0], 1)
-                    out['cover_dist_rel'] = round(1.0 / best[1], 3)
+                blobs = cover_blobs(cells)
+                if blobs:
+                    c0, c1, d = max(blobs, key=lambda b: b[2])
+                    out['cover_bearing_deg'] = round(_blob_bearing(c0, c1, len(cells[0]), self._hfov_deg), 1)
+                    out['cover_dist_rel'] = round(1.0 / d, 3)
         except Exception as ex:
             self._fail(ex)
         return out
+
+    def _at_cover(self, t_ns: int, cells, yaw: Optional[tuple[float, int]]) -> Optional[bool]:
+        """view와 같이 쓸 at_cover. True는 앞선 걸음에도 가까운 가운데 덩어리가 있어야 한다(AT_COVER_PERSIST_*, 아니면 None). yaw가 있으면 위협의 world yaw를 기억하고 위협이 없으면 THREAT_HOLD_MS 안의 기억을 쓴다. 계산이 틀리면 None이고 오류로 센다."""
+        try:
+            threat = threat_bearing(self._bb.snapshot(), self._clock())
+            if yaw is not None:
+                if threat is not None:
+                    self._threat = (t_ns, _wrap180(yaw[0] + threat))
+                elif self._threat is not None and (t_ns - self._threat[0]) / 1e6 <= THREAT_HOLD_MS:
+                    threat = _wrap180(self._threat[1] - yaw[0])
+            got = at_cover_from(cells, threat)
+            seen = sum(1 for old_ns, near in self._near_hist if near and 0 <= (t_ns - old_ns) / 1e6 <= AT_COVER_PERSIST_MS)
+            self._near_hist.append((t_ns, near_middle_blob(cells)))
+            return None if got is True and seen < AT_COVER_PERSIST_FRAMES else got
+        except Exception as ex:
+            self._fail(ex)
+            return None
 
     # ------------------------------------------------------------ 스레드
 

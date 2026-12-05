@@ -19,12 +19,14 @@ try:
 except ImportError:  # torch가 없으면 ViewPost 시험만 건너뛴다
     torch = None
 
-from agent.contracts import Blackboard, Frame
+from agent.contracts import Blackboard, Frame, Observation
 from agent.perception import depth
-from agent.perception.depth import (COVER_MIN, CUE_FUTURE_TOL_MS, CUE_MAX_AGE_MS, FRONT_BLOCK, FRONT_OPEN, GRID, LOOK_SETTLE_MS,
-                                    RING_BIN_DEG, RING_MAX_AGE_MS, RING_MOVE_MAX_MS, DepthPerception, DepthRing,
-                                    DepthUnavailable, ViewPost, column_cues, cover_cues, cues_from_grid, depth_cues,
-                                    front_score, grid_from_disparity, input_size, strips_from_disparity)
+from agent.perception.depth import (AT_COVER_MAX, AT_COVER_PERSIST_MS, AT_COVER_THREAT_DEG, COVER_BASE_MAX, COVER_BASE_MIN, COVER_NEAR, CUE_FUTURE_TOL_MS,
+                                    CUE_MAX_AGE_MS, FRONT_BLOCK, FRONT_OPEN, GRID, LOOK_SETTLE_MS, RING_BIN_DEG,
+                                    RING_MAX_AGE_MS, RING_MOVE_MAX_MS, THREAT_HOLD_MS, DepthPerception, DepthRing,
+                                    DepthUnavailable, ViewPost, at_cover_from, column_cues, cover_blobs, cover_cues,
+                                    cues_from_grid, depth_cues, front_score, grid_from_disparity, input_size,
+                                    strips_from_disparity, threat_bearing)
 
 H, W = 100, 200
 
@@ -329,7 +331,8 @@ class TestStep(unittest.TestCase):
         self.assertEqual(depth_cues(snap, 1_000_000_000 + 100_000_000), {**want, 'front': front_score(view['grid'])})
         self.assertEqual(set(view), {'t_ns', 'frame_id', 'strips', 'grid', 'hfov_deg'})   # view 모양은 그대로
         self.assertEqual(set(r.events[0][2]) - set(want), {'frame_id', 'strips', 'ms', 'cover_bearing_deg', 'cover_dist_rel',
-                                                            'retreat_open_deg', 'retreat_open', 'depth_yaw_deg'})   # 사건 data는 깊이 신호를 함께 싣는다
+                                                            'retreat_open_deg', 'retreat_open', 'depth_yaw_deg',
+                                                            'at_cover'})   # 사건 data는 깊이 신호를 함께 싣는다
         for key, value in want.items():
             self.assertEqual(r.events[0][2][key], value)
 
@@ -461,28 +464,29 @@ class TestEvents(unittest.TestCase):
         self.assertEqual((src, kind), ('perception', 'view'))
         self.assertEqual(set(data), {'frame_id', 'strips', 'ms', 'front_blocked', 'side_open_left', 'side_open_right',
                                      'cover_bearing_deg', 'cover_dist_rel', 'retreat_open_deg', 'retreat_open',
-                                     'depth_yaw_deg'})
+                                     'depth_yaw_deg', 'at_cover'})
         self.assertEqual(data['frame_id'], 3)
         self.assertEqual(len(data['strips']), 16)
 
     def test_event_carries_the_depth_cues_written_to_bb_without_yaw(self):
-        r = Rig(model=FakeViewModel([0.0] * 16, col_grid({3: (2.0, 2.5), 8: (1.0, 1.0)})), hfov_deg=80.0)
+        r = Rig(model=FakeViewModel([0.0] * 16, blob_grid((2, 6, 1.6), (8, 12, 1.0))), hfov_deg=80.0)
         r.source.put(1, t_ns=ms_ns(10_000))
         r.dp.step()
         data = r.events[0][2]
         snap = r.bb.snapshot()
         for key in ('front_blocked', 'side_open_left', 'side_open_right', 'cover_bearing_deg', 'cover_dist_rel',
-                    'retreat_open_deg', 'retreat_open', 'depth_yaw_deg'):
+                    'retreat_open_deg', 'retreat_open', 'depth_yaw_deg', 'at_cover'):
             self.assertEqual(data[key], snap[key], key)
-        self.assertEqual(data['cover_bearing_deg'], -22.5)
-        self.assertEqual(data['cover_dist_rel'], 0.5)
+        self.assertEqual(data['cover_bearing_deg'], -20.0)
+        self.assertEqual(data['cover_dist_rel'], 0.625)
+        self.assertIsNone(data['at_cover'])                    # 가운데에 가까운 덩어리는 있지만 위협을 모른다(None 그대로 싣는다)
         self.assertIsNone(data['retreat_open_deg'])
         self.assertIsNone(data['retreat_open'])
         self.assertIsNone(data['depth_yaw_deg'])
 
     def test_event_carries_the_depth_cues_written_to_bb_with_yaw(self):
         yaw = FakeYaw((30.0, 0))
-        r = Rig(model=FakeViewModel([0.0] * 16, col_grid({8: (1.0, 1.0)})), hfov_deg=80.0, yaw=yaw)
+        r = Rig(model=FakeViewModel([0.0] * 16, blob_grid((8, 12, 1.0), solid=True)), hfov_deg=80.0, yaw=yaw)
         t = ms_ns(10_000)
         r.source.put(1, t_ns=t)
         r.dp.step()
@@ -494,9 +498,9 @@ class TestEvents(unittest.TestCase):
         data = r.events[1][2]
         snap = r.bb.snapshot()
         for key in ('front_blocked', 'side_open_left', 'side_open_right', 'cover_bearing_deg', 'cover_dist_rel',
-                    'retreat_open_deg', 'retreat_open', 'depth_yaw_deg'):
+                    'retreat_open_deg', 'retreat_open', 'depth_yaw_deg', 'at_cover'):
             self.assertEqual(data[key], snap[key], key)
-        self.assertEqual(data['cover_bearing_deg'], -175.0)
+        self.assertEqual(data['cover_bearing_deg'], -170.0)
         self.assertEqual(data['retreat_open_deg'], 175.0)
         self.assertEqual(data['retreat_open'], 1.0)
         self.assertEqual(data['depth_yaw_deg'], 210.0)
@@ -981,6 +985,23 @@ def col_grid(spec, cols=16, rows=9):
     return g
 
 
+def blob_grid(*blobs, cols=16, rows=9, solid=False):
+    """모두 먼(0.0) grid에 덩어리 (c0, c1, d[, top[, below]])를 놓는다. base 행은 d, top 행은 top(기본 0.0), below 행은 below(기본 d)다.
+
+    solid면 가운데 행과 윗행도 d로 채워 그 열의 open이 줄게 한다.
+    """
+    g = [[0.0] * cols for _ in range(rows)]
+    m = rows // 2
+    for c0, c1, d, *rest in blobs:
+        for c in range(c0, c1):
+            g[m - 2][c] = rest[0] if rest else 0.0
+            g[m + 1][c] = d
+            g[m + 2][c] = rest[1] if len(rest) > 1 else d
+            if solid:
+                g[m - 1][c] = g[m][c] = d
+    return g
+
+
 def ms_ns(ms):
     return int(ms * 1_000_000)
 
@@ -1008,27 +1029,77 @@ class TestColumnCues(unittest.TestCase):
         self.assertAlmostEqual(got[8][0], 2.5)
         self.assertAlmostEqual(got[7][0], -2.5)
 
-    def test_open_and_tall_come_from_the_middle_row_and_the_row_above(self):
+    def test_open_comes_from_the_middle_row_and_the_row_above(self):
         got = column_cues(col_grid({3: (0.8, 0.7), 5: (0.2, 0.9), 6: (3.0, 2.0)}), 80.0)
         self.assertAlmostEqual(got[3][1], 0.2)         # near = 0.8
-        self.assertAlmostEqual(got[3][2], 0.7)         # tall = 0.7
         self.assertAlmostEqual(got[5][1], 0.1)
-        self.assertAlmostEqual(got[5][2], 0.2)
         self.assertEqual(got[6][1], 0.0)               # 1 - near가 음수면 0으로 자른다
-        self.assertEqual(got[6][2], 2.0)
-        self.assertEqual(got[0][1:], (1.0, 0.0))       # 먼 열은 완전히 트였고 키가 없다
+        self.assertEqual(got[0][1], 1.0)               # 먼 열은 완전히 트였다
+        self.assertTrue(all(len(col) == 2 for col in got))
 
     def test_one_row_grid_uses_the_middle_row_alone(self):
         got = column_cues([[0.9, 0.2]], 100.0)
         self.assertAlmostEqual(got[0][0], -25.0)
         self.assertAlmostEqual(got[0][1], 0.1)
-        self.assertEqual(got[0][2], 0.9)
         self.assertAlmostEqual(got[1][1], 0.8)
-        self.assertEqual(got[1][2], 0.2)
+
+
+class TestCoverBlobs(unittest.TestCase):
+    def test_a_wide_low_wall_is_one_blob_with_the_median_base_value(self):
+        self.assertEqual(cover_blobs(blob_grid((3, 11, 1.0))), [(3, 11, 1.0)])
+        g = blob_grid((4, 8, 1.0))
+        for c, d in zip(range(4, 8), (0.8, 1.4, 1.0, 1.2)):
+            g[5][c] = g[6][c] = d
+        (c0, c1, d), = cover_blobs(g)
+        self.assertEqual((c0, c1), (4, 8))
+        self.assertAlmostEqual(d, 1.1)
+
+    def test_blobs_are_listed_left_to_right_and_one_may_touch_the_right_edge(self):
+        self.assertEqual(cover_blobs(blob_grid((0, 4, 0.8), (5, 9, 1.0), (12, 16, 1.5))),
+                         [(0, 4, 0.8), (5, 9, 1.0), (12, 16, 1.5)])
+
+    def test_a_tall_wall_is_excluded_because_the_top_is_near_too(self):
+        self.assertEqual(cover_blobs(blob_grid((3, 11, 1.0, 1.0))), [])
+        self.assertEqual(cover_blobs(blob_grid((3, 11, 1.0, 0.61))), [])
+        self.assertEqual(cover_blobs(blob_grid((3, 11, 1.0, 0.6))), [(3, 11, 1.0)])      # top <= 0.6 * d
+
+    def test_a_floor_slope_is_excluded(self):
+        self.assertEqual(cover_blobs(blob_grid((3, 11, 1.0, 0.0, 1.26))), [])
+        self.assertEqual(cover_blobs(blob_grid((3, 11, 1.0, 0.0, COVER_BASE_MAX))), [])
+        self.assertEqual(cover_blobs(blob_grid((3, 11, 1.0, 0.0, 1.25))), [(3, 11, 1.0)])
+
+    def test_columns_hidden_by_the_weapon_below_are_kept(self):
+        g = blob_grid((8, 12, 1.0))
+        g[6][10] = g[6][11] = 5.0
+        self.assertEqual(cover_blobs(g), [(8, 12, 1.0)])
+
+    def test_the_base_value_must_be_in_range(self):
+        for d, kept in ((COVER_BASE_MIN - 0.01, False), (COVER_BASE_MIN, True), (COVER_BASE_MAX, True),
+                        (COVER_BASE_MAX + 0.01, False), (5.0, False), (float('nan'), False)):
+            with self.subTest(d=d):
+                self.assertEqual(len(cover_blobs(blob_grid((3, 11, d)))), 1 if kept else 0)
+
+    def test_three_columns_are_too_narrow_for_sixteen_columns(self):
+        self.assertEqual(cover_blobs(blob_grid((6, 9, 1.0))), [])
+        self.assertEqual(cover_blobs(blob_grid((6, 10, 1.0))), [(6, 10, 1.0)])
+        g = blob_grid((4, 12, 1.0))
+        g[2][7] = 1.0                                   # 가운데 한 열이 키 크면 4열과 4열로 갈린다
+        self.assertEqual(cover_blobs(g), [(8, 12, 1.0)])   # 왼쪽 조각 4..7은 3열이라 빠진다
+
+    def test_the_minimum_width_scales_with_the_columns(self):
+        self.assertEqual(cover_blobs(blob_grid((2, 4, 1.0), cols=8)), [(2, 4, 1.0)])
+        self.assertEqual(cover_blobs(blob_grid((2, 3, 1.0), cols=8)), [])
+        self.assertEqual(cover_blobs(blob_grid((1, 2, 1.0), cols=3)), [(1, 2, 1.0)])      # 최소 1열
+
+    def test_too_few_rows_give_nothing(self):
+        for rows in range(5):
+            with self.subTest(rows=rows):
+                self.assertEqual(cover_blobs([[1.0] * 16 for _ in range(rows)]), [])
+        self.assertEqual(cover_blobs(blob_grid((6, 10, 1.0), rows=5)), [(6, 10, 1.0)])
 
 
 class TestDepthRing(unittest.TestCase):
-    OPEN = col_grid({})                                   # 전부 먼 grid(open 1, tall 0)
+    OPEN = col_grid({})                                   # 전부 먼 grid(open 1, 덩어리 없음)
 
     def test_the_rear_bin_seen_earlier_is_the_retreat_after_a_180_turn(self):
         ring = DepthRing()
@@ -1069,16 +1140,24 @@ class TestDepthRing(unittest.TestCase):
         ring.add(10, 180.0, [[0.0]], 80.0)                     # 열 하나라 열 각도 0, world 정확히 180.0
         ring.add(20, -180.0 + 1e-9, [[0.9]], 80.0)             # 같은 방향(-180 바로 위)
         self.assertEqual(len(ring._bins), 1)                   # 180도가 따로 칸을 만들지 않는다
-        (t_ns, open_, tall, _), = ring._bins.values()
+        (t_ns, open_, cover, _), = ring._bins.values()
         self.assertEqual(t_ns, 20)                             # 나중 것이 덮어쓴다
-        self.assertAlmostEqual(tall, 0.9)
+        self.assertAlmostEqual(open_, 0.1)
+        self.assertIsNone(cover)
 
-    def test_a_bin_with_several_columns_keeps_min_open_and_max_tall(self):
-        ring = DepthRing()
-        ring.add(0, 0.0, col_grid({8: (0.1, 0.1), 9: (1.0, 1.0)}), 80.0)   # 열 8·9는 world 2.5, 7.5 = 칸 0
-        got = ring.cues(0, 0.0)
-        self.assertEqual(got['cover_dist_rel'], 1.0)      # tall 최댓값 1.0
-        self.assertEqual(got['cover_bearing_deg'], 5.0)
+    def test_a_bin_with_several_columns_keeps_min_open_and_the_nearest_blob(self):
+        for left, right, bearing in ((1.0, 1.5, -1.0), (1.5, 1.0, -6.0)):
+            with self.subTest(left=left, right=right):
+                g = blob_grid((0, 4, left), (5, 9, right))
+                g[4][6] = 0.9                                  # 열 6의 가운데 행만 가깝다
+                ring = DepthRing()
+                ring.add(0, 0.0, g, 16.0)                      # 열당 1도: 열 0..7이 칸 -1
+                _, open_, cover, _ = ring._bins[-1]
+                self.assertAlmostEqual(open_, 0.1)
+                self.assertEqual(cover, (1.5, bearing))
+                got = ring.cues(0, 0.0)
+                self.assertEqual(got['cover_bearing_deg'], bearing)
+                self.assertEqual(got['cover_dist_rel'], round(1 / 1.5, 3))
 
     def test_stale_bins_are_ignored(self):
         ring = DepthRing()
@@ -1097,41 +1176,61 @@ class TestDepthRing(unittest.TestCase):
         self.assertIsNotNone(ring.cues(ms_ns(1000 - CUE_FUTURE_TOL_MS), 0.0)['retreat_open_deg'])
         self.assertIsNone(ring.cues(ms_ns(1000 - CUE_FUTURE_TOL_MS - 1), 0.0)['retreat_open_deg'])
 
-    def test_cover_is_the_nearest_tall_column_with_dist_one_over_tall(self):
+    def test_cover_is_the_nearest_blob_with_its_centre_bearing_and_dist_one_over_d(self):
         ring = DepthRing()
-        ring.add(0, 0.0, col_grid({8: (1.0, 1.0), 12: (0.7, 0.8)}), 80.0)
+        ring.add(0, 0.0, blob_grid((6, 10, 1.0), (12, 16, 0.8)), 80.0)
         got = ring.cues(0, 0.0)
-        self.assertEqual(got['cover_bearing_deg'], 5.0)   # 열 8 (world 2.5 = 칸 0, 가운데 5도)
+        self.assertEqual(got['cover_bearing_deg'], 0.0)   # 칸 가운데가 아니라 덩어리 가운데
         self.assertEqual(got['cover_dist_rel'], 1.0)
         ring = DepthRing()
-        ring.add(0, 0.0, col_grid({8: (1.0, 1.0), 12: (2.0, 2.5)}), 80.0)
+        ring.add(0, 0.0, blob_grid((6, 10, 1.0), (12, 16, 1.6)), 80.0)
         got = ring.cues(0, 0.0)
-        self.assertEqual(got['cover_bearing_deg'], 25.0)  # 열 12 (world 22.5 = 칸 2)
-        self.assertEqual(got['cover_dist_rel'], 0.5)
-        ring = DepthRing()
-        ring.add(0, 0.0, col_grid({8: (1.5, 1.5)}), 80.0)
-        self.assertEqual(ring.cues(0, 0.0)['cover_dist_rel'], round(1 / 1.5, 3))
+        self.assertEqual(got['cover_bearing_deg'], 30.0)
+        self.assertEqual(got['cover_dist_rel'], 0.625)
 
-    def test_a_column_below_cover_min_is_not_cover(self):
+    def test_the_bearing_sign_follows_the_side_of_the_blob(self):
+        for blob, bearing in (((0, 4, 1.0), -30.0), ((6, 10, 1.0), 0.0), ((12, 16, 1.0), 30.0)):
+            with self.subTest(blob=blob):
+                ring = DepthRing()
+                ring.add(0, 0.0, blob_grid(blob), 80.0)
+                self.assertEqual(ring.cues(0, 0.0)['cover_bearing_deg'], bearing)
+
+    def test_the_cover_bearing_is_corrected_by_the_current_yaw(self):
         ring = DepthRing()
-        ring.add(0, 0.0, col_grid({8: (COVER_MIN - 0.01, COVER_MIN - 0.01), 9: (0.9, 0.5), 10: (0.5, 0.9)}), 80.0)
-        got = ring.cues(0, 0.0)
-        self.assertIsNone(got['cover_bearing_deg'])       # 두 행이 모두 COVER_MIN 이상이어야 한다
+        ring.add(0, 0.0, blob_grid((12, 16, 1.0)), 80.0)               # world 30
+        self.assertEqual(ring.cues(0, 30.0)['cover_bearing_deg'], 0.0)
+        self.assertEqual(ring.cues(0, -60.0)['cover_bearing_deg'], 90.0)
+        self.assertEqual(ring.cues(0, 210.0)['cover_bearing_deg'], 180.0)
+
+    def test_a_new_frame_without_the_blob_overwrites_the_cover(self):
+        ring = DepthRing()
+        ring.add(0, 0.0, blob_grid((6, 10, 1.0)), 80.0)
+        ring.add(100, 180.0, self.OPEN, 80.0)                           # 다른 쪽을 본 프레임은 지우지 않는다
+        self.assertEqual(ring.cues(100, 0.0)['cover_dist_rel'], 1.0)
+        ring.add(200, 0.0, self.OPEN, 80.0)
+        got = ring.cues(200, 0.0)
+        self.assertIsNone(got['cover_bearing_deg'])
         self.assertIsNone(got['cover_dist_rel'])
-        ring.add(0, 0.0, col_grid({8: (COVER_MIN, COVER_MIN)}), 80.0)
-        self.assertEqual(ring.cues(0, 0.0)['cover_bearing_deg'], 5.0)
+
+    def test_cover_follows_the_age_and_movement_rules(self):
+        ring = DepthRing()
+        ring.add(0, 0.0, blob_grid((6, 10, 1.0)), 80.0)
+        self.assertEqual(ring.cues(ms_ns(RING_MAX_AGE_MS), 0.0)['cover_dist_rel'], 1.0)
+        self.assertIsNone(ring.cues(ms_ns(RING_MAX_AGE_MS + 1), 0.0)['cover_dist_rel'])
+        self.assertIsNone(ring.cues(0, 0.0, odo_ms=RING_MOVE_MAX_MS + 1)['cover_dist_rel'])
 
     def test_bearings_wrap_at_plus_minus_180(self):
         ring = DepthRing()
-        ring.add(0, 170.0, col_grid({15: (1.0, 1.0)}), 80.0)          # world 207.5 -> -152.5 (칸 -16, 가운데 -155)
-        self.assertEqual(ring.cues(0, 170.0)['cover_bearing_deg'], 35.0)
+        ring.add(0, 170.0, blob_grid((12, 16, 1.0)), 80.0)             # world 200 -> -160
+        self.assertEqual(ring.cues(0, 170.0)['cover_bearing_deg'], 30.0)
+        self.assertEqual(ring.cues(0, -170.0)['cover_bearing_deg'], 10.0)
         ring = DepthRing()
-        ring.add(0, -170.0, col_grid({0: (1.0, 1.0)}), 80.0)          # world -207.5 -> 152.5 (칸 15, 가운데 155)
-        self.assertEqual(ring.cues(0, -170.0)['cover_bearing_deg'], -35.0)
+        ring.add(0, -170.0, blob_grid((0, 4, 1.0)), 80.0)              # world -200 -> 160
+        self.assertEqual(ring.cues(0, -170.0)['cover_bearing_deg'], -30.0)
 
     def test_yaw_is_unbounded(self):
         ring = DepthRing()
-        ring.add(0, 725.0, col_grid({8: (1.0, 1.0)}), 80.0)           # 725 = 5도
+        ring.add(0, 725.0, blob_grid((6, 10, 1.0)), 80.0)              # 725 = 5도
         self.assertEqual(ring.cues(0, 5.0)['cover_bearing_deg'], 0.0)
 
     def test_bins_seen_before_too_much_movement_are_ignored(self):
@@ -1150,7 +1249,7 @@ class TestDepthRing(unittest.TestCase):
 
     def test_clear_forgets_everything(self):
         ring = DepthRing()
-        ring.add(0, 180.0, col_grid({8: (1.0, 1.0)}), 80.0)
+        ring.add(0, 180.0, blob_grid((6, 10, 1.0)), 80.0)
         ring.clear()
         self.assertEqual(ring.cues(0, 180.0), {'cover_bearing_deg': None, 'cover_dist_rel': None, 'retreat_open_deg': None,
                                                'retreat_open': None})
@@ -1163,23 +1262,23 @@ class TestStepCover(unittest.TestCase):
         return Rig(model=FakeViewModel([0.0] * 16, grid), hfov_deg=80.0, yaw=yaw, **kw)
 
     def test_step_writes_the_four_keys(self):
-        r = self.rig(col_grid({8: (1.0, 1.0)}), yaw=FakeYaw((30.0, 0)))          # 2개짜리 반환
+        r = self.rig(blob_grid((8, 12, 1.0)), yaw=FakeYaw((30.0, 0)))          # 2개짜리 반환
         r.source.put(1, t_ns=self.T)
         r.dp.step()
         snap = r.bb.snapshot()
         for key in ('cover_bearing_deg', 'cover_dist_rel', 'retreat_open_deg', 'retreat_open', 'depth_yaw_deg'):
             self.assertIn(key, snap)
         self.assertIsNone(snap['retreat_open'])
-        self.assertEqual(snap['cover_bearing_deg'], 5.0)      # world 32.5 = 칸 3(가운데 35), 몸은 30도
+        self.assertEqual(snap['cover_bearing_deg'], 10.0)     # world 40(덩어리 가운데), 몸은 30도
         self.assertEqual(snap['cover_dist_rel'], 1.0)
         self.assertIsNone(snap['retreat_open_deg'])
         self.assertEqual(snap['depth_yaw_deg'], 30.0)
         self.assertEqual(set(r.bb.get('view')), {'t_ns', 'frame_id', 'strips', 'grid', 'hfov_deg'})
-        self.assertEqual(cover_cues(snap, self.T, 30.0)['cover_bearing_deg'], 5.0)
+        self.assertEqual(cover_cues(snap, self.T, 30.0)['cover_bearing_deg'], 10.0)
 
     def test_a_look_close_to_the_frame_is_not_added_but_cues_still_come_out(self):
         yaw = FakeYaw((30.0, 0))
-        r = self.rig(col_grid({8: (1.0, 1.0)}), yaw=yaw)
+        r = self.rig(blob_grid((8, 12, 1.0), solid=True), yaw=yaw)
         r.source.put(1, t_ns=self.T)
         r.dp.step()
         before = dict(r.dp._ring._bins)
@@ -1189,7 +1288,7 @@ class TestStepCover(unittest.TestCase):
         self.assertEqual(r.dp._ring._bins, before)             # 링에 넣지 않았다
         snap = r.bb.snapshot()
         self.assertEqual(snap['depth_yaw_deg'], 210.0)
-        self.assertEqual(snap['cover_bearing_deg'], -175.0)    # 앞서 본 칸 3(가운데 35)은 이제 뒤쪽
+        self.assertEqual(snap['cover_bearing_deg'], -170.0)    # 앞서 본 덩어리(world 40)는 이제 뒤쪽
         self.assertEqual(snap['retreat_open_deg'], 175.0)      # 칸 3은 막혀 있고 칸 2(가운데 25)가 가장 트이고 뒤쪽 180에 가깝다
         self.assertEqual(snap['retreat_open'], 1.0)
         self.assertEqual(r.dp.stats()['errors'], 0)
@@ -1206,7 +1305,7 @@ class TestStepCover(unittest.TestCase):
         self.assertTrue(any(b[0] == t2 for b in r.dp._ring._bins.values()))
 
     def test_a_raising_yaw_counts_an_error_and_still_writes_the_view(self):
-        r = self.rig(col_grid({8: (1.0, 1.0)}), yaw=FakeYaw(RuntimeError('yaw 고장')))
+        r = self.rig(blob_grid((8, 12, 1.0)), yaw=FakeYaw(RuntimeError('yaw 고장')))
         r.source.put(1, t_ns=self.T)
         self.assertIsNotNone(r.dp.step())
         st = r.dp.stats()
@@ -1215,24 +1314,24 @@ class TestStepCover(unittest.TestCase):
         self.assertEqual(r.bb.get('view')['t_ns'], self.T)
         snap = r.bb.snapshot()
         self.assertIsNone(snap['depth_yaw_deg'])
-        self.assertEqual(snap['cover_bearing_deg'], 2.5)       # 지금 프레임만 본다
+        self.assertEqual(snap['cover_bearing_deg'], 10.0)      # 지금 프레임만 본다
         self.assertIsNone(snap['retreat_open_deg'])
 
     def test_without_yaw_cover_comes_from_the_current_frame_and_retreat_is_none(self):
         for yaw in (None, FakeYaw(None), FakeYaw('x'), FakeYaw((float('nan'), 0))):
             with self.subTest(yaw=yaw):
-                r = self.rig(col_grid({3: (2.0, 2.5), 8: (1.0, 1.0)}), yaw=yaw)
+                r = self.rig(blob_grid((2, 6, 1.6), (8, 12, 1.0)), yaw=yaw)
                 r.source.put(1, t_ns=self.T)
                 r.dp.step()
                 snap = r.bb.snapshot()
-                self.assertEqual(snap['cover_bearing_deg'], -22.5)     # 가장 가까운 키 큰 열(tall 2.0)의 화면 각도
-                self.assertEqual(snap['cover_dist_rel'], 0.5)
+                self.assertEqual(snap['cover_bearing_deg'], -20.0)     # 가장 가까운 덩어리(d 1.6)의 화면 각도
+                self.assertEqual(snap['cover_dist_rel'], 0.625)
                 self.assertIsNone(snap['retreat_open_deg'])
                 self.assertIsNone(snap['depth_yaw_deg'])
                 self.assertEqual(r.dp.stats()['errors'], 0)
 
-    def test_without_yaw_no_tall_column_is_none(self):
-        r = self.rig(col_grid({8: (0.5, 0.9)}))
+    def test_without_yaw_a_tall_wall_is_not_cover(self):
+        r = self.rig(blob_grid((3, 11, 1.0, 1.0), solid=True))
         r.source.put(1, t_ns=self.T)
         r.dp.step()
         snap = r.bb.snapshot()
@@ -1279,17 +1378,19 @@ class TestCoverCues(unittest.TestCase):
 
     def snap(self, age_ms=100, **over):
         s = {'view': {'t_ns': self.NOW - int(age_ms * 1_000_000)}, 'cover_bearing_deg': 170.0,
-             'cover_dist_rel': 0.5, 'retreat_open_deg': -170.0, 'retreat_open': 0.35, 'depth_yaw_deg': 0.0}
+             'cover_dist_rel': 0.5, 'retreat_open_deg': -170.0, 'retreat_open': 0.35, 'depth_yaw_deg': 0.0,
+             'at_cover': True}
         s.update(over)
         return s
 
     def none(self):
-        return {'cover_bearing_deg': None, 'cover_dist_rel': None, 'retreat_open_deg': None, 'retreat_open': None}
+        return {'cover_bearing_deg': None, 'cover_dist_rel': None, 'retreat_open_deg': None, 'retreat_open': None,
+                'at_cover': None}
 
     def test_fresh_values_are_passed_through(self):
         self.assertEqual(cover_cues(self.snap(), self.NOW),
                          {'cover_bearing_deg': 170.0, 'cover_dist_rel': 0.5, 'retreat_open_deg': -170.0,
-                          'retreat_open': 0.35})
+                          'retreat_open': 0.35, 'at_cover': True})
         self.assertEqual(cover_cues(self.snap(age_ms=CUE_MAX_AGE_MS), self.NOW)['cover_dist_rel'], 0.5)
 
     def test_stale_future_or_missing_view_is_all_none(self):
@@ -1314,7 +1415,8 @@ class TestCoverCues(unittest.TestCase):
         self.assertEqual(got['retreat_open_deg'], 170.0)              # -170 - 20 = -190 -> 170
 
     def test_no_shift_without_yaw_or_depth_yaw(self):
-        want = {'cover_bearing_deg': 170.0, 'cover_dist_rel': 0.5, 'retreat_open_deg': -170.0, 'retreat_open': 0.35}
+        want = {'cover_bearing_deg': 170.0, 'cover_dist_rel': 0.5, 'retreat_open_deg': -170.0, 'retreat_open': 0.35,
+                'at_cover': True}
         self.assertEqual(cover_cues(self.snap(), self.NOW), want)
         self.assertEqual(cover_cues(self.snap(), self.NOW, yaw_deg=None), want)
         for bad in (None, True, float('nan'), '1'):
@@ -1326,7 +1428,7 @@ class TestCoverCues(unittest.TestCase):
         for bad in (True, False, float('nan'), float('inf'), '1', None):
             with self.subTest(bad=bad):
                 got = cover_cues(self.snap(cover_bearing_deg=bad, cover_dist_rel=bad, retreat_open_deg=bad,
-                                           retreat_open=bad), self.NOW, yaw_deg=10.0)
+                                           retreat_open=bad, at_cover=None), self.NOW, yaw_deg=10.0)
                 self.assertEqual(got, self.none())
         got = cover_cues(self.snap(cover_bearing_deg=True), self.NOW)
         self.assertIsNone(got['cover_bearing_deg'])
@@ -1341,6 +1443,215 @@ class TestCoverCues(unittest.TestCase):
 
     def test_depth_cues_keys_are_unchanged(self):
         self.assertEqual(set(depth_cues(self.snap(), self.NOW)), {'front_blocked', 'side_open_left', 'side_open_right', 'front'})
+
+    def test_at_cover_is_a_bool_or_none_and_is_not_recomputed_by_yaw(self):
+        for value in (True, False):
+            self.assertIs(cover_cues(self.snap(at_cover=value), self.NOW)['at_cover'], value)
+            self.assertIs(cover_cues(self.snap(at_cover=value), self.NOW, yaw_deg=170.0)['at_cover'], value)
+        for bad in (None, 1, 0, 'True', 1.0):
+            with self.subTest(bad=bad):
+                self.assertIsNone(cover_cues(self.snap(at_cover=bad), self.NOW)['at_cover'])
+        self.assertIsNone(cover_cues(self.snap(age_ms=CUE_MAX_AGE_MS + 1), self.NOW)['at_cover'])
+
+
+def obs(t_ns, signals):
+    return Observation(t_ns, 1, 'gameplay', 1.0, signals)
+
+
+class TestThreatBearing(unittest.TestCase):
+    NOW = 5_000 * 1_000_000
+    ALL = {'enemy_seen': True, 'enemy_yaw': 10.0, 'enemy_chevron': True, 'enemy_chevron_yaw': 20.0,
+           'enemy_cover': True, 'enemy_cover_yaw': 30.0, 'hit_direction_deg': 40.0}
+
+    def read(self, signals, age_ms=100, **kw):
+        return threat_bearing({'obs': obs(self.NOW - ms_ns(age_ms), signals)}, self.NOW, **kw)
+
+    def test_priority_is_skull_then_chevron_then_cover_then_hit(self):
+        signals = dict(self.ALL)
+        self.assertEqual(self.read(signals), 10.0)
+        signals['enemy_seen'] = False
+        self.assertEqual(self.read(signals), 20.0)
+        signals['enemy_chevron'] = False
+        self.assertEqual(self.read(signals), 30.0)
+        signals['enemy_cover'] = False
+        self.assertEqual(self.read(signals), 40.0)
+        signals['hit_direction_deg'] = None
+        self.assertIsNone(self.read(signals))
+        self.assertIsNone(self.read({}))
+
+    def test_a_flag_must_be_true(self):
+        self.assertEqual(self.read({**self.ALL, 'enemy_seen': 1}), 20.0)
+
+    def test_a_bad_value_falls_through_to_the_next_source(self):
+        for bad in (None, True, '1', float('nan'), float('inf')):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.read({**self.ALL, 'enemy_yaw': bad}), 20.0)
+                self.assertIsNone(self.read({'hit_direction_deg': bad}))
+
+    def test_the_value_is_wrapped(self):
+        self.assertEqual(self.read({'hit_direction_deg': 190}), -170.0)
+        self.assertEqual(self.read({'hit_direction_deg': -180}), 180.0)
+
+    def test_age_limits(self):
+        for age_ms, fresh in ((CUE_MAX_AGE_MS, True), (CUE_MAX_AGE_MS + 1, False), (-CUE_FUTURE_TOL_MS, True),
+                              (-CUE_FUTURE_TOL_MS - 1, False)):
+            with self.subTest(age_ms=age_ms):
+                self.assertEqual(self.read(self.ALL, age_ms=age_ms), 10.0 if fresh else None)
+        self.assertEqual(self.read(self.ALL, age_ms=1500, max_age_ms=2000), 10.0)
+
+    def test_a_missing_or_bad_observation_is_none(self):
+        self.assertIsNone(threat_bearing({}, self.NOW))
+        for bad in (None, {'t_ns': self.NOW, 'signals': self.ALL}, obs(True, self.ALL), obs(float(self.NOW), self.ALL),
+                    obs(self.NOW, None), obs(self.NOW, [('hit_direction_deg', 1.0)])):
+            with self.subTest(bad=bad):
+                self.assertIsNone(threat_bearing({'obs': bad}, self.NOW))
+
+
+class TestAtCoverFrom(unittest.TestCase):
+    NEAR = blob_grid((6, 10, 1.0))
+
+    def test_true_when_the_threat_is_ahead_of_a_near_middle_blob(self):
+        for threat in (0.0, AT_COVER_THREAT_DEG, -AT_COVER_THREAT_DEG):
+            with self.subTest(threat=threat):
+                self.assertIs(at_cover_from(self.NEAR, threat), True)
+
+    def test_false_when_the_threat_is_outside(self):
+        for threat in (AT_COVER_THREAT_DEG + 0.1, -AT_COVER_THREAT_DEG - 0.1, 180.0):
+            with self.subTest(threat=threat):
+                self.assertIs(at_cover_from(self.NEAR, threat), False)
+
+    def test_none_when_the_threat_is_unknown(self):
+        self.assertIsNone(at_cover_from(self.NEAR, None))
+
+    def test_false_without_a_near_middle_blob_even_if_the_threat_is_unknown(self):
+        grids = {'none': col_grid({}), 'far': blob_grid((6, 10, COVER_NEAR - 0.01)), 'left': blob_grid((2, 6, 1.0)),
+                 'right': blob_grid((10, 14, 1.0)), 'tall': blob_grid((3, 11, 1.0, 1.0)), 'tiny': [[1.0]], 'empty': []}
+        for name, grid in grids.items():
+            for threat in (None, 0.0):
+                with self.subTest(grid=name, threat=threat):
+                    self.assertIs(at_cover_from(grid, threat), False)
+
+    def test_a_blob_closer_than_the_ground_is_a_body_not_cover(self):
+        self.assertIs(at_cover_from(blob_grid((6, 10, AT_COVER_MAX)), 0.0), True)
+        self.assertIs(at_cover_from(blob_grid((6, 10, AT_COVER_MAX + 0.01)), 0.0), False)
+        self.assertIs(at_cover_from(blob_grid((6, 10, AT_COVER_MAX + 0.01)), None), False)
+
+    def test_one_overlapping_column_and_the_near_boundary_count(self):
+        self.assertIs(at_cover_from(blob_grid((3, 7, 1.0)), 0.0), True)       # 열 6 하나가 겹친다
+        self.assertIs(at_cover_from(blob_grid((9, 13, 1.0)), 0.0), True)      # 열 9 하나가 겹친다
+        self.assertIs(at_cover_from(blob_grid((6, 10, COVER_NEAR)), 0.0), True)
+
+
+class TestStepAtCover(unittest.TestCase):
+    T = ms_ns(10_000)
+
+    def rig(self, yaw=None, grid=None):
+        grid = blob_grid((6, 10, 1.0)) if grid is None else grid
+        return Rig(model=FakeViewModel([0.0] * 16, grid), hfov_deg=80.0, yaw=yaw)
+
+    def step(self, r, frame_id, t_ns, signals):
+        """clock을 프레임 시각에 맞추고 같은 시각의 obs를 둔 뒤 한 걸음 돌려 bb의 at_cover를 낸다."""
+        r.clock.now_ms = t_ns / 1e6
+        r.bb.set('obs', obs(t_ns, signals))
+        r.source.put(frame_id, t_ns=t_ns)
+        self.assertIsNotNone(r.dp.step())
+        return r.bb.get('at_cover')
+
+    def prime(self, r, t_ns):
+        """t_ns 앞에서 위협 없는 두 걸음을 돌려 가까운 덩어리가 이어져 보인 것으로 만든다(AT_COVER_PERSIST_FRAMES)."""
+        for k, back in ((901, 660), (902, 330)):
+            self.step(r, k, t_ns - ms_ns(back), {})
+        r.events.clear()
+
+    def test_true_needs_the_blob_in_two_of_the_previous_three_steps(self):
+        r = self.rig()
+        threat = {'enemy_seen': True, 'enemy_yaw': 0.0}
+        self.assertIsNone(self.step(r, 1, self.T, threat))
+        self.assertIsNone(self.step(r, 2, self.T + ms_ns(330), threat))
+        self.assertIs(self.step(r, 3, self.T + ms_ns(660), threat), True)
+        r = self.rig()                                           # 앞 걸음이 1.5초보다 낡았으면 세지 않는다
+        self.prime(r, self.T)
+        self.assertIsNone(self.step(r, 3, self.T + ms_ns(AT_COVER_PERSIST_MS), threat))
+
+    def test_one_earlier_step_or_a_step_pushed_out_of_the_lookback_does_not_count(self):
+        threat = {'enemy_seen': True, 'enemy_yaw': 0.0}
+        r = self.rig()
+        self.step(r, 1, self.T, {})
+        self.assertIsNone(self.step(r, 2, self.T + ms_ns(330), threat))          # 앞 걸음 하나만
+        r = self.rig()
+        for k in (1, 2):
+            self.step(r, k, self.T + ms_ns(100 * k), {})
+        r.dp._model.grid = col_grid({})                                          # 덩어리 없는 두 걸음
+        for k in (3, 4):
+            self.step(r, k, self.T + ms_ns(100 * k), {})
+        r.dp._model.grid = blob_grid((6, 10, 1.0))
+        self.assertIsNone(self.step(r, 5, self.T + ms_ns(500), threat))          # 뒤 세 걸음 중 하나만
+
+    def test_step_writes_at_cover_to_the_blackboard_and_the_event(self):
+        for threat, want in ((10.0, True), (90.0, False)):
+            with self.subTest(threat=threat):
+                r = self.rig()
+                self.prime(r, self.T)
+                self.assertIs(self.step(r, 1, self.T, {'enemy_seen': True, 'enemy_yaw': threat}), want)
+                self.assertIs(r.events[0][2]['at_cover'], want)
+        r = self.rig()
+        self.assertIsNone(self.step(r, 1, self.T, {}))
+        self.assertIn('at_cover', r.bb.snapshot())
+        self.assertIsNone(r.events[0][2]['at_cover'])
+        r = self.rig(grid=col_grid({}))
+        self.assertIs(self.step(r, 1, self.T, {}), False)
+
+    def test_the_observation_age_is_read_against_the_clock(self):
+        r = self.rig()
+        self.prime(r, self.T)
+        r.clock.now_ms = 12_000
+        r.bb.set('obs', obs(ms_ns(12_000), {'hit_direction_deg': 0.0}))
+        r.source.put(1, t_ns=self.T)                              # 프레임 시각 기준이면 obs가 2초 미래다
+        r.dp.step()
+        self.assertIs(r.bb.get('at_cover'), True)
+
+    def test_the_threat_is_remembered_in_world_yaw_for_three_seconds(self):
+        yaw = FakeYaw((0.0, -10 ** 18))
+        r = self.rig(yaw=yaw)
+        self.prime(r, self.T)
+        self.assertIs(self.step(r, 1, self.T, {'enemy_seen': True, 'enemy_yaw': 10.0}), True)
+        self.assertIs(self.step(r, 2, self.T + ms_ns(1000), {}), True)
+        yaw.val = (90.0, -10 ** 18)                               # 몸이 돌아 위협(world 10)은 -80도
+        self.assertIs(self.step(r, 3, self.T + ms_ns(2000), {}), False)
+        yaw.val = (0.0, -10 ** 18)
+        self.prime(r, self.T + ms_ns(THREAT_HOLD_MS))
+        self.assertIs(self.step(r, 4, self.T + ms_ns(THREAT_HOLD_MS), {}), True)
+        self.assertIsNone(self.step(r, 5, self.T + ms_ns(THREAT_HOLD_MS + 1), {}))
+        self.assertEqual(r.dp.stats()['errors'], 0)
+
+    def test_the_remembered_world_yaw_includes_the_yaw_at_the_sighting(self):
+        yaw = FakeYaw((90.0, -10 ** 18))
+        r = self.rig(yaw=yaw)
+        self.prime(r, self.T)
+        self.assertIs(self.step(r, 1, self.T, {'hit_direction_deg': -90.0}), False)      # world 0
+        yaw.val = (0.0, -10 ** 18)
+        self.assertIs(self.step(r, 2, self.T + ms_ns(500), {}), True)
+
+    def test_without_yaw_nothing_is_remembered(self):
+        r = self.rig()
+        self.prime(r, self.T)
+        self.assertIs(self.step(r, 1, self.T, {'enemy_seen': True, 'enemy_yaw': 0.0}), True)
+        self.assertIsNone(self.step(r, 2, self.T + ms_ns(500), {}))
+        yaw = FakeYaw(None)
+        r = self.rig(yaw=yaw)
+        self.prime(r, self.T)
+        self.assertIs(self.step(r, 1, self.T, {'enemy_seen': True, 'enemy_yaw': 0.0}), True)
+        yaw.val = (0.0, -10 ** 18)
+        self.assertIsNone(self.step(r, 2, self.T + ms_ns(500), {}))
+
+    def test_a_failing_computation_writes_none_and_counts_an_error(self):
+        r = self.rig()
+        with mock.patch.object(depth, 'at_cover_from', side_effect=RuntimeError('boom')):
+            self.assertIsNone(self.step(r, 1, self.T, {}))
+        st = r.dp.stats()
+        self.assertEqual(st['errors'], 1)
+        self.assertIn('RuntimeError', st['last_error'])
+        self.assertEqual(r.bb.get('view')['t_ns'], self.T)
 
 
 if __name__ == '__main__':
