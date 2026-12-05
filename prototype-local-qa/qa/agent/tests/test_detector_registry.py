@@ -140,6 +140,13 @@ class PluginTest(unittest.TestCase):
         self.assertEqual(fns[-1](None), {'target_seen': True})
         self.assertEqual(len(fns), 2)
 
+    def test_check_that_raises_is_a_problem(self):
+        def boom(spec):
+            raise ImportError('없는 모듈')
+        registry.register('fake_broken', ('enemy',), build=lambda s, c: None, check=boom)
+        self.addCleanup(registry.TYPES.pop, 'fake_broken')
+        self.assertIn('검사할 수 없음', ' '.join(validate_card(small(one('enemy', {'detector': 'fake_broken'})))))
+
     def test_registered_check_and_duplicate_name(self):
         self.assertIn('detectors[0].gt', ' '.join(validate_card(small(one('enemy', {'detector': 'fake_box'})))))
         with self.assertRaises(ValueError):

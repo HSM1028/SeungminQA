@@ -84,10 +84,11 @@ class ReadTest(unittest.TestCase):
         self.assertEqual(vocab.read(sig, 'enemy_yaw'), 3.0)
         self.assertIs(vocab.read(sig, 'objective_seen', True), False)
 
-    def test_new_producer_read_by_either_name(self):
-        sig = {'target_yaw': -2.0}
+    def test_legacy_name_never_reads_a_standard_key(self):
+        sig = {'target_yaw': -2.0, 'target_seen': True}
         self.assertEqual(vocab.read(sig, 'target_yaw'), -2.0)
-        self.assertEqual(vocab.read(sig, 'enemy_yaw'), -2.0)
+        self.assertIsNone(vocab.read(sig, 'enemy_yaw'))
+        self.assertIs(vocab.read(dict(sig, enemy_seen=False), 'enemy_seen'), False)
 
     def test_standard_key_wins_and_none_is_a_value(self):
         self.assertIsNone(vocab.read({'target_yaw': None, 'enemy_yaw': 1.0}, 'target_yaw', 9.0))

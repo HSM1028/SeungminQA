@@ -1,7 +1,8 @@
 """블랙보드 관측 신호(Observation.signals)의 표준 이름 표와 옛 이름 별칭.
 
 지각 모듈은 지금도 옛 이름(enemy_*, marker_*)을 낸다. 새 코드(탐지기, 위협 대응 제어기)는 표준 이름을 쓰고
-read(signals, 표준 이름)으로 읽는다. 표준 키를 먼저 보고 없으면 옛 키를 본다.
+read(signals, 표준 이름)으로 읽는다. 표준 키를 먼저 보고 없으면 옛 키를 본다. 옛 이름으로 읽으면 옛 키만 본다
+(enemy_seen을 달라고 했는데 범용 탐지기의 target_seen이 나오지 않게).
 반대 방향(표준 이름만 낸 새 탐지기의 값을 옛 키에 채우기)은 하지 않는다. 옛 BT 전투 가지는 enemy_seen을 게임이 띄운 적대
 표시로 믿고 쏘므로, 범용 탐지기의 대상(target_*)이 enemy_*로 새면 적대가 아닌 사람을 쏠 수 있다.
 관측 신호와 기록은 이 모듈이 바꾸지 않는다.
@@ -32,6 +33,8 @@ SIGNALS: dict[str, Signal] = {
     'flow_y': _s('frame', '화면 흐름 y -1..1'),
     # enemy: 조준 대상. 발사해도 되는지는 이 표가 아니라 행동 코드의 안전 규칙(contracts.py)이 정한다
     'target_seen': _s('enemy', '조준 대상이 보인다', 'enemy_seen'),
+    'targets': _s('enemy', '대상 탐지기의 대상 목록(dict: t_ns, frame_id, hfov_deg, items[]). 조준 전용'),
+    'detector_error': _s('enemy', '대상 탐지기를 쓸 수 없는 까닭(str)'),
     'target_count': _s('enemy', '보이는 대상 수', 'enemy_count'),
     'target_x': _s('enemy', '대상 중심 x 0..1', 'enemy_x'),
     'target_y': _s('enemy', '대상 중심 y 0..1', 'enemy_y'),
@@ -130,11 +133,11 @@ def legacy_name(name: str) -> str:
 
 
 def read(signals: Mapping[str, Any], name: str, default: Any = None) -> Any:
-    """표준(또는 옛) 이름으로 읽는다. 표준 키가 먼저고, 없으면 옛 키다. None 값도 그 키의 값이다."""
-    std = canonical(name)
-    if std in signals:
-        return signals[std]
-    old = legacy_name(std)
+    """이름 그대로의 키를 읽고, 표준 이름인데 그 키가 없으면 옛 키를 읽는다. 옛 이름은 표준 키로 넘어가지 않는다.
+    None 값도 그 키의 값이다."""
+    if name in signals:
+        return signals[name]
+    old = legacy_name(name)
     if old in signals:
         return signals[old]
     return default

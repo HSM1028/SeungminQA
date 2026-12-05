@@ -98,7 +98,10 @@ def flatten(data: Any) -> tuple[Any, list[str]]:
             spec = {k: v for k, v in entry.items() if k != 'detector'}
             if kind.build is not None:                      # 등록한 탐지기
                 if kind.check is not None:
-                    problems.extend(f'{w}.{p}' for p in kind.check(spec))
+                    try:
+                        problems.extend(f'{w}.{p}' for p in kind.check(spec))
+                    except Exception as e:                  # 검사 모듈을 읽지 못해도 카드 검증은 예외를 내지 않는다
+                        problems.append(f'{w}: {name} 값을 검사할 수 없음({type(e).__name__}: {e})')
                 kept.setdefault(concept, {'detectors': []})['detectors'].append(copy.deepcopy(entry))
                 continue
             flat = kind.flat
@@ -193,3 +196,16 @@ def build_signals(card: Any) -> list[Callable]:
             spec = {k: copy.deepcopy(v) for k, v in entry.items() if k != 'detector'}
             built.append(TYPES[entry['detector']].build(spec, card))
     return built
+
+
+# ------------------------------------------------------------ 등록한 탐지기(평평한 자리가 없다)
+
+def _rtdetr(spec: dict, card: Any) -> Callable:
+    return _mod('detector').make_signals(spec, card)
+
+
+def _rtdetr_check(spec: dict) -> list[str]:
+    return _mod('detector').check(spec)
+
+
+register('rtdetr', ('enemy',), _rtdetr, _rtdetr_check)      # 사람 탐지기(main-perceive-d60). 조준 전용
