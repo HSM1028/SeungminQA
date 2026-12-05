@@ -1340,9 +1340,14 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                 else:
                     if 'deaths' in ba:
                         pos('retreat.breakaway', ba, 'deaths', True)
-                    for k in ('run_ms', 'reset_ms', 'death_ms'):
+                    pos('retreat.breakaway', ba, 'close_max', True)
+                    for k in ('run_ms', 'reset_ms', 'death_ms', 'close_gap_ms'):
                         if k in ba:
                             pos('retreat.breakaway', ba, k, False)
+                    steps = ba.get('close_strafes_ms')
+                    if 'close_strafes_ms' in ba and (not isinstance(steps, list) or not steps
+                                                     or not all(_num(s) and s > 0 for s in steps)):
+                        out.append(f'{w}.retreat.breakaway.close_strafes_ms: 양수의 비어 있지 않은 목록이어야 함')
             rl = sec.get('relocate')
             if rl is not None:
                 if not isinstance(rl, dict):
