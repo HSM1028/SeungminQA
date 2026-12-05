@@ -69,6 +69,7 @@ EVENT_KINDS = frozenset({
     'talk_hold_start', 'talk_hold_end', 'damage_reflex_start', 'damage_reflex_end', 'weapon_draw', 'retreat_start', 'retreat_end', 'combat_hold_timeout', 'heal_tap',
     'combat_death', 'breakaway_on', 'breakaway_off', 'breakaway_start', 'breakaway_end',
     'stealth_on', 'stealth_off', 'crouch_tap', 'crouch_skip', 'cover_turn', 'fire_chevron', 'relocate_start', 'relocate_end',
+    'fire_reticle_red',
     # 거리 변화로 낸 route 편향(DistBias), 경로 끝 고리에서 낸 heading 편향(LoopHeading)
     'route_bias_set', 'loop_heading_set', 'loop_heading_result', 'loop_heading_retry', 'loop_heading_seek', 'loop_heading_unseen',
     'loop_heading_exhausted', 'loop_heading_rearm', 'loop_heading_stall',
@@ -153,6 +154,7 @@ EVENT_DATA = {
     'stealth_off': 'reason, lives',                        # 은신을 풀었다. reason objective(목표 바뀜, objective_done과 함께, deaths 0이면 없음). lives는 은신 중 목숨 수
     'crouch_tap': 'life, ms, objective, reason, stance',   # tap_crouch(src bt)가 mission.stealth.key를 탭했다. reason first(목숨의 첫 탭)|restore(서기가 이어져 복구), stance는 그때 확정 자세. life는 은신 중 몇 번째 목숨, ms는 그 목숨 gameplay 시작부터
     'fire_chevron': 'x, y, w, h, ring, yaw, pitch',       # engage_chevron(src bt)이 고립 갈매기표를 보고 쐈다. x·y 0..1, w·h px, ring 고리 빨강 비율
+    'fire_reticle_red': 'streak',                          # fire_reticle_red(src bt)가 조준선 빨강 연속 streak관측으로 쐈다(해골·갈매기표 없이도, 청록이면 쏘지 않는다). streak은 그때 빨강 연속 관측 수
     'cover_turn': 'yaw',                                   # turn_to_cover(src bt)가 갈매기표 없는 마름모(엄폐물 뒤 적) 쪽으로 돌았다. 쏘지 않는다
     'relocate_start': 'n, kind, key, bearing',             # combat_relocate(src bt)가 전투 중 진척 없이 stall_ms가 지나 자리를 옮기기 시작했다. kind strafe|advance, bearing은 마커 쪽으로 돈 각(안 돌았으면 0.0)
     'relocate_end': 'reason, ms, flipped',                 # 자리 옮기기가 끝났다. reason done|combat_off|refused|halted, flipped는 옆걸음이 막혀 반대쪽으로 바꿨다
@@ -399,6 +401,10 @@ CARD_KEYS = {
         'marker는 perception.quest_marker가, combat은 perception.enemy_marker와 perception.combat이, dist_bias는 perception.marker_dist가, '
         'loop_heading은 perception.marker_dist와 perception.quest_marker가, damage는 perception.combat과 perception.hp_bar·burn_cue 중 하나 이상이, '
         'retreat은 mission.combat이, stealth는 perception.combat과 mission.quest가 있어야 한다 (mission())',
+    'mission.combat.reticle_red':
+        '{"streak"?: 양의 정수 기본 2, "note"?: 근거 글} mission.combat의 하위 절(있으면 켠다, 없으면 꺼짐). 전투 신호가 True인 gameplay에서 조준선 빨강'
+        '(신호 reticle_state, perception.enemy_marker.crosshair가 없으면 검증 오류)이 연속 streak관측이면 해골·갈매기표·마름모가 없어도 fire_key를 발사 간격마다 탭한다'
+        '(fire_reticle_red, 사건 fire_reticle_red). 청록이면 쏘지 않고, 확정 체력이 0이거나 탄약이 비었거나 재장전을 기다리는 중이어도 쏘지 않는다 (mission())',
     'perception.quest_marker':
         '{"hsv_lo": [h, s, v], "hsv_hi": [h, s, v], "size_px": [최소, 최대] 연결 성분의 너비·높이 범위(ref_width 폭 기준 px), '
         '"hfov_deg": 화면 안 마커의 방위 = (x-0.5)*hfov_deg, "ref_width"?: 기본 1280, "aspect"?: [최소, 최대] w/h 기본 [0.75, 1.33], '

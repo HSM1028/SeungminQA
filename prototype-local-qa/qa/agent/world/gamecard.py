@@ -991,6 +991,12 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                 pos(name, sec, k, False)
             if 'pitch_scale' in sec and (not _num(sec['pitch_scale']) or sec['pitch_scale'] == 0):
                 out.append(f'{w}.combat.pitch_scale: 0이 아닌 숫자여야 함(음수면 세로가 뒤집힘)')
+            rr = sec.get('reticle_red')
+            if rr is not None:                                  # 조준선 빨강 발사(U5c): 절이 있으면 켠다
+                if not isinstance(rr, dict):
+                    out.append(f'{w}.combat.reticle_red: 객체여야 함')
+                else:
+                    pos('combat.reticle_red', rr, 'streak', True)
         elif name == 'dist_bias':
             for k in DEFAULT_MISSION['dist_bias']:
                 pos(name, sec, k, False)
@@ -1111,6 +1117,10 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
             if not isinstance(perception, dict) or perception.get(k) is None:
                 out.append(f'{w}.combat: perception.{k}가 필요함')
         # 발사 키가 controls에 있으면 SLM 행동 목록과 이름으로 누르는 잎이 전투 신호 없이 누를 수 있다
+        rr = spec['combat'].get('reticle_red') if isinstance(spec['combat'], dict) else None
+        marker = perception.get('enemy_marker') if isinstance(perception, dict) else None
+        if rr is not None and not (isinstance(marker, dict) and marker.get('crosshair') is not None):
+            out.append(f'{w}.combat.reticle_red: perception.enemy_marker.crosshair가 필요함(신호 reticle_state가 여기서 온다)')
         fire = spec['combat'].get('fire_key') if isinstance(spec['combat'], dict) else None
         for cname, c in (controls.items() if isinstance(controls, dict) else ()):
             if fire is not None and isinstance(c, dict) and c.get('key') == fire:

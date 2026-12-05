@@ -114,9 +114,25 @@ class CyberpunkWiringTest(unittest.TestCase):
         self.assertIsNotNone(self.agent.death_streak)
         self.assertIsNotNone(self.agent.stealth)
         # 12-05 Head U5: 자리 옮기기(mission_relocate)는 물러나기 뒤, 제자리 서기 앞이다
-        self.assertEqual(names(self.agent.library['task_mission']['children'])[:10],
+        # 12-05 Head U5c: 조준선 빨강 발사(mission_reticle_red)는 고립 갈매기표 교전 뒤, 엄폐물 돌기 앞이다
+        self.assertEqual(names(self.agent.library['task_mission']['children'])[:11],
                          ['mission_crouch', 'mission_pitch', 'mission_draw', 'mission_heal', 'mission_combat',
-                          'mission_chevron', 'mission_cover', 'mission_retreat', 'mission_relocate', 'mission_combat_hold'])
+                          'mission_chevron', 'mission_reticle_red', 'mission_cover', 'mission_retreat', 'mission_relocate',
+                          'mission_combat_hold'])
+
+    def test_reticle_red_branch_follows_the_card_clause(self):
+        # 12-05 Head U5c: 카드 mission.combat.reticle_red 절이 있을 때만 가지가 있다. 절을 지우면 없다
+        children = self.agent.library['task_mission']['children']
+        branch = children[names(children).index('mission_reticle_red')]
+        self.assertEqual(branch, trees.guard('mission_reticle_red', trees.cond('reticle_red_ready'),
+                                             trees.act('fire_reticle_red')))
+        data = json.loads((GAMES / 'cyberpunk2077' / 'gamecard.json').read_text(encoding='utf-8'))
+        self.assertEqual(data['mission']['combat']['reticle_red']['streak'], 2)
+        del data['mission']['combat']['reticle_red']
+        lib = mission_library(GameCard.from_dict(data))
+        without = names(lib['task_mission']['children'])
+        self.assertNotIn('mission_reticle_red', without)
+        self.assertEqual(without, [n for n in names(children) if n != 'mission_reticle_red'])
 
     def test_no_control_uses_a_mouse_key(self):
         # 발사 키는 mission.combat.fire_key에만 둔다. controls에 있으면 SLM 행동 목록과 이름으로 누르는 잎에 샌다
@@ -459,6 +475,41 @@ class ChevronAgentLoopTest(unittest.TestCase):
         self.assertTrue(self.shots(sent))
         self.assertFalse(any(k == 'relocate_start' for s, k, d in self.events))   # 빨강이 진척이다
 
+    def test_red_reticle_fires_without_skull_or_chevron_after_two_observations(self):
+        # 12-05 Head U5c(main-detect D2: 쏜 순간 조준선 빨강이면 0.35초 안 명중 65%): 해골·갈매기표가 없어도 조준선 빨강이 연속 2관측이면
+        # 쏜다. 실제 MissionMonitor의 bb.reticle_red_streak와 task_mission 가지를 거친다. 발사 간격(250 ms)마다, 가지를 쥐어 물러나지 않는다
+        agent, sent = self.run_agent(chevron=lambda k: False, hp=lambda k: 200, xh=lambda k: ('red', False), ticks=80)
+        fired = [k for k, tick in enumerate(self.per_tick) if self.shots(tick)]
+        self.assertTrue(fired)
+        self.assertGreaterEqual(fired[0], 1)                                  # 첫 관측 하나로는 쏘지 않는다
+        reported = [d for s, k, d in self.events if k == 'fire_reticle_red']
+        self.assertEqual(len(reported), len(fired))
+        self.assertTrue(all(d['streak'] >= 2 for d in reported))
+        self.assertTrue(all(b - a >= 3 for a, b in zip(fired, fired[1:])))    # 틱 100 ms, 발사 간격 250 ms
+        self.assertTrue(all(i.key == 'mouse_left' and i.kind == 'tap' for i in self.shots(sent)))
+        self.assertFalse(any(k in ('fire_chevron', 'engage_start', 'relocate_start', 'retreat_start') for s, k, d in self.events))
+        self.assertGreaterEqual(agent.bb.get('reticle_red_streak')['n'], 2)
+
+    def test_red_reticle_needs_two_in_a_row_and_never_fires_on_cyan_or_unknown(self):
+        for label, xh in (('single red', lambda k: ('red', False) if k == 8 else ('cyan', False)),
+                          ('alternating', lambda k: ('red', False) if k % 2 else ('cyan', False)),
+                          ('cyan', lambda k: ('cyan', False)), ('unknown', lambda k: ('unknown', False))):
+            with self.subTest(label):
+                agent, sent = self.run_agent(chevron=lambda k: False, hp=lambda k: 200, xh=xh, ticks=60)
+                self.assertEqual(self.shots(sent), [])
+                self.assertFalse(any(k == 'fire_reticle_red' for s, k, d in self.events))
+
+    def test_red_reticle_never_fires_when_combat_is_off_or_hp_is_zero(self):
+        for combat in (False, None, 1):
+            agent, sent = self.run_agent(combat=combat, chevron=lambda k: False, hp=lambda k: 200, xh=lambda k: ('red', False))
+            self.assertEqual([i for i in sent if i.key in MOUSE_KEYS], [], combat)
+            self.assertFalse(any(k == 'fire_reticle_red' for s, k, d in self.events))
+        hp = lambda k: 200 if k < 10 else (150 if k < 12 else 0)
+        agent, sent = self.run_agent(chevron=lambda k: False, hp=hp, xh=lambda k: ('red', False), ticks=60)
+        fired = [k for k, tick in enumerate(self.per_tick) if self.shots(tick)]
+        self.assertTrue(fired)                                                # 살아 있는 동안은 쏜다
+        self.assertLessEqual(max(fired), 11)                                  # 확정 체력 0 관측(12)부터 발사 탭 없음
+
     def test_cyan_after_a_hit_marker_keeps_firing_within_the_grace(self):
         # 41차 178.3·179.4초: 조준선 청록인 채 HEADSHOT. 빨강·명중 뒤 2.5초 안은 청록이라도 쏜다
         agent, sent = self.run_agent(xh=lambda k: ('red', False) if k == 8 else ('cyan', False), ticks=60)
@@ -736,6 +787,36 @@ class MissionLibraryTest(unittest.TestCase):
         self.assertEqual(children[3], trees.guard('mission_chevron', trees.cond('chevron_engageable'),
                                                   trees.timeout(2000, trees.act('engage_chevron'))))
         self.assert_valid(lib)
+
+    def test_reticle_red_branch_only_with_the_clause_between_chevron_and_cover(self):
+        # 12-05 Head U5c: 조준선 빨강 발사. 카드 mission.combat.reticle_red가 있을 때만, 갈매기표 교전 뒤·엄폐물 돌기 앞
+        class MarkerCard(FakeCard):
+            def __init__(self, spec, marker):
+                super().__init__(spec)
+                self._marker = marker
+
+            def enemy_marker(self):
+                return self._marker
+
+        retreat = {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3}
+        marker = {'hfov_deg': 80, 'lone_chevron': {'w_px': [5, 10]}, 'cover': {'w_px': [16, 18]}}
+        for combat in ({'fire_key': 'mouse_left'}, {'fire_key': 'mouse_left', 'reticle_red': None}):   # 절이 없거나 null이면 가지가 없다
+            lib = mission_library(MarkerCard({'combat': combat, 'retreat': retreat}, marker))
+            self.assertNotIn('mission_reticle_red', names(lib['task_mission']['children']))
+        spec = {'combat': {'fire_key': 'mouse_left', 'reticle_red': {'streak': 2}}, 'retreat': retreat}
+        lib = dict(trees.core_library(self.cyber))
+        lib.update(mission_library(MarkerCard(spec, marker)))
+        children = lib['task_mission']['children']
+        self.assertEqual(names(children), ['mission_pitch', 'mission_draw', 'mission_combat', 'mission_chevron',
+                                           'mission_reticle_red', 'mission_cover', 'mission_retreat', 'mission_combat_hold'])
+        self.assertEqual(children[4], trees.guard('mission_reticle_red', trees.cond('reticle_red_ready'),
+                                                  trees.act('fire_reticle_red')))
+        self.assert_valid(lib)
+        for bare in ({'hfov_deg': 80}, None):                                  # 갈매기표·마름모가 없어도 교전 바로 뒤에 선다
+            lib = dict(trees.core_library(self.cyber))
+            lib.update(mission_library(MarkerCard({'combat': {'fire_key': 'mouse_left', 'reticle_red': {}}}, bare)))
+            self.assertEqual(names(lib['task_mission']['children']), ['mission_pitch', 'mission_combat', 'mission_reticle_red'])
+            self.assert_valid(lib)
 
     def test_choice_adds_mission_dialog_and_denied_branch_needs_prompt(self):
         with_prompt = self.library(prompt=self.PROMPT, choice=self.CHOICE)

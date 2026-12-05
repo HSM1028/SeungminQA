@@ -12,6 +12,9 @@ task_mission: 과제 가지(bb.goal.type == 'mission')의 본문. 할 일이 없
     route의 경로 달리기·우회가 돌지 않는다(27차 20261205-091606 253~256·258~260초에 무기를 넣은 채 적에게 달려가 죽었다).
   - 카드 perception.enemy_marker.lone_chevron이 있으면 교전 바로 뒤에 고립 갈매기표 교전(chevron_engageable → engage_chevron: 해골이
     없을 때 최근 3초 안 피격·체력 > 0·연속 2관측 등이 모두 참이면 겨누고 쏜다, fire_chevron)을 넣는다.
+  - 카드 mission.combat.reticle_red가 있으면 고립 갈매기표 교전(없으면 해골 교전) 뒤·엄폐물 돌기 앞에 조준선 빨강 발사(reticle_red_ready →
+    fire_reticle_red: 전투 신호가 True인 gameplay에서 조준선 빨강이 연속 streak(기본 2)관측이고 체력 > 0·탄약 있음·재장전 대기 아님이면 해골·갈매기표 없이도
+    발사 간격마다 fire_key를 탭한다, 간격 전이면 탭 없이 SUCCESS로 가지를 쥔다, 사건 fire_reticle_red, Head 12-05 U5c)를 넣는다. 절을 지우면 가지가 없다.
   - 카드 perception.enemy_marker.cover가 있으면 교전과 물러나기 사이에 엄폐물 뒤 적(갈매기표 없는 마름모) 쪽으로 돌기(cover_turn_ready →
     turn_to_cover, 쏘지 않는다)를 넣는다. mission.retreat도 있으면 combat_on과 같이 건다(전투 유지 상한 뒤에는 돌지 않는다).
   - 카드 mission.retreat.relocate가 있으면 물러나기와 제자리 서기 사이에 자리 옮기기(relocate_ready → combat_relocate: 전투 유지 중
@@ -76,6 +79,8 @@ def mission_library(card) -> dict[str, dict]:
         if isinstance(marker, dict) and marker.get('lone_chevron') is not None:   # 해골 없는 고립 갈매기표(최근 피격 등 더 좁은 문)
             branches.append(guard('mission_chevron', cond('chevron_engageable'),
                                   timeout(engage_ms + 500, act('engage_chevron'))))
+        if spec['combat'].get('reticle_red') is not None:        # 해골·갈매기표 없이 조준선 빨강만으로 쏜다(U5c, 청록이면 조건이 거짓)
+            branches.append(guard('mission_reticle_red', cond('reticle_red_ready'), act('fire_reticle_red')))
         if isinstance(marker, dict) and marker.get('cover') is not None:   # 엄폐물 뒤 적 쪽으로 돌기만 한다(쏘지 않는다)
             ready = cond('cover_turn_ready')
             if 'retreat' in spec:                                  # 전투 유지 상한 뒤에는 경로 가지와 시점을 다투지 않는다

@@ -4,6 +4,7 @@
 """
 import copy
 import unittest
+from pathlib import Path
 
 from agent.bt import TickContext, load_tree
 from agent.bt.registry import Registry
@@ -13,10 +14,13 @@ from agent.runtime.leaves import look_units
 from agent.runtime.mission_combat import (CHEVRON_HIT_MS, CYAN_GRACE_MS, EngageChevron, EngageEnemy, chevron_engageable,
                                           cover_turn_ready,
                                           enemy_engageable, pitch_restore_pending, register_combat_leaves, restore_pitch,
-                                          turn_to_cover)
+                                          turn_to_cover, RETICLE_STREAK, fire_reticle_red, reticle_red_ready)
+from agent.runtime.mission_monitor import MissionMonitor
+from agent.world.gamecard import GameCard
 
 S, F, R = Status.SUCCESS, Status.FAILURE, Status.RUNNING
 MS = 1_000_000
+GAMES = Path(__file__).resolve().parents[2] / 'games'
 FIRE = 'mouse_left'
 MISSING = object()
 
@@ -1663,6 +1667,340 @@ class AmmoGateTest(unittest.TestCase):
                         tapped_at.append(int(rig.t_ms))
                     self.look(rig, chevron)
                 self.assertEqual(tapped_at, [500])                                   # 대기가 끝난 틱에 쏘고 다음은 발사 간격(250 ms) 뒤
+
+
+class ReticleRedTest(unittest.TestCase):
+    """12-05 Head U5c(main-detect D2: 쏜 순간 조준선 빨강이면 0.35초 안 명중 65%, 청록 3%): 해골·갈매기표가 없어도 전투 신호가 True인
+    gameplay에서 조준선 빨강이 연속 streak관측이면 발사 간격마다 fire_key를 탭한다. 청록·탄약·체력 0 문은 그대로 닫힌다.
+    MissionMonitor가 쓰는 bb.reticle_red_streak는 look이 흉내 낸다(monitor 쪽 규칙은 test_mission_monitor)."""
+
+    @staticmethod
+    def rig(streak=2, **over):
+        return Rig(FakeCard(reticle_red={'streak': streak}, **over))
+
+    @staticmethod
+    def look(rig, n=2, dt_ms=100, **sig):
+        """해골 없이 조준선 빨강인 관측 하나. n은 MissionMonitor가 쓴 연속 수."""
+        rig.observe(dt_ms, **{'enemy_seen': False, 'reticle_state': 'red', **sig})
+        rig.bb.set('reticle_red_streak', {'n': n, 'frame_id': rig.frame, 't_ns': int(rig.t_ms * MS)})
+
+    @staticmethod
+    def fire(rig):
+        rig.sent.clear()
+        return fire_reticle_red(rig.make_ctx()), list(rig.sent)
+
+    @staticmethod
+    def ready(rig) -> bool:
+        return reticle_red_ready(rig.make_ctx())
+
+    def test_registers_the_condition_and_an_instant_action(self):
+        registry = Registry()
+        register_combat_leaves(registry)
+        self.assertIsNotNone(registry.get_condition('reticle_red_ready'))
+        spec = registry.get_action('fire_reticle_red')
+        self.assertTrue(spec.instant)
+        self.assertIs(spec.impl, fire_reticle_red)
+        self.assertEqual(RETICLE_STREAK, 2)
+
+    def test_one_red_observation_taps_nothing_two_tap_once(self):
+        rig = self.rig()
+        self.look(rig, n=1)
+        self.assertFalse(self.ready(rig))
+        status, sent = self.fire(rig)
+        self.assertIs(status, F)
+        self.assertEqual(sent, [])
+        self.assertIsNone(rig.bb.get('combat_fire_ns'))
+        self.assertEqual(rig.kinds('fire_reticle_red'), [])
+        self.look(rig, n=2)
+        self.assertTrue(self.ready(rig))
+        status, sent = self.fire(rig)
+        self.assertIs(status, S)
+        self.assertEqual(len(sent), 1)
+        tap = sent[0]
+        self.assertEqual((tap.kind, tap.key, tap.ms, tap.tag), ('tap', FIRE, 80, 'fire'))
+        self.assertEqual(rig.bb.get('combat_fire_ns'), int(rig.t_ms * MS))
+        self.assertEqual(rig.kinds('fire_reticle_red'), [('bt', 'fire_reticle_red', {'streak': 2})])
+        self.look(rig, n=5, dt_ms=300)                                         # 연속 수가 더 길면 그 수를 사건에 싣는다
+        self.assertEqual(len(taps(self.fire(rig)[1])), 1)
+        self.assertEqual(rig.kinds('fire_reticle_red')[-1][2], {'streak': 5})
+
+    def test_works_with_no_skull_and_with_a_skull(self):
+        for skull in (False, True):
+            with self.subTest(skull=skull):
+                rig = self.rig()
+                self.look(rig, enemy_seen=skull)
+                self.assertTrue(self.ready(rig))
+                self.assertEqual(len(taps(self.fire(rig)[1])), 1)
+
+    def test_card_streak_sets_the_threshold_and_bad_values_fall_back_to_two(self):
+        rig = self.rig(streak=3)
+        self.look(rig, n=2)
+        self.assertFalse(self.ready(rig))
+        self.look(rig, n=3)
+        self.assertTrue(self.ready(rig))
+        rig = self.rig(streak=1)
+        self.look(rig, n=1)
+        self.assertTrue(self.ready(rig))
+        for bad in (0, -1, 1.5, '3', None, True):
+            with self.subTest(streak=bad):
+                rig = self.rig(streak=bad)
+                self.look(rig, n=1)
+                self.assertFalse(self.ready(rig))
+                self.look(rig, n=2)
+                self.assertTrue(self.ready(rig))
+        rig = Rig(FakeCard(reticle_red={}))                                    # 절은 있고 streak가 없으면 기본 2
+        self.look(rig, n=1)
+        self.assertFalse(self.ready(rig))
+        self.look(rig, n=2)
+        self.assertTrue(self.ready(rig))
+
+    def test_without_the_card_clause_nothing_fires(self):
+        for clause in (MISSING, None, 2, [2], 'streak'):
+            with self.subTest(clause=clause):
+                rig = Rig(FakeCard()) if clause is MISSING else Rig(FakeCard(reticle_red=clause))
+                self.look(rig, n=9)
+                self.assertFalse(self.ready(rig))
+                status, sent = self.fire(rig)
+                self.assertIs(status, F)
+                self.assertEqual(sent, [])
+                self.assertEqual(rig.kinds('fire_reticle_red'), [])
+
+    def test_missing_enemy_marker_or_hud_or_bad_fire_key_keeps_it_off(self):
+        for card in (FakeCard(reticle_red={}, enemy_marker=False), FakeCard(reticle_red={}, combat_hud=False),
+                     FakeCard(reticle_red={}, mission=False), FakeCard(reticle_red={}, fire_key='w'),
+                     FakeCard(reticle_red={}, fire_key=None)):
+            rig = Rig(card)
+            self.look(rig, n=5)
+            self.assertFalse(self.ready(rig))
+            self.assertEqual(self.fire(rig), (F, []))
+
+    def test_stale_or_malformed_streak_does_not_fire(self):
+        rig = self.rig()
+        self.look(rig)
+        for streak in (None, 5, 'x', {'n': 2}, {'frame_id': rig.frame}, {'n': '2', 'frame_id': rig.frame},
+                       {'n': 2, 'frame_id': rig.frame - 1}, {'n': 2, 'frame_id': None}, {'n': True, 'frame_id': rig.frame}):
+            with self.subTest(streak=streak):
+                rig.bb.set('reticle_red_streak', streak)
+                self.assertFalse(self.ready(rig))
+                self.assertEqual(self.fire(rig), (F, []))
+
+    def test_same_frame_counts_once_with_the_real_monitor(self):
+        rig = self.rig()
+        mon = MissionMonitor(rig.card, lambda *a: None)
+
+        def feed():
+            mon.update(rig.bb.snapshot(), int(rig.t_ms * MS), rig.bb)
+
+        rig.observe(100, enemy_seen=False, reticle_state='red')
+        for _ in range(3):                                                     # 같은 frame_id를 틱마다 다시 먹인다
+            feed()
+        self.assertEqual(rig.bb.get('reticle_red_streak')['n'], 1)
+        self.assertFalse(self.ready(rig))
+        self.assertEqual(self.fire(rig), (F, []))
+        rig.observe(100, enemy_seen=False, reticle_state='red')
+        feed()
+        self.assertEqual(rig.bb.get('reticle_red_streak')['n'], 2)
+        self.assertTrue(self.ready(rig))
+        self.assertEqual(len(taps(self.fire(rig)[1])), 1)
+        rig.observe(100, enemy_seen=False, reticle_state='cyan')               # 청록 한 번이 끊는다
+        feed()
+        self.assertEqual(rig.bb.get('reticle_red_streak')['n'], 0)
+        self.assertFalse(self.ready(rig))
+        rig.observe(100, enemy_seen=False, reticle_state='red')
+        feed()
+        self.assertFalse(self.ready(rig))                                      # 다시 1부터
+
+    def test_every_closed_gate_taps_nothing(self):
+        def belief(cls):
+            return lambda r: r.set_class(cls)
+        cases = [
+            ('combat off', None, {'combat': False}), ('combat missing', None, {'combat': MISSING}),
+            ('combat 1', None, {'combat': 1}), ('combat None', None, {'combat': None}),
+            ('combat text', None, {'combat': 'True'}),
+            ('menu belief', belief('menu'), {}), ('dialog belief', belief('dialog'), {}),
+            ('forbidden belief', belief('forbidden'), {}), ('unknown belief', belief('unknown'), {}),
+            ('forbidden flag', lambda r: r.bb.set('forbidden', True), {}),
+            ('menu obs', None, {'state': 'menu'}), ('unknown obs', None, {'state': 'zzz'}),
+            ('dying belief', belief('dead'), {}), ('dying obs', None, {'state': 'dying'}),
+            ('hp zero', None, {'hp': 0}), ('hp negative', None, {'hp': -2}), ('hp_dead flag', lambda r: dead_by_hp(r), {}),
+            ('ammo empty', lambda r: r.bb.set('ammo_empty', True), {}),
+            ('reloading', lambda r: r.bb.set('ammo_reload_until_ns', 10_000 * MS), {}),
+            ('cyan', None, {'reticle_state': 'cyan'}), ('unknown reticle', None, {'reticle_state': 'unknown'}),
+            ('reticle missing', None, {'reticle_state': MISSING}), ('reticle None', None, {'reticle_state': None}),
+        ]
+        for label, setup, sig in cases:
+            with self.subTest(label):
+                rig = self.rig()
+                if setup is not None:
+                    setup(rig)
+                self.look(rig, **sig)
+                self.assertFalse(self.ready(rig))
+                status, sent = self.fire(rig)
+                self.assertIs(status, F)
+                self.assertEqual(sent, [])
+                self.assertEqual(rig.all_sent, [])
+                self.assertIsNone(rig.bb.get('combat_fire_ns'))
+                self.assertEqual(rig.kinds('fire_reticle_red'), [])
+
+    def test_ammo_gate_only_closes_on_true_itself_and_reload_wait_ends(self):
+        for empty in (False, None, 1, 0):
+            with self.subTest(empty=empty):
+                rig = self.rig()
+                rig.bb.set('ammo_empty', empty)
+                self.look(rig)
+                self.assertTrue(self.ready(rig))
+        rig = self.rig()
+        rig.bb.set('ammo_reload_until_ns', 150 * MS)
+        self.look(rig)                                                         # 100 ms: 재장전 대기
+        self.assertEqual(self.fire(rig), (F, []))
+        self.look(rig)                                                         # 200 ms: 대기가 끝났다
+        self.assertEqual(len(taps(self.fire(rig)[1])), 1)
+
+    def test_fire_interval_is_shared_with_the_engagement_leaves(self):
+        rig = self.rig()
+        self.look(rig)                                                         # 100 ms
+        rig.bb.set('combat_fire_ns', 50 * MS)                                  # 교전 잎이 50 ms에 쐈다(간격 250 ms)
+        status, sent = self.fire(rig)
+        self.assertIs(status, S)                                               # 탭 없이 SUCCESS: 가지를 쥔다
+        self.assertEqual(sent, [])
+        self.assertEqual(rig.bb.get('combat_fire_ns'), 50 * MS)
+        self.assertEqual(rig.kinds('fire_reticle_red'), [])
+        self.look(rig, dt_ms=199)                                              # 299 ms: 249 ms 지남
+        self.assertEqual(self.fire(rig), (S, []))
+        self.look(rig, dt_ms=1)                                                # 300 ms: 정확히 간격
+        status, sent = self.fire(rig)
+        self.assertEqual(len(taps(sent)), 1)
+        self.assertEqual(rig.bb.get('combat_fire_ns'), 300 * MS)
+
+    def test_follows_a_shot_the_engagement_leaf_just_made(self):
+        rig = self.rig()
+        rig.ready()                                                            # 해골이 조준선 한가운데
+        status, sent = rig.step(100)
+        self.assertEqual(len(taps(sent)), 1)                                   # 교전 잎이 100 ms에 쐈다
+        self.assertEqual(rig.bb.get('combat_fire_ns'), 100 * MS)
+        self.look(rig)                                                         # 200 ms: 해골이 사라지고 조준선만 빨강
+        self.assertEqual(self.fire(rig), (S, []))
+        self.look(rig, dt_ms=200)                                              # 400 ms: 300 ms 지남
+        self.assertEqual(len(taps(self.fire(rig)[1])), 1)
+
+    @staticmethod
+    def chev_look(rig, dt_ms=100):
+        """갈매기표 교전 잎이 쏠 수 있는 관측(연속 2관측, 최근 피격)."""
+        rig.observe(dt_ms, **CHEV)
+        rig.bb.set('chevron_track', {'frame_id': rig.frame, 'n': 2, 'x': 0.52, 'y': 0.4})
+        rig.bb.set('hit_ns', int((rig.t_ms - 500) * MS))
+
+    def test_engagement_leaves_wait_for_the_interval_after_a_reticle_red_tap(self):
+        # 리뷰 P2: 빨강 탭 직후 해골이 정렬돼도(또는 갈매기표가 잡혀도) 발사 간격(250 ms) 전에는 쏘지 않고, 지나면 한 발 쏜다
+        for chevron in (False, True):
+            with self.subTest(chevron=chevron):
+                rig = self.rig()
+                self.look(rig)                                                 # 100 ms
+                self.assertEqual(len(taps(self.fire(rig)[1])), 1)
+                self.assertEqual(rig.bb.get('combat_fire_ns'), 100 * MS)
+                rig.leaf = EngageChevron() if chevron else EngageEnemy()
+                tapped_at = []
+                for k in range(4):                                             # 200·300·400·500 ms
+                    if chevron:
+                        self.chev_look(rig)
+                    else:
+                        rig.observe(100)                                       # 해골이 조준선 한가운데
+                    if k == 0:
+                        rig.begin()
+                    status, sent = rig.tick()
+                    self.assertIs(status, R)
+                    if taps(sent):
+                        tapped_at.append(int(rig.t_ms))
+                self.assertEqual(tapped_at, [400])                             # 200·300 ms는 간격 안(0.1·0.2초), 400 ms는 0.3초
+                self.assertEqual(rig.bb.get('combat_fire_ns'), 400 * MS)
+
+    def test_skull_to_chevron_handover_keeps_the_interval(self):
+        # 해골 잎이 쏜 뒤 갈매기표 잎이 넘겨받아도 마지막 발사에서 간격이 지나야 쏜다(자기 _last_fire_ns는 없다)
+        rig = self.rig()
+        rig.ready()
+        status, sent = rig.step(100)
+        self.assertEqual(len(taps(sent)), 1)                                   # 해골 잎이 100 ms에 쐈다
+        rig.leaf = EngageChevron()
+        tapped_at = []
+        for k in range(4):                                                     # 200·300·400·500 ms
+            self.chev_look(rig)
+            if k == 0:
+                rig.begin()
+            status, sent = rig.tick()
+            if taps(sent):
+                tapped_at.append(int(rig.t_ms))
+        self.assertEqual(tapped_at, [400])
+
+    def test_the_later_of_own_and_shared_shot_time_sets_the_interval(self):
+        rig = Rig(FakeCard(reticle_red={}))
+        rig.ready()
+        status, sent = rig.step(100)                                           # 자기 발사 100 ms
+        self.assertEqual(len(taps(sent)), 1)
+        rig.bb.set('combat_fire_ns', 250 * MS)                                 # 공유 시각이 더 늦다(다른 잎이 250 ms에 쐈다)
+        rig.observe(100)                                                       # 200 ms
+        self.assertEqual(taps(rig.tick()[1]), [])
+        rig.observe(100)                                                       # 300 ms: 자기 기준으로는 200 ms지만 공유 기준 50 ms
+        self.assertEqual(taps(rig.tick()[1]), [])
+        rig.bb.set('combat_fire_ns', 10 * MS)                                  # 공유 시각이 더 이르면 자기 시각(100 ms)이 이긴다
+        rig.observe(100)                                                       # 400 ms: 자기 기준 300 ms
+        self.assertEqual(len(taps(rig.tick()[1])), 1)
+
+    def test_taps_are_paced_by_the_interval_and_never_hold_or_move(self):
+        rig = self.rig()
+        tapped_at, statuses = [], []
+        for _ in range(10):
+            self.look(rig)
+            status, sent = self.fire(rig)
+            statuses.append(status)
+            if sent:
+                tapped_at.append(int(rig.t_ms))
+        self.assertEqual(tapped_at, [100, 400, 700, 1000])
+        self.assertEqual(set(statuses), {S})                                   # 간격 전에도 가지를 쥔다
+        self.assertEqual({(i.kind, i.key, i.tag) for i in rig.all_sent}, {('tap', FIRE, 'fire')})
+        self.assertEqual(len(rig.kinds('fire_reticle_red')), 4)
+        self.assertEqual(fire_intents(rig.all_sent), rig.all_sent)
+
+    def test_card_fire_values_are_used(self):
+        rig = self.rig(fire_ms=120, fire_interval_ms=1000)
+        self.look(rig)
+        tap = taps(self.fire(rig)[1])[0]
+        self.assertEqual(tap.ms, 120)
+        self.look(rig, dt_ms=900)
+        self.assertEqual(self.fire(rig), (S, []))
+        self.look(rig, dt_ms=100)
+        self.assertEqual(len(taps(self.fire(rig)[1])), 1)
+
+    def test_refused_tap_is_a_failure_and_leaves_no_trace(self):
+        rig = self.rig()
+        rig.refuse = {'tap'}
+        self.look(rig)
+        status, sent = self.fire(rig)
+        self.assertIs(status, F)
+        self.assertIsNone(rig.bb.get('combat_fire_ns'))
+        self.assertEqual(rig.kinds('fire_reticle_red'), [])
+
+    def test_cyberpunk_card_values(self):
+        card = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
+        self.assertEqual(card.mission()['combat']['reticle_red']['streak'], 2)
+        rig = Rig(card)
+        self.look(rig, n=1, state='gameplay')
+        self.assertFalse(self.ready(rig))
+        self.assertEqual(self.fire(rig), (F, []))
+        self.look(rig, n=2, state='gameplay')
+        self.assertTrue(self.ready(rig))
+        status, sent = self.fire(rig)
+        self.assertIs(status, S)
+        self.assertEqual([(i.kind, i.key, i.ms, i.tag) for i in sent], [('tap', 'mouse_left', 80, 'fire')])
+        self.assertEqual(rig.kinds('fire_reticle_red'), [('bt', 'fire_reticle_red', {'streak': 2})])
+        self.look(rig, dt_ms=100, state='gameplay')                            # 카드 발사 간격 250 ms 안
+        self.assertEqual(self.fire(rig), (S, []))
+        for label, kw in (('dying', {'state': 'dying'}), ('cyan', {'state': 'gameplay', 'reticle_state': 'cyan'}),
+                          ('combat off', {'state': 'gameplay', 'combat': False}),
+                          ('hp zero', {'state': 'gameplay', 'hp': 0})):
+            with self.subTest(label):
+                self.look(rig, dt_ms=500, **kw)
+                self.assertFalse(self.ready(rig))
+                self.assertEqual(self.fire(rig), (F, []))
 
 
 if __name__ == '__main__':
