@@ -112,6 +112,7 @@ U4c(12-05 Head, 53차 20261205-214350): bb.hit_dir_streak에 'behind_n'을 더�
 조준선 빨강(reticle_state 'red')·갈매기표(enemy_chevron True)·enemy_seen True 중 하나가 보이면 bb.combat_target_ns = 관측 시각(obs.t_ns, 숫자가 아니면 지금 시각).
 죽으면(믿음 부류 dead·상태 dying/death·체력 죽음) None으로 지운다. mission_hitturn의 hit_turn_ready가 target_ms(카드, 기본 1000) 안이면 돌지 않게 한다.
 자세 믿음(12-05 Head U8a): 카드에 mission.crouch가 있으면 update마다 mission_crouch.watch_crouch를 불러 bb.crouched·bb.combat_crouch를 갱신한다.
+입력 안전 문(12-06 Head U12): 카드에 mission.safety_gate가 있으면 update마다 mission_gate.MissionGate.update를 불러 bb.safety_gate를 갱신한다.
 """
 from __future__ import annotations
 
@@ -120,6 +121,7 @@ from typing import Any, Mapping, Optional
 
 from agent.contracts import Emit
 from agent.runtime.mission_crouch import crouch_clause, watch_crouch
+from agent.runtime.mission_gate import MissionGate, gate_clause
 
 SRC = 'mission'
 
@@ -230,6 +232,8 @@ class MissionMonitor:
             }
         self._combat = self._section(card, 'combat_hud') is not None
         self._crouch = crouch_clause(mission)       # 자세 믿음(U8a): mission.crouch가 있을 때만
+        gate = gate_clause(mission)                 # 입력 안전 문(U12): mission.safety_gate가 있을 때만
+        self._gate = MissionGate(gate) if gate is not None else None
         retreat = mission.get('retreat') if isinstance(mission, Mapping) else None
         self._hold_max_ms = _num(retreat.get('hold_max_ms'), 0.0, 0.0) if isinstance(retreat, Mapping) else 0.0
         self._seen_ns = 0
@@ -304,6 +308,8 @@ class MissionMonitor:
             self._update_combat(snap, now_ns, bb)
         if self._crouch is not None:
             watch_crouch(self._crouch, snap, now_ns, bb, self._emit)
+        if self._gate is not None:
+            self._gate.update(snap, now_ns, bb, self._emit)
 
     # ------------------------------------------------------------ 퀘스트
 

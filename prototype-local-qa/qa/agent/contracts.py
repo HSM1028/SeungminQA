@@ -71,7 +71,7 @@ EVENT_KINDS = frozenset({
     'talk_hold_start', 'talk_hold_end', 'damage_reflex_start', 'damage_reflex_end', 'weapon_draw', 'retreat_start', 'retreat_end', 'combat_hold_timeout', 'heal_tap',
     'combat_death', 'breakaway_on', 'breakaway_off', 'breakaway_start', 'breakaway_end',
     'stealth_on', 'stealth_off', 'crouch_tap', 'crouch_skip', 'cover_turn', 'fire_chevron', 'relocate_start', 'relocate_end',
-    'fire_reticle_red', 'hit_turn', 'weapon_switch', 'reload', 'crouch_on', 'crouch_off', 'fire_hold',
+    'fire_reticle_red', 'hit_turn', 'weapon_switch', 'reload', 'crouch_on', 'crouch_off', 'fire_hold', 'safety_gate',
     # 거리 변화로 낸 route 편향(DistBias), 경로 끝 고리에서 낸 heading 편향(LoopHeading)
     'route_bias_set', 'loop_heading_set', 'loop_heading_result', 'loop_heading_retry', 'loop_heading_seek', 'loop_heading_unseen',
     'loop_heading_exhausted', 'loop_heading_rearm', 'loop_heading_stall',
@@ -167,7 +167,8 @@ EVENT_DATA = {
     'crouch_tap': 'life, ms, objective, reason, stance',   # tap_crouch(src bt)가 mission.stealth.key를 탭했다. reason first(목숨의 첫 탭)|restore(서기가 이어져 복구), stance는 그때 확정 자세. life는 은신 중 몇 번째 목숨, ms는 그 목숨 gameplay 시작부터
     'fire_chevron': 'x, y, w, h, ring, yaw, pitch, reticle',       # engage_chevron(src bt)이 고립 갈매기표를 보고 쐈다. x·y 0..1, w·h px, ring 고리 빨강 비율, reticle 발사 틱의 조준선 색(없으면 'none')
     'fire_reticle_red': 'streak',                          # fire_reticle_red(src bt)가 조준선 빨강 연속 streak관측으로 쐈다(해골·갈매기표 없이도, 청록이면 쏘지 않는다). streak은 그때 빨강 연속 관측 수
-    'fire_hold': 'ms, reason',                             # 발사 키 누르고 있기(mission.combat.fire_hold)를 놓았다(src bt). ms는 실제 누른 시간, reason combat_off|not_gameplay|dead|ammo_empty|cyan|unknown|lost|max|engage_end
+    'fire_hold': 'ms, reason',                             # 발사 키 누르고 있기(mission.combat.fire_hold)를 놓았다(src bt). ms는 실제 누른 시간, reason combat_off|not_gameplay|dead|ammo_empty|in_vehicle|holstered|cyan|unknown|lost|max|engage_end
+    'safety_gate': 'prompt, fire, in_vehicle, weapon_drawn',   # MissionMonitor(src mission): 입력 안전 문(mission.safety_gate)의 막는 이유가 바뀌었다. prompt는 F를 막는 이유 in_vehicle|combat|after_combat|threat, fire는 발사를 막는 이유 in_vehicle|holstered|reticle_unknown(안 막으면 ''). in_vehicle·weapon_drawn은 그때 확정값(bool|None)
     'weapon_switch': 'from, to, mag, reserve',             # switch_weapon(src bt)가 탄약 없음(0, 0) 확정 + 전투 중에 다음 슬롯 키를 탭했다(mission.weapon.switch). from·to는 키 이름("1"·"2"·"3"), mag·reserve는 그때 확정 탄약
     'reload': 'mag, reserve',                              # tap_reload(src bt)가 탄창 0·예비 > 0이고 게임 자동 재장전 대기가 지난 gameplay에서 mission.weapon.reload.key(r)를 탭했다. mag·reserve는 그때 확정 탄약
     'hit_turn': 'deg, units, behind, gain',                # turn_to_hit(src bt)가 피격 방향 호 쪽으로 가로로 돌았다(쏘지 않는다). deg는 호 각(정면 0, 시계 방향 +), units는 보낸 가로 마우스 단위 합, behind는 바로 뒤(최근 streak관측이 모두 |각| > behind_deg, 곧 behind_n >= streak) 큰 돌기였는지(bool), gain은 쓴 배율(behind면 behind_gain)
@@ -448,6 +449,15 @@ CARD_KEYS = {
         'gameplay에서 체력·탄약 문이 열리고 조준선 빨강(신호 reticle_state)이 연속 2관측이면 교전 잎과 조준선 빨강 발사가 단발 탭 대신 fire_key를 ms 동안 '
         '누르고(다시 보내 늘리지 않는다), 마지막 누름 뒤 gap_ms가 지나야 다시 누른다. 빨강이 모자라면 교전 잎은 단발 탭을 그대로 한다. 전투 꺼짐·게임 화면 밖·'
         '죽음·탄약 없음·청록·모름·(교전 잎 누름의) 표적 없음·ms 경과·교전 끝이면 놓는다(fire_hold_guard, 사건 fire_hold) (mission())',
+    'mission.safety_gate':
+        '{"after_combat_ms"?: 양수 기본 10000, "threat_ms"?: 양수 기본 2000, "confirm"?: 양의 정수 기본 2, "stale_ms"?: 양수 기본 5000, '
+        '"unknown_rest_ms"?: 양수 기본 3000, "note"?: 근거 글} 입력 안전 문(12-06 Head U12, 있으면 켠다. perception.combat이 필요함). '
+        '상호작용 안내 F(prompt_usable·prompt_cue_near와 두 누름 잎의 모든 누름)는 전투 신호가 켜졌거나, 꺼진 뒤 after_combat_ms 안이거나, '
+        '적 표시(enemy_seen·enemy_chevron·enemy_cover)를 threat_ms 안에 봤거나, 신호 in_vehicle이 확정 True면 보내지 않는다. 발사(교전 잎, '
+        '조준선 빨강, 누르고 있기)는 in_vehicle 확정 True나 weapon_drawn 확정 False, 또는 전투 중 조준선 reticle_state가 unknown_rest_ms 넘게 '
+        '\'unknown\'이면(red·cyan을 다시 읽을 때까지) 보내지 않는다. 무기 꺼내기 탭은 in_vehicle만 막는다. in_vehicle·weapon_drawn은 새 관측 '
+        'confirm번 같은 bool이면 확정하고 같은 읽기가 stale_ms 동안 없으면 버린다. 확정값이 없으면 F는 전투·위협만 보고 발사는 막지 않는다. '
+        '막는 이유가 바뀔 때 사건 safety_gate (mission())',
     'mission.combat.hit_turn':
         '{"min_deg"?: 0 초과 180 미만 기본 60, "streak"?: 양의 정수 기본 2, "gap_ms"?: 양수 기본 2000, "hold_ms"?: 양수 기본 1200, "gain"?: 양수 기본 1.0, '
         '"target_ms"?: 양수 기본 1000, "behind_deg"?: min_deg 초과 180 미만 기본 145, "behind_gain"?: 양수 기본 1.0, "scan_gap_ms"?: 양수 기본 6000, "note"?: 근거 글} '
