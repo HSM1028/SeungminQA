@@ -9,8 +9,8 @@ from agent.bt import TickContext
 from agent.bt.registry import Registry
 from agent.contracts import Belief, Blackboard, Observation, Status
 from agent.runtime.leaves import look_units
-from agent.runtime.mission_combat import (EngageEnemy, enemy_engageable, pitch_restore_pending, register_combat_leaves,
-                                          restore_pitch)
+from agent.runtime.mission_combat import (EngageEnemy, cover_turn_ready, enemy_engageable, pitch_restore_pending,
+                                          register_combat_leaves, restore_pitch, turn_to_cover)
 
 S, F, R = Status.SUCCESS, Status.FAILURE, Status.RUNNING
 MS = 1_000_000
@@ -160,6 +160,8 @@ class RegistrationTest(unittest.TestCase):
         self.assertFalse(spec.instant)
         self.assertEqual(spec.required, frozenset())
         self.assertIs(spec.impl, EngageEnemy)
+        self.assertIsNotNone(registry.get_condition('cover_turn_ready'))
+        self.assertTrue(registry.get_action('turn_to_cover').instant)
 
 
 class NeverFireWithoutCombatTest(unittest.TestCase):
@@ -1071,6 +1073,81 @@ class EventAndBlackboardTest(unittest.TestCase):
         rig.leaf = EngageEnemy()
         rig.begin()
         self.assertEqual(rig.state()['yield_until_ns'], until)
+
+
+class CoverTurnTest(unittest.TestCase):
+    """12-05 Head U2: 갈매기표 없는 마름모(enemy_cover, 엄폐물 뒤 적)는 돌기에만 쓰고 절대 발사 근거가 되지 않는다."""
+
+    def cover_rig(self, **sig):
+        rig = Rig()
+        rig.observe(**{'enemy_seen': False, 'enemy_cover': True, 'enemy_cover_yaw': 20.0, **sig})
+        return rig
+
+    def test_turns_toward_the_cover_marker_once_per_observation(self):
+        rig = self.cover_rig()
+        self.assertTrue(cover_turn_ready(rig.make_ctx()))
+        self.assertIs(turn_to_cover(rig.make_ctx()), S)
+        self.assertEqual([(i.kind, i.dx, i.dy, i.tag) for i in rig.sent], [('move', 140, 0, 'look')])   # 20도 x 0.7 x 10
+        self.assertEqual([d for s, k, d in rig.events if k == 'cover_turn'], [{'yaw': 20.0}])
+        self.assertFalse(cover_turn_ready(rig.make_ctx()))                       # 같은 관측에서 두 번 돌지 않는다
+        self.assertIs(turn_to_cover(rig.make_ctx()), F)
+        rig.observe(enemy_seen=False, enemy_cover=True, enemy_cover_yaw=-12.0)
+        self.assertIs(turn_to_cover(rig.make_ctx()), S)
+        self.assertEqual(rig.sent[-1].dx, look_units(rig.card, -12.0 * 0.7))
+
+    def test_cover_alone_never_fires(self):
+        rig = self.cover_rig()
+        for k in range(40):
+            rig.observe(enemy_seen=False, enemy_cover=True, enemy_cover_yaw=(0.0, 3.0, 25.0, -30.0)[k % 4])
+            ctx = rig.make_ctx()
+            self.assertFalse(enemy_engageable(ctx))
+            turn_to_cover(ctx)
+        self.assertTrue(rig.sent)
+        self.assertEqual([i for i in rig.sent if i.kind != 'move'], [])
+        self.assertEqual([i for i in rig.sent if i.key == FIRE], [])
+        rig.leaf.start(rig.make_ctx())                                           # 교전 잎을 억지로 돌려도 쏘지 않는다
+        for _ in range(10):
+            status, sent = rig.step(enemy_seen=False, enemy_cover=True, enemy_cover_yaw=0.0)
+            self.assertEqual([i for i in sent if i.kind == 'tap'], [])
+
+    def test_not_ready_cases(self):
+        cases = {'skull seen (engage first)': {'enemy_seen': True}, 'combat off': {'combat': False},
+                 'combat not True itself': {'combat': 1}, 'no cover': {'enemy_cover': False},
+                 'cover missing': {'enemy_cover': MISSING}, 'inside align': {'enemy_cover_yaw': 5.0},
+                 'yaw not finite': {'enemy_cover_yaw': float('nan')}}
+        for name, sig in cases.items():
+            with self.subTest(name):
+                rig = self.cover_rig(**sig)
+                self.assertFalse(cover_turn_ready(rig.make_ctx()))
+                self.assertIs(turn_to_cover(rig.make_ctx()), F)
+                self.assertEqual(rig.sent, [])
+        for name, setup in (('menu', lambda r: r.set_class('menu')), ('blind', lambda r: r.bb.set('frame_age_ms', 500)),
+                            ('no combat section', None)):
+            with self.subTest(name):
+                rig = Rig(FakeCard(mission=False)) if setup is None else self.cover_rig()
+                if setup is None:
+                    rig.observe(enemy_seen=False, enemy_cover=True, enemy_cover_yaw=20.0)
+                else:
+                    setup(rig)
+                self.assertFalse(cover_turn_ready(rig.make_ctx()))
+
+    def test_unsettled_frame_does_not_turn(self):
+        rig = Rig(track_look=True)
+        rig.observe(enemy_seen=False, enemy_cover=True, enemy_cover_yaw=20.0)
+        rig.last_look_ns = int(rig.t_ms * MS)                                    # 이 관측과 같은 때 돌았다
+        self.assertFalse(cover_turn_ready(rig.make_ctx()))
+
+
+class DeathScreenTest(unittest.TestCase):
+    """38차 20261205-163408 145.2~145.8초: HP 0 확정 뒤 죽는 화면의 빨간 글리치를 해골로 읽고 2발 쐈다."""
+
+    def test_hp_zero_is_never_engageable(self):
+        rig = Rig()
+        rig.observe(enemy_seen=True, hp=0)
+        self.assertFalse(enemy_engageable(rig.make_ctx()))
+        for hp in (1, 200, MISSING, None):
+            rig.observe(enemy_seen=True, hp=hp)
+            self.assertTrue(enemy_engageable(rig.make_ctx()), hp)
 
 
 if __name__ == '__main__':

@@ -1,7 +1,7 @@
 """전투 중 화면의 적(해골 표시)을 겨눠 쏘는 BT 잎.
 
-  조건  enemy_engageable, pitch_restore_pending
-  행동  engage_enemy(지속형), restore_pitch(즉시형)
+  조건  enemy_engageable, pitch_restore_pending, cover_turn_ready
+  행동  engage_enemy(지속형), restore_pitch(즉시형), turn_to_cover(즉시형)
 
 지각이 내는 신호(snap['obs'].signals의 combat, enemy_seen, enemy_yaw, enemy_pitch, enemy_count)를 읽는다.
 설정은 카드의 mission.combat 절에서만 읽고, 카드에 mission.combat·perception.enemy_marker·perception.combat 가운데 하나라도
@@ -18,6 +18,18 @@ pitch_pending_units: 교전이 끝날 때 되돌리지 못한 세로 회전(게�
   남은 단위. 부호는 교전이 보낸 세로 이동(dy)과 같고(되돌리려면 반대로 보낸다), 0이면 없다. 이 값을 되돌리는 건 restore_pitch(게임 화면, forbidden 아님, 프레임이 신선할 때)이거나,
   그 전에 새 교전이 시작되면 그 교전이 자기 누적에 합쳐 가져간다.
 사건: engage_start{yaw, pitch, count}, engage_end{ms, shots, reason}(reason: budget|lost|combat_off|refused|halted).
+
+체력 0(신호 hp가 0, perception.hp_number)이면 교전하지 않는다(enemy_engageable 거짓). 38차 20261205-163408 145.2~145.8초: HP 0 확정 뒤
+죽는 화면의 빨간 글리치를 해골로 읽고 2발 쐈다.
+
+엄폐물 뒤 적(Head 12-05 U2): 카드 perception.enemy_marker.cover가 있으면 지각이 갈매기표 없는 마름모를 신호 enemy_cover·
+enemy_cover_yaw로 낸다. 38차 전투 프레임 45장에서 근거리 적이 이 마름모로만 보였고 해골(갈매기표)이 없어 교전이 끝나자 물러나기가
+180도 돌아 등을 보였다. cover_turn_ready → turn_to_cover는 교전할 수 없을 때(enemy_engageable 거짓: 해골이 없거나 양보 중) 그 마름모 쪽으로
+가로로만 돈다(yaw x turn_gain, 새 관측마다 한 번, 시점 이동 뒤 LOOK_SETTLE_MS가 지난 관측만, 체력 0이면 돌지 않는다). 카드에 mission.retreat이
+있으면 트리가 combat_on(전투 유지, hold_max_ms)과 같이 걸어 서기가 풀린 뒤에는 돌지 않는다(경로 가지와 시점을 다투지 않게). 절대 쏘지 않는다: 이 잎은 move만 보내고, 발사는 enemy_engageable(enemy_seen·
+last_seen_ns)이 참일 때 engage_enemy에서만 나온다. enemy_cover는 그 어느 것도 바꾸지 않는다.
+블랙보드: bb['combat_cover_turn'] {'frame_id': int} (turn_to_cover만 쓴다, 같은 관측에서 두 번 돌지 않게).
+사건: cover_turn{yaw}.
 """
 from __future__ import annotations
 
@@ -41,6 +53,7 @@ DEFAULT_MAX_PITCH_DEG = 20.0
 DEFAULT_ENGAGE_MS = 1500
 DEFAULT_YIELD_MS = 2500
 DEFAULT_LOST_MS = 500
+COVER_ALIGN_DEG = 5.0                                 # 마름모가 이 안이면 돌지 않고 선다(물러나기는 막힌다)
 MIN_TAP_MS, MAX_TAP_MS = 20, 6000
 FRAME_FRESH_MS = 200                                  # 루트 blind 가지(trees.py frame_stale ms=200)와 같은 기준
 
@@ -154,9 +167,12 @@ def _set_pending(ctx, units: int) -> None:
 
 def enemy_engageable(ctx) -> bool:
     """지금 적을 겨누고 쏠 만하다: 설정이 다 있고, 전투 중이고(combat is True), 게임 화면이고, 양보 시간이 지났고,
-    적이 보이거나 lost_ms 안에 보았다."""
+    적이 보이거나 lost_ms 안에 보았다. 체력 신호 hp가 0 이하면 거짓."""
     cfg = _config(ctx)
     if cfg is None or not _can_fire(ctx):
+        return False
+    hp = _signals(ctx).get('hp')
+    if _finite(hp) and hp <= 0:                      # 죽는 화면(38차 145초): 쏘지 않는다
         return False
     state = _state(ctx)
     until = state.get('yield_until_ns')
@@ -186,6 +202,44 @@ def restore_pitch(ctx) -> Status:
             return FAILURE
         left += step
     _set_pending(ctx, 0)
+    return SUCCESS
+
+
+def _cover_yaw(ctx) -> Optional[float]:
+    """돌 마름모의 yaw. 교전할 수 없고(enemy_engageable 거짓) 마름모가 보이고 새 관측이고 시점 이동이 가라앉았고 돌 만큼 벗어났을
+    때만(전투 중, 게임 화면, 프레임 신선, 체력 0 아님). 아니면 None."""
+    if _config(ctx) is None or not _can_fire(ctx) or not _can_steer(ctx) or enemy_engageable(ctx):
+        return None
+    signals = _signals(ctx)
+    hp = signals.get('hp')
+    if _finite(hp) and hp <= 0:
+        return None
+    yaw = signals.get('enemy_cover_yaw')
+    if signals.get('enemy_cover') is not True or not _finite(yaw) or abs(yaw) <= COVER_ALIGN_DEG:
+        return None
+    obs = ctx.snap.get('obs')
+    last = ctx.bb.get('combat_cover_turn') if getattr(ctx, 'bb', None) is not None else None
+    if obs is None or (isinstance(last, dict) and last.get('frame_id') == obs.frame_id):
+        return None
+    if EngageEnemy._before_last_look(ctx, obs):
+        return None
+    return float(yaw)
+
+
+def cover_turn_ready(ctx) -> bool:
+    """엄폐물 뒤 적 표시(enemy_cover) 쪽으로 돌 때다(_cover_yaw)."""
+    return _cover_yaw(ctx) is not None
+
+
+def turn_to_cover(ctx) -> Status:
+    """마름모 쪽으로 yaw x turn_gain만큼 가로로 돈다(move만, 발사 없음). 이 관측에서는 다시 돌지 않는다. 거절되면 FAILURE."""
+    yaw = _cover_yaw(ctx)
+    if yaw is None:
+        return FAILURE
+    ctx.bb.set('combat_cover_turn', {'frame_id': ctx.snap.get('obs').frame_id})
+    if not _send_look(ctx, look_units(ctx.services.get('card'), yaw * _config(ctx)['turn_gain'])):
+        return FAILURE
+    ctx.emit('bt', 'cover_turn', {'yaw': yaw})
     return SUCCESS
 
 
@@ -355,5 +409,7 @@ def register_combat_leaves(registry: Registry) -> None:
     registry.register_action('engage_enemy', EngageEnemy)
     registry.register_condition('pitch_restore_pending', pitch_restore_pending)
     registry.register_action('restore_pitch', restore_pitch, instant=True)
+    registry.register_condition('cover_turn_ready', cover_turn_ready)
+    registry.register_action('turn_to_cover', turn_to_cover, instant=True)
     from agent.runtime.mission_retreat import register_retreat_leaves     # mission_retreat이 이 모듈을 가져오므로 늦게 가져온다
     register_retreat_leaves(registry)

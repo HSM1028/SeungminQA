@@ -113,9 +113,9 @@ class CyberpunkWiringTest(unittest.TestCase):
         # 12-05 Head(H): 웅크리기(mission_crouch)는 맨 앞 곁가지다(늘 FAILURE). mission.stealth도 DeathStreak를 쓴다
         self.assertIsNotNone(self.agent.death_streak)
         self.assertIsNotNone(self.agent.stealth)
-        self.assertEqual(names(self.agent.library['task_mission']['children'])[:7],
+        self.assertEqual(names(self.agent.library['task_mission']['children'])[:8],
                          ['mission_crouch', 'mission_pitch', 'mission_draw', 'mission_heal', 'mission_combat',
-                          'mission_retreat', 'mission_combat_hold'])
+                          'mission_cover', 'mission_retreat', 'mission_combat_hold'])
 
     def test_no_control_uses_a_mouse_key(self):
         # 발사 키는 mission.combat.fire_key에만 둔다. controls에 있으면 SLM 행동 목록과 이름으로 누르는 잎에 샌다
@@ -327,6 +327,43 @@ class RetreatAgentLoopTest(unittest.TestCase):
         self.assertTrue(any(i.kind == 'hold' and i.key == 'w' and i.tag != 'retreat' for i in sent))
 
 
+class CoverAgentLoopTest(unittest.TestCase):
+    """Agent.tick 전체로 돈다(12-05 Head U2). 38차 20261205-163408처럼 전투 중 해골(갈매기표)은 안 보이고 갈매기표 없는 마름모(엄폐물 뒤 적)만
+    보인다. 예전에는 180도 돌아 물러났다. 이제 마름모 쪽으로 돌기만 하고 쏘지 않는다(무기 꺼내기 탭 한 번뿐)."""
+
+    def run_agent(self, yaw, ticks=80):
+        def fake(image):
+            return {'combat': True, 'enemy_seen': False, 'enemy_count': 0, 'enemy_cover': True, 'enemy_cover_yaw': yaw,
+                    'route_visible': True, 'route_bearing': 0.0, 'marker_seen': True, 'marker_bearing': 0.0,
+                    'marker_edge': 'none', 'marker_x': 0.5, 'marker_y': 0.4}
+        self.events = []
+        agent = build_agent('cyberpunk2077', extra_signals=[fake], emit=lambda src, kind, data: self.events.append((src, kind, data)))
+        game, clock = agent.source, agent.clock
+        sent = []
+        for _ in range(ticks):
+            n = len(game.intents)
+            agent.tick()
+            clock.advance(100)
+            game.step()
+            sent += game.intents[n:]
+        return agent, sent
+
+    def test_turns_toward_the_cover_marker_and_never_fires_or_retreats(self):
+        agent, sent = self.run_agent(20.0)
+        self.assertEqual([(i.key, i.tag) for i in sent if i.key in MOUSE_KEYS], [('mouse_left', 'draw')])   # 쏘지 않는다
+        self.assertFalse(any(k in ('retreat_start', 'engage_start') for s, k, d in self.events))
+        turns = [d for s, k, d in self.events if k == 'cover_turn']
+        self.assertGreaterEqual(len(turns), 10)
+        self.assertEqual({i.tag for i in sent if i.kind == 'move'}, {'look'})
+        self.assertFalse(any(i.kind == 'hold' for i in sent))                  # 걷기·달리기·물러나기 없음
+
+    def test_centred_cover_marker_stands_still(self):
+        agent, sent = self.run_agent(0.0)
+        self.assertEqual([(i.key, i.tag) for i in sent if i.key in MOUSE_KEYS], [('mouse_left', 'draw')])
+        self.assertFalse(any(k in ('retreat_start', 'cover_turn') for s, k, d in self.events))
+        self.assertFalse(any(i.kind in ('hold', 'move') for i in sent))
+
+
 class StealthAgentLoopTest(unittest.TestCase):
     """Agent.tick 전체로 돈다(전투 없음, 경로가 정면). 12-05 Head(H): 은신 중이면 목숨마다 C를 한 번 탭하고 달리기 없이 걷는다.
     카드는 deaths 0(첫 목숨부터)이다. 은신 없는 기준은 deaths를 2로 돌려 본다."""
@@ -484,6 +521,34 @@ class MissionLibraryTest(unittest.TestCase):
                                                   trees.timeout(5500, trees.act('combat_retreat'))))
         self.assertEqual(children[4], trees.guard('mission_combat_hold', trees.cond('combat_on'), trees.act('noop')))
         self.assert_valid(lib)
+
+    def test_cover_branch_only_with_enemy_marker_cover_and_gated_by_combat_on(self):
+        # 12-05 Head U2: 갈매기표 없는 마름모 쪽으로 돌기. 카드에 perception.enemy_marker.cover가 있을 때만, 교전과 물러나기 사이
+        class MarkerCard(FakeCard):
+            def __init__(self, spec, marker):
+                super().__init__(spec)
+                self._marker = marker
+
+            def enemy_marker(self):
+                return self._marker
+
+        retreat = {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3}
+        for marker in (None, {'hfov_deg': 80}, {'hfov_deg': 80, 'cover': None}):
+            lib = mission_library(MarkerCard({'combat': {'fire_key': 'mouse_left'}, 'retreat': retreat}, marker))
+            self.assertNotIn('mission_cover', names(lib['task_mission']['children']), marker)
+        cover = {'hfov_deg': 80, 'cover': {'w_px': [16, 18]}}
+        lib = dict(trees.core_library(self.cyber))
+        lib.update(mission_library(MarkerCard({'combat': {'fire_key': 'mouse_left'}, 'retreat': retreat}, cover)))
+        children = lib['task_mission']['children']
+        self.assertEqual(names(children), ['mission_pitch', 'mission_draw', 'mission_combat', 'mission_cover', 'mission_retreat',
+                                           'mission_combat_hold'])
+        self.assertEqual(children[3], trees.guard('mission_cover', trees.seq('cover_turn_guard', trees.cond('combat_on'),
+                                                                             trees.cond('cover_turn_ready')),
+                                                  trees.act('turn_to_cover')))
+        self.assert_valid(lib)
+        lib = mission_library(MarkerCard({'combat': {'fire_key': 'mouse_left'}}, cover))       # 물러나기 절이 없으면 조건 하나
+        self.assertEqual(lib['task_mission']['children'][2],
+                         trees.guard('mission_cover', trees.cond('cover_turn_ready'), trees.act('turn_to_cover')))
 
     def test_choice_adds_mission_dialog_and_denied_branch_needs_prompt(self):
         with_prompt = self.library(prompt=self.PROMPT, choice=self.CHOICE)
@@ -715,11 +780,11 @@ class CombatAgentLoopTest(unittest.TestCase):
     경로가 안 보이고 마커가 정면이라 쏘지 않을 때는 steer_to_marker가 전진한다."""
 
     @staticmethod
-    def run_agent(combat, ticks=100) -> list:
+    def run_agent(combat, ticks=100, **extra) -> list:
         def fake(image):
             return {'combat': combat, 'enemy_seen': True, 'enemy_count': 1, 'enemy_x': 0.5, 'enemy_y': 0.45,
                     'enemy_yaw': 0.0, 'enemy_pitch': 0.0, 'route_visible': False, 'marker_seen': True,
-                    'marker_bearing': 0.0, 'marker_edge': 'none', 'marker_x': 0.5, 'marker_y': 0.4}
+                    'marker_bearing': 0.0, 'marker_edge': 'none', 'marker_x': 0.5, 'marker_y': 0.4, **extra}
         agent = build_agent('cyberpunk2077', extra_signals=[fake])
         game, clock = agent.source, agent.clock
         per_tick = []
@@ -736,6 +801,13 @@ class CombatAgentLoopTest(unittest.TestCase):
             sent = [i for tick in self.run_agent(combat) for i in tick]
             self.assertEqual([i for i in sent if i.key in MOUSE_KEYS], [], combat)
             self.assertTrue(any(i.key == 'w' for i in sent), combat)          # 쏘지 않고 걷는다
+
+    def test_hp_zero_never_fires_at_a_centred_skull(self):
+        # 38차 20261205-163408 145초: HP 0 확정 뒤 죽는 화면의 빨간 글리치를 해골로 읽고 2발 쐈다
+        sent = [i for tick in self.run_agent(True, hp=0) for i in tick]
+        self.assertEqual([(i.key, i.tag) for i in sent if i.key in MOUSE_KEYS], [('mouse_left', 'draw')])
+        sent = [i for tick in self.run_agent(True, hp=150) for i in tick]
+        self.assertTrue(any(i.tag == 'fire' for i in sent))
 
     def test_engagements_yield_by_standing_facing_the_enemy(self):
         # Head 12-05: 해골이 보이는 양보(yield_ms 800) 동안 물러나거나 걷지 않고 적을 본 채 선다(mission_combat_hold)

@@ -16,7 +16,9 @@
   교전 8번이 모두 해골을 lost_ms 넘게 놓쳐(엄폐물 뒤) halted로 끝났고 0.0~0.1초 뒤 물러나기가 180도 돌아 달렸다. 적은 2~10 m
   앞 엄폐물 뒤였고 등을 돌린 채 방벽에 막혀 회복하는 사이 근접해 왔다(목숨 2·3, HP 200→0 2.6초). 처음부터 해골을 못 본
   전투(등 뒤·안 보이는 적)는 지금처럼 물러난다. 본 시각은 bb.combat_seen_ns(전투 시작 시각보다 뒤일 때만: 시작 때 그 값은
-  시작 시각이다)와 교전 잎의 combat_engage.last_seen_ns(전투 시작 이후) 중 늦은 것이다. 한계: 전투 첫 틱의 관측에만 해골이 있고
+  시작 시각이다)와 교전 잎의 combat_engage.last_seen_ns(전투 시작 이후), 갈매기표 없는 마름모(엄폐물 뒤 적, U2)를 본
+  bb.combat_cover_ns(전투 시작 이후) 중 늦은 것이다. 지금 마름모가 보이면(enemy_cover) 물러나지 않는다(mission_combat의 turn_to_cover가
+  그쪽으로 돈다). 한계: 전투 첫 틱의 관측에만 해골이 있고
   (그 틱은 무기 꺼내기 가지가 이겨 교전이 시작되지 않는다) 다음 틱에 새 프레임에서 사라지면 본 것으로 치지 않는다.
 - 전투 신호가 켜져 있는 동안 위 둘이 아니면 제자리에 선다(combat_on → noop). task_mission이 이기니 route의 follow_route·우회·
   달리기가 돌지 않는다. 해골을 못 본 채 hold_max_ms가 지나면(bb.combat_seen_ns, MissionMonitor가 쓴다) 서기를 풀어 경로·대화·
@@ -212,25 +214,25 @@ def tap_heal(ctx) -> Status:
 
 
 def _last_seen_ns(ctx, episode: int) -> Optional[float]:
-    """이 전투에서 해골을 마지막으로 본 시각. 본 적이 없으면 None."""
+    """이 전투에서 해골이나 갈매기표 없는 마름모를 마지막으로 본 시각. 본 적이 없으면 None."""
     seen = ctx.bb.get('combat_seen_ns')
     engage = ctx.bb.get('combat_engage')
     times = [seen] if _finite(seen) and seen > episode else []
     last = engage.get('last_seen_ns') if isinstance(engage, dict) else None
-    if _finite(last) and last >= episode:
-        times.append(last)
+    cover = ctx.bb.get('combat_cover_ns')
+    times += [t for t in (last, cover) if _finite(t) and t >= episode]
     return max(times) if times else None
 
 
 def retreat_ready(ctx) -> bool:
-    """전투 유지 중이고(combat_on) 해골이 안 보이고(enemy_seen 거짓, enemy_engageable 거짓), 이 전투에서 본 해골을 RETREAT_SEEN_MS 이상
-    못 봤거나 본 적이 없고, 이 전투에서 빠져나가기(mission_breakaway)를
+    """전투 유지 중이고(combat_on) 해골이 안 보이고(enemy_seen 거짓, enemy_engageable 거짓), 엄폐물 뒤 마름모(enemy_cover)도 안 보이고,
+    이 전투에서 본 해골·마름모를 RETREAT_SEEN_MS 이상 못 봤거나 본 적이 없고, 이 전투에서 빠져나가기(mission_breakaway)를
     하지 않았고, 물러나기가 도는 중이거나 프레임이 신선하고 이 전투의 물러나기가 max_retreats번 남았다."""
     spec = _spec(ctx)
     episode = _episode(ctx)
     if spec is None or episode is None or not combat_on(ctx) or enemy_engageable(ctx):
         return False
-    if _signals(ctx).get('enemy_seen') is True:                # 보이는 적에게는 등을 돌리지 않는다(양보 중이면 선다)
+    if _signals(ctx).get('enemy_seen') is True or _signals(ctx).get('enemy_cover') is True:   # 보이는 적에게는 등을 돌리지 않는다
         return False
     last = _last_seen_ns(ctx, episode)                          # 방금 본 적은 엄폐물 뒤에 있다: 등을 돌리지 않고 선다(U1)
     if last is not None and (ctx.now_ns - last) / 1e6 < RETREAT_SEEN_MS:

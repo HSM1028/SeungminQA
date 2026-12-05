@@ -35,6 +35,8 @@ combat_end(ms=지속 ms)를 낸다. 전투 중에는 bb.combat_since_ns에 시�
 mission_retreat가 전투마다 무기 꺼내기·물러나기 수를 센다). 전투 중 bb.combat_seen_ns에는 해골(enemy_seen)을 마지막으로 본
 시각(전투 시작 때는 시작 시각)을 쓴다. 카드에 mission.retreat이 있고 해골을 못 본 채 hold_max_ms가 지나면 combat_hold_timeout(ms)을
 한 번 낸다(해골을 다시 보면 다시 셀 수 있다). mission_retreat의 combat_on이 같은 값으로 전투 유지를 푼다.
+전투 중 bb.combat_cover_ns에는 갈매기표 없는 마름모(enemy_cover, 엄폐물 뒤 적)를 마지막으로 본 시각을 쓴다(본 적 없으면 None,
+전투가 끝나면 None). mission_retreat가 그 뒤 RETREAT_SEEN_MS 안에는 물러나지 않는다. 전투 유지 상한(hold_max_ms)에는 쓰지 않는다.
 """
 from __future__ import annotations
 
@@ -236,6 +238,7 @@ class MissionMonitor:
             self._hold_out = False
             if bb is not None:
                 bb.set('combat_since_ns', now_ns)
+                bb.set('combat_cover_ns', None)
         elif not on and self._in_combat:
             self._in_combat = False
             ms = (now_ns - self._combat_t_ns) / 1e6
@@ -244,6 +247,7 @@ class MissionMonitor:
             if bb is not None:
                 bb.set('combat_since_ns', None)
                 bb.set('combat_seen_ns', None)
+                bb.set('combat_cover_ns', None)
             return
         if not self._in_combat:
             return
@@ -255,6 +259,8 @@ class MissionMonitor:
             self._emit(SRC, 'combat_hold_timeout', {'ms': round((now_ns - self._seen_ns) / 1e6)})
         if bb is not None:
             bb.set('combat_seen_ns', self._seen_ns)
+            if signals.get('enemy_cover') is True:
+                bb.set('combat_cover_ns', now_ns)
 
     def stats(self) -> dict:
         return {'objectives': self._n, 'last_objective': self._last_text,

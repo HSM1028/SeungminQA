@@ -5,7 +5,7 @@ import unittest
 import cv2
 import numpy as np
 
-from agent.perception.enemy_marker import EnemyParams, detect_enemy, find_enemies, make_signals
+from agent.perception.enemy_marker import EnemyParams, detect_enemy, find_cover, find_enemies, make_signals
 
 RED = (255, 0, 0)           # RGB. HSV(OpenCV)는 H 0, S 255, V 255
 RED_H175 = (255, 0, 43)     # H 175 (두 번째 범위 [172, 179])
@@ -196,6 +196,8 @@ class DetectEnemyTest(unittest.TestCase):
         sig = make_signals(SPEC)(skull(blank(), 320, 360))
         self.assertEqual((sig['enemy_seen'], sig['enemy_count']), (True, 1))
         self.assertAlmostEqual(sig['enemy_x'], 0.25, delta=0.002)
+        self.assertNotIn('enemy_cover', sig)                  # spec에 cover가 없으면 enemy_cover·enemy_cover_yaw를 내지 않는다
+        self.assertNotIn('enemy_cover_yaw', sig)
 
 
 def diamond_patch() -> np.ndarray:
@@ -214,7 +216,8 @@ class CyberpunkCardMarkerTest(unittest.TestCase):
         from pathlib import Path
         from agent.world.gamecard import GameCard
         card = GameCard.load(Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json')
-        cls.params = EnemyParams.from_spec(card.enemy_marker())
+        cls.card_spec = card.enemy_marker()
+        cls.params = EnemyParams.from_spec(cls.card_spec)
 
     def marker(self, chevron=True, color=RED):
         img = blank()
@@ -242,6 +245,34 @@ class CyberpunkCardMarkerTest(unittest.TestCase):
     def test_far_skull_is_still_found(self):
         self.assertEqual(len(find_enemies(skull(blank(), 640, 300), self.params)), 1)
         self.assertEqual(len(find_enemies(skull(blank(), 640, 300, color=RED_H175), self.params)), 1)
+
+    # 12-05 Head U2: 38차 20261205-163408 전투 프레임 45장의 갈매기표 없는 마름모(엄폐물 뒤 적)는 enemy_cover로만 낸다
+    def test_diamond_without_chevron_is_cover_not_a_skull(self):
+        sig = make_signals(self.card_spec)(self.marker(chevron=False))
+        self.assertFalse(sig['enemy_seen'])
+        self.assertTrue(sig['enemy_cover'])
+        f = (1280 / 2) / math.tan(math.radians(80) / 2)
+        self.assertAlmostEqual(sig['enemy_cover_yaw'], math.degrees(math.atan((700 - 640) / f)), delta=0.2)
+
+    def test_diamond_with_chevron_is_a_skull_not_cover(self):
+        sig = make_signals(self.card_spec)(self.marker())
+        self.assertTrue(sig['enemy_seen'])
+        self.assertFalse(sig['enemy_cover'])
+        self.assertEqual(sig['enemy_cover_yaw'], 0.0)
+
+    def test_small_skull_orange_or_dark_diamond_is_not_cover(self):
+        self.assertEqual(find_cover(skull(blank(), 640, 300, chevron=False), self.params), [])
+        for color in ((255, 51, 0), (180, 0, 0)):
+            self.assertEqual(find_cover(self.marker(chevron=False, color=color), self.params), [])
+
+    def test_nearest_cover_to_the_centre_is_the_target(self):
+        img = blank()
+        paste(img, diamond_patch(), 300, 300)
+        paste(img, diamond_patch(), 600, 300)
+        sig = make_signals(self.card_spec)(img)
+        self.assertTrue(sig['enemy_cover'])
+        f = (1280 / 2) / math.tan(math.radians(80) / 2)
+        self.assertAlmostEqual(sig['enemy_cover_yaw'], math.degrees(math.atan((600 - 640) / f)), delta=0.2)   # 300이 아니라 600
 
 
 if __name__ == '__main__':

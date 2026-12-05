@@ -39,11 +39,13 @@ class Rig:
             snap['belief'] = Belief(cls, cls, since_ns, 1, 1.0)
         self.mon.update(snap, self.t, self.bb)
 
-    def combat(self, on, frac=0.5, seen=None):
+    def combat(self, on, frac=0.5, seen=None, cover=None):
         self.t += 100 * MS
         signals = {'combat': on, 'combat_frac': frac}
         if seen is not None:
             signals['enemy_seen'] = seen
+        if cover is not None:
+            signals['enemy_cover'] = cover
         obs = Observation(self.t, 1, 's', 1.0, signals)
         self.mon.update({'obs': obs}, self.t, self.bb)
 
@@ -437,6 +439,24 @@ class CombatTest(unittest.TestCase):
         self.assertEqual(r.kinds().count('combat_hold_timeout'), 2)
         r.combat(False)
         self.assertIsNone(r.bb.get('combat_seen_ns'))
+
+    def test_cover_marker_time_is_kept_per_combat(self):
+        # 12-05 Head U2: mission_retreat가 엄폐물 뒤 마름모를 본 뒤 4초 동안 물러나지 않는다
+        r = Rig(FakeCard(combat={'checks': []}, retreat={'hold_max_ms': 1000}))
+        r.combat(True, seen=False, cover=True)                                   # 전투 첫 관측에서 본 것도 센다
+        self.assertEqual(r.bb.get('combat_cover_ns'), r.t)
+        first = r.t
+        r.combat(True, seen=False, cover=False)
+        self.assertEqual(r.bb.get('combat_cover_ns'), first)
+        r.combat(True, seen=False, cover=True)
+        self.assertEqual(r.bb.get('combat_cover_ns'), r.t)
+        for _ in range(12):
+            r.combat(True, seen=False, cover=True)
+        self.assertEqual(r.kinds().count('combat_hold_timeout'), 1)             # 마름모는 전투 유지 상한을 늘리지 않는다
+        r.combat(False)
+        self.assertIsNone(r.bb.get('combat_cover_ns'))
+        r.combat(True, seen=False)
+        self.assertIsNone(r.bb.get('combat_cover_ns'))
 
     def test_no_hold_timeout_without_the_retreat_section(self):
         r = self.rig()

@@ -68,7 +68,7 @@ EVENT_KINDS = frozenset({
     'prompt_pressed', 'prompt_blocked', 'combat_start', 'combat_end', 'engage_start', 'engage_end',
     'talk_hold_start', 'talk_hold_end', 'damage_reflex_start', 'damage_reflex_end', 'weapon_draw', 'retreat_start', 'retreat_end', 'combat_hold_timeout', 'heal_tap',
     'combat_death', 'breakaway_on', 'breakaway_off', 'breakaway_start', 'breakaway_end',
-    'stealth_on', 'stealth_off', 'crouch_tap', 'crouch_skip',
+    'stealth_on', 'stealth_off', 'crouch_tap', 'crouch_skip', 'cover_turn',
     # 거리 변화로 낸 route 편향(DistBias), 경로 끝 고리에서 낸 heading 편향(LoopHeading)
     'route_bias_set', 'loop_heading_set', 'loop_heading_result', 'loop_heading_retry', 'loop_heading_seek', 'loop_heading_unseen',
     'loop_heading_exhausted', 'loop_heading_rearm', 'loop_heading_stall',
@@ -151,6 +151,7 @@ EVENT_DATA = {
     'stealth_on': 'deaths, objective',                     # StealthMode(src mission): 같은 목표에서 진 전투가 deaths번 이어져 다음 목숨부터 bb.stealth를 켰다(deaths 0이면 첫 틱)
     'stealth_off': 'reason, lives',                        # 은신을 풀었다. reason objective(목표 바뀜, objective_done과 함께, deaths 0이면 없음). lives는 은신 중 목숨 수
     'crouch_tap': 'life, ms, objective, reason, stance',   # tap_crouch(src bt)가 mission.stealth.key를 탭했다. reason first(목숨의 첫 탭)|restore(서기가 이어져 복구), stance는 그때 확정 자세. life는 은신 중 몇 번째 목숨, ms는 그 목숨 gameplay 시작부터
+    'cover_turn': 'yaw',                                   # turn_to_cover(src bt)가 갈매기표 없는 마름모(엄폐물 뒤 적) 쪽으로 돌았다. 쏘지 않는다
     'crouch_skip': 'life, stance',                         # tap_crouch가 목숨의 첫 탭을 건너뛰었다(확정 자세가 이미 crouch, 누르면 일어선다)
     'retreat_end': 'reason, ms',                           # 물러나기가 끝났다. reason done|combat_off|refused|halted(앞 가지가 이김)
     'heal_tap': 'n',                                       # tap_heal: mission.retreat.heal.key를 탭했다(n: 이 전투에서 몇 번째, 최대 max_taps, ms: 전투 시작 뒤 ms, by: 'hp'(체력 숫자 문턱)|'time'(at_ms), hp: 그때 확정 체력|None)
@@ -440,7 +441,9 @@ CARD_KEYS = {
         '(ref_width 폭 기준 px), "hfov_deg": 0 초과 180 미만(핀홀 가로 시야각), "ref_width"?: 기본 1280, "aspect"?: [최소, 최대] w/h 기본 [0.5, 1.5], '
         '"fill"?: [최소, 최대] 0..1 기본 [0.6, 1.0](넓이/외접사각형), "aim_dy"?: -0.5..0.5 기본 0(조준점 = 해골 중심 y + aim_dy*H), '
         '"exclude"?: 사각형 목록 기본 [](HUD), "chevron"?: {"w_px": [최소, 최대], "h_px": [최소, 최대], "dx_px": 해골 중심과의 x 차 상한, '
-        '"dy_px": [최소, 최대] 성분 중심 y 차(아래쪽)} 있으면 해골 아래에 이 갈매기표 성분이 있어야 해골로 센다} '
+        '"dy_px": [최소, 최대] 성분 중심 y 차(아래쪽)} 있으면 해골 아래에 이 갈매기표 성분이 있어야 해골로 센다, '
+        '"cover"?: {"w_px": [최소, 최대], "h_px": [최소, 최대], "fill": [최소, 최대], "aspect": [최소, 최대]} 있으면 해골로 받지 않은 성분 중 '
+        '이 크기·채움·가로세로비인 것(갈매기표 없는 마름모, 엄폐물 뒤 적)을 신호 enemy_cover·enemy_cover_yaw로 낸다(발사 근거가 아니다)} '
         '있으면 지각이 신호 enemy_seen·enemy_count·enemy_x·enemy_y·enemy_yaw·enemy_pitch를 낸다 (enemy_marker()). '
         '채널마다 lo <= hi, 색상은 돌아 넘지 않는다',
 }
@@ -468,6 +471,8 @@ class Observation:
                combat_frac(0..1, 첫 check의 색 비율),
                enemy_seen(bool)·enemy_count(int)·enemy_x·enemy_y(0..1 해골 중심, 없으면 -1.0)·enemy_yaw·enemy_pitch(도, 오른쪽·아래 양수,
                없으면 0.0)  카드에 perception.enemy_marker가 있을 때만. 조준점이 화면 중심에 가장 가까운 해골이 대상이다,
+               enemy_cover(bool)·enemy_cover_yaw(도, 오른쪽 양수, 없으면 0.0)  카드에 perception.enemy_marker.cover가 있을 때만.
+               갈매기표 없는 마름모(엄폐물 뒤 적)가 보인다. 돌기에만 쓰고 발사 근거로 쓰지 않는다,
                prompt_cue(bool)·prompt_cue_score(0..1)·prompt_cue_deny(0..1, 키 상자의 거를 색 비율)·prompt_cue_x(맞춘 자리 왼쪽 끝 x 비율, 없으면 -1.0)  카드에 perception.prompt_cue가
                있을 때만. 거를 색이 아닌 상호작용 안내 키 상자가 보인다,
                talk_cue(bool)·talk_cue_score·talk_cue_deny·talk_cue_x  카드에 perception.talk_cue가 있을 때만. 대사 중 HUD 안내가 보인다,

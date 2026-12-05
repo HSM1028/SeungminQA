@@ -793,6 +793,17 @@ def _check_enemy_marker(spec: Any, out: list[str]) -> None:
                 out.append(f'{wc}.dx_px: 0 이상 숫자여야 함(필수)')
             if not _pair(chev.get('dy_px'), lambda c: True):
                 out.append(f'{wc}.dy_px: 최소 <= 최대인 숫자 두 개여야 함(필수)')
+    cov = spec.get('cover')
+    if cov is not None:
+        wc = f'{w}.cover'
+        if not isinstance(cov, dict):
+            out.append(f'{wc}: 객체가 아님')
+        else:
+            for k in ('w_px', 'h_px', 'aspect'):
+                if not _pair(cov.get(k), lambda c: c > 0):
+                    out.append(f'{wc}.{k}: 0 < 최소 <= 최대인 숫자 두 개여야 함(필수)')
+            if not _pair(cov.get('fill'), lambda c: 0 <= c <= 1):
+                out.append(f'{wc}.fill: 0..1 범위의 최소 <= 최대인 숫자 두 개여야 함(필수)')
 
 
 def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: list[str]) -> None:
