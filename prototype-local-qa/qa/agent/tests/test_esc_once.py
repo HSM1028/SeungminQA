@@ -1,11 +1,13 @@
 """실행 사이 일시정지 Esc 조건(agent.spikes.esc_once) 시험. 실게임·카드 분류기 없이 가짜 표본·합성 프레임으로 본다."""
 import unittest
+from pathlib import Path
 
 import numpy as np
 
 from agent.spikes import esc_once as E
 
 HWND = 77
+FIXTURE = Path(__file__).resolve().parent / 'fixtures' / 'esc_banner_hostile_faint.png'
 
 
 def sample(t=0.0, **kw):
@@ -134,6 +136,64 @@ class HostileExceptionTest(unittest.TestCase):
         self.assertTrue(E.hostile_exception([sample(t * 0.4) for t in range(9)])[0])
 
 
+# 못 읽은 HOSTILE 띠: 원뿔 없는 템플릿으로도 COMBAT 점수와의 차가 BANNER_MARGIN에 못 미치는 프레임이 이어진다.
+DIM = {'banner': None, 'scores': {'hostile': 0.76, 'combat': 0.59}, 'signals': {'combat': False, 'combat_frac': 0.43}}
+
+
+def dim_at(*ns, **kw):
+    signals = {**DIM['signals'], **kw.pop('signals', {})}
+    return {n: {**DIM, **kw, 'signals': signals} for n in ns}
+
+
+class FaintHostileBannerTest(unittest.TestCase):
+    def test_faint_phase_in_a_quiet_hostile_area_still_presses(self):
+        sent, keys, _, _ = press(FakeReader(dim_at(*range(0, 8))))
+        self.assertTrue(sent)
+        self.assertEqual(keys, PRESSED)
+
+    def test_faint_window_end_waits_for_a_clear_read(self):
+        sent, keys, reader, clock = press(FakeReader(dim_at(*range(9, 24))))
+        self.assertEqual(keys, PRESSED)
+        self.assertEqual(reader.n, 25)
+        self.assertGreater(clock.t, E.WINDOW_S)
+
+    def test_banner_that_stays_faint_after_clear_reads_never_presses(self):
+        self.assertEqual(press(FakeReader(dim_at(*range(9, 200))))[1], [])
+        self.assertFalse(E.hostile_exception([sample(t * 0.4) for t in range(9)] + [sample(3.6, **DIM)])[0])
+
+    def test_faint_only_window_never_presses(self):
+        self.assertEqual(press(FakeReader(dim_at(*range(200))))[1], [])
+
+    def test_too_few_clear_hostile_reads_never_presses(self):
+        self.assertEqual(press(FakeReader(dim_at(*[n for n in range(200) if n not in (8, 20)])))[1], [])
+
+    def test_three_clear_hostile_reads_are_enough(self):
+        self.assertEqual(press(FakeReader(dim_at(*[n for n in range(200) if n not in (7, 8, 20)])))[1], PRESSED)
+
+    def test_doubtful_faint_frame_blocks(self):
+        for kw in ({'signals': {'combat': True}}, {'signals': {'combat': None}}, {'signals': {'combat_frac': 0.74}},
+                   {'signals': {'combat_frac': 0.62}}, {'signals': {'combat_frac': 0.2}},
+                   {'scores': {'hostile': 0.50, 'combat': 0.30}}, {'scores': {'hostile': 0.60, 'combat': 0.61}},
+                   {'scores': {'hostile': 0.70, 'combat': 0.61}}, {'signals': {'combat_frac': 0.3}},
+                   {'signals': {'hit_direction_deg': 40.0}}, {'signals': {'enemy_seen': True}},
+                   {'state_class': 'death'}, {'banner': 'combat'}):
+            for n in (0, 5):
+                with self.subTest(kw=kw, n=n):
+                    self.assertEqual(press(FakeReader(dim_at(n, **dict(kw))))[1], [])
+
+    def test_combat_signal_blocks_even_with_a_clear_hostile_read(self):
+        for n in (0, 5):
+            self.assertEqual(press(FakeReader({n: {'signals': {'combat': True}}}))[1], [])
+
+    def test_limits_match_the_card_banner(self):
+        from agent.world.gamecard import GameCard
+        spec = GameCard.load(E.TEMPLATE_DIR.parent / 'gamecard.json').combat_hud()
+        self.assertEqual(E.DIM_MIN, spec['banner']['match_min'])
+        self.assertEqual(E.DIM_MARGIN, spec['banner']['margin'])
+        self.assertEqual(E.BAND_MAX, spec['banner']['hostile_max_frac'])
+        self.assertEqual(E.BAND_MIN, spec['checks'][0]['gt'])
+
+
 class BannerTemplateTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -151,17 +211,17 @@ class BannerTemplateTest(unittest.TestCase):
         for kind in ('hostile', 'combat'):
             for dx, dy in ((0, 0), (-6, -3), (5, 3)):
                 with self.subTest(kind=kind, dx=dx, dy=dy):
-                    self.assertEqual(E.banner_kind(E.banner_scores(self.frame(kind, dx, dy), self.templates)), kind)
+                    self.assertEqual(E.banner_kind(E.banner_scores(self.frame(kind, dx, dy), self.templates), 0.5, 0.62), kind)
 
     def test_blank_banner_is_unread(self):
-        self.assertIsNone(E.banner_kind(E.banner_scores(self.frame(), self.templates)))
-        self.assertIsNone(E.banner_kind(E.banner_scores(np.zeros((720, 1280, 3), np.uint8), self.templates)))
+        self.assertIsNone(E.banner_kind(E.banner_scores(self.frame(), self.templates), 0.5, 0.62))
+        self.assertIsNone(E.banner_kind(E.banner_scores(np.zeros((720, 1280, 3), np.uint8), self.templates), 0.5, 0.62))
 
     def test_clean_hostile_template_alone_reads_hostile(self):
-        t = E.cv2.imread(str(E.TEMPLATE_DIR / E.EXTRA_HOSTILE), E.cv2.IMREAD_GRAYSCALE)
+        t = E.cv2.imdecode(np.fromfile(str(E.TEMPLATE_DIR / E.EXTRA_HOSTILE), np.uint8), E.cv2.IMREAD_GRAYSCALE)
         img = self.frame()
         img[175:175 + t.shape[0], 1130:1130 + t.shape[1]] = t[:, :, None]
-        self.assertEqual(E.banner_kind(E.banner_scores(img, self.templates)), 'hostile')
+        self.assertEqual(E.banner_kind(E.banner_scores(img, self.templates), 0.5, 0.62), 'hostile')
 
     def test_combat_strong_banner_colour_is_never_hostile(self):
         self.assertEqual(E.banner_kind({'hostile': 0.9, 'combat': 0.3}, 0.50, 0.62), 'hostile')
@@ -169,18 +229,40 @@ class BannerTemplateTest(unittest.TestCase):
         self.assertEqual(E.banner_kind({'hostile': 0.3, 'combat': 0.9}, 0.74, 0.62), 'combat')
 
     def test_close_scores_are_unread(self):
-        self.assertIsNone(E.banner_kind({'hostile': 0.75, 'combat': 0.65}))
-        self.assertIsNone(E.banner_kind({'hostile': 0.65, 'combat': 0.2}))
+        self.assertIsNone(E.banner_kind({'hostile': 0.75, 'combat': 0.65}, 0.5, 0.62))
+        self.assertIsNone(E.banner_kind({'hostile': 0.65, 'combat': 0.2}, 0.5, 0.62))
 
 
 class ReaderTest(unittest.TestCase):
+    def test_real_faint_hostile_band_is_unread_but_allowed(self):
+        # 세션 20261206-055359 frame 8920의 띠 영역(1280x720 기준 BANNER_SEARCH).
+        crop = E.cv2.imdecode(np.fromfile(str(FIXTURE), np.uint8), E.cv2.IMREAD_COLOR)[:, :, ::-1]
+        img = np.zeros((720, 1280, 3), np.uint8)
+        x0, y0, x1, y1 = E.BANNER_SEARCH
+        img[y0:y1, x0:x1] = crop
+        out = E.Reader().read(img, 0.0)
+        self.assertIsNone(out['banner'])
+        self.assertEqual(E.hostile_banner(out), 'dim')
+
+    def test_combat_strong_red_band_is_not_read_as_hostile(self):
+        t = E.load_templates()['hostile'].astype(float)
+        img = np.zeros((720, 1280, 3), np.uint8)
+        img[160:204, 1080:1250] = (180, 20, 20)
+        red = np.stack([150 + t * 105 / 255, t * 0.2, t * 0.2], axis=-1).astype(np.uint8)
+        img[175:175 + t.shape[0], 1130:1130 + t.shape[1]] = red
+        out = E.Reader().read(img, 0.0)
+        self.assertGreaterEqual(out['scores']['hostile'], E.BANNER_MIN)
+        self.assertGreaterEqual(out['banner_frac'], E.BAND_MAX)
+        self.assertIsNone(out['banner'])
+        self.assertIsNone(E.hostile_banner(out))
+
     def test_card_reader_builds_a_sample_from_a_black_frame(self):
         out = E.Reader().read(np.zeros((720, 1280, 3), np.uint8), 1.0)
         self.assertEqual(out['t'], 1.0)
         self.assertIsNone(out['banner'])
         self.assertEqual(out['banner_frac'], 0.0)
         self.assertIn('hit_direction_deg', out['signals'])
-        for name in E.THREAT_FLAGS + ('reticle_state',):
+        for name in E.THREAT_FLAGS + ('reticle_state', 'combat', 'combat_frac'):
             self.assertIn(name, out['signals'])
 
 

@@ -4,7 +4,12 @@
 1. 평상 gameplay: 미니맵 청록 비율 CYAN_MIN 이상이고 빨강 비율 RED_MAX 미만(35차 뒤 Head 조건).
 2. HOSTILE 구역 예외(Head 12-06): 최근 WINDOW_S초의 프레임이 모두
    - 카드 분류가 gameplay,
-   - 미니맵 아래 띠 글자가 "AREA: HOSTILE"(템플릿 일치, "COMBAT"과 구별. 못 읽으면 보내지 않는다),
+   - 미니맵 아래 띠 글자가 "AREA: HOSTILE"(템플릿 일치, "COMBAT"과 구별)이거나, 글자를 못 읽었어도 아래를 모두 만족:
+     카드 전투 신호 꺼짐, 띠 빨강 비율이 BAND_MIN~BAND_MAX(COMBAT 띠는 더 진하다), HOSTILE 점수가 DIM_MIN 이상이고
+     COMBAT 점수보다 DIM_MARGIN 이상 큼. 선명하게 HOSTILE로 읽은 표본이 MIN_HOSTILE장은 있어야 하고, Esc는 마지막 표본이
+     선명한 HOSTILE일 때만 보낸다(흐리면 선명해질 때까지 더 본다. 전투가 막 시작되는 전환 프레임에 누르지 않기 위해서다).
+     못 읽은 프레임의 '전투 신호 꺼짐'은 같은 띠를 읽은 이력에서 나오므로 독립 근거는 아래 위협 표시 확인이다.
+   - 카드 전투 신호가 켜진 표본이 없고,
    - 피격 방향 호, 해골, 마름모, 갈매기표, 조준선 빨강이 없다.
 아니면 보내지 않는다(그대로 둔다).
 
@@ -23,13 +28,16 @@ import numpy as np
 GAME = 'cyberpunk2077'
 CYAN_MIN, RED_MAX, AGE_MAX_S = 0.012, 0.02, 1.0
 WINDOW_S, SAMPLE_S, MIN_SAMPLES = 3.0, 0.2, 8
+# 글자를 못 읽은 HOSTILE 띠의 한계. 카드 perception 전투 절(banner.match_min·hostile_max_frac, 첫 check의 gt)과 같다(시험으로 고정).
+DIM_MIN, DIM_MARGIN, BAND_MIN, BAND_MAX = 0.55, 0.10, 0.3, 0.62
+MIN_HOSTILE = 3
 TEMPLATE_DIR = Path(__file__).resolve().parents[2] / 'games' / GAME / 'templates'
 REF_SIZE = (1280, 720)
 BANNER_SEARCH = (1090, 164, 1234, 200)                  # 1280x720 기준 x0, y0, x1, y1
 # 12-06 실측: 아래 BANNER_MIN·BANNER_MARGIN은 저장 프레임에서 정했다.
 BANNER_MIN, BANNER_MARGIN = 0.70, 0.20
 # 'hostile' 템플릿 원본에는 미니맵 시야 원뿔이 겹쳐 있어, 원뿔이 다른 글자를 가리면 점수가 BANNER_MIN 밑으로 간다(12-06 0.674).
-# 원뿔 없는 템플릿(회전 미니맵 138프레임의 화소별 중앙값)과의 점수 중 큰 쪽을 쓴다. COMBAT 띠를 거르려고 띠 색 비율이
+# 원뿔 없는 템플릿(세션 20261206-055359 frames[40::20] 138장에서 가장 잦은 위치의 화소별 중앙값)과의 점수 중 큰 쪽을 쓴다. COMBAT 띠를 거르려고 띠 색 비율이
 # 카드의 hostile_max_frac 이상이면 hostile로 읽지 않는다. 12-05·06 저장 프레임 5,188장의 COMBAT 띠 중 hostile로 읽은 것 0.
 EXTRA_HOSTILE = 'minimap_area_hostile_clean.png'
 THREAT_FLAGS = ('enemy_seen', 'enemy_chevron', 'enemy_cover')
@@ -73,7 +81,7 @@ def banner_scores(img, templates: dict) -> dict:
     return out
 
 
-def banner_kind(scores: dict, frac: float = 0.0, max_frac: float = 1.0):
+def banner_kind(scores: dict, frac: float, max_frac: float):
     """'hostile' | 'combat' | None(못 읽음). 띠 색 비율 frac이 max_frac 이상이면 글자가 hostile 같아도 못 읽은 것으로 친다."""
     best, other = ('hostile', 'combat') if scores['hostile'] >= scores['combat'] else ('combat', 'hostile')
     if scores[best] >= BANNER_MIN and scores[best] - scores[other] >= BANNER_MARGIN:
@@ -98,18 +106,38 @@ def plain_gameplay(sample: dict) -> bool:
     return sample['cyan'] >= CYAN_MIN and sample['red'] < RED_MAX
 
 
+def hostile_banner(sample: dict):
+    """'clear'(띠를 HOSTILE로 읽음) | 'dim'(못 읽었지만 흐려진 HOSTILE 띠로 볼 수 있음) | None(보내면 안 됨)."""
+    signals = sample['signals']
+    if sample['banner'] == 'hostile':
+        return None if signals.get('combat') else 'clear'
+    if sample['banner'] is not None or signals.get('combat') is not False:
+        return None
+    scores, frac = sample.get('scores'), signals.get('combat_frac')
+    if scores is None or frac is None or not BAND_MIN < frac < BAND_MAX:
+        return None
+    return 'dim' if scores['hostile'] >= DIM_MIN and scores['hostile'] - scores['combat'] >= DIM_MARGIN else None
+
+
 def hostile_exception(samples: list) -> tuple:
     """(허용, 이유). samples는 시간 순 {t, state_class, banner, signals, red, cyan}."""
     if len(samples) < MIN_SAMPLES or samples[-1]['t'] - samples[0]['t'] < WINDOW_S:
         return False, f'표본 부족({len(samples)}개)'
+    clear = 0
     for s in samples:
         if s['state_class'] != 'gameplay':
             return False, f"gameplay 아님({s['state_class']})"
-        if s['banner'] != 'hostile':
-            return False, f"띠가 HOSTILE 아님({s['banner']})"
+        kind = hostile_banner(s)
+        if kind is None:
+            return False, f"띠가 HOSTILE 아님 또는 전투 신호({s['banner']})"
         found = threat(s)
         if found:
             return False, f'위협 표시({found})'
+        clear += kind == 'clear'
+    if hostile_banner(samples[-1]) != 'clear':
+        return False, '마지막 표본이 선명한 HOSTILE 아님'
+    if clear < MIN_HOSTILE:
+        return False, f'선명한 HOSTILE 읽기 부족({clear}개)'
     return True, 'HOSTILE 구역 예외'
 
 
@@ -130,7 +158,8 @@ class Reader:
         self._clf = L.make_classifier(self._data, paths['card_dir'], L.resolve_knn(Args, paths, self._data))
         card = GameCard.from_dict(self._data, paths['card_dir'])
         self._extra = L.route_signals(self._data, paths['card_dir'])
-        self._signals = (enemy_marker.make_signals(card.enemy_marker()),
+        self._signals = (combat_hud.make_signals(card.combat_hud(), base_dir=card.base_dir),   # 이력이 있다
+                         enemy_marker.make_signals(card.enemy_marker()),
                          hit_direction.make_signals(card.hit_direction()))
         self._templates = load_templates()
         spec = card.combat_hud()
@@ -169,11 +198,12 @@ def run(grab, reader, backend, hwnd, clock=time.monotonic, sleep=time.sleep, out
     sample = reader.read(img, t)
     out(f"minimap red {sample['red']:.3f} cyan {sample['cyan']:.3f} 띠 {sample['banner']}")
     if not plain_gameplay(sample):
-        if sample['banner'] != 'hostile':
+        if hostile_banner(sample) is None:
             out('gameplay 아님 또는 COMBAT - 누르지 않음')
             return False
         samples = [sample]
-        while samples[-1]['t'] - samples[0]['t'] < WINDOW_S or len(samples) < MIN_SAMPLES:
+        while (samples[-1]['t'] - samples[0]['t'] < WINDOW_S or len(samples) < MIN_SAMPLES
+               or (hostile_banner(samples[-1]) == 'dim' and len(samples) <= 100)):
             sleep(SAMPLE_S)
             img, t = shot()
             if img is None:
@@ -181,7 +211,7 @@ def run(grab, reader, backend, hwnd, clock=time.monotonic, sleep=time.sleep, out
                 return False
             samples.append(reader.read(img, t))
             last = samples[-1]
-            if len(samples) > 100 or last['banner'] != 'hostile' or last['state_class'] != 'gameplay' or threat(last):
+            if len(samples) > 100 or hostile_banner(last) is None or last['state_class'] != 'gameplay' or threat(last):
                 break
         ok, why = hostile_exception(samples)
         out(f'{why}: 표본 {len(samples)}개, {samples[-1]["t"] - samples[0]["t"]:.1f}초')
