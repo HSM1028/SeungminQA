@@ -23,10 +23,12 @@ from agent.contracts import Blackboard, Frame, Observation
 from agent.perception import depth
 from agent.perception.depth import (AT_COVER_MAX, AT_COVER_PERSIST_MS, AT_COVER_THREAT_DEG, COVER_BASE_MAX, COVER_BASE_MIN, COVER_NEAR, CUE_FUTURE_TOL_MS,
                                     CUE_MAX_AGE_MS, FRONT_BLOCK, FRONT_OPEN, GRID, LOOK_SETTLE_MS, RING_BIN_DEG,
-                                    RING_MAX_AGE_MS, RING_MOVE_MAX_MS, THREAT_HOLD_MS, DepthPerception, DepthRing,
+                                    RING_MAX_AGE_MS, RING_MOVE_MAX_MS, THREAT_DIST_HIST_TOL_MS, THREAT_DIST_MAX_SKEW_MS,
+                                    THREAT_DIST_MAX_TURN_DEG, THREAT_HOLD_MS, DepthPerception, DepthRing,
                                     DepthUnavailable, ViewPost, at_cover_from, column_cues, cover_blobs, cover_cues,
                                     cues_from_grid, depth_cues, front_score, grid_from_disparity, input_size,
-                                    strips_from_disparity, threat_bearing)
+                                    motion_cues, strips_from_disparity, threat_bearing, threat_cues, threat_distance)
+from agent.perception.motion import MotionTracker
 
 H, W = 100, 200
 
@@ -332,7 +334,9 @@ class TestStep(unittest.TestCase):
         self.assertEqual(set(view), {'t_ns', 'frame_id', 'strips', 'grid', 'hfov_deg'})   # view 모양은 그대로
         self.assertEqual(set(r.events[0][2]) - set(want), {'frame_id', 'strips', 'ms', 'cover_bearing_deg', 'cover_dist_rel',
                                                             'retreat_open_deg', 'retreat_open', 'depth_yaw_deg',
-                                                            'at_cover'})   # 사건 data는 깊이 신호를 함께 싣는다
+                                                            'at_cover', 'motion_stalled', 'stalled_ms',
+                                                            'came_from_bearing_deg', 'threat_dist_m',
+                                                            'threat_dist_band'})   # 사건 data는 깊이 신호를 함께 싣는다
         for key, value in want.items():
             self.assertEqual(r.events[0][2][key], value)
 
@@ -464,7 +468,8 @@ class TestEvents(unittest.TestCase):
         self.assertEqual((src, kind), ('perception', 'view'))
         self.assertEqual(set(data), {'frame_id', 'strips', 'ms', 'front_blocked', 'side_open_left', 'side_open_right',
                                      'cover_bearing_deg', 'cover_dist_rel', 'retreat_open_deg', 'retreat_open',
-                                     'depth_yaw_deg', 'at_cover'})
+                                     'depth_yaw_deg', 'at_cover', 'motion_stalled', 'stalled_ms', 'came_from_bearing_deg',
+                                     'threat_dist_m', 'threat_dist_band'})
         self.assertEqual(data['frame_id'], 3)
         self.assertEqual(len(data['strips']), 16)
 
@@ -1652,6 +1657,366 @@ class TestStepAtCover(unittest.TestCase):
         self.assertEqual(st['errors'], 1)
         self.assertIn('RuntimeError', st['last_error'])
         self.assertEqual(r.bb.get('view')['t_ns'], self.T)
+
+
+class FakeMotion:
+    """MotionTracker 대역. 받은 인자와 clear 수를 기록하고 정해 둔 값을 낸다."""
+
+    VALUES = {'motion_stalled': True, 'stalled_ms': 1200, 'came_from_bearing_deg': -135.0}
+
+    def __init__(self):
+        self.calls = []
+        self.cleared = 0
+        self.fail = None
+        self.clear_fail = None
+
+    def clear(self):
+        self.cleared += 1
+        if self.clear_fail is not None:
+            raise self.clear_fail
+
+    def update(self, t_ns, rgb, yaw_deg, last_look_ns, move):
+        if self.fail is not None:
+            raise self.fail
+        self.calls.append((t_ns, rgb.shape, yaw_deg, last_look_ns, move))
+        return dict(self.VALUES)
+
+
+NO_MOTION = {'motion_stalled': None, 'stalled_ms': None, 'came_from_bearing_deg': None}
+
+
+class TestStepMotion(unittest.TestCase):
+    T = ms_ns(10_000)
+    YAW = (30.0, 7, True, (90.0, False))
+
+    def rig(self, yaw, tracker):
+        return Rig(model=FakeViewModel([0.0] * 16, col_grid({})), hfov_deg=80.0, yaw=yaw, motion=tracker)
+
+    def step(self, r, frame_id, t_ns, state='gameplay'):
+        if state is not None:
+            r.bb.set('obs', Observation(t_ns, frame_id, state, 1.0, {}))
+        r.source.put(frame_id, t_ns=t_ns)
+        self.assertIsNotNone(r.dp.step())
+        snap = r.bb.snapshot()
+        return {k: snap[k] for k in NO_MOTION}
+
+    def test_step_writes_the_motion_keys_with_the_view_and_the_event(self):
+        tracker = FakeMotion()
+        r = self.rig(FakeYaw(self.YAW), tracker)
+        self.assertEqual(self.step(r, 1, self.T), FakeMotion.VALUES)
+        self.assertEqual(tracker.calls, [(self.T, (H, W, 3), 30.0, 7, (90.0, False))])
+        self.assertEqual(tracker.cleared, 0)
+        for key, value in FakeMotion.VALUES.items():
+            self.assertEqual(r.events[0][2][key], value)
+
+    def test_without_a_tracker_the_keys_are_none(self):
+        r = self.rig(FakeYaw(self.YAW), None)
+        self.assertEqual(self.step(r, 1, self.T), NO_MOTION)
+        self.assertEqual(r.dp.stats()['errors'], 0)
+
+    def test_outside_gameplay_the_tracker_is_cleared_and_the_keys_are_none(self):
+        for state in (None, 'menu', 'unknown'):
+            with self.subTest(state=state):
+                tracker = FakeMotion()
+                r = self.rig(FakeYaw(self.YAW), tracker)
+                self.assertEqual(self.step(r, 1, self.T, state=state), NO_MOTION)
+                self.assertEqual((tracker.calls, tracker.cleared), ([], 1))
+
+    def test_without_a_yaw_or_a_good_move_the_tracker_is_cleared(self):
+        for val in (None, (30.0, 7), (30.0, 7, True), (30.0, 7, True, None), (30.0, 7, True, (0.0,)),
+                    (30.0, 7, True, ('0', False)), (30.0, 7, True, (float('nan'), False)), (30.0, 7, True, (0.0, 1)),
+                    (30.0, 7, True, (0.0, False), 5)):
+            with self.subTest(val=val):
+                tracker = FakeMotion()
+                r = self.rig(FakeYaw(val), tracker)
+                self.assertEqual(self.step(r, 1, self.T), NO_MOTION)
+                self.assertEqual((tracker.calls, tracker.cleared), ([], 1))
+                self.assertEqual(r.dp.stats()['errors'], 0)
+
+    def test_a_move_of_an_earlier_step_is_not_reused(self):
+        tracker = FakeMotion()
+        yaw = FakeYaw(self.YAW)
+        r = self.rig(yaw, tracker)
+        self.step(r, 1, self.T)
+        yaw.val = (30.0, 7, True)
+        self.assertEqual(self.step(r, 2, self.T + ms_ns(300)), NO_MOTION)
+        self.assertEqual((len(tracker.calls), tracker.cleared), (1, 1))
+
+    def test_a_four_tuple_keeps_the_yaw_and_the_odometer(self):
+        yaw = FakeYaw((30.0, 0, True, 'bad'))
+        r = self.rig(yaw, FakeMotion())
+        self.step(r, 1, self.T)
+        self.step(r, 2, self.T + ms_ns(500))
+        self.assertEqual(r.bb.get('depth_yaw_deg'), 30.0)
+        self.assertEqual(r.dp._move_ms, 500.0)
+
+    def test_a_failing_tracker_writes_none_and_counts_an_error(self):
+        tracker = FakeMotion()
+        tracker.fail = RuntimeError('boom')
+        r = self.rig(FakeYaw(self.YAW), tracker)
+        self.assertEqual(self.step(r, 1, self.T), NO_MOTION)
+        st = r.dp.stats()
+        self.assertEqual(st['errors'], 1)
+        self.assertIn('RuntimeError', st['last_error'])
+        self.assertEqual(r.bb.get('view')['t_ns'], self.T)
+
+    def test_a_failing_tracker_is_cleared_even_if_clear_raises_too(self):
+        for clear_fail, errors in ((None, 1), (ValueError('clear 고장'), 2)):
+            with self.subTest(clear_fail=clear_fail):
+                tracker = FakeMotion()
+                tracker.fail = RuntimeError('boom')
+                tracker.clear_fail = clear_fail
+                r = self.rig(FakeYaw(self.YAW), tracker)
+                self.assertEqual(self.step(r, 1, self.T), NO_MOTION)
+                self.assertEqual(tracker.cleared, 1)
+                st = r.dp.stats()
+                self.assertEqual(st['errors'], errors)
+                self.assertIn('RuntimeError', st['last_error'])
+                self.assertEqual(r.bb.get('view')['t_ns'], self.T)
+
+    def test_a_real_tracker_reports_the_way_walked(self):
+        r = self.rig(FakeYaw((0.0, -10 ** 18, True, (0.0, False))), MotionTracker((0.0, 0.0, 1.0, 1.0)))
+        got = [self.step(r, i, self.T + ms_ns(500 * i)) for i in (1, 2, 3)]
+        self.assertEqual(got[-1], {**NO_MOTION, 'came_from_bearing_deg': 180.0})    # 검은 프레임이라 정체는 모른다
+        self.assertEqual(r.dp.stats()['errors'], 0)
+
+
+class TestMotionCues(unittest.TestCase):
+    NOW = 5_000 * 1_000_000
+
+    def snap(self, age_ms=100, **over):
+        s = {'view': {'t_ns': self.NOW - ms_ns(age_ms)}, 'motion_stalled': True, 'stalled_ms': 1500,
+             'came_from_bearing_deg': 170.0, 'depth_yaw_deg': 0.0}
+        s.update(over)
+        return s
+
+    def test_fresh_values_are_passed_through(self):
+        want = {'motion_stalled': True, 'stalled_ms': 1500, 'came_from_bearing_deg': 170.0}
+        self.assertEqual(motion_cues(self.snap(), self.NOW), want)
+        self.assertEqual(motion_cues(self.snap(age_ms=CUE_MAX_AGE_MS), self.NOW), want)
+        got = motion_cues(self.snap(motion_stalled=False, stalled_ms=0), self.NOW)
+        self.assertEqual((got['motion_stalled'], got['stalled_ms']), (False, 0))
+
+    def test_stale_future_or_missing_view_is_all_none(self):
+        self.assertEqual(motion_cues({}, self.NOW), NO_MOTION)
+        self.assertEqual(motion_cues(self.snap(age_ms=CUE_MAX_AGE_MS + 1), self.NOW), NO_MOTION)
+        self.assertEqual(motion_cues(self.snap(age_ms=-CUE_FUTURE_TOL_MS - 1), self.NOW), NO_MOTION)
+        self.assertEqual(motion_cues(self.snap(age_ms=1500), self.NOW, max_age_ms=2000)['stalled_ms'], 1500)
+
+    def test_bad_types_are_none(self):
+        for bad in (None, 'x', float('nan')):
+            with self.subTest(bad=bad):
+                got = motion_cues(self.snap(motion_stalled=bad, stalled_ms=bad, came_from_bearing_deg=bad), self.NOW,
+                                  yaw_deg=10.0)
+                self.assertEqual(got, NO_MOTION)
+        got = motion_cues(self.snap(motion_stalled=1, stalled_ms=True, came_from_bearing_deg=True), self.NOW)
+        self.assertEqual(got, NO_MOTION)
+        self.assertIsNone(motion_cues(self.snap(stalled_ms=1500.0), self.NOW)['stalled_ms'])
+
+    def test_the_bearing_is_shifted_by_the_turn_since_the_frame(self):
+        got = motion_cues(self.snap(), self.NOW, yaw_deg=-30.0)
+        self.assertEqual(got['came_from_bearing_deg'], -160.0)          # 170 + 30 = 200 -> -160
+        self.assertEqual(got['stalled_ms'], 1500)
+        self.assertEqual(motion_cues(self.snap(), self.NOW, yaw_deg=20.0)['came_from_bearing_deg'], 150.0)
+        for bad in (None, True, float('nan')):
+            with self.subTest(bad=bad):
+                self.assertEqual(motion_cues(self.snap(depth_yaw_deg=bad), self.NOW, yaw_deg=40.0)['came_from_bearing_deg'], 170.0)
+                self.assertEqual(motion_cues(self.snap(), self.NOW, yaw_deg=bad)['came_from_bearing_deg'], 170.0)
+
+
+def cell_grid(cells, cols=16, rows=9):
+    """모두 0.0인 grid에서 cells {(행, 열): 값}만 바꾼 것."""
+    g = [[0.0] * cols for _ in range(rows)]
+    for (r, c), v in cells.items():
+        g[r][c] = v
+    return g
+
+
+class TestThreatDistance(unittest.TestCase):
+    def test_distance_and_band_boundaries(self):
+        for g, want in ((10.0, (0.2, 'near')), (0.4, (5.0, 'near')), (0.39, (5.1, 'mid')), (0.08, (25.0, 'mid')),
+                        (0.079, (25.3, 'far')), (0.05, (40.0, 'far')), (0.03, (40.0, 'far')), (0.029, (None, None)),
+                        (0.0, (None, None)), (float('nan'), (None, None)), (float('inf'), (None, None))):
+            with self.subTest(g=g):
+                self.assertEqual(threat_distance([[g] * 16 for _ in range(9)], 0.5, 0.4), want)
+
+    def test_the_cell_one_row_below_the_marker_is_read(self):
+        grid = cell_grid({(4, 8): 0.4})
+        self.assertEqual(threat_distance(grid, 0.5, 0.35), (5.0, 'near'))           # 표시는 3행, 몸은 4행
+        self.assertEqual(threat_distance(grid, 0.5, 0.46), (None, None))            # 표시가 4행이면 5행을 본다
+
+    def test_the_last_row_and_column_are_clamped(self):
+        grid = cell_grid({(8, 15): 0.4})
+        for x, y in ((1.0, 1.0), (0.99, 0.95), (1.0, 0.80)):
+            with self.subTest(x=x, y=y):
+                self.assertEqual(threat_distance(grid, x, y), (5.0, 'near'))
+
+
+class TestStepThreatDist(unittest.TestCase):
+    T = ms_ns(10_000)
+    GRID_BY_COL = [[2.0 / (c + 1) for c in range(16)] for _ in range(9)]       # c열의 거리는 c + 1 m
+    SEEN = {'enemy_seen': True, 'enemy_x': 2.5 / 16, 'enemy_y': 0.4,
+            'enemy_chevron': True, 'enemy_chevron_x': 12.5 / 16, 'enemy_chevron_y': 0.4}
+    MIDDLE = {'enemy_seen': True, 'enemy_x': 0.5, 'enemy_y': 0.4}                # 8열 = 9 m
+
+    def rig(self, yaw=None):
+        return Rig(model=FakeViewModel([0.0] * 16, self.GRID_BY_COL), hfov_deg=90.0, yaw=yaw)
+
+    def step(self, r, frame_id, t_ns, signals=None, obs_t_ns=None, state='gameplay', now_ns=None):
+        """obs를 둔 뒤 프레임 한 장을 돌려 bb의 (threat_dist_m, threat_dist_band)를 낸다. clock은 기본이 프레임과 obs 가운데 늦은 시각이다."""
+        obs_t_ns = t_ns if obs_t_ns is None else obs_t_ns
+        r.clock.now_ms = (max(t_ns, obs_t_ns) if now_ns is None else now_ns) / 1e6
+        if signals is not None:
+            r.bb.set('obs', Observation(obs_t_ns, frame_id, state, 1.0, signals))
+        r.source.put(frame_id, t_ns=t_ns)
+        self.assertIsNotNone(r.dp.step())
+        snap = r.bb.snapshot()
+        return snap['threat_dist_m'], snap['threat_dist_band']
+
+    def test_step_writes_the_distance_to_the_blackboard_and_the_event(self):
+        r = self.rig()
+        self.assertEqual(self.step(r, 1, self.T, self.SEEN), (3.0, 'near'))
+        self.assertEqual((r.events[0][2]['threat_dist_m'], r.events[0][2]['threat_dist_band']), (3.0, 'near'))
+        self.assertEqual(threat_cues(r.bb.snapshot(), self.T), {'threat_dist_m': 3.0, 'threat_dist_band': 'near'})
+        r = self.rig()
+        self.assertEqual(self.step(r, 1, self.T), (None, None))                  # obs가 없다
+        self.assertEqual((r.events[0][2]['threat_dist_m'], r.events[0][2]['threat_dist_band']), (None, None))
+        self.assertEqual(r.dp.stats()['errors'], 0)
+
+    def test_the_skull_comes_before_the_chevron(self):
+        self.assertEqual(self.step(self.rig(), 1, self.T, self.SEEN), (3.0, 'near'))
+        for over in ({'enemy_seen': False}, {'enemy_seen': 1}, {'enemy_x': -1.0}, {'enemy_y': -1.0}, {'enemy_x': 1.5},
+                     {'enemy_y': float('nan')}, {'enemy_x': True}, {'enemy_x': None}):
+            with self.subTest(over=over):
+                self.assertEqual(self.step(self.rig(), 1, self.T, {**self.SEEN, **over}), (13.0, 'mid'))
+
+    def test_without_a_usable_point_it_is_unknown(self):
+        for signals in ({}, {**self.SEEN, 'enemy_seen': False, 'enemy_chevron': False},
+                        {**self.SEEN, 'enemy_x': -1.0, 'enemy_chevron_y': -1.0},
+                        {'enemy_cover': True, 'enemy_cover_yaw': 0.0}):
+            with self.subTest(signals=signals):
+                r = self.rig()
+                self.assertEqual(self.step(r, 1, self.T, signals), (None, None))
+                self.assertEqual(r.dp.stats()['errors'], 0)
+
+    def test_outside_gameplay_it_is_unknown(self):
+        for state in ('menu', 'unknown'):
+            with self.subTest(state=state):
+                self.assertEqual(self.step(self.rig(), 1, self.T, self.SEEN, state=state), (None, None))
+
+    def test_the_observation_must_be_close_to_the_frame(self):
+        for skew_ms, want in ((-THREAT_DIST_MAX_SKEW_MS, (3.0, 'near')), (-THREAT_DIST_MAX_SKEW_MS - 1, (None, None)),
+                              (THREAT_DIST_MAX_SKEW_MS, (3.0, 'near')), (THREAT_DIST_MAX_SKEW_MS + 1, (None, None))):
+            with self.subTest(skew_ms=skew_ms):
+                self.assertEqual(self.step(self.rig(), 1, self.T, self.SEEN, obs_t_ns=self.T + ms_ns(skew_ms)), want)
+
+    def test_the_observation_age_is_also_read_against_the_clock(self):
+        got = self.step(self.rig(), 1, self.T, self.SEEN, now_ns=self.T + ms_ns(CUE_MAX_AGE_MS + 1))
+        self.assertEqual(got, (None, None))
+
+    def turned(self, yaw_before, yaw_after, obs_back_ms=300, signals=None):
+        """T-300에 yaw_before, T에 yaw_after로 두 걸음을 돌리고 T-obs_back_ms의 obs로 T 걸음의 값을 낸다."""
+        yaw = FakeYaw((yaw_before, -10 ** 18))
+        r = self.rig(yaw)
+        self.step(r, 1, self.T - ms_ns(300))
+        yaw.val = (yaw_after, -10 ** 18)
+        got = self.step(r, 2, self.T, self.MIDDLE if signals is None else signals, obs_t_ns=self.T - ms_ns(obs_back_ms))
+        self.assertEqual(r.dp.stats()['errors'], 0)
+        return got
+
+    def test_a_turn_since_the_observation_moves_x_the_other_way(self):
+        self.assertEqual(self.turned(0.0, 0.0), (9.0, 'mid'))
+        self.assertEqual(self.turned(0.0, 10.0), (7.0, 'mid'))                 # 오른쪽으로 돌면 표적은 화면 왼쪽으로
+        self.assertEqual(self.turned(0.0, -10.0), (10.0, 'mid'))
+        self.assertEqual(self.turned(355.0, 365.0), (7.0, 'mid'))
+
+    def test_the_yaw_at_the_observation_is_interpolated_and_clamped(self):
+        self.assertEqual(self.turned(0.0, 10.0, obs_back_ms=150), (8.0, 'mid'))        # obs 때 yaw 5
+        edge = 300 + THREAT_DIST_HIST_TOL_MS                                           # 기록의 맨 앞은 T-300이다
+        self.assertEqual(self.turned(0.0, 10.0, obs_back_ms=edge), (7.0, 'mid'))       # 맨 앞보다 조금 앞이면 맨 앞 값
+        self.assertEqual(self.turned(0.0, 10.0, obs_back_ms=edge + 1), (None, None))   # 더 앞이면 그때 yaw를 모른다
+
+    def newer(self, now_yaw, obs_ahead_ms=200, clock_ahead_ms=200):
+        """T의 프레임은 yaw 0이고 obs는 T+obs_ahead_ms다. 두 번째로 읽는 지금 yaw가 now_yaw(예외면 던진다)다."""
+        reads = [(0.0, -10 ** 18), now_yaw]
+
+        def yaw():
+            got = reads.pop(0)
+            if isinstance(got, BaseException):
+                raise got
+            return got
+
+        r = self.rig(yaw)
+        got = self.step(r, 1, self.T, self.MIDDLE, obs_t_ns=self.T + ms_ns(obs_ahead_ms),
+                        now_ns=self.T + ms_ns(clock_ahead_ms))
+        self.assertEqual(reads, [])                                    # 지금 yaw를 한 번 더 읽었다
+        self.assertEqual(list(r.dp._yaw_hist), [(self.T, 0.0)])        # 임시 점은 기록에 남지 않는다
+        return got, r.dp.stats()['errors']
+
+    def test_a_turn_up_to_a_newer_observation_is_corrected(self):
+        self.assertEqual(self.newer((40.0, -10 ** 18)), ((None, None), 0))
+        self.assertEqual(self.newer((10.0, -10 ** 18)), ((10.0, 'mid'), 0))        # obs 때까지 오른쪽 10도: 프레임에서는 더 오른쪽
+        self.assertEqual(self.newer((20.0, -10 ** 18), obs_ahead_ms=100), ((10.0, 'mid'), 0))      # 그 절반 시점은 10도
+        self.assertEqual(self.newer((10.0, -10 ** 18), obs_ahead_ms=40, clock_ahead_ms=0), ((10.0, 'mid'), 0))  # obs가 clock보다 새것
+
+    def test_an_unreadable_current_yaw_is_unknown(self):
+        self.assertEqual(self.newer(None), ((None, None), 0))
+        self.assertEqual(self.newer(('x', 0)), ((None, None), 0))
+        self.assertEqual(self.newer(RuntimeError('boom')), ((None, None), 1))
+
+    def test_a_large_turn_or_a_point_turned_off_screen_is_unknown(self):
+        self.assertEqual(self.turned(0.0, THREAT_DIST_MAX_TURN_DEG), (6.0, 'mid'))
+        self.assertEqual(self.turned(0.0, THREAT_DIST_MAX_TURN_DEG + 0.1), (None, None))
+        self.assertEqual(self.turned(0.0, -THREAT_DIST_MAX_TURN_DEG - 0.1), (None, None))
+        edge = {**self.MIDDLE, 'enemy_x': 0.01}
+        self.assertEqual(self.turned(0.0, 10.0, signals=edge), (None, None))
+
+    def test_a_step_without_yaw_uses_x_as_is_and_forgets_the_record(self):
+        yaw = FakeYaw((0.0, -10 ** 18))
+        r = self.rig(yaw)
+        self.step(r, 1, self.T - ms_ns(600))
+        yaw.val = None
+        self.assertEqual(self.step(r, 2, self.T - ms_ns(300), self.MIDDLE, obs_t_ns=self.T - ms_ns(600)), (9.0, 'mid'))
+        yaw.val = (10.0, -10 ** 18)
+        self.assertEqual(self.step(r, 3, self.T, self.MIDDLE, obs_t_ns=self.T - ms_ns(300)), (None, None))   # 남은 기록은 T뿐이다
+
+    def test_a_failing_computation_writes_none_and_counts_an_error(self):
+        r = self.rig()
+        with mock.patch.object(depth, 'threat_distance', side_effect=RuntimeError('boom')):
+            self.assertEqual(self.step(r, 1, self.T, self.SEEN), (None, None))
+        st = r.dp.stats()
+        self.assertEqual(st['errors'], 1)
+        self.assertIn('RuntimeError', st['last_error'])
+        self.assertEqual(r.bb.get('view')['t_ns'], self.T)
+
+
+class TestThreatCues(unittest.TestCase):
+    NOW = 5_000 * 1_000_000
+    NONE = {'threat_dist_m': None, 'threat_dist_band': None}
+
+    def snap(self, age_ms=100, **over):
+        s = {'view': {'t_ns': self.NOW - ms_ns(age_ms)}, 'threat_dist_m': 12.5, 'threat_dist_band': 'mid'}
+        s.update(over)
+        return s
+
+    def test_fresh_values_are_passed_through(self):
+        want = {'threat_dist_m': 12.5, 'threat_dist_band': 'mid'}
+        self.assertEqual(threat_cues(self.snap(), self.NOW), want)
+        self.assertEqual(threat_cues(self.snap(age_ms=CUE_MAX_AGE_MS), self.NOW), want)
+        for band in ('near', 'mid', 'far'):
+            self.assertEqual(threat_cues(self.snap(threat_dist_band=band), self.NOW)['threat_dist_band'], band)
+
+    def test_stale_future_or_missing_view_is_all_none(self):
+        self.assertEqual(threat_cues({}, self.NOW), self.NONE)
+        self.assertEqual(threat_cues(self.snap(age_ms=CUE_MAX_AGE_MS + 1), self.NOW), self.NONE)
+        self.assertEqual(threat_cues(self.snap(age_ms=-CUE_FUTURE_TOL_MS - 1), self.NOW), self.NONE)
+        self.assertEqual(threat_cues(self.snap(age_ms=1500), self.NOW, max_age_ms=2000)['threat_dist_m'], 12.5)
+
+    def test_bad_values_are_none(self):
+        for bad in (None, True, 'x', float('nan'), float('inf')):
+            with self.subTest(bad=bad):
+                self.assertEqual(threat_cues(self.snap(threat_dist_m=bad, threat_dist_band=bad), self.NOW), self.NONE)
+        self.assertIsNone(threat_cues(self.snap(threat_dist_band='NEAR'), self.NOW)['threat_dist_band'])
 
 
 if __name__ == '__main__':

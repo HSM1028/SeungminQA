@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import dataclasses
+import math
 import threading
 from typing import Any, Callable, Mapping, Optional
 
@@ -234,22 +235,35 @@ class Agent:
                 # 몸 yaw(마우스 회전 합 / 도당 단위)·마지막 회전 시각·이동 키 누름. 카드에 controls.look.units_per_degree(양수)가 있을 때만 준다
                 upd = (card.control('look') or {}).get('units_per_degree')
                 upd = upd if isinstance(upd, (int, float)) and not isinstance(upd, bool) and upd > 0 else None
-                move_keys = {c['key'] for c in (card.control(n) for n in ('forward', 'back', 'left', 'right', 'sprint'))
-                             if c and c.get('key')}
-                def _moving() -> bool:
+                keys = {n: c['key'] for n, c in ((n, card.control(n)) for n in ('forward', 'back', 'left', 'right', 'sprint'))
+                        if c and c.get('key')}
+                move_keys = set(keys.values())
+                def _held_moves() -> set:
                     # 깊이 스레드가 읽는 동안 틱 스레드가 눌린 키 dict를 바꾸면 RuntimeError라 한 번 다시 읽고, 또 실패하면 안 움직인다고 본다
                     for _ in range(2):
                         try:
-                            return bool(self.actuator.held(clock()) & move_keys)
+                            return self.actuator.held(clock()) & move_keys
                         except RuntimeError:
                             pass
-                    return False
-                yaw = (lambda: (self.actuator.look_dx_total / upd, self.actuator.last_look_ns, _moving())) if upd else None
+                    return set()
+                def _yaw() -> tuple:
+                    # (몸 yaw, 마지막 회전 시각, 이동 키 누름, (몸 기준 이동 방향 도 | None, 달리기))
+                    down = _held_moves()
+                    on = {n: keys.get(n) in down for n in ('forward', 'back', 'left', 'right', 'sprint')}
+                    ahead, side = on['forward'] - on['back'], on['right'] - on['left']
+                    offset = math.degrees(math.atan2(side, ahead)) if ahead or side else None
+                    return (self.actuator.look_dx_total / upd, self.actuator.last_look_ns, bool(down),
+                            (offset, on['sprint']))
+                motion = None
+                minimap = card.minimap_route()
+                if minimap is not None:
+                    from agent.perception.motion import MotionTracker
+                    motion = MotionTracker(minimap['roi'])
                 self.depth = DepthPerception(
                     source, self.bb, clock=clock, emit=emit, hz=cfg['hz'], strips=cfg['strips'],
                     hfov_deg=cfg.get('hfov_deg', card.camera()['hfov_deg']), model_name=cfg['model'],
                     short_side=cfg['short_side'], grid=cfg.get('grid', GRID), fp16=cfg.get('fp16', True),   # 틀린 값은 생성자가 ValueError
-                    yaw=yaw)
+                    yaw=_yaw if upd else None, motion=motion)
             elif depth is not False:
                 self.depth = depth
         # 돌아온 곳 확인: 따로 도는 장소 지각이 블랙보드 place_vec를 채운다. 생성만으로는 인코더를 올리지 않는다
