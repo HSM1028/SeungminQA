@@ -80,6 +80,9 @@ RESYNC_MS 안에 받아들인 것)이 마커와 MARKER_SPLIT_DEG 이상 갈리�
 되돌린다. 경로가 등 뒤인 되돌아가기는 아니다: 12-05 06–07시 세션들에서 |경로| 107–160도, 마커 정면인 walked 끝이 150번 넘게 있었다)
 마커 쪽으로 이만큼 더 걷는다(깊이 신호 front_blocked가 신선하게 True면 걷지 않는다). 37–41차(160311·163408·165235·181721·182609) 하역장 앞 80 m에서 상자 수레를 오른쪽으로 돌아
 마커가 -5~-13도 정면인데 경로 -64~-83도로 되돌아 밴 옆면에 붙었다(11번)."""
+DETOUR_JUMP_CUT_MS = 1000.0
+"""돌아가기의 점프 걸음이 시작한 지 이보다 이르게 halted·aborted로 끝나면 끊긴 점프로 본다(RouteDetour. 카드 detour.jump_cut_ms가 없거나 틀릴 때의 값).
+66차(20261206-011102): 점프가 390 ms 만에 프레임 지연 release_all(halt)로 끊겨 w를 뗐는데 쓴 것으로 세어, 5.9초 뒤 막힘이 돌기가 됐고 그 뒤 176초 동안 돌기 고리였다."""
 SIDE_MARGIN = 0.2
 """깊이 신호 side_open_right - side_open_left가 이 이상이면 오른쪽(+1), 왼쪽 - 오른쪽이 이 이상이면 왼쪽(-1)으로 돌아간다. 그보다 작으면 깊이로는 고르지 않는다
 (38–45차 저장 프레임 재생: 첫 돌기 때 깊이로 고를 수 있는 묶음 18/23, 수레 앞 오른쪽 트임 m 0.16–0.3·왼쪽 1.0)."""
@@ -310,11 +313,18 @@ class RouteDetour:
     점프만 한 묶음의 첫 돌기(k == 0)는 prefer_side가 있으면 쪽을 그것으로 바꾼 뒤 돈다(flip으로 세지 않는다).
     side_src는 이번 걸음의 쪽을 정한 것('depth' 깊이로 골랐다, 'track' 경로·기본 부호. 쪽 바꾸기(flip)는 'track')이다.
     묶음 안의 다음 걸음은 그 쪽으로 step_deg부터 돈다.
+    점프 더 하기(R18. jump_max가 1 이상 정수일 때만. 없거나 타입이 틀리면 위 규칙 그대로다. jump=True일 때만). 점프 걸음의 결과는 end의 reason과 시각으로 안다.
+    - 끊긴 점프: 점프 걸음이 halted·aborted로 시작한 지 jump_cut_ms 미만에 끝나면 세지 않고, 묶음 안의 다음 막힘도 점프다(jump_why 'retry'. 묶음 밖이면 새 묶음의 첫 점프다).
+    점프 tap이 거절된 걸음(호출자가 end에 reason refused를 준다)은 끊긴 점프가 아니라 쓴 점프로 센다.
+    - 방향 바꿈: 돌기가 쪽을 바꿀 차례이고 센 점프가 jump_max 미만이면 쪽을 바꾸되 돌지 않고 점프다(jump_why 'flip'). 그다음 돌기는 바꾼 쪽으로
+    step_deg부터이고 prefer_side가 그 쪽을 되돌리지 않는다.
+    - 상한: 한 묶음에서 센 점프(bout_counted, 첫 점프 포함)는 jump_max번까지, 끊긴 점프를 다시 하기(bout_retries)도 jump_max번까지다(그 뒤 끊긴 점프는 센다).
+    그래서 한 묶음의 점프는 많아야 2 * jump_max번이고, 다하면 돌기만 한다. 새 묶음에서 다시 센다.
     """
 
     def __init__(self, bout_ms: float = 0, step_deg: float = 1.0, max_deg: float = 1.0, flip_deg: float = 30.0,
-                 walk_ms: float = 100) -> None:
-        self.configure(bout_ms, step_deg, max_deg, flip_deg, walk_ms)
+                 walk_ms: float = 100, jump_max=None, jump_cut_ms=None) -> None:
+        self.configure(bout_ms, step_deg, max_deg, flip_deg, walk_ms, jump_max, jump_cut_ms)
         self.last_end: Optional[int] = None       # 마지막 걸음이 끝난 시각
         self.side = 1                             # 도는 쪽(+1 오른쪽)
         self.k = 0                                # 묶음 안의 걸음 번호
@@ -325,18 +335,34 @@ class RouteDetour:
         self.flips = 0
         self.bouts = 0
         self.jumps = 0
+        self.jump_why: Optional[str] = None       # 직전 begin이 더 한 점프면 'retry'|'flip', 그 밖(묶음 첫 점프, 돌기)은 None
+        self.bout_counted = 0                     # 이 묶음에서 센 점프(jump_max가 있을 때만 센다)
+        self.bout_retries = 0                     # 이 묶음에서 끊겨 다시 하기로 한 점프
+        self._jump_t0: Optional[int] = None       # 끝나지 않은 점프 걸음의 시작 시각
+        self._retry = False                       # 직전 점프가 끊겼다: 묶음 안의 다음 걸음도 점프
+        self._keep_side = False                   # 방향 바꿈 점프 뒤 첫 돌기 전: prefer_side로 쪽을 바꾸지 않는다
 
-    def configure(self, bout_ms: float, step_deg: float, max_deg: float, flip_deg: float, walk_ms: float) -> None:
+    def configure(self, bout_ms: float, step_deg: float, max_deg: float, flip_deg: float, walk_ms: float,
+                  jump_max=None, jump_cut_ms=None) -> None:
+        """설정만 바꾼다(묶음 기억은 남는다). jump_max가 1 이상 정수가 아니면 꺼짐(None), jump_cut_ms가 0 이상 유한한 수가 아니면 DETOUR_JUMP_CUT_MS."""
         self.bout_ms = float(bout_ms)
         self.step_deg = float(step_deg)
         self.max_deg = float(max_deg)
         self.flip_deg = float(flip_deg)
         self.walk_ms = float(walk_ms)
+        self.jump_max = jump_max if _is_int(jump_max) and jump_max >= 1 else None
+        cut_ok = (isinstance(jump_cut_ms, Real) and not isinstance(jump_cut_ms, bool) and math.isfinite(jump_cut_ms)
+                  and jump_cut_ms >= 0)
+        self.jump_cut_ms = float(jump_cut_ms) if cut_ok else DETOUR_JUMP_CUT_MS
 
     def begin(self, now_ns: int, track_deg: Optional[float], jump: bool = False,
               prefer_side: Optional[int] = None) -> tuple[int, float]:
-        """돌아가는 걸음 하나를 시작한다. (쪽 +1/-1, 돌 각도)를 돌려준다. 돌 각도 0은 점프 걸음이다(jump=True이고 새 묶음일 때만)."""
+        """돌아가는 걸음 하나를 시작한다. (쪽 +1/-1, 돌 각도)를 돌려준다. 돌 각도 0은 점프 걸음이다(jump=True일 때만. 새 묶음이거나,
+        jump_max가 있으면 끊긴 점프의 다시 하기와 방향 바꿈)."""
         self.last_flip = False
+        self.jump_why = None
+        self._jump_t0 = None
+        more = jump and self.jump_max is not None
         prefer = prefer_side if prefer_side in (1, -1) else None
         if self.last_end is None or (now_ns - self.last_end) / 1e6 > self.bout_ms:
             if prefer is not None:
@@ -347,10 +373,13 @@ class RouteDetour:
             self.k = 0
             self.cum = 0.0
             self.bouts += 1
+            self.bout_counted = self.bout_retries = 0
+            self._retry = self._keep_side = False
             if jump:
-                self.jumps += 1
-                return self.side, 0.0
-        elif self.k == 0 and prefer is not None:      # 점프만 한 묶음의 첫 돌기: 깊이가 쪽을 정한다(flip이 아니다)
+                return self._jump_step(now_ns, None)
+        elif more and self._retry:
+            return self._jump_step(now_ns, 'retry')
+        elif self.k == 0 and prefer is not None and not self._keep_side:   # 점프만 한 묶음의 첫 돌기: 깊이가 쪽을 정한다(flip이 아니다)
             self.side, self.side_src = prefer, 'depth'
         self.k += 1
         turn = min(self.step_deg * self.k, self.max_deg)
@@ -362,12 +391,34 @@ class RouteDetour:
             self.k = 1
             turn = min(self.step_deg, self.max_deg)
             self.flips += 1
+            if more and self.bout_counted < self.jump_max:
+                self.k = 0
+                self._keep_side = True
+                return self._jump_step(now_ns, 'flip')
+        self._keep_side = False
         self.cum += turn
         self.steps += 1
         return self.side, turn
 
-    def end(self, now_ns: int) -> None:
+    def _jump_step(self, now_ns: int, why: Optional[str]) -> tuple[int, float]:
+        self.jumps += 1
+        self.jump_why = why
+        self._jump_t0 = now_ns
+        self._retry = False
+        return self.side, 0.0
+
+    def end(self, now_ns: int, reason: Optional[str] = None) -> None:
+        """걸음이 끝났다. reason은 점프 걸음이 끊겼는지 볼 때만 쓴다(jump_max가 있을 때)."""
         self.last_end = now_ns
+        t0, self._jump_t0 = self._jump_t0, None
+        if t0 is None or self.jump_max is None:
+            return
+        if (reason in ('halted', 'aborted') and (now_ns - t0) / 1e6 < self.jump_cut_ms
+                and self.bout_retries < self.jump_max):
+            self.bout_retries += 1
+            self._retry = True
+        else:
+            self.bout_counted += 1
 
 
 _HEX = {c: i for i, c in enumerate('0123456789abcdef')}
@@ -498,10 +549,12 @@ class FollowMinimapRoute:
     깊이 신호(bb의 front_blocked·side_open_left·side_open_right를 depth_cues로 읽는다. 신선할 때만)가 있고 side_open_right - left가 SIDE_MARGIN 이상이면 오른쪽,
     left - right가 SIDE_MARGIN 이상이면 왼쪽이 이 모든 것보다 앞선다. 점프만 한 묶음의 첫 돌기에서도 같다. 깊이가 없거나 낡았거나 차이가 작으면 위 규칙 그대로다). 걷는 동안 새로 막히면(걷기 시작 뒤 blocked가 한 번 False였다가 다시 True) 걸음을 일찍 끝내고(blocked) 다음 걸음을
     바로 시작한다. 점프는 시점을 돌리지 않아 막힘 신호가 그대로 남으므로, 안 풀리면 walk_ms를 다 걷고(walked) 다음 걸음으로 간다.
+    카드 detour에 jump_max가 있으면(R18. RouteDetour) 점프를 더 한다: 점프 걸음이 jump_cut_ms 안에 halted·aborted로 끊겼으면 다음 막힘도 점프(사건에 why retry),
+    돌기가 쪽을 바꿀 차례면 먼저 돌지 않고 점프(why flip)하고 그다음 막힘에서 바꾼 쪽으로 돈다. 한 묶음의 수는 jump_max로 막는다.
     walk_ms를 다 걸었을 때 마커가 정면이고 경로가 마커와 크게 갈리되 등 뒤는 아니면(heading·전투·막힘 중이 아닐 때) 그 조건이 이어지는 동안 MARKER_WALK_MS까지
     더 걷는다(사건 bt/route_detour_marker(marker, route), 끝나면 reason은 그대로 walked). 깊이 신호 front_blocked가 신선하게 True면(앞이 막혔다) 마커 쪽으로 더 걷지 않는다.
     돌아가는 동안에도 RouteSteer는 관측마다 돌려 경로를 놓치지 않지만 그 조향은 쓰지 않는다. 사건 bt/route_detour
-    (kind jump|turn, bout, step, turn이면 side·turn_deg·flip·side_src depth|track), bt/route_detour_end(reason walked|blocked|aborted|halted, ms).
+    (kind jump|turn, bout, step, turn이면 side·turn_deg·flip·side_src depth|track, 더 한 점프면 why retry|flip), bt/route_detour_end(reason walked|blocked|aborted|halted, ms).
     돌아가는 걸음이 끝나기 전에는 ms가 지나도 SUCCESS로 끝내지 않는다. 기억(RouteDetour)은 halt를 거쳐도 남긴다.
     갇힘(카드 perception.minimap_route.stall과 detour가 둘 다 있을 때만. 없으면 동작이 그대로다): 벽 모서리에 전진을 누른 채 걸려도 화면 움직임은
     커서 blocked가 안 서므로, 신호 route_thumb(미니맵 축소 그림. 걸으면 흐르고 막히면 가만하다)을 StallWatch(lag_ms, still_max, stall_ms)로 본다.
@@ -664,7 +717,8 @@ class FollowMinimapRoute:
         detour = spec.get('detour')
         self._dt_on = bool(detour)
         if self._dt_on:
-            self._dt.configure(*(detour[k] for k in ('bout_ms', 'step_deg', 'max_deg', 'flip_deg', 'walk_ms')))
+            self._dt.configure(*(detour[k] for k in ('bout_ms', 'step_deg', 'max_deg', 'flip_deg', 'walk_ms')),
+                               jump_max=detour.get('jump_max'), jump_cut_ms=detour.get('jump_cut_ms'))
             self._jump = _key(ctx, 'jump')
             jump_spec = ctx.services['card'].control('jump') or {}
             self._jump_ms = int(jump_spec.get('ms', DEFAULT_TAP_MS))
@@ -1679,10 +1733,12 @@ class FollowMinimapRoute:
             self._still_bout, self._still_n = self._dt.bouts, 0
         self._dt_t0 = ctx.now_ns
         bout = self._dt.bouts
-        if not turn:                                  # 새 묶음의 첫 걸음: 앞을 누른 채 점프하고 걷는다
-            ctx.emit('bt', 'route_detour', {'kind': 'jump', 'bout': bout, 'step': 0})
+        if not turn:                                  # 점프 걸음(새 묶음의 첫 걸음, R18의 다시·방향 바꿈): 앞을 누른 채 점프하고 걷는다
+            why = {'why': self._dt.jump_why} if self._dt.jump_why else {}
+            ctx.emit('bt', 'route_detour', {'kind': 'jump', 'bout': bout, 'step': 0, **why})
             self._detour_walk(ctx)
             if not ctx.actuator.send(Intent('tap', key=self._jump, ms=self._jump_ms, tag='jump')):
+                self._dt.end(ctx.now_ns, 'refused')      # 거절된 점프는 쓴 것으로 센다(뒤따르는 aborted를 끊긴 점프로 보지 않게)
                 return False
             return self._walk_inputs(ctx, True, False, True)   # 달리기는 뗀다(전투 중 달리던 경우)
         self._release(ctx)                            # 앞·달리기를 떼고 제자리에서 돈다
@@ -1720,7 +1776,7 @@ class FollowMinimapRoute:
         if self._dt_phase is None:
             return
         self._dt_phase = None
-        self._dt.end(ctx.now_ns)
+        self._dt.end(ctx.now_ns, reason)
         ctx.emit('bt', 'route_detour_end', {'reason': reason, 'ms': round((ctx.now_ns - self._dt_t0) / 1e6)})
 
     def _send(self, ctx, steer: Steer, stats) -> bool:
