@@ -347,7 +347,7 @@ CARD_KEYS = {
         '"exhausted_reset_ms"?: 기본 120000, "exhausted_reset_ends"?: 정수 기본 4, "objective_reset_m"?: 기본 100, "stall_ms"?: 기본 75000, "stall_near_m"?: 기본 100} route 잎이 남기는 bb.route_end가 거리 진전 없이 loop_window_ms 안에 loops번 늘거나 '
         '확정 거리 최저가 stall_ms 넘게 안 내려가면(둘 다 마지막 확정 거리가 stall_near_m 이하면 시작하지 않는다) 마커 방위 + offsets_deg 방향의 heading 편향(bb.route_bias mode heading)을 차례로 낸다(LoopHeading), '
         '"talk_hold"?: {"idle_ms"?: 기본 20000, "max_ms"?: 기본 180000} 안내·선택 키를 누르거나 선택지 화면이 보이면 대화 유지(bb.talk_hold)를 켜고 '
-        '목표가 바뀌거나, 전투 신호가 켜지거나, 대화 표시(선택지 화면·누름·신호 talk_cue) 없이 gameplay로 idle_ms가 지나거나, max_ms가 지나면 푼다. '
+        '목표가 바뀌거나, 전투 신호가 켜지거나, 대화 표시(선택지 화면·누름·신호 talk_cue·talk_sub) 없이 gameplay로 idle_ms가 지나거나, max_ms가 지나면 푼다. '
         '유지 동안 task_mission이 제자리에 선다(TalkHold)} '
         '여덟 절 가운데 하나 이상 있어야 하고, 절이 없으면 그 기능은 꺼진다. 숫자는 모두 양수다(pitch_scale은 0만 아니면 된다). '
         'marker는 perception.quest_marker가, combat은 perception.enemy_marker와 perception.combat이, dist_bias는 perception.marker_dist가, '
@@ -381,6 +381,9 @@ CARD_KEYS = {
     'perception.talk_cue':
         'perception.prompt_cue와 같은 꼴. 대사가 이어지는 동안의 HUD 안내(사이버펑크 Skip Ahead [Y])를 찾아 신호 talk_cue·talk_cue_score·'
         'talk_cue_deny를 낸다 (talk_cue()). mission.talk_hold가 유지를 이어 가는 근거로 쓴다(시작하지는 않는다)',
+    'perception.talk_sub':
+        'perception.combat과 같은 꼴(checks·on_frames·off_frames). 대사 자막 띠의 색(사이버펑크: 빨간 화자 이름과 청록 글자)으로 신호 talk_sub·'
+        'talk_sub_frac을 낸다 (talk_sub()). mission.talk_hold가 유지를 이어 가는 근거로 쓴다(시작하지는 않는다)',
     'perception.enemy_marker':
         '{"ranges": [[[h, s, v], [h, s, v]], ...] 색 범위 목록(합집합, 1개 이상), "w_px": [최소, 최대] 해골 성분 너비, "h_px": [최소, 최대] 높이'
         '(ref_width 폭 기준 px), "hfov_deg": 0 초과 180 미만(핀홀 가로 시야각), "ref_width"?: 기본 1280, "aspect"?: [최소, 최대] w/h 기본 [0.5, 1.5], '
@@ -416,6 +419,7 @@ class Observation:
                prompt_cue(bool)·prompt_cue_score(0..1)·prompt_cue_deny(0..1, 키 상자의 거를 색 비율)  카드에 perception.prompt_cue가
                있을 때만. 거를 색이 아닌 상호작용 안내 키 상자가 보인다,
                talk_cue(bool)·talk_cue_score·talk_cue_deny  카드에 perception.talk_cue가 있을 때만. 대사 중 HUD 안내가 보인다,
+               talk_sub(bool, 히스테리시스)·talk_sub_frac  카드에 perception.talk_sub가 있을 때만. 대사 자막이 떠 있다,
                self_motion(0..1, 카드에 perception.motion_roi가 있을 때만. 미니맵·HUD 같은 가림 영역을 뺀
                화면 변화다. 막힘·부딪힘·진행 판정은 이 값이 있으면 motion보다 먼저 쓴다).
     landmarks  {kind: {'u','v','area','width'}}. 화면에서 찾은 색 단서. u는 오른쪽이 +, v는 아래가 +(-1..1),

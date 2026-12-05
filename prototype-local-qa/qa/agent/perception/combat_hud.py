@@ -5,6 +5,9 @@
 모든 check가 참이어야 그 프레임의 원신호가 참이다. 원신호가 on_frames번 연달아 참이면 combat=True,
 off_frames번 연달아 거짓이면 combat=False(히스테리시스, 짧은 깜빡임은 무시).
 
+같은 계산을 다른 HUD 표시에도 쓴다: make_signals(spec, name='talk_sub')는 신호 이름만 talk_sub·talk_sub_frac으로 바꾼다
+(카드 perception.talk_sub: 사이버펑크 아래 가운데 대사 자막 = 빨간 화자 이름 + 청록 글자).
+
 입력 프레임은 (H, W, 3) uint8 RGB다(contracts.Frame). make_signals가 돌려주는 함수는 상태를 가지므로
 지각 스레드 하나만 부른다.
 
@@ -36,10 +39,10 @@ def combat_ratio(image_rgb: np.ndarray, rect: Sequence[float], ranges: Sequence[
     return float(hit.mean())
 
 
-def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
+def make_signals(spec: Mapping, name: str = 'combat') -> Callable[[np.ndarray], dict]:
     """카드 perception.combat spec(GameCard.combat_hud())로 프레임 -> 신호 dict 함수를 만든다(상태를 가진다).
 
-    반환 키: combat(bool, 히스테리시스를 거친 값), combat_frac(float, 첫 check의 비율).
+    반환 키: name(bool, 히스테리시스를 거친 값, 기본 combat), name_frac(float, 첫 check의 비율).
     """
     checks = [(tuple(float(v) for v in c['rect']), c['ranges'], float(c['gt'])) for c in spec['checks']]
     on_frames = int(spec.get('on_frames', DEFAULT_ON_FRAMES))
@@ -59,6 +62,6 @@ def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
             state['on'] = 0
             if state['off'] >= off_frames:
                 state['combat'] = False
-        return {'combat': bool(state['combat']), 'combat_frac': float(fracs[0])}
+        return {name: bool(state['combat']), f'{name}_frac': float(fracs[0])}
 
     return signals

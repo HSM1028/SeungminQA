@@ -324,6 +324,8 @@ def _check_perception(spec: Any, out: list[str], screen: Any = None, states: Any
             out.append('perception.marker_dist: perception.quest_marker가 필요함')
     if spec.get('combat') is not None:
         _check_combat(spec['combat'], out)
+    if spec.get('talk_sub') is not None:
+        _check_combat(spec['talk_sub'], out, 'perception.talk_sub')
     if spec.get('enemy_marker') is not None:
         _check_enemy_marker(spec['enemy_marker'], out)
     if spec.get('prompt_cue') is not None:
@@ -611,9 +613,8 @@ def _check_marker_dist(spec: Any, out: list[str]) -> None:
         out.append(f'{w}.grid_from_m: 0 이상 정수여야 함')
 
 
-def _check_combat(spec: Any, out: list[str]) -> None:
-    """perception.combat: 전투 HUD의 색 비율 검사 목록과 히스테리시스 프레임 수. checks는 필수."""
-    w = 'perception.combat'
+def _check_combat(spec: Any, out: list[str], w: str = 'perception.combat') -> None:
+    """perception.combat(전투 HUD)·perception.talk_sub(대사 자막): 색 비율 검사 목록과 히스테리시스 프레임 수. checks는 필수."""
     if not isinstance(spec, dict):
         out.append(f'{w}: 객체가 아님')
         return
@@ -1138,6 +1139,16 @@ class GameCard:
         """전투 HUD 지각 설정. 카드의 perception.combat 깊은 사본에 on_frames·off_frames 기본값을 채운다.
         없거나 null이면 None(combat 신호를 내지 않는다)."""
         spec = (self.data.get('perception') or {}).get('combat')
+        if spec is None:
+            return None
+        out = copy.deepcopy(DEFAULT_COMBAT)
+        out.update(copy.deepcopy(spec))
+        return out
+
+    def talk_sub(self) -> Optional[dict]:
+        """대사 자막 지각 설정(perception.combat과 같은 꼴). 깊은 사본에 on_frames·off_frames 기본값을 채운다.
+        없거나 null이면 None(talk_sub 신호를 내지 않는다)."""
+        spec = (self.data.get('perception') or {}).get('talk_sub')
         if spec is None:
             return None
         out = copy.deepcopy(DEFAULT_COMBAT)

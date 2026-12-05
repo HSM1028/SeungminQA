@@ -507,11 +507,21 @@ class MarkerDistCardTest(unittest.TestCase):
         self.assertProblem(card(None, talk_cue={'rect': self.CUE['rect']}), 'perception.talk_cue.template')
         self.assertProblem(card(None, talk_cue=dict(self.CUE, gt=2)), 'perception.talk_cue.gt')
 
+    def test_talk_sub_uses_the_combat_checks(self):
+        sub = {'checks': [{'rect': [0.25, 0.9, 0.75, 0.95], 'ranges': [[[80, 80, 150], [100, 255, 255]]], 'gt': 0.01}]}
+        self.assertEqual(validate_card(card(None, talk_sub=sub)), [])
+        self.assertEqual(GameCard.from_dict(card(None, talk_sub=sub)).talk_sub(), dict(sub, on_frames=3, off_frames=10))
+        self.assertIsNone(GameCard.from_dict(card(None)).talk_sub())
+        self.assertProblem(card(None, talk_sub={}), 'perception.talk_sub.checks')
+        self.assertProblem(card(None, talk_sub=dict(sub, on_frames=0)), 'perception.talk_sub.on_frames')
+        self.assertIn('perception.talk_sub', CARD_KEYS)
+
     def test_cyberpunk_card_holds_talks(self):
         # 26차(20261205-085507): 선택지 F 뒤 걸어 나가 대사가 끊겼다
         c = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
         self.assertEqual(c.mission()['talk_hold'], {'idle_ms': 20000, 'max_ms': 180000})
         self.assertTrue((c.base_dir / c.talk_cue()['template']).is_file())
+        self.assertEqual([chk['gt'] for chk in c.talk_sub()['checks']], [0.01, 0.002])
 
     def test_cue_m_needs_prompt_cue_and_a_positive_number(self):
         self.assertProblem(card({'prompt': {'roi': 'prompt', 'control': 'interact', 'cue_m': 50}}),

@@ -83,6 +83,13 @@ class MakeSignalsTest(unittest.TestCase):
         self.assertIs(type(out['combat']), bool)
         self.assertIs(type(out['combat_frac']), float)
 
+    def test_signal_name_is_an_argument(self):
+        # perception.talk_sub(대사 자막)가 같은 계산을 다른 이름으로 쓴다
+        f = make_signals(_spec(on_frames=1), name='talk_sub')
+        out = f(_frame((2, 200, 230)))
+        self.assertEqual(set(out), {'talk_sub', 'talk_sub_frac'})
+        self.assertIs(out['talk_sub'], True)
+
     def test_frac_is_first_check(self):
         spec = {'checks': [{'rect': list(RECT), 'ranges': RED, 'gt': 0.3},
                            {'rect': list(RECT), 'ranges': GREEN, 'gt': 0.3}]}

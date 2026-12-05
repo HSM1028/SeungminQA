@@ -31,7 +31,7 @@ class TalkHoldTest(unittest.TestCase):
         self.h = TalkHold(card(**over), lambda src, kind, data: self.events.append((src, kind, data)))
         self.t = 0                                    # ms
 
-    def tick(self, dt_ms=100, cls='gameplay', press=False, cue=False, combat=False, objective=None) -> None:
+    def tick(self, dt_ms=100, cls='gameplay', press=False, cue=False, combat=False, objective=None, sub=False) -> None:
         self.t += dt_ms
         now = NOW + self.t * MS
         self.bb.set('belief', Belief(cls, cls, 0, 1, 1.0))
@@ -39,7 +39,7 @@ class TalkHoldTest(unittest.TestCase):
             self.bb.set('objective', {'id': objective})
         if press:
             self.bb.set('talk_pressed_ns', now)
-        self.bb.set('obs', Observation(now, self.t, cls, 1.0, {'combat': combat, 'talk_cue': cue}))
+        self.bb.set('obs', Observation(now, self.t, cls, 1.0, {'combat': combat, 'talk_cue': cue, 'talk_sub': sub}))
         self.h.update(self.bb.snapshot(), now, self.bb)
 
     def wait(self, ms, **kw) -> None:
@@ -103,6 +103,19 @@ class TalkHoldTest(unittest.TestCase):
         self.wait(20_800, cue=True)
         self.assertTrue(self.active())
         self.assertEqual(self.bb.get('talk_hold')['idle_ms'], 0)
+        self.wait(19_900)
+        self.assertTrue(self.active())
+        self.tick()
+        self.assertEqual(self.kinds('talk_hold_end')[-1]['reason'], 'idle')
+
+    def test_subtitles_reset_the_idle_clock_but_do_not_start(self):
+        # 26차 247~249초: 다시 시작한 대사는 'Skip Ahead' 없이 자막만 떴다
+        self.wait(2000, sub=True)
+        self.assertFalse(self.active())
+        self.tick(press=True)
+        self.wait(19_000)
+        self.wait(25_000, sub=True)
+        self.assertTrue(self.active())
         self.wait(19_900)
         self.assertTrue(self.active())
         self.tick()

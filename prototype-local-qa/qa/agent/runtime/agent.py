@@ -250,6 +250,10 @@ class Agent:
         if cue_spec is not None:
             from agent.perception import prompt_cue
             extra_signals = [prompt_cue.make_signals(cue_spec, card.base_dir), *(extra_signals or [])]
+        sub_spec = card.talk_sub() if hasattr(card, 'talk_sub') else None
+        if sub_spec is not None:
+            from agent.perception import combat_hud
+            extra_signals = [combat_hud.make_signals(sub_spec, name='talk_sub'), *(extra_signals or [])]
         talk_spec = card.talk_cue() if hasattr(card, 'talk_cue') else None
         if talk_spec is not None:
             from agent.perception import prompt_cue
