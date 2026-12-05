@@ -101,7 +101,7 @@ def main(argv=None) -> int:
             if phase == 'both':
                 detector = DetectorPerception(capture, bb, {'model_dir': args.model, 'hfov_deg': 80, 'hz': args.hz,
                                                             'threshold': args.threshold,
-                                                            'input': [args.input, args.input], 'cuda_graph': False})
+                                                            'input': [args.input, args.input]})
                 detector.start()
             for part in (depth, detector):               # 적재·그래프 잡기가 끝난 뒤부터 잰다(최대 90초)
                 waited = time.monotonic()

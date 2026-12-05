@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 import threading
 import time
 from collections import deque
@@ -207,6 +208,22 @@ def card_evidence(card: Any) -> Callable[[np.ndarray], tuple]:
     return evidence
 
 
+class _HostShapes:
+    """모델 파일의 torch를 감싼다: empty(..., dtype=long)만 CPU에 만든다. RT-DETR 순전파는 특징 맵 크기 텐서를 GPU에 만든 뒤 파이썬
+    정수를 원소에 넣는데, 이 CPU->GPU 복사 때문에 CUDA 그래프를 잡지 못한다. 값은 모양 계산에만 쓰여 결과가 같다(200장 불일치 0)."""
+
+    def __init__(self, torch: Any) -> None:
+        self._torch = torch
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._torch, name)
+
+    def empty(self, *args: Any, **kwargs: Any) -> Any:
+        if kwargs.get('dtype') is self._torch.long:
+            kwargs.pop('device', None)
+        return self._torch.empty(*args, **kwargs)
+
+
 class DetectorModel:
     """로컬 폴더의 RT-DETR 계열 모델. 처음 infer()(또는 load())를 부를 때 적재한다. 내려받지 않는다(local_files_only).
 
@@ -303,16 +320,24 @@ class DetectorModel:
         """입력 모양은 params.input으로 늘 같다. 곁 스트림에서 몇 번 돌려 데운 뒤 순전파를 CUDA 그래프로 잡는다."""
         torch = self._torch
         static_in = x.clone()
-        side = torch.cuda.Stream()
-        side.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(side):
-            for _ in range(3):
-                self._run(static_in)
-        torch.cuda.current_stream().wait_stream(side)
-        graph = torch.cuda.CUDAGraph()
-        # thread_local: 잡는 동안 다른 스레드(깊이 지각 등)의 CUDA 호출이 잡기를 깨뜨리지 않게 한다
-        with torch.cuda.graph(graph, capture_error_mode='thread_local'):
-            out = self._run(static_in)
+        module = sys.modules.get(type(self._model).__module__)
+        patched = getattr(module, 'torch', None) is torch
+        if patched:                                    # 데우기와 잡기 동안만 바꾼다. 재생은 파이썬 코드를 다시 돌리지 않는다
+            module.torch = _HostShapes(torch)
+        try:
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                for _ in range(3):
+                    self._run(static_in)
+            torch.cuda.current_stream().wait_stream(side)
+            graph = torch.cuda.CUDAGraph()
+            # thread_local: 잡는 동안 다른 스레드(깊이 지각 등)의 CUDA 호출이 잡기를 깨뜨리지 않게 한다
+            with torch.cuda.graph(graph, capture_error_mode='thread_local'):
+                out = self._run(static_in)
+        finally:
+            if patched:
+                module.torch = torch
         self._graph, self._static_in, self._static_out = graph, static_in, out
 
     def infer(self, image: np.ndarray) -> list[tuple]:

@@ -17,8 +17,8 @@ try:
 except ImportError:
     torch = None
 
-from agent.perception.detector import (DetectorModel, DetectorParams, DetectorPerception, DetectorUnavailable, card_evidence, check,
-                                       link_targets, make_signals, targets_from)
+from agent.perception.detector import (DetectorModel, DetectorParams, DetectorPerception, DetectorUnavailable, _HostShapes, card_evidence,
+                                       check, link_targets, make_signals, targets_from)
 
 H, W = 720, 1280
 SPEC = {'model_dir': 'm', 'hfov_deg': 80}
@@ -312,6 +312,15 @@ class ModelPostTest(unittest.TestCase):
         self.assertAlmostEqual(score, 1 / (1 + math.exp(-3)), places=5)
         self.assertEqual([round(v, 3) for v in (x1, y1, x2, y2)], [480.0, 180.0, 800.0, 540.0])
         self.assertEqual(label, 'person')
+
+
+@unittest.skipIf(torch is None, 'torch 없음')
+class HostShapesTest(unittest.TestCase):
+    def test_only_long_empty_stays_on_host(self):
+        proxy = _HostShapes(torch)
+        self.assertEqual(proxy.empty((2, 2), device='meta', dtype=torch.long).device.type, 'cpu')
+        self.assertEqual(proxy.empty((2, 2), device='meta', dtype=torch.float32).device.type, 'meta')
+        self.assertIs(proxy.long, torch.long)
 
 
 class ImportTest(unittest.TestCase):
