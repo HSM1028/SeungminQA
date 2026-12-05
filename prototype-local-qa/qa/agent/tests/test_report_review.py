@@ -45,6 +45,16 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(len(review.sample(items, 40, per_session=3)), 6)  # 세션 2개 x 3
         self.assertEqual([p['folder'] for p in picked], [p['folder'] for p in review.sample(items, 5, per_session=3)])
 
+    def test_copied_session_is_counted_once_and_page_keeps_population(self):
+        make_incident(self.root / 'copy', 's0', 'inc-99_2', 'crash', 100 * S)
+        self.assertEqual(len(review.find_incidents([self.root])), 11)
+        page, _ = review.build([self.root], self.root / 'out', count=4)
+        doc = json.loads(page.read_text(encoding='utf-8').split('id="data">', 1)[1].split('</script>', 1)[0])
+        self.assertEqual(doc['meta']['population'], {'fake/crash': 1, 'fake/frame_hitch': 10})
+        self.assertEqual(doc['meta']['sampled'], {'fake/crash': 1, 'fake/frame_hitch': 3})
+        again, _ = review.build([self.root], self.root / 'out2', count=4)
+        self.assertNotIn(doc['meta']['build'], again.read_text(encoding='utf-8'))   # 새로 만든 페이지는 저장소가 다르다
+
     def test_entry_has_time_frames_and_inputs(self):
         item = next(i for i in review.find_incidents([self.root]) if i['data']['kind'] == 'crash')
         e = review.entry(item)
