@@ -291,6 +291,10 @@ class Agent:
         if stance_spec is not None:
             from agent.perception import stance
             extra_signals = [stance.make_signals(stance_spec), *(extra_signals or [])]
+        hit_spec = card.hit_direction() if hasattr(card, 'hit_direction') else None
+        if hit_spec is not None:
+            from agent.perception import hit_direction
+            extra_signals = [hit_direction.make_signals(hit_spec), *(extra_signals or [])]
         self.perception = FastPerception(
             source, classifier or build_classifier(card), self._on_observation,
             clock=clock, emit=emit, hz=hz, extra_signals=extra_signals,
