@@ -789,7 +789,7 @@ class TreeTest(unittest.TestCase):
         self.assertEqual(clause['key'], card.control('crouch')['key'])   # HUD 'Crouch [C]'와 같은 키
         names = self.names(card)
         i = names.index('mission_combat_posture')
-        self.assertEqual((names[i - 1], names[i + 1]), ('mission_reload', 'mission_heal'))
+        self.assertEqual((names[i - 1], names[i + 1]), ('mission_reload', 'mission_skill'))
         del data['mission']['crouch']
         self.assertEqual(self.names(GameCard.from_dict(data)), [n for n in names if n != 'mission_combat_posture'])
 

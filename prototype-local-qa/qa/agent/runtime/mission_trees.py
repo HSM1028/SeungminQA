@@ -13,6 +13,8 @@ task_mission: 과제 가지(bb.goal.type == 'mission')의 본문. 할 일이 없
     mission.combat이 없어도 돈다(그때는 맨 앞 웅크리기 뒤). 하위 절을 지우면 그 가지만 없고 weapon을 지우면 둘 다 없다.
   - 카드 mission.crouch가 있으면(mission.combat과 함께) 무기 가지 뒤·회복 앞(retreat이 없으면 세로 회전 되돌리기·무기 가지 뒤, 교전 앞)에 전투 중 웅크리기
     (combat_posture_enabled → combat_posture, mission_crouch: 막혔고 재장전·낮은 체력·피격이면 c, 전투 끝·경로 걷기 전·엄폐물을 벗어나면 일어선다)를 넣는다. 늘 FAILURE다.
+  - 카드 mission.skill이 있으면(mission.combat과 함께) 웅크리기 가지 뒤·회복 앞(retreat이 없으면 교전 앞)에 전투 스킬(combat_skill_enabled →
+    combat_skill, mission_skill: 깊이 거리가 두 번 읽히면 mouse_middle·ctrl·q 가운데 하나)을 넣는다. 늘 FAILURE다.
   - 카드 mission.retreat이 있으면(mission.combat과 함께) 전투 가지 앞에 무기 꺼내기(weapon_draw_pending → draw_weapon: 전투마다
     fire_key 한 번)와 회복(heal이 있으면 heal_ready → tap_heal: 체력 숫자가 문턱 아래일 때, 못 읽으면 전투 시작 뒤 at_ms 시각에), 뒤에 물러나기(retreat_ready → combat_retreat: 겨눌 적이 없으면 180도 돌아 run_ms 달리고 다시 돌아 선다, 이 전투에서 본 해골을 놓친 지
     RETREAT_SEEN_MS 안이면 물러나지 않고 선다, 전투마다 max_retreats번)와 전투 중 제자리 서기(combat_on → noop)를 넣는다. retreat.breakaway가 있으면 회복 뒤·교전 앞에
@@ -101,11 +103,13 @@ def mission_library(card) -> dict[str, dict]:
         engage_ms = spec['combat'].get('engage_ms', COMBAT_ENGAGE_MS)
         posture = ([guard('mission_combat_posture', cond('combat_posture_enabled'), act('combat_posture'))]
                    if 'crouch' in spec else [])                # combat_posture는 늘 FAILURE라 뒤 가지를 끊지 않는다(U8a)
+        skill = ([guard('mission_skill', cond('combat_skill_enabled'), act('combat_skill'))]
+                 if 'skill' in spec else [])                   # combat_skill도 늘 FAILURE다(A3)
         if 'retreat' not in spec:
-            branches += weapon + posture
+            branches += weapon + posture + skill
         if 'retreat' in spec:
             branches.append(guard('mission_draw', cond('weapon_draw_pending'), act('draw_weapon')))
-            branches += weapon + posture                      # 무기 꺼내기 뒤, 회복·교전 앞(U6, U8a)
+            branches += weapon + posture + skill              # 무기 꺼내기 뒤, 회복·교전 앞(U6, U8a, A3)
             if 'heal' in spec['retreat']:                     # tap_heal은 늘 FAILURE라 뒤 가지를 끊지 않는다
                 branches.append(guard('mission_heal', cond('heal_ready'), act('tap_heal')))
             if 'breakaway' in spec['retreat']:                # 교전보다 앞: 달리는 동안 해골이 보여도 서지 않는다
