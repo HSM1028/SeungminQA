@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 from agent.contracts import CARD_KEYS, EVENT_DATA, EVENT_KINDS, MOUSE_KEYS
+from agent.perception.registry import flatten
 from agent.tests.test_gamecard import VIRTUAL_CARD
 from agent.timeline.schema import validate_event
 from agent.world.gamecard import CardError, DEFAULT_MISSION, GameCard, validate_card
@@ -227,7 +228,7 @@ class CombatCardTest(unittest.TestCase):
 
     def test_cyan_grace_and_relocate_accepted_and_rejections(self):
         import json
-        base = json.loads((GAMES / 'cyberpunk2077' / 'gamecard.json').read_text(encoding='utf-8'))
+        base = flatten(json.loads((GAMES / 'cyberpunk2077' / 'gamecard.json').read_text(encoding='utf-8')))[0]
         self.assertEqual(validate_card(base), [])
         self.assertEqual(base['mission']['combat']['cyan_grace_ms'], 2500)
         rl = base['mission']['retreat']['relocate']
@@ -309,7 +310,7 @@ class CombatCardTest(unittest.TestCase):
 
     def test_cyberpunk_card_has_the_reticle_red_clause_and_its_note(self):
         import json
-        base = json.loads((GAMES / 'cyberpunk2077' / 'gamecard.json').read_text(encoding='utf-8'))
+        base = flatten(json.loads((GAMES / 'cyberpunk2077' / 'gamecard.json').read_text(encoding='utf-8')))[0]
         clause = base['mission']['combat']['reticle_red']
         self.assertEqual(clause['streak'], 2)
         self.assertIn('65%', clause['note'])
@@ -379,7 +380,7 @@ class CombatCardTest(unittest.TestCase):
 
     def test_cyberpunk_card_has_the_hit_turn_clause_and_its_note(self):
         import json
-        base = json.loads((GAMES / 'cyberpunk2077' / 'gamecard.json').read_text(encoding='utf-8'))
+        base = flatten(json.loads((GAMES / 'cyberpunk2077' / 'gamecard.json').read_text(encoding='utf-8')))[0]
         clause = base['mission']['combat']['hit_turn']
         self.assertEqual({k: clause[k] for k in ('min_deg', 'streak', 'gap_ms', 'hold_ms', 'gain', 'target_ms', 'behind_deg', 'behind_gain', 'scan_gap_ms')},
                          {'min_deg': 60, 'streak': 2, 'gap_ms': 4000, 'hold_ms': 1500, 'gain': 0.5, 'target_ms': 1000,
@@ -391,7 +392,7 @@ class CombatCardTest(unittest.TestCase):
         self.assertEqual(validate_card(base), [])
         del base['perception']['hit_direction']                               # 지각이 없으면 카드가 거부한다
         self.assertTrue(any('combat.hit_turn: perception.hit_direction이 필요함' in p for p in validate_card(base)))
-        base = json.loads((GAMES / 'cyberpunk2077' / 'gamecard.json').read_text(encoding='utf-8'))
+        base = flatten(json.loads((GAMES / 'cyberpunk2077' / 'gamecard.json').read_text(encoding='utf-8')))[0]
         del base['mission']['combat']['hit_turn']                             # 절을 지워도 카드는 통과한다(꺼질 뿐)
         self.assertEqual(validate_card(base), [])
 
@@ -610,7 +611,7 @@ class WeaponCardTest(unittest.TestCase):
 
     def test_cyberpunk_card_has_the_weapon_clause_and_its_note(self):
         import json
-        base = json.loads((GAMES / 'cyberpunk2077' / 'gamecard.json').read_text(encoding='utf-8'))
+        base = flatten(json.loads((GAMES / 'cyberpunk2077' / 'gamecard.json').read_text(encoding='utf-8')))[0]
         weapon = base['mission']['weapon']
         self.assertEqual(weapon['switch'], {'keys': ['1', '2', '3'], 'wait_ms': 1500, 'tap_ms': 80})
         self.assertEqual(weapon['reload'], {'key': 'r', 'gap_ms': 3000, 'tap_ms': 80, 'mag_max': 0})

@@ -18,6 +18,7 @@ from agent.perception.classifier import build_classifier
 from agent.perception.fast import FastPerception
 from agent.runtime import trees
 from agent.perception.ocr import OcrUnavailable, TesseractOcr
+from agent.perception import registry as registry_signals
 from agent.perception.slow import SlowPerception
 from agent.runtime.leaves import register_runtime_leaves
 from agent.runtime.skills import register_skill_leaves
@@ -280,75 +281,13 @@ class Agent:
                                              hz=loop_cfg['hz'], clock=clock)
             elif place is not False:
                 self.place = place
-        # 미니맵 경로: 카드에 perception.minimap_route가 있을 때만 신호를 더한다. 앞에 두어 호출자의 신호가 덮어쓸 수 있다
-        route_spec = card.minimap_route()
-        self.route_stats: Optional[dict] = None
-        if route_spec is not None:
-            from agent.perception import minimap_route
-            extra_signals = [minimap_route.make_signals(route_spec), *(extra_signals or [])]
-            self.route_stats = {}
-        # 미션 단서(목표 마커, 전투 HUD): 카드에 그 절이 있을 때만 신호를 더한다. route처럼 앞에 둔다
-        marker_spec, combat_spec, enemy_spec = card.quest_marker(), card.combat_hud(), card.enemy_marker()
-        if marker_spec is not None:
-            from agent.perception import quest_marker
-            extra_signals = [quest_marker.make_signals(marker_spec), *(extra_signals or [])]
-        if combat_spec is not None:
-            from agent.perception import combat_hud
-            extra_signals = [combat_hud.make_signals(combat_spec, base_dir=card.base_dir), *(extra_signals or [])]
-        if enemy_spec is not None:
-            from agent.perception import enemy_marker
-            extra_signals = [enemy_marker.make_signals(enemy_spec), *(extra_signals or [])]
-        cue_spec = card.prompt_cue() if hasattr(card, 'prompt_cue') else None
-        if cue_spec is not None:
-            from agent.perception import prompt_cue
-            extra_signals = [prompt_cue.make_signals(cue_spec, card.base_dir), *(extra_signals or [])]
-        sub_spec = card.talk_sub() if hasattr(card, 'talk_sub') else None
-        if sub_spec is not None:
-            from agent.perception import combat_hud
-            extra_signals = [combat_hud.make_signals(sub_spec, name='talk_sub'), *(extra_signals or [])]
-        talk_spec = card.talk_cue() if hasattr(card, 'talk_cue') else None
-        if talk_spec is not None:
-            from agent.perception import prompt_cue
-            extra_signals = [prompt_cue.make_signals(talk_spec, card.base_dir, name='talk_cue'), *(extra_signals or [])]
-        hp_spec = card.hp_bar() if hasattr(card, 'hp_bar') else None
-        if hp_spec is not None:
-            from agent.perception import combat_hud
-            extra_signals = [combat_hud.make_signals(hp_spec, name='hp_bar'), *(extra_signals or [])]
-        burn_spec = card.burn_cue() if hasattr(card, 'burn_cue') else None
-        if burn_spec is not None:
-            from agent.perception import prompt_cue
-            extra_signals = [prompt_cue.make_signals(burn_spec, card.base_dir, name='burn_cue'), *(extra_signals or [])]
-        hpn_spec = card.hp_number() if hasattr(card, 'hp_number') else None
-        if hpn_spec is not None:
-            from agent.perception import hp_number
-            extra_signals = [hp_number.make_signals(hpn_spec, card.base_dir), *(extra_signals or [])]
-        stance_spec = card.stance() if hasattr(card, 'stance') else None
-        if stance_spec is not None:
-            from agent.perception import stance
-            extra_signals = [stance.make_signals(stance_spec), *(extra_signals or [])]
-        hit_spec = card.hit_direction() if hasattr(card, 'hit_direction') else None
-        if hit_spec is not None:
-            from agent.perception import hit_direction
-            extra_signals = [hit_direction.make_signals(hit_spec), *(extra_signals or [])]
-        ammo_spec = card.ammo() if hasattr(card, 'ammo') else None
-        ammo_present = None
-        if ammo_spec is not None:
-            from agent.perception import ammo_hud
-            ammo_signals = ammo_hud.make_signals(ammo_spec, card.base_dir)
-            ammo_present = lambda image: ammo_signals(image)['ammo_mag'] is not None
-            extra_signals = [ammo_signals, *(extra_signals or [])]
-        prompt_hud_spec = card.prompt_hud() if hasattr(card, 'prompt_hud') else None
-        if prompt_hud_spec is not None:
-            from agent.perception import prompt_hud
-            extra_signals = [prompt_hud.make_signals(prompt_hud_spec, card.base_dir), *(extra_signals or [])]
-        skill_spec = card.skill_hud() if hasattr(card, 'skill_hud') else None
-        if skill_spec is not None:
-            from agent.perception import skill_hud
-            extra_signals = [skill_hud.make_signals(skill_spec), *(extra_signals or [])]
-        weapon_spec = card.weapon_hud() if hasattr(card, 'weapon_hud') else None
-        if weapon_spec is not None:
-            from agent.perception import weapon_hud
-            extra_signals = [weapon_hud.make_signals(weapon_spec, card.base_dir, ammo_present), *(extra_signals or [])]
+        # 빠른 지각 신호: 카드가 고른 탐지기(perception.registry). 앞에 두어 호출자의 신호가 덮어쓸 수 있다
+        route_spec, marker_spec = card.minimap_route(), card.quest_marker()
+        self.route_stats: Optional[dict] = {} if route_spec is not None else None
+        built = registry_signals.build_signals(card)
+        # 스레드나 모델을 가진 탐지기는 함수에 close()를 둔다. shutdown이 부른다
+        self._signal_closers = [fn.close for fn in built if callable(getattr(fn, 'close', None))]
+        extra_signals = [*built, *(extra_signals or [])]
         self.perception = FastPerception(
             source, classifier or build_classifier(card), self._on_observation,
             clock=clock, emit=emit, hz=hz, extra_signals=extra_signals,
@@ -538,6 +477,12 @@ class Agent:
                 self.depth.stop()
             if self.place is not None:
                 self.place.stop()
+        for close in self._signal_closers:
+            try:
+                close()
+            except Exception as ex:      # 탐지기 하나가 못 닫혀도 나머지는 닫는다
+                self.monitor_errors += 1
+                self.last_monitor_error = f'{type(ex).__name__}: {ex}'
 
     def report(self) -> dict:
         return {
