@@ -111,7 +111,9 @@ fire_reticle_red{streak}를 낸다. 마지막 발사 시각 bb.combat_fire_ns는
 전투 연사(12-06 Head U10, mission_firehold): 카드 mission.combat.fire_hold {"ms", "gap_ms"}가 있으면 누름 시작 문이 열릴 때 단발 탭 대신
 fire_key를 ms 동안 누른다(hold 한 번, 다시 보내지 않는다). 문(모두): 발사 조건, 프레임 신선, 체력으로 죽지 않음, 탄약 없음·재장전 대기 아님,
 지금 관측의 조준선이 'red'이고 bb.reticle_red_streak의 frame_id가 지금 obs.frame_id이며 n >= HOLD_RED_STREAK, 누르고 있지 않음(발사 키가
-눌려 있지 않음), 마지막 누름(누름·단발 탭)이 끝난 뒤 gap_ms. 교전 잎은 청록 잠금(U5d·U5e)을 지금처럼 따른 뒤에만 _fire에 온다. 교전 잎은
+눌려 있지 않음), 마지막 누름(누름·단발 탭)이 끝난 뒤 gap_ms. 입력 안전 문(12-06 Head U12, mission_gate.fire_block: 차량·넣은 무기·
+조준선 'unknown'이 오래 이어짐)이 닫히면 교전 잎의 _fire는 탭·누름 없이 겨누기만 잇고 조준선 빨강 발사 조건은 거짓이다. _can_fire에는
+넣지 않는다(물러나기·서기 같은 비발사 행동은 그대로). 교전 잎은 청록 잠금(U5d·U5e)을 지금처럼 따른 뒤에만 _fire에 온다. 교전 잎은
 빨강 연속이 모자라면 단발 탭을 그대로 하고, 연속이 있는데 다른 문이 닫혔으면 기다린다. fire_reticle_red는 누르는 동안·gap 중에는 SUCCESS로
 가지를 쥔다. 누르는 동안에는 탭도 새 hold도 보내지 않고 시점 회전은 한다. 놓기는 fire_hold_guard와 교전 잎의 끝·halt(engage_end)다.
 """
@@ -126,6 +128,7 @@ from agent.contracts import MAX_MOVE, MOUSE_KEYS, Intent, Status, resolve
 from agent.runtime.leaves import _send_look, look_units
 from agent.runtime.mission_firehold import (fire_hold_clause, note_tap, pressing, register_firehold_leaves, release_hold,
                                             since_end_ms, start_hold)
+from agent.runtime.mission_gate import fire_block
 from agent.runtime.mission_steer import LOOK_SETTLE_MS
 
 SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
@@ -533,7 +536,7 @@ def _reticle_red_n(ctx, cfg: Optional[dict]) -> int:
     """지금 조준선 빨강으로 쏠 수 있으면 빨강 연속 관측 수, 문 하나라도 어긋나면 0(모듈 설명 U5c)."""
     if cfg is None or cfg['reticle_streak'] is None:
         return 0
-    if not _can_fire(ctx) or _hp_dead(ctx) or _ammo_empty(ctx) or _ammo_reloading(ctx):
+    if not _can_fire(ctx) or _hp_dead(ctx) or _ammo_empty(ctx) or _ammo_reloading(ctx) or fire_block(ctx) is not None:
         return 0
     if _signals(ctx).get('reticle_state') != 'red':
         return 0
@@ -755,6 +758,8 @@ class EngageEnemy:
     def _fire(self, ctx, signals) -> bool:
         cfg = self._cfg
         if _ammo_empty(ctx) or _ammo_reloading(ctx):       # 탄약 없음·재장전 대기: 누르지 않고 교전은 잇는다(U5 탄약)
+            return True
+        if fire_block(ctx) is not None:                    # 입력 안전 문(U12): 누르지 않고 교전은 잇는다
             return True
         hold = cfg['fire_hold']
         if hold is not None and pressing(ctx):             # 누르는 동안에는 탭도 새 hold도 보내지 않는다(U10)
