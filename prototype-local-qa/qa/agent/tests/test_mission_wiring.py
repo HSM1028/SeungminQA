@@ -510,12 +510,12 @@ class ChevronAgentLoopTest(unittest.TestCase):
         self.assertTrue(fired)                                                # 살아 있는 동안은 쏜다
         self.assertLessEqual(max(fired), 11)                                  # 확정 체력 0 관측(12)부터 발사 탭 없음
 
-    def test_cyan_after_a_hit_marker_keeps_firing_within_the_grace(self):
-        # 41차 178.3·179.4초: 조준선 청록인 채 HEADSHOT. 빨강·명중 뒤 2.5초 안은 청록이라도 쏜다
+    def test_cyan_after_a_hit_marker_never_fires_even_right_after_red(self):
+        # 48차 20261205-204831: 밴 차체 불꽃의 명중 X 오인으로 유예가 늘어 청록에서 16발을 쐈다. 빨강·명중 직후여도 청록이면 쏘지 않는다
+        # (빨강인 8번째 관측 근처까지만 쏠 수 있고, 청록으로 돌아온 뒤에는 유예 없이 그친다)
         agent, sent = self.run_agent(xh=lambda k: ('red', False) if k == 8 else ('cyan', False), ticks=60)
         times = [i for i, tick in enumerate(self.per_tick) for x in tick if x.tag == 'fire']
-        self.assertTrue(times)
-        self.assertLessEqual(max(times), 8 + 26)                             # 유예(2.5초)가 지나면 그친다
+        self.assertLessEqual(max(times, default=0), 8 + 3)
 
     def test_cyan_relocation_never_when_combat_off_or_dying(self):
         for combat in (False, None):

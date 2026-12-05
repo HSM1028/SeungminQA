@@ -407,6 +407,60 @@ class CrosshairTest(unittest.TestCase):
             img[y:y + 2] = (230, 60, 60)
         self.assertEqual(find_crosshair(img, self.p())[1], False)
 
+    def test_pale_cyan_ticks_on_a_bright_background_read_by_contrast(self):
+        # 46차 20261205-202527 2.7~3.9초: 해 비친 베이지 밴 위 왼쪽 눈금만 (172,213,203)으로 옅어 G-R 문턱(40)에 걸려 'unknown'이었다
+        beige, pale_cyan = (173, 149, 121), (175, 210, 200)         # 눈금 G-R 35 < 40이라 절대 문턱으로는 못 읽는다
+        for name, bg, tick, want in (
+                ('pale cyan on beige', beige, pale_cyan, 'cyan'),
+                ('pale cyan on a cyan wall', pale_cyan, pale_cyan, 'unknown'),           # 바탕과 같은 색이면 눈금이 아니다
+                ('white on beige', beige, (240, 240, 240), 'unknown')):
+            with self.subTest(name):
+                img = blank()
+                img[:] = bg
+                self.assertEqual(find_crosshair(ticks(img, tick), self.p()), (want, False))
+        img = blank()
+        img[:] = beige
+        self.assertEqual(find_crosshair(img, self.p()), ('unknown', False))
+        self.assertEqual(find_crosshair(ticks(img.copy(), pale_cyan, sides=('L',)), self.p()), ('unknown', False))   # 한쪽만이면 모름
+
+    def test_pale_ticks_in_the_left_only_like_the_46th_run(self):
+        # 오른쪽은 어두운 바탕 위 또렷한 눈금, 왼쪽만 밝은 베이지 위 옅은 눈금(46차 3.16초)
+        img = blank()
+        h, w = img.shape[:2]
+        img[:, :w // 2] = (173, 149, 121)
+        self.assertEqual(find_crosshair(ticks(img, (172, 213, 203), sides=('L',)), self.p())[0], 'unknown')   # 한쪽만이면 모름
+        ticks(img, (160, 220, 215), sides=('R',))
+        self.assertEqual(find_crosshair(img, self.p()), ('cyan', False))
+
+    def test_red_has_no_contrast_rule(self):
+        # 리뷰 P1: 색 차이만 보는 빨강 대비 조건은 벽돌·피부·불빛 면·녹슨 띠를 빨강으로 읽어 청록(발사 금지)을 뒤집었다
+        def band(color):
+            img = blank()
+            h, w = img.shape[:2]
+            img[h // 2 - 4:h // 2 + 5, w // 2 - 60:w // 2 + 61] = color
+            return img
+        for name, color in (('brick', (150, 80, 60)), ('skin', (200, 140, 120)), ('lit orange', (230, 140, 110))):
+            with self.subTest(name):
+                self.assertEqual(find_crosshair(band(color), self.p()), ('unknown', False))
+                self.assertEqual(find_crosshair(ticks(band(color), CYAN_TICK), self.p()), ('cyan', False))
+        for name, tick in (('pale red', (215, 130, 120)), ('orange', (255, 140, 0))):
+            with self.subTest(name):
+                self.assertEqual(find_crosshair(ticks(blank(), tick), self.p()), ('unknown', False))
+
+    def test_contrast_gain_boundary(self):
+        # 바탕 (140,130,125): G-R -10, B-R -15. 눈금 G-R이 바탕보다 REL_GAIN(45) 커야 한다(절대 문턱 40 미만으로 맞춘다)
+        for gain, want in ((45, 'cyan'), (44, 'unknown')):
+            with self.subTest(gain=gain):
+                img = blank()
+                img[:] = (140, 130, 125)
+                tick = (150, 150 + (-10 + gain), 150 + (-15 + gain))
+                self.assertEqual(find_crosshair(ticks(img, tick), self.p()), (want, False))
+
+    def test_contrast_scales_with_frame_width(self):
+        img = blank(1920, 1080)
+        img[:] = (173, 149, 121)
+        self.assertEqual(find_crosshair(ticks(img, (175, 210, 200), scale=1.5), self.p()), ('cyan', False))
+
     def test_more_red_than_cyan_wins_and_ties_are_unknown(self):
         img = ticks(blank(), CYAN_TICK)
         ticks(img, RED_TICK, dy=3)
