@@ -519,7 +519,7 @@ class HitTurnAgentLoopTest(unittest.TestCase):
     def test_an_unbroken_arc_with_a_new_hit_turns_again_after_gap_ms_but_not_before(self):
         # 12-05 Main: 첫 돌기가 덜 돌았거나 공격자가 계속 등 뒤면 호가 -118도로 이어진다. 돌기 뒤 streak관측이 다시 모이고 2초가 지나고
         # 돌기 뒤 새 피격(체력 감소)이 있으면 다시 돈다
-        self.run_agent(hp_drop_k=15, ticks=100)
+        self.run_agent(hp_drop_k=20, ticks=100)               # U8c: 도는 교전을 1.2초 붙들어 첫 돌기가 늦다. 새 피격은 그 뒤여야 한다
         turns = self.turns()
         self.assertGreaterEqual(len(turns), 2)
         (k1, _), (k2, _) = turns[0], turns[1]
@@ -1031,7 +1031,7 @@ class MissionLibraryTest(unittest.TestCase):
         self.assertEqual(children[1], trees.guard('mission_draw', trees.cond('weapon_draw_pending'), trees.act('draw_weapon')))
         self.assertEqual(children[3], trees.guard('mission_retreat', trees.cond('retreat_ready'),
                                                   trees.timeout(5500, trees.act('combat_retreat'))))
-        self.assertEqual(children[4], trees.guard('mission_combat_hold', trees.cond('combat_on'), trees.act('noop')))
+        self.assertEqual(children[4], trees.guard('mission_combat_hold', trees.cond('combat_hold_ready'), trees.act('noop')))
         self.assert_valid(lib)
 
     def test_cover_branch_only_with_enemy_marker_cover_and_gated_by_combat_on(self):

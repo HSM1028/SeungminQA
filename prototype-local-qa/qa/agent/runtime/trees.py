@@ -216,7 +216,10 @@ def missing_defaults(card, library: Mapping[str, dict]) -> list[str]:
 
 def build_root(card, library: Mapping[str, dict], probe_branch: Optional[dict] = None,
                task_subtrees: Optional[Mapping[str, str]] = None) -> dict:
-    """루트 트리 스펙. task_subtrees는 세션 목표(bb.goal.type) → 서브트리 이름."""
+    """루트 트리 스펙. task_subtrees는 세션 목표(bb.goal.type) → 서브트리 이름.
+    카드에 mission.retreat.breakaway가 있으면 stuck 가지는 돌파가 켜져 있는 동안 서지 않는다(mission_breakaway.stuck_outside_breakaway)."""
+    from agent.runtime.mission_breakaway import breakaway_enabled   # mission_breakaway의 가져오기 사슬이 크다: 늦게 가져온다
+    stuck = cond('stuck_outside_breakaway') if breakaway_enabled(card) else cond('bb_true', path='stuck')
     children = [
         guard('safety_stop', cond('actuator_stopped'), act('noop')),
         guard('blind', cond('frame_stale', ms=200), act('release_all')),
@@ -225,7 +228,7 @@ def build_root(card, library: Mapping[str, dict], probe_branch: Optional[dict] =
     for cls in RECOVER_CLASSES:
         children.append(guard(f'recover_{cls}_branch', cond('state_class_is', cls=cls),
                               _recover_body(card, cls, library)))
-    children.append(guard('stuck', cond('bb_true', path='stuck'), subtree('unstuck')))
+    children.append(guard('stuck', stuck, subtree('unstuck')))
     if probe_branch is not None:
         children.append(probe_branch)
     children.append(guard('plan', cond('bb_true', path='plan'), timeout(PLAN_TIMEOUT_MS, act('run_plan'))))

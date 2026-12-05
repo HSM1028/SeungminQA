@@ -51,6 +51,7 @@ task_mission: 과제 가지(bb.goal.type == 'mission')의 본문. 할 일이 없
     카드 mission.marker.near_m이 있으면 목표가 가까울 때(marker_near)만 걷는다(멀면 마커 방향이 건물을 뚫고 가리킨다).
 mission_dialog: dialog 부류의 기본 행동(카드 default_actions.dialog). 강조된 선택지를 고르고, 막힌 안내면 비켜선다.
 
+돌파(bb['breakthrough'], R17) 중에는 물러나기·자리 옮기기·제자리 서기(combat_hold_ready, hit_turn_holding) 가지의 조건이 거짓이다.
 카드에 mission 절이 없으면 빈 사전을 돌려준다. 그 절의 하위 절이 없으면 그 가지를 넣지 않는다.
 """
 from __future__ import annotations
@@ -136,7 +137,7 @@ def mission_library(card) -> dict[str, dict]:
             if 'relocate' in spec['retreat']:                  # 서기 앞: 진척 없이 서 있지 않고 옆걸음·전진으로 자리를 옮긴다(U5)
                 branches.append(guard('mission_relocate', cond('relocate_ready'),
                                       timeout(relocate_ms(spec['retreat']['relocate']), act('combat_relocate'))))
-            branches.append(guard('mission_combat_hold', cond('combat_on'), act('noop')))
+            branches.append(guard('mission_combat_hold', cond('combat_hold_ready'), act('noop')))   # 돌파 중(R17)이면 서지 않는다
     if 'damage' in spec:
         # 뒤로 → 돌아서기 → TURN_MS 서기 → 걷기. 합이 DamageReflex 창과 같아 창이 끝나기 전에 순서가 다시 돌지 않는다
         dmg = spec['damage']

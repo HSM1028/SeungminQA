@@ -27,6 +27,7 @@ from agent.runtime.mission_combat import register_combat_leaves
 from agent.runtime.mission_skill import register_combat_skill_leaves
 from agent.runtime.mission_dist import DistBias, dist_bias_enabled, register_dist_leaves
 from agent.runtime.mission_heading import LoopHeading, loop_heading_enabled
+from agent.runtime.mission_input import input_feed
 from agent.runtime.mission_leaves import register_mission_leaves
 from agent.runtime.mission_steer import RouteHidden, register_marker_leaves
 from agent.runtime.mission_monitor import MissionMonitor
@@ -168,6 +169,7 @@ class Agent:
         # 퀘스트 문구 변화(목표 사건)와 전투 시작·끝. 카드에 mission.quest도 perception.combat도 없으면 만들지 않는다
         self.mission = MissionMonitor(card, emit) \
             if (card.mission() or {}).get('quest') is not None or card.combat_hud() is not None else None
+        self.input_feed = input_feed(emit) if self.mission is not None else None   # 입력 거절 되먹임(U8c)
         # 거리 변화로 route_bias를 내는 생산자. 카드에 mission.dist_bias와 perception.marker_dist가 모두 있을 때만 만든다
         self.dist_bias = DistBias(card, emit) if dist_bias_enabled(card) else None
         # 경로 끝 고리가 같은 거리에서 되풀이되면 heading 편향을 내는 생산자. mission.loop_heading, perception.marker_dist, perception.quest_marker가 모두 있을 때만 만든다
@@ -460,6 +462,8 @@ class Agent:
         self.progress.update(snap, self.actuator, now)
         self.bb.set('last_progress_ns', self.progress.last_progress_ns)
         self.slm.poll(self.bb, now)
+        if self.input_feed is not None:
+            self.bb.set('input_events', self.input_feed())
         if self.mission is not None:
             self.mission.update(snap, now, self.bb)
         if self.talk_hold is not None:                # 감시자 뒤: 같은 틱에 바뀐 bb.objective를 본다

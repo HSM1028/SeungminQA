@@ -3,7 +3,7 @@
   감시    watch_crouch(MissionMonitor.update가 매 틱 부른다. bb['crouched']·bb['combat_crouch']를 쓴다)
   조건    combat_posture_enabled(카드 절만 본다)
   행동    combat_posture(즉시형 곁가지, 늘 FAILURE)
-  도우미  stand_before_move(자리 옮기기·물러나기·빠져나가기가 이동을 시작할 때 부른다)
+  도우미  stand_before_move(자리 옮기기·물러나기·빠져나가기가 이동을 시작할 때 부른다), holds_move(relocate_ready가 본다)
 
 c는 토글이다(36·37차 main-live). 은신(mission_stealth)도 같은 키를 쓰지만 이 단위의 탭 tag는 'combat_crouch'다(감시기는 tag 'crouch'를
 은신으로 보고 전투 밖에도 허용한다). 실게임에서 전투 중 웅크리기의 효과는 재지 않았다.
@@ -13,9 +13,13 @@ c는 토글이다(36·37차 main-live). 은신(mission_stealth)도 같은 키를
   bb['combat_crouch'] {'tap_ns': 마지막 우리 탭 시각|None, 'refused': 그 탭이 거절됐나, 'by_us': 이번 웅크림을 이 단위가 만들었나,
     'combat_ns': 마지막으로 gameplay에서 combat 신호 True를 본 시각|None, 'stealth_ns': 마지막으로 반영한 은신 탭 시각|None,
     'uncover_ns': 근처 엄폐물 없음(at_cover False)이 이어지기 시작한 시각|None, 'uncover_seen_ns': 그 False를 마지막으로 본 시각|None,
-    'parity': 받아들여진 c 탭 수의 홀짝(처음 False)}
-parity는 감시기 input_watchdog.Watch.crouched와 같은 셈이다: 받아들여진 c 탭(우리 것, 은신 것)마다 뒤집고 믿음 부류가 dead·loading일 때만
-False로 되돌린다. 자세 아이콘·sprint·관측 상태로는 바꾸지 않는다. crouched(화면까지 본 믿음)와 어긋날 수 있어 전투 밖 c의 문에 쓴다.
+    'parity': 받아들여진 c 탭 수의 홀짝(처음 False), 'rejected_odd': 되돌린 거절 탭 수의 홀짝, 'prior_by_us': 마지막 우리 탭 앞의 by_us,
+    'on_ns': 우리 웅크리기 탭 시각|None, 'moved_ns': 이동 전 일어서기 탭 시각|None, 'low_n': 낮은 체력 읽기가 이어진 새 관측 수,
+    'low_frame': 마지막으로 센 frame_id}
+parity는 입력에 먹은 c 탭의 셈이다: 큐에 들어간 c 탭(우리 것, 은신 것)마다 뒤집고, 입력 프로세스가 거절하면(아래) 다시 뒤집고, 믿음 부류가
+dead·loading일 때 False로 되돌린다. 자세 아이콘·sprint·관측 상태로는 바꾸지 않는다. crouched(화면까지 본 믿음)와 어긋날 수 있어 전투 밖 c의
+문에 쓴다. 감시기 input_watchdog.Watch.crouched는 bt intent를 세어 거절된 탭도 센다: rejected_odd가 참이면 두 셈이 어긋난 것이라 전투 밖
+c를 보내지 않는다.
 
 감시(watch_crouch):
 - 죽음·로딩(믿음 부류 dead·loading): 웅크렸다고 보던 중이면 crouched=False(crouch_off{reason dead}), parity=False, combat_ns를 비운다.
@@ -23,6 +27,9 @@ False로 되돌린다. 자세 아이콘·sprint·관측 상태로는 바꾸지 �
 - 그 밖의 화면: 새 은신 탭(bb.stealth_crouch.sent_ns: 받아들여진 탭만, 읽기만)이 있으면 crouched와 parity를 뒤집는다(by_us False).
 - gameplay에서만: 신호 stance가 'crouch'·'stand'이고 마지막 c 탭(우리 것·은신 것) 뒤 settle_ms가 지났으면 crouched를 거기에 맞춘다
   ('stand'면 by_us False). None이면 그대로(전투 중 아이콘은 못 읽는 일이 흔하다). combat 신호 True면 combat_ns=지금.
+  새 관측(frame_id)의 확정 hp가 0 < hp <= hp_below면 low_n을 하나 올리고, 다른 유한한 값이면 0, 못 읽으면 그대로, gameplay 밖이면 0이다.
+- 거절된 c 탭(bb.input_rejected_c, mission_input): 탭마다 crouched·parity를 되돌리고 rejected_odd를 뒤집는다. 우리 탭이면 by_us도 탭 앞
+  값으로 두고, 거절된 것이 웅크리기였으면 on_ns를 비운다. 은신 탭이면 by_us False. 죽음·로딩이면 버린다.
 
 combat_posture는 틱마다 위에서 아래로 하나만 한다:
  0. sprint 키를 누르고 있으면 crouched=False(달리면 선다). 탭 없음.
@@ -35,8 +42,11 @@ combat_posture는 틱마다 위에서 아래로 하나만 한다:
     UNCOVER_GAP_MS 넘게 돌지 않았으면 다시 센다(웅크리면 at_cover가 False로 바뀔 수 있어 False 한 번으로 일어서지 않는다). 탭을 보내면
     거절돼도 다시 센다. 다시 웅크리기는 gap_ms를 따른다.
  4. 웅크리기(crouch_on{reason, hp}): 전투 중·신선·체력 0 아님·서 있음, (retreat 카드면) combat_on, 자리 옮기기·물러나기·빠져나가기가 돌지도
-    지금 시작할 수 있지도 않음, 마지막 우리 탭 뒤 gap_ms, 막힘(_blocked), 그리고 재장전 중(reload) / 0 < hp <= hp_below(low_hp) /
-    피격 방향 hit_direction_deg(hit) 가운데 하나.
+    지금 시작할 수 있지도 않음, 마지막 우리 탭 뒤 gap_ms, 이동 전 일어서기 뒤 move_rest_ms, 막힘(_blocked), 그리고 재장전 중(reload) /
+    0 < hp <= hp_below이고 low_n >= low_reads(low_hp) / 피격 방향 hit_direction_deg(hit) 가운데 하나.
+U8c(12-06 Head): 63차 20261206-003127 122.8~189.2초에 c를 30번 눌렀다(피격·낮은 체력에 웅크리고 2초 뒤 자리 옮기기가 일으켜 세우기를 되풀이,
+체력 읽기는 1->131, 16->160처럼 튀었다). 그래서 이동이 일으켜 세운 뒤에는 쉬고(move_rest_ms), 낮은 체력은 이어진 읽기로 보고(low_reads),
+우리가 웅크린 뒤 hold_move_ms 동안은 자리 옮기기가 시작하지 않는다(holds_move). 입력 거절이 이어지면(bb.input_rest) c를 보내지 않는다.
 막힘(_blocked): 정면 가까이에 표적이 있으면(_target_in_front: 해골 enemy_seen 또는 갈매기표 enemy_chevron의 yaw·pitch가 모두
 mission.combat의 align_deg 안) 막힌 것으로 보지 않는다(앞의 것은 엄폐물이 아니라 적이다). 그 밖에는 근처 엄폐물 신호(_near_cover:
 depth.cover_cues의 'at_cover', R10)가 True이거나 depth_cues의 front_blocked가 True일 때다. at_cover False는 막지 않는다: R10 True는 전투
@@ -48,7 +58,8 @@ mission_combat의 _at_cover(청록 조준선 판정)와는 다른 것이다.
 누르지 않고 기한만 늘려 토글이 되지 않는다.
 
 카드 mission.crouch {"key": "c", "tap_ms": 120, "hp_below": 100, "reload_ms": 2000, "gap_ms": 2000, "settle_ms": 2500, "end_min_ms": 500,
-"end_max_ms": 2500, "uncover_ms": 5000, "note"}. key가 'c'가 아니거나 절이 없으면 모두 꺼진다. 수치가 없거나 틀리면 위 값. controls에 새 조작을 더하지 않는다.
+"end_max_ms": 2500, "uncover_ms": 5000, "move_rest_ms": 5000, "hold_move_ms": 5000, "low_reads": 2, "note"}. key가 'c'가 아니거나 절이 없으면
+모두 꺼진다. 수치가 없거나 틀리면 위 값. controls에 새 조작을 더하지 않는다.
 """
 from __future__ import annotations
 
@@ -57,7 +68,8 @@ from typing import Any, Mapping, Optional
 from agent.contracts import Emit, Intent, Status
 from agent.perception.depth import cover_cues, depth_cues
 from agent.runtime.mission_combat import (MAX_TAP_MS, MIN_TAP_MS, _ammo_reloading, _can_fire, _config, _finite,
-                                          _frame_fresh, _hp_dead, _in_gameplay, _pos, _signals, _skull_target)
+                                          _frame_fresh, _hp_dead, _in_gameplay, _input_rest, _pos, _signals, _skull_target,
+                                          breaking_through)
 
 FAILURE = Status.FAILURE
 
@@ -65,7 +77,7 @@ SRC = 'mission'
 KEY = 'c'
 TAG = 'combat_crouch'
 DEFAULTS = {'tap_ms': 120, 'hp_below': 100, 'reload_ms': 2000, 'gap_ms': 2000, 'settle_ms': 2500, 'end_min_ms': 500,
-            'end_max_ms': 2500, 'uncover_ms': 5000}
+            'end_max_ms': 2500, 'uncover_ms': 5000, 'move_rest_ms': 5000, 'hold_move_ms': 5000, 'low_reads': 2}
 UNCOVER_GAP_MS = 1000                                 # 이 잎이 이보다 오래 돌지 않았으면 at_cover False의 이어짐을 알 수 없어 다시 센다
 MOVE_STATES = ('combat_relocate', 'combat_retreat', 'combat_breakaway')
 STAND_CLASSES = ('dead', 'loading')                   # 자세를 서기로 되돌리는 믿음 부류(input_watchdog.STAND_BELIEFS와 같은 뜻)
@@ -80,6 +92,9 @@ def crouch_clause(mission: Any) -> Optional[dict]:
     if not MIN_TAP_MS <= out['tap_ms'] <= MAX_TAP_MS:
         out['tap_ms'] = DEFAULTS['tap_ms']
     out['tap_ms'] = int(out['tap_ms'])
+    if out['low_reads'] < 1 or out['low_reads'] != int(out['low_reads']):
+        out['low_reads'] = DEFAULTS['low_reads']
+    out['low_reads'] = int(out['low_reads'])
     if out['end_max_ms'] < out['end_min_ms']:
         out.update(end_min_ms=DEFAULTS['end_min_ms'], end_max_ms=DEFAULTS['end_max_ms'])
     out['key'] = KEY
@@ -96,7 +111,8 @@ def _mission(ctx) -> Optional[dict]:
 def _record(bb) -> dict:
     state = bb.get('combat_crouch')
     out = {'tap_ns': None, 'refused': False, 'by_us': False, 'combat_ns': None, 'stealth_ns': None, 'uncover_ns': None,
-           'uncover_seen_ns': None, 'parity': False}
+           'uncover_seen_ns': None, 'parity': False, 'rejected_odd': False, 'prior_by_us': False, 'on_ns': None,
+           'moved_ns': None, 'low_n': 0, 'low_frame': None}
     if isinstance(state, dict):
         out.update(state)
     return out
@@ -116,17 +132,32 @@ def watch_crouch(spec: dict, snap: Mapping[str, Any], now_ns: int, bb, emit: Emi
     cls = getattr(belief, 'state_class', None)
     stealth = bb.get('stealth_crouch')                   # mission_stealth의 탭 기록(읽기만)
     stealth_ns = stealth.get('sent_ns') if isinstance(stealth, dict) else None   # 받아들여진 은신 탭만
+    rejected = bb.get('input_rejected_c') or []          # 입력 프로세스가 거절한 c 탭의 tag(mission_input)
+    if rejected:
+        bb.set('input_rejected_c', [])
     if cls in STAND_CLASSES:
         if crouched:
             emit(SRC, 'crouch_off', {'reason': 'dead'})
         crouched = False
-        state.update(by_us=False, combat_ns=None, parity=False)
+        state.update(by_us=False, combat_ns=None, parity=False, rejected_odd=False, on_ns=None, moved_ns=None)
         if _finite(stealth_ns):                          # 죽기 전 은신 탭은 리스폰 뒤에 반영하지 않는다
             state['stealth_ns'] = stealth_ns
-    elif _finite(stealth_ns) and stealth_ns != state['stealth_ns']:      # 보낸 탭은 어느 화면에서 보든 한 번 센다
-        crouched = not crouched
-        state.update(by_us=False, stealth_ns=stealth_ns, parity=not state['parity'])
-    if cls == 'gameplay':
+    else:
+        if _finite(stealth_ns) and stealth_ns != state['stealth_ns']:      # 보낸 탭은 어느 화면에서 보든 한 번 센다
+            crouched = not crouched
+            state.update(by_us=False, stealth_ns=stealth_ns, parity=not state['parity'])
+        for tag in rejected:                             # 거절된 탭은 자세를 바꾸지 않았다(U8c)
+            ours = tag == TAG
+            crouched = not crouched
+            state.update(by_us=ours and crouched and state['prior_by_us'], parity=not state['parity'],
+                         rejected_odd=not state['rejected_odd'])
+            if ours:
+                state['refused'] = True
+                if not crouched:
+                    state['on_ns'] = None
+    if cls != 'gameplay':
+        state['low_n'] = 0
+    else:
         signals = getattr(obs, 'signals', None)
         signals = signals if isinstance(signals, dict) else {}
         stance = signals.get('stance')
@@ -137,6 +168,9 @@ def watch_crouch(spec: dict, snap: Mapping[str, Any], now_ns: int, bb, emit: Emi
                 state['by_us'] = False
         if signals.get('combat') is True:
             state['combat_ns'] = now_ns
+        frame, hp = getattr(obs, 'frame_id', None), signals.get('hp')
+        if _finite(hp) and (frame is None or frame != state['low_frame']):
+            state.update(low_frame=frame, low_n=state['low_n'] + 1 if 0 < hp <= spec['hp_below'] else 0)
     bb.set('crouched', crouched)
     bb.set('combat_crouch', state)
 
@@ -156,11 +190,12 @@ def _sprinting(ctx) -> bool:
 
 
 def _tap(ctx, spec: dict, state: dict) -> Optional[bool]:
-    """c를 한 번 탭한다. 앞 c 탭이 아직 눌려 있으면 보내지 않고 None(state 그대로). 보냈으면 받아들였는지를 주고 시각을 state에 쓴다."""
-    if spec['key'] in _held(ctx):
+    """c를 한 번 탭한다. 앞 c 탭이 아직 눌려 있거나 입력 거절 쉼(bb.input_rest)이면 보내지 않고 None(state 그대로). 보냈으면 받아들였는지를
+    주고 시각을 state에 쓴다. 큐에 들어간 뒤 입력 프로세스가 거절하면 watch_crouch가 되돌린다."""
+    if spec['key'] in _held(ctx) or _input_rest(ctx):
         return None
     ok = bool(ctx.actuator.send(Intent('tap', key=spec['key'], ms=spec['tap_ms'], tag=TAG)))
-    state.update(tap_ns=ctx.now_ns, refused=not ok)
+    state.update(tap_ns=ctx.now_ns, refused=not ok, prior_by_us=state['by_us'])
     if ok:
         state['parity'] = not state['parity']
     return ok
@@ -231,7 +266,7 @@ def _combat_over(ctx, spec: dict, state: dict) -> bool:
     """전투 끝 일어서기 창 안이다(모듈 설명 1)."""
     if not _in_gameplay(ctx) or not _frame_fresh(ctx) or _hp_dead(ctx) or _signals(ctx).get('combat') is True:
         return False
-    if state['parity'] is not True or _stealth_tapped(ctx, state):   # 감시기가 서 있다고 셀 때의 전투 밖 c는 위반이다
+    if state['parity'] is not True or state['rejected_odd'] or _stealth_tapped(ctx, state):   # 감시기가 서 있다고 셀 때의 전투 밖 c는 위반이다
         return False
     age = _since_ms(ctx.now_ns, state['combat_ns'])
     if age is None or not spec['end_min_ms'] <= age <= spec['end_max_ms']:
@@ -264,8 +299,13 @@ def _crouch_reason(ctx, spec: dict, state: dict) -> Optional[str]:
     """지금 웅크릴 이유('reload'|'low_hp'|'hit'). 문이 하나라도 닫혀 있으면 None(모듈 설명 4)."""
     if not _can_fire(ctx) or not _frame_fresh(ctx) or _hp_dead(ctx) or _combat_held(ctx) is False:
         return None
-    age = _since_ms(ctx.now_ns, state['tap_ns'])
+    if breaking_through(ctx):                                # 돌파 중(R17)에는 앉지 않는다(달리기를 늦춘다)
+        return None
+    age =_since_ms(ctx.now_ns, state['tap_ns'])
     if age is not None and age < spec['gap_ms']:
+        return None
+    moved = _since_ms(ctx.now_ns, state['moved_ns'])
+    if moved is not None and moved < spec['move_rest_ms']:   # 이동이 일으켜 세운 뒤 바로 다시 앉지 않는다(U8c)
         return None
     if not _blocked(ctx) or _moving(ctx):
         return None
@@ -275,7 +315,7 @@ def _crouch_reason(ctx, spec: dict, state: dict) -> Optional[str]:
     if _ammo_reloading(ctx) or (since is not None and 0 <= since < spec['reload_ms']):
         return 'reload'
     hp = signals.get('hp')
-    if _finite(hp) and 0 < hp <= spec['hp_below']:
+    if _finite(hp) and 0 < hp <= spec['hp_below'] and state['low_n'] >= spec['low_reads']:   # 튄 한 번 읽기로 앉지 않는다(U8c)
         return 'low_hp'
     if _finite(signals.get('hit_direction_deg')):
         return 'hit'
@@ -330,6 +370,7 @@ def combat_posture(ctx) -> Status:
             state['combat_ns'] = None                     # 전투 밖 c는 이 한 번뿐이다(거절돼도)
         if ok:
             state['by_us'] = kind == 'on'
+            state['on_ns'] = ctx.now_ns if kind == 'on' else None
             ctx.bb.set('crouched', kind == 'on')
     ctx.bb.set('combat_crouch', state)
     if ok and plan[0] == 'on':
@@ -352,11 +393,21 @@ def stand_before_move(ctx) -> None:
     if ok is None:
         return
     if ok:
-        state['by_us'] = False
+        state.update(by_us=False, moved_ns=ctx.now_ns)
         ctx.bb.set('crouched', False)
     ctx.bb.set('combat_crouch', state)
     if ok:
         ctx.emit('bt', 'crouch_off', {'reason': 'move'})
+
+
+def holds_move(ctx) -> bool:
+    """우리가 웅크린 지 hold_move_ms 안이라 자리 옮기기를 새로 시작하지 않는다(U8c: 시작하면 바로 일으켜 세운다). 상한이 지나면 옮긴다."""
+    spec = crouch_clause(_mission(ctx))
+    if spec is None or ctx.bb.get('crouched') is not True:
+        return False
+    state = _record(ctx.bb)
+    since = _since_ms(ctx.now_ns, state['on_ns'])
+    return state['by_us'] is True and since is not None and since < spec['hold_move_ms']
 
 
 def register_crouch_leaves(registry: Any) -> None:

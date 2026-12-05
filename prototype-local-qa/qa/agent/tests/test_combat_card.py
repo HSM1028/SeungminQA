@@ -48,7 +48,7 @@ class CombatCardTest(unittest.TestCase):
     # ---------------------------------------------------------- 등록
 
     def test_new_events_registered(self):
-        for kind, keys in (('engage_start', 'yaw, pitch, count'), ('engage_end', 'ms, shots, reason')):
+        for kind, keys in (('engage_start', 'yaw, pitch, count'), ('engage_end', 'ms, shots, reason, by')):
             with self.subTest(kind=kind):
                 self.assertIn(kind, EVENT_KINDS)
                 self.assertEqual(EVENT_DATA[kind], keys)
