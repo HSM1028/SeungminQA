@@ -203,8 +203,9 @@ class CrouchTest(unittest.TestCase):
         rig.look(3000, **HIT)                               # 진척 없이 stall_ms: relocate_ready
         self.assertEqual(rig.posture(), [])
         rig = CrouchRig(CCard(breakaway=True))
-        rig.look(**HIT)
-        rig.bb.set('breakaway', {'active': True})
+        rig.look(route_visible=True, route_bearing=0.0, **HIT)   # R15 돌파 조건: 경로·가까운 목표·진 전투
+        rig.bb.set('objective_dist', {'stable_m': 10, 'stable_t_ns': rig.now()})
+        rig.bb.set('breakaway', {'objective_deaths': 1})
         self.assertEqual(rig.posture(), [])
 
     def test_already_crouched_is_not_tapped_again(self):
@@ -634,7 +635,8 @@ class StandBeforeMoveTest(unittest.TestCase):
 
     def start(self, leaf_cls, card_kw, setup=None, crouched=True):
         rig = CrouchRig(CCard(**card_kw))
-        rig.look(enemy_seen=False)
+        route = {'route_visible': True, 'route_bearing': 0.0}   # 돌파(R15)는 앞쪽 경로가 보여야 걷는다
+        rig.look(enemy_seen=False, **route)
         if crouched:
             rig.crouch(by_us=False)                          # 은신이 만든 웅크림도 일어선다
         if setup is not None:
@@ -644,7 +646,7 @@ class StandBeforeMoveTest(unittest.TestCase):
         leaf.start(rig.make_ctx())
         for _ in range(4):
             leaf.tick(rig.make_ctx())
-            rig.look(enemy_seen=False)
+            rig.look(enemy_seen=False, **route)
         return rig
 
     def test_c_comes_before_the_first_move_key(self):

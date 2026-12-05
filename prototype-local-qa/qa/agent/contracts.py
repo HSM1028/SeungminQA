@@ -158,16 +158,16 @@ EVENT_DATA = {
     'weapon_draw': 'ms',                                   # draw_weapon(src bt)이 이 전투에서 무기 꺼내기 탭을 보냈다. ms는 전투 시작부터
     'retreat_start': 'n, deg, src',                        # combat_retreat(src bt)이 물러나기를 시작했다. n은 이 전투에서 몇 번째인지, deg는 처음 돈 각(시계 방향 +), src depth(깊이 방향)|fixed(고정 180도)
     'combat_death': 'n, objective',                        # DeathStreak(src mission): 전투 중이나 끝난 지 death_ms 안에 죽었다. n은 같은 목표에서 잇따른 진 전투 수
-    'breakaway_on': 'deaths, objective',                   # 진 전투가 deaths번 이어져 bb.breakaway.active를 켰다(다음 전투부터 빠져나가기)
+    'breakaway_on': 'deaths, objective',                   # 진 전투가 deaths번 이어져 bb.breakaway.active를 켰다(카드 절에 deaths가 있을 때만. 돌파 조건은 active가 아니라 bb.breakaway.deaths를 읽는다)
     'breakaway_off': 'reason, deaths',                     # 빠져나가기를 풀었다. reason objective(목표 문구 바뀜)|quiet(전투 없이 reset_ms)
-    'breakaway_start': 'n',                                # combat_breakaway(src bt)가 180도 돌아 달리기를 시작했다. n은 몇 번째 빠져나가기
-    'breakaway_end': 'reason, ms',                         # 빠져나가기가 끝났다. reason done|combat_off|refused|halted
+    'breakaway_start': 'n, why, bearing, dist_m',          # combat_breakaway(src bt)가 미니맵 경로 쪽 돌파를 시작했다. n은 몇 번째 돌파, why close|hp|death|chevron, bearing은 그때 경로 각, dist_m은 목표 확정 거리
+    'breakaway_end': 'reason, ms, strafes, jumps',         # 돌파가 끝났다. reason done|combat_off|dead|objective|route_lost|stalled(막힘 대응 stall_max번 뒤 또 막힘)|refused|halted, strafes는 막혀서 한 옆걸음 수, jumps는 막혀서 한 점프 수
     'stealth_on': 'deaths, objective',                     # StealthMode(src mission): 같은 목표에서 진 전투가 deaths번 이어져 다음 목숨부터 bb.stealth를 켰다(deaths 0이면 첫 틱)
     'stealth_off': 'reason, lives',                        # 은신을 풀었다. reason objective(목표 바뀜, objective_done과 함께, deaths 0이면 없음). lives는 은신 중 목숨 수
     'crouch_tap': 'life, ms, objective, reason, stance',   # tap_crouch(src bt)가 mission.stealth.key를 탭했다. reason first(목숨의 첫 탭)|restore(서기가 이어져 복구), stance는 그때 확정 자세. life는 은신 중 몇 번째 목숨, ms는 그 목숨 gameplay 시작부터
     'fire_chevron': 'x, y, w, h, ring, yaw, pitch, reticle',       # engage_chevron(src bt)이 고립 갈매기표를 보고 쐈다. x·y 0..1, w·h px, ring 고리 빨강 비율, reticle 발사 틱의 조준선 색(없으면 'none')
     'fire_reticle_red': 'streak',                          # fire_reticle_red(src bt)가 조준선 빨강 연속 streak관측으로 쐈다(해골·갈매기표 없이도, 청록이면 쏘지 않는다). streak은 그때 빨강 연속 관측 수
-    'fire_hold': 'ms, reason',                             # 발사 키 누르고 있기(mission.combat.fire_hold)를 놓았다(src bt). ms는 실제 누른 시간, reason combat_off|not_gameplay|dead|ammo_empty|in_vehicle|holstered|cyan|unknown|lost|max|engage_end
+    'fire_hold': 'ms, reason',                             # 발사 키 누르고 있기(mission.combat.fire_hold)를 놓았다(src bt). ms는 실제 누른 시간, reason combat_off|not_gameplay|dead|ammo_empty|in_vehicle|holstered|cyan|unknown|lost|max|engage_end|breakaway(경로 쪽 돌파 시작)
     'safety_gate': 'prompt, fire, in_vehicle, weapon_drawn',   # MissionMonitor(src mission): 입력 안전 문(mission.safety_gate)의 막는 이유가 바뀌었다. prompt는 F를 막는 이유 in_vehicle|combat|after_combat|threat, fire는 발사를 막는 이유 in_vehicle|holstered|reticle_unknown(안 막으면 ''). in_vehicle·weapon_drawn은 그때 확정값(bool|None)
     'weapon_switch': 'from, to, mag, reserve',             # switch_weapon(src bt)가 탄약 없음(0, 0) 확정 + 전투 중에 다음 슬롯 키를 탭했다(mission.weapon.switch). from·to는 키 이름("1"·"2"·"3"), mag·reserve는 그때 확정 탄약
     'reload': 'mag, reserve',                              # tap_reload(src bt)가 탄창 0·예비 > 0이고 게임 자동 재장전 대기가 지난 gameplay에서 mission.weapon.reload.key(r)를 탭했다. mag·reserve는 그때 확정 탄약
@@ -428,9 +428,9 @@ CARD_KEYS = {
         '"damage"?: {"back_ms"?: 기본 1500, "forward_ms"?: 기본 2500, "refractory_ms"?: 기본 6000} 전투 신호가 꺼진 gameplay에서 신호 burn_cue가 참이거나 '
         'hp_bar가 거짓에서 참으로 바뀌면 피해 반사(bb.damage_reflex)를 back_ms + 1000 + forward_ms 동안 켜고, 그동안 task_mission이 뒤로 물러나 '
         '150~180도 돌아서 걷는다. 전투 신호가 켜지면 풀고, 끝나면 refractory_ms 동안 다시 켜지 않는다(DamageReflex), '
-        '"retreat"?: {"run_ms"?: 기본 3500, "settle_ms"?: 기본 1000, "max_retreats"?: 정수 기본 3, "hold_max_ms"?: 기본 45000, "heal"?: {"key": 회복 키(마우스·enter 아님), "max_taps"?: 정수 기본 2, "at_ms"?: 양수 목록 기본 [1500, 3000], "tap_ms"?: 기본 150, "hp_frac"?: 0..1 기본 0.6, "min_gap_ms"?: 기본 2000}, "breakaway"?: {"deaths"?: 정수 기본 2, "run_ms"?: 기본 10000, "reset_ms"?: 기본 120000, "death_ms"?: 기본 15000}, "relocate"?: {"stall_ms", "strafe_ms", "advance_ms": 양수(필수)}} 전투마다 처음 한 번 fire_key를 탭해 무기를 꺼내고, '
+        '"retreat"?: {"run_ms"?: 기본 3500, "settle_ms"?: 기본 1000, "max_retreats"?: 정수 기본 3, "hold_max_ms"?: 기본 45000, "heal"?: {"key": 회복 키(마우스·enter 아님), "max_taps"?: 정수 기본 2, "at_ms"?: 양수 목록 기본 [1500, 3000], "tap_ms"?: 기본 150, "hp_frac"?: 0..1 기본 0.6, "min_gap_ms"?: 기본 2000}, "breakaway"?: {"near_m"?: 기본 80, "dist_fresh_ms"?: 기본 30000, "hp_hits"?: 정수 기본 2, "hp_window_ms"?: 기본 8000, "min_deaths"?: 정수 기본 1, "chevron_ms"?: 기본 20000, "chevron_gap_ms"?: 기본 5000, "run_ms"?: 기본 15000, "max_per_combat"?: 정수 기본 2, "gap_ms"?: 기본 20000(돌파가 끝난 뒤 다시 켜지 않는 시간, 전투가 새로 잡혀도 이어진다),"lost_ms"?: 기본 3000, "stall_ms"?: 기본 1000, "strafe_ms"?: 기본 800, "stall_rearm_ms"?: 기본 1500, "stall_max"?: 정수 기본 4(돌파 한 번의 점프+옆걸음 상한), "close_m"?: 있을 때만(목표 확정 거리 close_m 이하이고 경로가 close_deg 안이면 다른 조건 없이 돌파), "close_deg"?: 기본 60, "deaths"?: 정수(있을 때만 DeathStreak가 bb.breakaway.active를 켠다), "reset_ms"?: 기본 120000, "death_ms"?: 기본 15000}, "relocate"?: {"stall_ms", "strafe_ms", "advance_ms": 양수(필수)}} 전투마다 처음 한 번 fire_key를 탭해 무기를 꺼내고, '
         '전투 신호가 켜졌는데 해골이 안 보이면 180도 돌아 run_ms 달린 뒤 다시 돌아 settle_ms 선다(전투마다 max_retreats번). '
-        '그 밖의 전투 중에는 제자리에 서서 경로 달리기를 막되 해골을 못 본 채 hold_max_ms가 지나면 푼다. heal이 있으면 확정 체력(신호 hp)이 max_hp x hp_frac 이하일 때 회복 키를 tap_ms 탭하고(두 번째는 min_gap_ms 뒤 다시 문턱 아래로 떨어졌을 때), 체력을 못 읽으면 전투 신호가 켜진 뒤 at_ms 시각마다 탭한다(전투마다 max_taps번까지, mission_retreat). breakaway가 있으면 같은 목표에서 전투 중이나 끝난 지 death_ms 안의 사망이 deaths번 이어진 뒤 전투마다 한 번 180도 돌아 run_ms 동안 forward + sprint로 달리고 돌아서지 않는다. 목표 문구가 바뀌거나 전투 없이 reset_ms가 지나면 푼다(mission_breakaway). relocate가 있으면 전투 유지 중 진척(조준선 빨강·명중, 발사)이 stall_ms 동안 없을 때 controls의 left·right를 strafe_ms(번갈아)와 forward를 advance_ms(마커가 보이면 먼저 그쪽으로 돈다) 번갈아 눌러 자리를 옮긴다(mission_relocate)}, '
+        '그 밖의 전투 중에는 제자리에 서서 경로 달리기를 막되 해골을 못 본 채 hold_max_ms가 지나면 푼다. heal이 있으면 확정 체력(신호 hp)이 max_hp x hp_frac 이하일 때 회복 키를 tap_ms 탭하고(두 번째는 min_gap_ms 뒤 다시 문턱 아래로 떨어졌을 때), 체력을 못 읽으면 전투 신호가 켜진 뒤 at_ms 시각마다 탭한다(전투마다 max_taps번까지, mission_retreat). breakaway가 있으면 전투 중 목표 확정 거리가 near_m 이하이고 미니맵 경로가 보일 때, 피격 hp_hits번(hp_window_ms 안)·같은 목표에서 진 전투 min_deaths번 이상·해골 없이 갈매기표 chevron_ms 가운데 하나(close_m이 있으면 그 거리 안·경로가 앞이어도)면 경로 쪽으로 돌아 run_ms 동안 forward + sprint로 돌파한다(막히면 점프 먼저, 그다음 left·right 옆걸음, 돌파 동안 루트 stuck 가지는 서지 않는다, 사격 없음, 전투마다 max_per_combat번, 끝난 뒤 gap_ms 동안은 전투가 새로 잡혀도 다시 켜지 않는다, mission_breakaway). deaths가 있으면 DeathStreak가 같은 목표의 이어진 사망 뒤 bb.breakaway.active를 켜고, 목표 문구가 바뀌거나 전투 없이 reset_ms가 지나면 푼다. relocate가 있으면 전투 유지 중 진척(조준선 빨강·명중, 발사)이 stall_ms 동안 없을 때 controls의 left·right를 strafe_ms(번갈아)와 forward를 advance_ms(마커가 보이면 먼저 그쪽으로 돈다) 번갈아 눌러 자리를 옮긴다(mission_relocate)}, '
         '"stealth"?: {"key": 웅크리기 키(마우스·enter 아님, controls에 넣지 않아 SLM 행동 목록에 안 나온다), "deaths"?: 0 이상 정수 기본 2, "tap_ms"?: 기본 150, "settle_ms"?: 기본 1000, '
         '"block"?: controls 조작 이름 목록 기본 ["sprint"], "restore_ms"?: 기본 3000, "cooldown_ms"?: 기본 10000, "max_taps"?: 정수 기본 5} 같은 목표에서 진 전투(combat_death)가 deaths번 이어지면 다음 목숨부터 '
         '은신(bb.stealth)을 켜고(deaths 0이면 첫 목숨부터 실행 내내), 목숨마다 gameplay가 settle_ms 이어지면 전투 밖에서 key를 tap_ms 탭한다(확정 자세 신호 stance가 이미 crouch면 건너뛴다). '
@@ -495,8 +495,14 @@ CARD_KEYS = {
         'perception.quest_marker가 있어야 한다 (marker_dist())',
     'perception.combat':
         '{"checks": [{"rect": 사각형, "ranges": [[[h, s, v], [h, s, v]], ...] 색 범위 목록(합집합), "gt": 0..1}, ...] 1개 이상, 모두 참이어야 원신호 참, '
-        '"on_frames"?: 기본 3, "off_frames"?: 기본 10} '
-        '있으면 지각이 신호 combat(히스테리시스)·combat_frac(첫 check의 비율)를 낸다 (combat_hud())',
+        '"on_frames"?: 기본 3, "off_frames"?: 기본 10, '
+        '"banner"?: {"ref_size": [폭, 높이], "search_px": ref_size 안의 [x0, y0, x1, y1], "hostile_template": 그림 경로, "combat_template": 그림 경로, '
+        '"match_min": 0 초과 1 이하, "margin": 0..1, "hostile_max_frac": 0 초과 1 이하}(절이 있으면 모두 필수, perception.combat에만 둔다)} '
+        '있으면 지각이 신호 combat(히스테리시스)·combat_frac(첫 check의 비율)를 낸다 (combat_hud()). '
+        'banner가 있으면 ref_size 회색조의 search_px 영역에서 두 템플릿의 TM_CCOEFF_NORMED 최댓값을 구해, 높은 쪽이 match_min 이상이고 '
+        '다른 쪽과 차가 margin 이상일 때만 띠 글자를 읽은 것으로 친다. hostile은 첫 check 비율이 hostile_max_frac 미만일 때만 인정하고, '
+        '그 프레임은 off_frames를 기다리지 않고 combat=False(on 카운트 0)이며 이어지는 흐린 띠의 못 읽은 프레임도 False로 둔다(combat 읽음·진한 띠·띠 없음에서 풀림). '
+        '신호 area_hostile(hostile 인정·붙잡음 True, combat 읽음 False, 그 밖 None)도 낸다. 템플릿 상대 경로는 카드 폴더 기준이고 읽지 못하면 조립이 ValueError로 실패한다',
     'perception.prompt_cue':
         '{"template": 상호작용 안내 키 상자 그림, "rect": 찾을 영역, "gt"?: 0..1 기본 0.7, "ref_width"?: 기본 1280, '
         '"deny_ranges"?: HSV 범위 목록, "deny_gt"?: 0..1 기본 0.1} '
@@ -537,6 +543,12 @@ CARD_KEYS = {
         'ammo_empty(둘 다 0)·ammo_low(합 <= low_total)·ammo_mag_left·ammo_mag_right(두 자루 꼴만)를 낸다 '
         '(ammo()). 못 읽으면(빨간 예비만 못 읽어도) 여섯 다 None. 한 자루 꼴의 탄창 0·예비 0도 여섯 다 None(숨은 다른 자루의 탄을 알 수 없어 빈 총으로 확정하지 않는다). '
         'mission.combat이 빈 총이면 쏘지 않는 근거로 쓴다',
+    'perception.prompts':
+        '{"rect": 비율 사각형, "templates": {안내 이름: 빨강 마스크 그림(0/255, ref_width 폭 기준 크기) 또는 그 목록(모두 맞아야 일치)}, '
+        '"signals": {"in_vehicle": {"true": [안내 이름], "false": [안내 이름]}, "weapon_drawn": {같은 꼴}}(목록은 templates의 이름, 비어 있지 않고 겹치지 않는다), '
+        '"ref_width"?: 기본 1280, "red"?: [R 하한, R-G 하한, R-B 하한](셋 다 초과) 기본 [130, 60, 50], "min_pixels"?: 1 이상 정수 기본 80, "match_min"?: 0 초과 1 미만 기본 0.9} '
+        '키 안내 목록(사이버펑크 오른쪽 아래 빨간 글자 줄)을 템플릿으로 읽어 신호 in_vehicle·weapon_drawn을 낸다(prompt_hud()). 일치한 안내가 true 쪽에만 '
+        '있으면 True, false 쪽에만 있으면 False, 양쪽 다거나 없으면 None. 지각만 하며 입력을 내지 않는다',
     'perception.burn_cue':
         'perception.prompt_cue와 같은 꼴. 화상 상태 아이콘(사이버펑크: 체력 막대 오른쪽 청록 불꽃)을 찾아 신호 burn_cue·burn_cue_score·'
         'burn_cue_deny를 낸다 (burn_cue()). mission.damage가 피해 근거로 쓴다',
@@ -581,8 +593,11 @@ class Observation:
                marker_seen(bool, 카드에 perception.quest_marker가 있을 때만. 목표 마커가 보인다),
                marker_x·marker_y(0..1, 마커가 없으면 -1.0), marker_bearing(도, 오른쪽 양수, 없으면 0.0),
                marker_edge('none'|'left'|'right'|'behind'),
-               combat(bool, 카드에 perception.combat이 있을 때만. 연달아 on_frames장 참이면 True, off_frames장 거짓이면 False),
+               combat(bool, 카드에 perception.combat이 있을 때만. 연달아 on_frames장 참이면 True, off_frames장 거짓이면 False.
+               banner 절이 있으면 띠 글자가 hostile로 읽힌 프레임은 바로 False),
                combat_frac(0..1, 첫 check의 색 비율),
+               area_hostile(bool|None, 카드에 perception.combat.banner가 있을 때만. 띠 글자 hostile을 인정한 프레임과 이어서 같은 흐린 띠의
+               글자를 놓친 프레임은 True, combat을 읽으면 False, 그 밖은 None),
                enemy_seen(bool)·enemy_count(int)·enemy_x·enemy_y(0..1 해골 중심, 없으면 -1.0)·enemy_yaw·enemy_pitch(도, 오른쪽·아래 양수,
                없으면 0.0)  카드에 perception.enemy_marker가 있을 때만. 조준점이 화면 중심에 가장 가까운 해골이 대상이다,
                enemy_cover(bool)·enemy_cover_yaw(도, 오른쪽 양수, 없으면 0.0)  카드에 perception.enemy_marker.cover가 있을 때만.
@@ -602,6 +617,8 @@ class Observation:
                hit_direction_deg(float|None, 피격 방향 호. 정면 0, 시계 방향 +, -180..180)  카드에 perception.hit_direction이 있을 때만,
                ammo_mag(int|None, 탄창. 두 자루면 합)·ammo_reserve(int|None, 빨간 예비)·ammo_empty(bool|None, 둘 다 0)·ammo_low(bool|None, 합 <= low_total)·
                ammo_mag_left·ammo_mag_right(int|None, 두 자루 꼴의 각 탄창. 한 자루면 None. 못 읽으면 여섯 다 None)  카드에 perception.ammo가 있을 때만,
+               in_vehicle·weapon_drawn(bool|None, 오른쪽 아래 키 안내 목록으로 본 탈것 탑승·무기 꺼냄. 안내가 없거나 서로 어긋나면 None)
+               카드에 perception.prompts가 있을 때만,
                self_motion(0..1, 카드에 perception.motion_roi가 있을 때만. 미니맵·HUD 같은 가림 영역을 뺀
                화면 변화다. 막힘·부딪힘·진행 판정은 이 값이 있으면 motion보다 먼저 쓴다).
     landmarks  {kind: {'u','v','area','width'}}. 화면에서 찾은 색 단서. u는 오른쪽이 +, v는 아래가 +(-1..1),
