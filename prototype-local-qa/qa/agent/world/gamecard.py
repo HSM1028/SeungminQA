@@ -1201,6 +1201,13 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                     for k in ('lost_ms', 'glitch_ms'):
                         pos('combat.survive', sv, k, False)
                     pos('combat.survive', sv, 'cyan_streak', True)
+            gg = sec.get('goal_guard')
+            if gg is not None:                                  # 목표 앞·돌파 중 경로 반대 돌기 막기(U14): 절이 있으면 켠다
+                if not isinstance(gg, dict):
+                    out.append(f'{w}.combat.goal_guard: 객체여야 함')
+                else:
+                    for k in ('max_deg', 'dist_fresh_ms'):
+                        pos('combat.goal_guard', gg, k, False)
             ht = sec.get('hit_turn')
             if ht is not None:                                  # 맞은 쪽으로 돌기(U4b): 절이 있으면 켠다
                 if not isinstance(ht, dict):

@@ -23,6 +23,8 @@
 - 안전: dying 믿음·게임 화면 밖·전투 꺼짐·체력 0(_hp_dead)이면 돌지도 서지도 않는다. 돌려면 프레임이 신선해야 한다(_frame_fresh).
   물러나기(bb.combat_retreat.running)나 빠져나가기(bb.combat_breakaway.running)가 도는 중이면 끊지 않는다(돌지 않는다).
   자리 옮기기는 끊어도 된다(halted 뒤 같은 종류로 다시 시작한다, mission_relocate).
+- 목표 바로 앞·돌파 중에는 실제로 돌 각(deg x gain)이 경로 방위에서 크게 벗어나면 돌지 않는다(U14, mission_goal.turn_allowed,
+  카드 mission.combat.goal_guard).
 새 키는 없다(마우스 시점만).
 
 U4c(12-05 Head, 53차 20261205-214350: 38번 돌아 발사가 7발로 줄고 자리 옮기기 51번이 사격 시간을 먹었다):
@@ -59,6 +61,7 @@ from agent.contracts import Status
 from agent.runtime.leaves import _send_look, look_units
 from agent.runtime.mission_combat import (LOOK_SETTLE_MS, _finite, _frame_fresh, _hp_dead, _in_gameplay, _pos, _signals,
                                           breaking_through)
+from agent.runtime.mission_goal import turn_allowed
 
 SUCCESS, FAILURE = Status.SUCCESS, Status.FAILURE
 
@@ -129,8 +132,15 @@ def _running(ctx, name: str) -> bool:
     return isinstance(state, dict) and state.get('running') is True
 
 
+def _gain(ctx, spec: dict) -> tuple[bool, float]:
+    """(바로 뒤 큰 돌기인지, 호 각에 곱할 배율). 바로 뒤 연속 수는 MissionMonitor가 센다(bb.hit_dir_streak.behind_n, 카드 behind_deg)."""
+    behind_n = ctx.bb.get('hit_dir_streak').get('behind_n')
+    behind = _finite(behind_n) and behind_n >= spec['streak']
+    return behind, spec['behind_gain'] if behind else spec['gain']
+
+
 def _turn_deg(ctx, spec: Optional[dict]) -> Optional[float]:
-    """지금 돌 각(도, 부호 있음). 문 하나라도 어긋나면 None."""
+    """지금 돌 호 각(도, 부호 있음. 실제로 돌 각은 여기에 _gain 배율). 문 하나라도 어긋나면 None."""
     if spec is None or not _alive_in_combat(ctx) or not _frame_fresh(ctx):
         return None
     if _running(ctx, 'combat_retreat') or _running(ctx, 'combat_breakaway'):
@@ -158,6 +168,8 @@ def _turn_deg(ctx, spec: Optional[dict]) -> Optional[float]:
         hit = ctx.bb.get('hit_ns')
         if not (_finite(hit) and hit > last['t_ns'] + LOOK_SETTLE_MS * 1_000_000) and _angle_diff(deg, last.get('deg')) < RETURN_DEG:
             return None                                              # 새 피격도 없고 각도 그대로: 같은 호로 또 돌지 않는다
+    if not turn_allowed(ctx, deg * _gain(ctx, spec)[1]):             # 목표 앞·돌파 중에는 경로 반대로 돌려세우지 않는다(U14)
+        return None
     return float(deg)
 
 
@@ -173,9 +185,7 @@ def turn_to_hit(ctx) -> Status:
     deg = _turn_deg(ctx, spec)
     if deg is None:
         return FAILURE
-    behind_n = ctx.bb.get('hit_dir_streak').get('behind_n')           # 바로 뒤 연속 수는 MissionMonitor가 센다(카드 behind_deg)
-    behind = _finite(behind_n) and behind_n >= spec['streak']
-    gain = spec['behind_gain'] if behind else spec['gain']
+    behind, gain = _gain(ctx, spec)
     units = look_units(ctx.services.get('card'), deg * gain)
     if not _send_look(ctx, units):
         return FAILURE
