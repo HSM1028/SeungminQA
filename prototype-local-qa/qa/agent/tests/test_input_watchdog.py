@@ -85,6 +85,68 @@ class CrouchTest(unittest.TestCase):
                                   intent(11, 'c')))
 
 
+def c_sent(sec):
+    return ev(sec, 'input_sent', key='c', down=True, tag='combat_crouch')
+
+
+def c_rejected(sec, reason='not_foreground'):
+    return ev(sec, 'input_rejected', reason=reason, kind='tap', key='c')
+
+
+class CrouchRejectTest(unittest.TestCase):
+    """거절된 c(63차: not_foreground)는 홀짝에 세지 않는다."""
+
+    def test_rejected_press_keeps_stance_and_count(self):
+        w = fighting()
+        self.assertIsNone(feed(w, intent(2, 'c'), c_rejected(2.004)))
+        self.assertFalse(w.crouched)
+        self.assertEqual(w.counts['c'], 0)
+        self.assertIsNotNone(feed(w, ev(10, 'combat_end'), intent(11, 'c')))     # 서 있으니 일어서기 예외 없음
+
+    def test_rejected_second_press_leaves_crouched(self):
+        w = fighting()
+        feed(w, intent(2, 'c'), c_sent(2.01), intent(4, 'c'), c_rejected(4.004))
+        self.assertTrue(w.crouched)
+        self.assertIsNone(feed(w, ev(10, 'combat_end'), intent(11, 'c')))
+
+    def test_accepted_press_is_not_undone_by_a_later_rejection(self):
+        w = fighting()
+        feed(w, intent(2, 'c'), c_sent(2.01), intent(3, 'c'), c_sent(3.01), intent(5, 'c'), c_rejected(5.004))
+        self.assertFalse(w.crouched)
+        self.assertEqual(w.counts['c'], 2)
+
+    def test_rejected_stand_up_can_be_retried_in_the_same_window(self):
+        w = fighting()
+        self.assertIsNone(feed(w, intent(2, 'c'), c_sent(2.01), ev(10, 'combat_end'), intent(11, 'c'), c_rejected(11.004),
+                               intent(12.5, 'c'), c_sent(12.51)))
+        self.assertFalse(w.crouched)
+        self.assertEqual(w.counts['c_stand'], 1)
+        self.assertIsNotNone(feed(w, intent(12.9, 'c')))
+
+    def test_rejected_stand_up_does_not_extend_the_window(self):
+        w = fighting()
+        feed(w, intent(2, 'c'), c_sent(2.01), ev(10, 'combat_end'), intent(11, 'c'), c_rejected(11.004))
+        self.assertIsNotNone(feed(w, intent(13.1, 'c')))
+
+    def test_rejection_that_arrives_before_its_intent(self):
+        w = fighting()
+        self.assertIsNone(feed(w, c_rejected(2.0), intent(2.001, 'c')))
+        self.assertFalse(w.crouched)
+        self.assertEqual(w.counts['c'], 0)
+        feed(w, intent(4, 'c'))
+        self.assertTrue(w.crouched)
+
+    def test_rejected_press_outside_gameplay_still_violates_at_intent(self):
+        w = Watch()
+        feed(w, ev(0, 'belief_change', **{'from': 'unknown', 'to': 'gameplay'}))
+        self.assertIsNotNone(feed(w, intent(1, 'c')))
+
+    def test_death_forgets_unanswered_presses(self):
+        w = fighting()
+        feed(w, intent(2, 'c'), ev(3, 'belief_change', **{'from': 'gameplay', 'to': 'death'}), c_rejected(3.1))
+        self.assertFalse(w.crouched)
+
+
 def down(sec):
     return ev(sec, 'input_sent', key='mouse_right', down=True)
 

@@ -72,6 +72,7 @@ EVENT_KINDS = frozenset({
     'combat_death', 'breakaway_on', 'breakaway_off', 'breakaway_start', 'breakaway_end',
     'stealth_on', 'stealth_off', 'crouch_tap', 'crouch_skip', 'cover_turn', 'fire_chevron', 'relocate_start', 'relocate_end',
     'fire_reticle_red', 'hit_turn', 'weapon_switch', 'reload', 'crouch_on', 'crouch_off', 'fire_hold', 'safety_gate',
+    'gadget_throw', 'dodge', 'special_q',
     # 거리 변화로 낸 route 편향(DistBias), 경로 끝 고리에서 낸 heading 편향(LoopHeading)
     'route_bias_set', 'loop_heading_set', 'loop_heading_result', 'loop_heading_retry', 'loop_heading_seek', 'loop_heading_unseen',
     'loop_heading_exhausted', 'loop_heading_rearm', 'loop_heading_stall',
@@ -178,6 +179,9 @@ EVENT_DATA = {
     'crouch_on': 'reason, hp',                             # combat_posture(src bt)가 전투 중 앞이 가까이 막힌 곳에서 mission.crouch.key(c)를 탭해 웅크렸다(U8a). reason reload|low_hp|hit
     'crouch_off': 'reason',                                # 웅크림을 풀었다. reason move(자리 옮기기·물러나기 직전)|combat_end(교전 끝 창 안)|route(전투 유지 상한 뒤 경로 걷기)|uncovered(엄폐 아님이 이어짐)는 c를 탭했고, dead(죽음, 키 없음)
     'crouch_skip': 'life, stance',                         # tap_crouch가 목숨의 첫 탭을 건너뛰었다(확정 자세가 이미 crouch, 누르면 일어선다)
+    'gadget_throw': 'dist_m, yaw, pitch',                  # combat_skill(src bt)이 mouse_middle(전투 장비)을 탭했다(mission.skill.gadget). dist_m은 그때 깊이 표적 거리, yaw·pitch는 겨눈 표적의 각
+    'dodge':'dir, hit_ms, side_l, side_r, dist_m',        # combat_skill(src bt)이 방향 키를 누른 채 ctrl(회피)을 탭했다. dir left|right|back, hit_ms는 마지막 피격 뒤 시간, side_l·side_r은 그때 깊이 측면 열림(없으면 None)
+    'special_q': 'band, dist_m, yaw, pitch',               # combat_skill(src bt)이 q(특수 동작)를 탭했다. band near|mid, dist_m은 깊이 표적 거리(없으면 None), yaw·pitch는 겨눈 표적의 각
     'retreat_end': 'reason, ms',                           # 물러나기가 끝났다. reason done|combat_off|refused|halted(앞 가지가 이김)
     'heal_tap': 'n',                                       # tap_heal: mission.retreat.heal.key를 탭했다(n: 이 전투에서 몇 번째, 최대 max_taps, ms: 전투 시작 뒤 ms, by: 'hp'(체력 숫자 문턱)|'time'(at_ms), hp: 그때 확정 체력|None)
     'combat_hold_timeout': 'ms',                           # MissionMonitor: 전투 신호가 켜진 채 적 표시(해골·마름모·고립 갈매기표)를 ms 동안 못 봐(hold_max_ms) 전투 중 서기를 푼다
@@ -470,6 +474,8 @@ CARD_KEYS = {
         '최근 target_ms 안에 조준선 빨강·갈매기표·enemy_seen이 보였으면(정면에 쏠 대상이 있으면) 돌지 않는다. 최근 streak관측이 모두 |각| > behind_deg(바로 뒤)이면 gain 대신 '
         'behind_gain으로 돈다. bb.route_scan_active가 True(route 벽 훑기 중)이면 돌기 간격을 scan_gap_ms로 하고 돈 뒤 서지 않으며(돌기를 마치면 훑기로 돌아간다) '
         '마지막 돌기 뒤 hold_ms 안에는 자리 옮기기가 시작하지 않는다 (mission())',
+    'mission.combat.goal_guard':
+        '{"max_deg"?: 양수 기본 60, "dist_fresh_ms"?: 양수 기본 20000, "note"?: 근거 글} mission.combat의 하위 절(있으면 켠다, 없으면 꺼짐). 돌파 중이거나 목표 바로 앞(확정 거리 <= mission.retreat.breakaway.close_m, dist_fresh_ms 안, 경로가 close_deg 안)이면 맞은 쪽 돌기와 새 물러나기는 돌 각이 경로 방위(돌파 중 경로가 안 보이면 0)와 max_deg 안일 때만 한다 (mission())',
     'mission.weapon':
         '{"switch"?: {"keys"?: "1"·"2"·"3" 가운데서만 고른 비어 있지 않은 중복 없는 목록 기본 ["1", "2", "3"], "wait_ms"?: 양수 기본 1500, "tap_ms"?: 양수 기본 80}, '
         '"reload"?: {"key"?: "r"만, "gap_ms"?: 양수 기본 3000, "tap_ms"?: 양수 기본 80, "mag_max"?: 0 이상 정수 기본 0}, "note"?: 근거 글} '
@@ -479,6 +485,22 @@ CARD_KEYS = {
         'reload가 있으면 gameplay(전투 신호 필요 없음)에서 확정 탄창이 mag_max 이하이고 예비 > 0이고 게임 자동 재장전 대기가 지나고 지금 신호가 확정과 같을 때 key를 tap_ms 탭하고 '
         '마지막 탭 뒤 gap_ms 안에는 다시 누르지 않는다(tap_reload, 사건 reload). switch·reload 하위 절을 지우면 그 기능만, weapon을 지우면 둘 다 꺼진다. '
         '키는 controls에 두지 않는다. 4~9·0·마우스 오른쪽·교전 중 c·연사 hold·F는 쓰지 않는다 (mission())',
+    'mission.skill':
+        '{"gadget"?: {"key": "mouse_middle"만, "tap_ms"?: 20..6000 기본 80, "cooldown_ms"?: 31000 이상 기본 31000, "align_deg"?: 양수 기본 10, '
+        '"dist_m"?: 양수 [최소, 최대] 기본 [8, 25]}, "dodge"?: {"key": "ctrl"만, "tap_ms"?: 기본 80, "move_ms"?: 20..6000 기본 250, '
+        '"cooldown_ms"?: 3500 이상 기본 3500, "hit_ms"?: 양수 기본 2000}, "special"?: {"key": "q"만, "tap_ms"?: 기본 80, '
+        '"cooldown_ms"?: 21000 이상 기본 21000, "align_deg"?: 양수 기본 10, "near_m"?: 양수 기본 10}, "note"?: 근거 글} 전투 스킬(A3). '
+        'mission.combat이 있어야 하고, gadget은 perception.skill, dodge는 controls의 left·right·back이 있어야 한다. 전투 신호가 True인 신선한 gameplay에서 '
+        '체력이 0이 아니고 신호 in_vehicle이 True가 아니고 weapon_drawn이 False가 아닐 때, 서로 다른 깊이 읽기 두 번(depth.threat_cues)이 거리 조건을 '
+        '채우면 한 틱에 하나만(dodge > special > gadget) 쓴다. dodge는 hit_ms 안의 피격과 near이고 자리 옮기기·물러나기·돌파가 돌지도 지금 시작할 수도 '
+        '없을 때, 방향 키(좌우 트임이 둘 다 있고 차가 mission_relocate.SIDE_MARGIN 이상이면 트인 쪽, 그 밖에는 back)를 move_ms 누르고 ctrl, '
+        'special은 near나 near_m 이하이고 표적이 align_deg 안(조준선 청록 아님)일 때 q, gadget은 신호 gadget_ready이고 대역 mid이고 거리(m)를 알고 '
+        'dist_m 안이고 표적 조건이 같을 때 mouse_middle. 대기 시간은 스킬마다 실행 전체이고 거절돼도 건다(combat_skill, 사건 gadget_throw·dodge·special_q). '
+        '하위 절을 지우면 그 스킬만, skill을 지우면 모두 꺼진다. 키는 controls에 두지 않는다 (mission())',
+    'perception.skill':
+        '{"rect": 비율 사각형, "cyan"?: [G 하한, B 하한, G-R 하한] 기본 [110, 110, 40], "ready_gt"?: 0 이상 1 미만 기본 0.06} 전투 장비 칸(사이버펑크 '
+        '왼쪽 아래 마우스 휠 가젯)의 청록 화소 비율이 ready_gt보다 크면 신호 gadget_ready True, 아니면 None(없음과 대기 중을 못 가르므로 False는 '
+        '내지 않는다) (skill_hud())',
     'perception.quest_marker':
         '{"hsv_lo": [h, s, v], "hsv_hi": [h, s, v], "size_px": [최소, 최대] 연결 성분의 너비·높이 범위(ref_width 폭 기준 px), '
         '"hfov_deg": 화면 안 마커의 방위 = (x-0.5)*hfov_deg, "ref_width"?: 기본 1280, "aspect"?: [최소, 최대] w/h 기본 [0.75, 1.33], '
@@ -621,6 +643,7 @@ class Observation:
                ammo_mag_left·ammo_mag_right(int|None, 두 자루 꼴의 각 탄창. 한 자루면 None. 못 읽으면 여섯 다 None)  카드에 perception.ammo가 있을 때만,
                in_vehicle·weapon_drawn(bool|None, 오른쪽 아래 키 안내 목록으로 본 탈것 탑승·무기 꺼냄. 안내가 없거나 서로 어긋나면 None)
                카드에 perception.prompts가 있을 때만,
+               gadget_ready(True|None, 전투 장비 칸이 청록)  카드에 perception.skill이 있을 때만,
                self_motion(0..1, 카드에 perception.motion_roi가 있을 때만. 미니맵·HUD 같은 가림 영역을 뺀
                화면 변화다. 막힘·부딪힘·진행 판정은 이 값이 있으면 motion보다 먼저 쓴다).
     landmarks  {kind: {'u','v','area','width'}}. 화면에서 찾은 색 단서. u는 오른쪽이 +, v는 아래가 +(-1..1),

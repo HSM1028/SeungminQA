@@ -588,6 +588,8 @@ class MissionMonitor:
         belief = snap.get('belief')
         if (self._dead or getattr(belief, 'state_class', None) == 'dead'
                 or getattr(belief, 'state', None) in ('dying', 'death')):   # 죽음: 앞 생의 탄약을 비운다
+            if bb is not None:
+                bb.set('death_seen_ns', now_ns)                 # 죽기 전에 읽은 목표 거리를 버리는 기준(mission_goal)
             had = self._ammo_conf is not None
             self._ammo_cand, self._ammo_run, self._ammo_conf = None, 0, None
             if had and bb is not None:

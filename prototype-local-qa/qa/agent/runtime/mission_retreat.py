@@ -74,6 +74,7 @@ from agent.runtime.mission_combat import (_can_fire, _config, _finite, _frame_fr
 from agent.runtime.mission_crouch import stand_before_move
 from agent.runtime.mission_firehold import fire_hold_enabled, note_tap, pressing
 from agent.runtime.mission_gate import trigger_block
+from agent.runtime.mission_goal import turn_allowed
 
 SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
 
@@ -288,7 +289,8 @@ def _last_seen_ns(ctx, episode: int) -> Optional[float]:
 def retreat_ready(ctx) -> bool:
     """전투 유지 중이고(combat_on) 해골이 안 보이고(enemy_seen 거짓, enemy_engageable 거짓), 엄폐물 뒤 마름모(enemy_cover)도 안 보이고,
     이 전투에서 본 적 표시(해골·마름모·고립 갈매기표)를 RETREAT_SEEN_MS 이상 못 봤거나 본 적이 없고, 이 전투에서 빠져나가기(mission_breakaway)를
-    하지 않았고, 물러나기가 도는 중이거나 프레임이 신선하고 이 전투의 물러나기가 max_retreats번 남았다. 돌파 중(R17)이면 거짓."""
+    하지 않았고, 물러나기가 도는 중이거나 프레임이 신선하고 이 전투의 물러나기가 max_retreats번 남았다. 돌파 중(R17)이면 거짓.
+    새로 시작은 처음 돌 각이 목표 문(mission_goal.turn_allowed, U14)을 지나야 한다. 도는 중인 것은 끊지 않는다."""
     spec = _spec(ctx)
     episode = _episode(ctx)
     if spec is None or episode is None or not combat_on(ctx) or enemy_engageable(ctx) or breaking_through(ctx):
@@ -302,7 +304,8 @@ def retreat_ready(ctx) -> bool:
     if isinstance(ba, dict) and ba.get('episode') == episode and ba.get('done'):
         return False
     state = _state(ctx, episode)
-    return bool(state.get('running')) or (_frame_fresh(ctx) and state['retreats'] < spec['max_retreats'])
+    return bool(state.get('running')) or (_frame_fresh(ctx) and state['retreats'] < spec['max_retreats']
+                                          and turn_allowed(ctx, _retreat_deg(ctx)[0]))
 
 
 class CombatRetreat:
