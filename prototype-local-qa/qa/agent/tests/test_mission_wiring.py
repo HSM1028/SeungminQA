@@ -398,6 +398,30 @@ class ChevronAgentLoopTest(unittest.TestCase):
         """무기 꺼내기 탭을 뺀 마우스 탭(발사)."""
         return [i for i in sent if i.key in MOUSE_KEYS and i.kind == 'tap' and i.tag != 'draw']
 
+    def test_a_steady_chevron_keeps_the_combat_hold_past_hold_max_ms(self):
+        # 12-05 Head U4a: 40차 232.6초 유지가 풀린 뒤 234~255초 전투 중 경로 이동 41번. 피격이 없어 쏘지는 않는다.
+        agent, sent = self.run_agent(hp=lambda k: 200, ticks=520)
+        self.assertEqual(self.shots(sent), [])
+        self.assertNotIn('combat_hold_timeout', [k for s, k, d in self.events])
+        moved = [i for tick in self.per_tick[200:] for i in tick if i.tag in ('route', 'detour', 'sprint', 'forward')]
+        self.assertEqual(moved, [])
+
+    def test_no_retreat_until_4_seconds_after_a_steady_chevron_goes(self):
+        # U4a로 쏘지 않은 갈매기표도 본 시각이 되어 사라진 뒤 RETREAT_SEEN_MS(4초) 동안 등을 돌리지 않는다(U1)
+        agent, sent = self.run_agent(hp=lambda k: 200, chevron=lambda k: k < 30, ticks=120)
+        self.assertEqual(self.shots(sent), [])
+        first = next(i for i, tick in enumerate(self.per_tick) if any(x.tag == 'retreat' for x in tick))
+        self.assertGreaterEqual(first, 30 + 38)
+        self.assertLess(first, 30 + 45)
+
+    def test_a_jumping_chevron_does_not_keep_the_combat_hold(self):
+        agent, sent = self.run_agent(hp=lambda k: 200, ticks=520, x=lambda k: 0.3 if k % 2 else 0.7)
+        timeouts = [d for s, k, d in self.events if k == 'combat_hold_timeout']
+        self.assertEqual(len(timeouts), 1)
+        self.assertGreaterEqual(timeouts[0]['ms'], 45000)
+        after = [i for tick in self.per_tick[460:] for i in tick]
+        self.assertTrue(any(i.kind == 'hold' and i.key == 'w' and i.tag != 'retreat' for i in after))   # 대조군: 상한 뒤 경로가 돈다
+
     def test_recent_hit_and_lone_chevron_fire_and_report(self):
         agent, sent = self.run_agent()
         self.assertTrue(self.shots(sent))
