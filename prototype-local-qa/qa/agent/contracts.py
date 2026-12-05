@@ -205,7 +205,7 @@ EVENT_DATA = {
     'landmark_refuted': 'kind, refutes, retry_ms',     # 도착해 둘러봐도 단서가 없었다. retry_ms 동안 그 표지로 가지 않는다
     'goto_start': 'kind, x, z, dist, heading',
     'goto_end': 'kind, result, ms, dist',              # result: arrived|no_cue|timeout|failed|halted
-    'view': 'frame_id, strips, ms, front_blocked, side_open_left, side_open_right, cover_bearing_deg, cover_dist_rel, retreat_open_deg, retreat_open, depth_yaw_deg, at_cover, motion_stalled, stalled_ms, came_from_bearing_deg',  # 깊이 지각(B2)이 2 Hz로 줄여 낸다. strips는 왼쪽부터 띠별 먼 정도(0..1). 뒤 열두 개는 같은 순간의 깊이·이동 신호(R3·R8·R10·R12, 없으면 None)라 실행 중 타임라인에서 본다
+    'view': 'frame_id, strips, ms, front_blocked, side_open_left, side_open_right, cover_bearing_deg, cover_dist_rel, retreat_open_deg, retreat_open, depth_yaw_deg, at_cover, motion_stalled, stalled_ms, came_from_bearing_deg, threat_dist_m, threat_dist_band',  # 깊이 지각(B2)이 2 Hz로 줄여 낸다. strips는 왼쪽부터 띠별 먼 정도(0..1). 뒤 열네 개는 같은 순간의 깊이·이동·표적 거리 신호(R3·R8·R10·R12·R13, 없으면 None)라 실행 중 타임라인에서 본다
     'scan': 'node, step, steps, yaw',                  # 탐색(D1)이 제자리에서 둘러본다. step번째/steps, yaw는 도
     'explore_stop': 'node, reason',                    # 탐색(D1)이 걷기를 멈춘 까닭. reason: near_wall|blocked|prompt|door
     'door_seen': 'node, bearing, width',               # 탐색(D1)이 문을 봤다. bearing은 정면 기준 도, width는 화면 폭 비율(0..1)
@@ -700,6 +700,13 @@ class Blackboard:
       stalled_ms     int | None    motion_stalled가 True로 이어진 ms(첫 기준 표본부터). False면 0, None이면 None. 생산자·읽는 법은 motion_stalled와 같다
       came_from_bearing_deg float | None 최근 8초 안에 이동 키로 걸어온 쪽의 지금 방위(도, 정면 0, 시계 방향 +, -180..180). 정체한 구간은 세지 않는다.
                                    걸은 양이 모자라거나 오락가락했으면 None. 생산자는 motion_stalled와 같고, motion_cues에 yaw_deg를 주면 depth_yaw_deg 뒤에 돈 만큼 고친다
+      threat_dist_m  float | None  지금 표적 표시(obs의 enemy_seen이면 해골 점, 아니면 enemy_chevron이면 갈매기표 점. enemy_cover는 y가 없어 안 쓴다)가
+                                   가리키는 표적까지의 대략 거리(m, 40에서 자른다). 표시 한 칸 아래 grid 값 g로 2.0 / g다. g < 0.03, obs.state가 'gameplay'가 아님,
+                                   obs와 깊이 프레임 시각 차 500 ms 초과, 그 사이 yaw 15도 초과 회전, 회전 보정 뒤 화면 밖,
+                                   obs가 yaw 기록의 맨 앞보다 150 ms 넘게 앞섬(yaw가 있을 때), obs가 프레임보다 새것인데 지금 yaw를 못 읽음이면 None.
+                                   생산자는 DepthPerception(view와 같은 bb.update). 읽는 쪽은 depth.threat_cues(snap, now_ns)로 view 나이를 본다(낡으면 None)
+      threat_dist_band str | None  그 거리의 구간 'near'(5 m 안)|'mid'(5~25 m)|'far'(25 m 넘음). threat_dist_m과 함께 None. 생산자·읽는 법은 threat_dist_m과 같다.
+                                   눈 라벨(R13)에서 far 표본은 1장뿐이라 far는 믿기 어렵다
       place_vec      dict | None   장면 서술자 {'t_ns', 'frame_id', 'vec': float32 (D,)}. 지각 스레드가 쓰고 MapMonitor가 읽는다
       cues           dict          {kind: {'t_ns','x','z','dist','heading','u','v','area'}} 마지막으로 확정된 표지 관측.
                                    표지 감시자가 쓰고 접근 잎이 읽는다(읽는 쪽이 t_ns로 나이를 본다)
