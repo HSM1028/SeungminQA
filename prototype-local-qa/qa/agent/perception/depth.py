@@ -8,6 +8,7 @@ view와 함께 한 번에 쓰는 키: front_blocked(bool, 앞이 막혔다), sid
 같은 때 쓰는 엄폐·후퇴 키: cover_bearing_deg·cover_dist_rel(가장 가까운 낮은 엄폐 덩어리(cover_blobs)의 방향·상대 거리), retreat_open_deg(뒤쪽 반원에서 가장 트인 방향), retreat_open(그 칸의 트임 0..1), depth_yaw_deg(프레임 때의 몸 yaw). DepthRing이 마우스 yaw 칸에 5초 기억해 만들고 cover_cues가 나이를 보며 읽는다.
 at_cover(bool|None)는 화면 가운데에 가까운 낮은 엄폐 덩어리가 있고 위협(threat_bearing)이 앞쪽인가다(at_cover_from). DepthPerception이 같은 때 쓰고 cover_cues가 함께 읽는다.
 motion_stalled·stalled_ms·came_from_bearing_deg(이동 정체와 걸어온 쪽)도 MotionTracker(motion 모듈)를 받았으면 같은 때 쓰고 motion_cues가 나이를 보며 읽는다.
+threat_dist_m(float|None)·threat_dist_band('near'|'mid'|'far'|None)는 obs의 표적 표시(해골, 없으면 갈매기표) 한 칸 아래 grid 값으로 어림한 표적까지의 거리다. DepthPerception이 같은 때 쓰고 threat_cues가 나이를 보며 읽는다.
 
 torch와 transformers는 DepthModel 안에서만 늦게 가져온다. 이 모듈을 가져오는 것만으로는 올라오지 않는다.
 """
@@ -65,6 +66,24 @@ AT_COVER_THREAT_DEG = 45.0
 """at_cover_from: 위협 방위의 절댓값이 이 이하면 화면 가운데 덩어리가 위협을 가린다고 본다."""
 THREAT_HOLD_MS = 3000
 """DepthPerception이 위협의 world yaw를 마지막으로 본 프레임 시각부터 이만큼 기억한다(yaw가 있을 때만)."""
+THREAT_DIST_K = 2.0
+"""threat_distance: 거리(m) = THREAT_DIST_K / g. 아래 THREAT_DIST_* 값과 같이 근거: 54-62차 저장 프레임 눈 라벨(R13, 12-06). near는 g 0.4 이상에서 13장 중 12장, mid는 17장 중 14장. 틀린 mid는 표적이 차 뒤였다. far 표본은 1장뿐이라 far는 믿기 어렵다."""
+THREAT_DIST_MIN_G = 0.03
+"""threat_distance: g가 이보다 작으면 하늘이거나 자료가 없어 거리를 모른다."""
+THREAT_DIST_MAX_M = 40.0
+"""threat_distance: 거리는 이 값에서 자른다."""
+THREAT_DIST_NEAR_M = 5.0
+"""threat_distance: 거리가 이 이하면 'near'."""
+THREAT_DIST_MID_M = 25.0
+"""threat_distance: 거리가 near보다 멀고 이 이하면 'mid', 더 멀면 'far'."""
+THREAT_DIST_MAX_SKEW_MS = 500
+"""threat_point: obs 시각과 깊이 프레임 시각의 차가 이보다 크면 표적 점을 쓰지 않는다."""
+THREAT_DIST_MAX_TURN_DEG = 15.0
+"""DepthPerception: obs와 깊이 프레임 사이에 몸 yaw가 이보다 많이 돌았으면 거리를 모른다."""
+THREAT_DIST_YAW_HIST_MS = 2000
+"""DepthPerception: obs 시각의 yaw를 보간할 (프레임 t_ns, yaw) 기록을 이만큼 둔다."""
+THREAT_DIST_HIST_TOL_MS = 150
+"""DepthPerception: obs 시각이 yaw 기록의 가장 앞 시각보다 이보다 많이 앞서면 그때 yaw를 몰라 거리를 모른다(이 안이면 가장 앞 값을 쓴다)."""
 RING_BIN_DEG = 10.0
 """DepthRing이 world yaw를 나누는 칸의 폭(도)."""
 RING_MAX_AGE_MS = 5000
@@ -77,11 +96,15 @@ LOOK_SETTLE_MS = 150
 
 _WINDOW = 200  # 추론 시간은 최근 이만큼만 남긴다
 _MOTION_KEYS = ('motion_stalled', 'stalled_ms', 'came_from_bearing_deg')
+_THREAT_DIST_KEYS = ('threat_dist_m', 'threat_dist_band')
+_THREAT_BANDS = ('near', 'mid', 'far')
 _EVENT_CUE_KEYS = ('front_blocked', 'side_open_left', 'side_open_right', 'cover_bearing_deg', 'cover_dist_rel',
                    'retreat_open_deg', 'retreat_open', 'depth_yaw_deg', 'at_cover',
-                   *_MOTION_KEYS)  # view 이벤트에 같이 싣는 깊이·이동 신호(bb에 쓴 값 그대로)
+                   *_MOTION_KEYS, *_THREAT_DIST_KEYS)  # view 이벤트에 같이 싣는 깊이·이동 신호(bb에 쓴 값 그대로)
 _THREAT_SOURCES = (('enemy_seen', 'enemy_yaw'), ('enemy_chevron', 'enemy_chevron_yaw'), ('enemy_cover', 'enemy_cover_yaw'),
                    (None, 'hit_direction_deg'))  # threat_bearing의 (참이어야 하는 신호, 방위 신호) 우선순위
+_THREAT_POINTS = (('enemy_seen', 'enemy_x', 'enemy_y'),
+                  ('enemy_chevron', 'enemy_chevron_x', 'enemy_chevron_y'))  # threat_point의 (참이어야 하는 신호, x, y) 우선순위
 _EPS = 1e-6
 _MULTIPLE = 14  # 모델 입력 변은 14의 배수여야 한다(ViT 패치 크기)
 
@@ -203,6 +226,11 @@ def _num(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
+def _yaw_ok(got) -> bool:
+    """yaw 함수의 반환이 길이 2~4의 tuple·list이고 앞 두 원소(yaw_deg, last_look_ns)가 유한한 수인가."""
+    return isinstance(got, (tuple, list)) and len(got) in (2, 3, 4) and _num(got[0]) and _num(got[1])
+
+
 def column_cues(grid, hfov_deg: float) -> list[tuple[float, float]]:
     """grid의 열마다 (angle_deg, open)을 낸다.
 
@@ -257,13 +285,8 @@ def _blob_bearing(c0: int, c1: int, cols: int, hfov_deg: float) -> float:
     return ((c0 + c1) / 2 / cols - 0.5) * hfov_deg
 
 
-def threat_bearing(snap, now_ns: int, max_age_ms: float = CUE_MAX_AGE_MS) -> Optional[float]:
-    """snap(bb.snapshot())의 obs 신호에서 위협 방위(도, 정면 0·오른쪽 +, wrap180)를 낸다. 없으면 None이다.
-
-    obs.t_ns가 int(bool 아님)이고 나이가 -CUE_FUTURE_TOL_MS..max_age_ms이며 obs.signals가 Mapping이어야 한다.
-    우선순위는 enemy_seen이 True면 enemy_yaw, enemy_chevron이 True면 enemy_chevron_yaw, enemy_cover가 True면 enemy_cover_yaw,
-    그다음 hit_direction_deg다. 값이 유한한 수(bool 아님)가 아니면 다음 항목을 본다.
-    """
+def _fresh_obs(snap, now_ns: int, max_age_ms: float) -> Optional[tuple[Any, int, Mapping]]:
+    """snap['obs']의 t_ns가 int(bool 아님)이며 나이가 -CUE_FUTURE_TOL_MS..max_age_ms 안이고 signals가 Mapping이면 (obs, t_ns, signals), 아니면 None(threat_bearing·threat_point가 같이 쓴다)."""
     obs = snap.get('obs')
     t_ns = getattr(obs, 't_ns', None)
     if not isinstance(t_ns, int) or isinstance(t_ns, bool):
@@ -274,6 +297,20 @@ def threat_bearing(snap, now_ns: int, max_age_ms: float = CUE_MAX_AGE_MS) -> Opt
     signals = getattr(obs, 'signals', None)
     if not isinstance(signals, Mapping):
         return None
+    return obs, t_ns, signals
+
+
+def threat_bearing(snap, now_ns: int, max_age_ms: float = CUE_MAX_AGE_MS) -> Optional[float]:
+    """snap(bb.snapshot())의 obs 신호에서 위협 방위(도, 정면 0·오른쪽 +, wrap180)를 낸다. 없으면 None이다.
+
+    obs.t_ns가 int(bool 아님)이고 나이가 -CUE_FUTURE_TOL_MS..max_age_ms이며 obs.signals가 Mapping이어야 한다.
+    우선순위는 enemy_seen이 True면 enemy_yaw, enemy_chevron이 True면 enemy_chevron_yaw, enemy_cover가 True면 enemy_cover_yaw,
+    그다음 hit_direction_deg다. 값이 유한한 수(bool 아님)가 아니면 다음 항목을 본다.
+    """
+    got = _fresh_obs(snap, now_ns, max_age_ms)
+    if got is None:
+        return None
+    signals = got[2]
     for flag, key in _THREAT_SOURCES:
         if flag is not None and signals.get(flag) is not True:
             continue
@@ -305,6 +342,54 @@ def at_cover_from(grid, threat_deg: Optional[float]) -> Optional[bool]:
     if threat_deg is None:
         return None
     return abs(threat_deg) <= AT_COVER_THREAT_DEG
+
+
+def threat_point(snap, now_ns: int, frame_t_ns: int,
+                 max_age_ms: float = CUE_MAX_AGE_MS) -> Optional[tuple[float, float, int]]:
+    """snap(bb.snapshot())의 obs에서 표적 표시의 화면 점 (x, y, obs t_ns)를 낸다. x·y는 화면 비율 0..1이다. 없으면 None이다.
+
+    obs는 threat_bearing과 같은 t_ns·나이·signals 검사를 지나고, state가 'gameplay'이며, frame_t_ns와의 차가 THREAT_DIST_MAX_SKEW_MS 안이어야 한다.
+    enemy_seen이 True면 (enemy_x, enemy_y), 그다음 enemy_chevron이 True면 (enemy_chevron_x, enemy_chevron_y)다.
+    두 좌표가 유한한 수(bool 아님)이고 0..1 안이 아니면 다음 항목을 본다. enemy_cover는 y가 없어 쓰지 않는다.
+    """
+    got = _fresh_obs(snap, now_ns, max_age_ms)
+    if got is None:
+        return None
+    obs, t_ns, signals = got
+    if getattr(obs, 'state', None) != 'gameplay' or abs(t_ns - frame_t_ns) / 1e6 > THREAT_DIST_MAX_SKEW_MS:
+        return None
+    for flag, key_x, key_y in _THREAT_POINTS:
+        if signals.get(flag) is not True:
+            continue
+        x, y = signals.get(key_x), signals.get(key_y)
+        if _num(x) and _num(y) and 0.0 <= x <= 1.0 and 0.0 <= y <= 1.0:
+            return float(x), float(y), t_ns
+    return None
+
+
+def threat_distance(grid, x: float, y: float) -> tuple[Optional[float], Optional[str]]:
+    """표적 표시가 화면 비율 (x, y)에 있을 때 grid에서 어림한 (거리 m, 'near'|'mid'|'far'). 모르면 (None, None)이다.
+
+    표시가 든 칸의 한 행 아래(몸, 마지막 행에서 자른다) 값 g를 읽는다. g가 유한하지 않거나 THREAT_DIST_MIN_G보다 작으면 모른다.
+    거리는 THREAT_DIST_K / g(소수 첫째 자리, THREAT_DIST_MAX_M에서 자른다)다.
+    """
+    rows, cols = len(grid), len(grid[0])
+    g = float(grid[min(rows - 1, int(y * rows) + 1)][min(cols - 1, int(x * cols))])
+    if not math.isfinite(g) or g < THREAT_DIST_MIN_G:
+        return None, None
+    dist = min(THREAT_DIST_MAX_M, round(THREAT_DIST_K / g, 1))
+    band = 'near' if dist <= THREAT_DIST_NEAR_M else 'mid' if dist <= THREAT_DIST_MID_M else 'far'
+    return dist, band
+
+
+def _turned_x(x: float, delta_deg: float, hfov_deg: float) -> Optional[float]:
+    """화면 비율 x에 보이던 것이 몸이 delta_deg(시계 방향 +) 돈 뒤의 화면에서 있는 x(핀홀). 화면 밖이면 None이다."""
+    half = hfov_deg / 2
+    f = 0.5 / math.tan(math.radians(half))                 # 초점 거리(프레임 폭 단위)
+    angle = math.degrees(math.atan((x - 0.5) / f)) - delta_deg
+    if abs(angle) >= half:
+        return None
+    return 0.5 + f * math.tan(math.radians(angle))
 
 
 class DepthRing:
@@ -413,6 +498,22 @@ def motion_cues(snap, now_ns: int, yaw_deg: Optional[float] = None, max_age_ms: 
         depth_yaw = snap.get('depth_yaw_deg')
         out['came_from_bearing_deg'] = (round(_wrap180(bearing + _wrap180(depth_yaw - yaw_deg)), 1)
                                         if _num(yaw_deg) and _num(depth_yaw) else float(bearing))
+    return out
+
+
+def threat_cues(snap, now_ns: int, max_age_ms: float = CUE_MAX_AGE_MS) -> dict:
+    """snap(bb.snapshot())의 표적 거리 신호 {'threat_dist_m', 'threat_dist_band'}. 믿을 수 없으면 값이 None이다.
+
+    view가 신선하지 않으면(depth_cues와 같은 규칙) 모두 None이다. threat_dist_m은 유한한 수(bool 아님),
+    threat_dist_band는 'near'·'mid'·'far' 가운데 하나가 아니면 None이다.
+    """
+    out: dict = dict.fromkeys(_THREAT_DIST_KEYS)
+    if _fresh_view(snap, now_ns, max_age_ms) is None:
+        return out
+    dist = snap.get('threat_dist_m')
+    out['threat_dist_m'] = float(dist) if _num(dist) else None
+    band = snap.get('threat_dist_band')
+    out['threat_dist_band'] = band if band in _THREAT_BANDS else None
     return out
 
 
@@ -680,6 +781,9 @@ class DepthPerception:
     이동 계수(_move_ms)는 yaw가 있는 연속한 두 걸음 사이에서 앞 걸음이 moving이었으면 그 프레임 간격(1000 ms로 자름)을 더한다.
     motion(MotionTracker)을 받았으면 yaw와 move가 있고 블랙보드 obs의 state가 'gameplay'인 걸음마다 갱신해
     motion_stalled·stalled_ms·came_from_bearing_deg를 view와 같이 쓴다. 그 밖의 걸음에는 motion의 기록을 지우고 세 값이 None이다.
+    threat_dist_m·threat_dist_band도 같이 쓴다. 표적 점은 threat_point로 읽고, yaw가 있으면 obs 시각의 yaw를 (프레임 t_ns, yaw) 기록에서
+    보간해 그 뒤에 돈 만큼 x를 옮긴다(THREAT_DIST_MAX_TURN_DEG 넘게 돌았거나 화면 밖이면 None). obs가 프레임보다 새것이면 yaw 함수를 한 번 더 불러
+    지금 yaw까지 보간하고, 기록의 맨 앞보다 THREAT_DIST_HIST_TOL_MS 넘게 앞서면 None이다. yaw가 없는 걸음은 x를 그대로 쓰고 기록을 지운다.
     """
 
     def __init__(self, source: FrameSource, bb: Blackboard, model: Any = None,
@@ -715,6 +819,8 @@ class DepthPerception:
         self._ring = DepthRing()
         self._near_hist: deque = deque(maxlen=AT_COVER_PERSIST_LOOKBACK)     # 앞 걸음들의 (프레임 t_ns, 가까운 가운데 덩어리 있음)
         self._threat: Optional[tuple[int, float]] = None     # 마지막으로 본 위협의 (프레임 t_ns, world yaw)
+        self._yaw_hist: deque = deque()                      # yaw가 있던 걸음의 (프레임 t_ns, yaw_deg), THREAT_DIST_YAW_HIST_MS만큼
+        """yaw_deg는 -180..180으로 감기지 않은 누적값이라는 전제로 선형 보간한다."""
         self._move_ms = 0.0
         self._prev_moving: Optional[bool] = None     # 앞 걸음에 yaw가 있었으면 그때의 moving, 없었으면 None
         self._prev_t_ns = 0
@@ -777,7 +883,8 @@ class DepthPerception:
             view = {'t_ns': int(frame.t_ns), 'frame_id': int(frame.frame_id),
                     'strips': values, 'grid': cells, 'hfov_deg': self._hfov_deg}
             written = {'view': view, **cues_from_grid(cells), **self._cover(frame, cells, yaw),
-                       'at_cover': self._at_cover(int(frame.t_ns), cells, yaw), **self._motion_values(frame, yaw)}
+                       'at_cover': self._at_cover(int(frame.t_ns), cells, yaw), **self._motion_values(frame, yaw),
+                       **self._threat_dist(int(frame.t_ns), cells, yaw)}
             self._bb.update(written)
             self._processed += 1
             if self._last_event_ns is None or now - self._last_event_ns >= self._event_period_ns:
@@ -805,7 +912,7 @@ class DepthPerception:
                 got = self._yaw()
             except Exception as ex:
                 self._fail(ex)
-        if (not isinstance(got, (tuple, list)) or len(got) not in (2, 3, 4) or not _num(got[0]) or not _num(got[1])):
+        if not _yaw_ok(got):
             self._prev_moving = None
             return None
         if self._prev_moving:
@@ -873,6 +980,41 @@ class DepthPerception:
             except Exception as clear_ex:
                 self._fail(clear_ex)
             self._fail(ex)                            # last_error에는 처음 원인이 남는다
+        return out
+
+    def _threat_dist(self, t_ns: int, cells, yaw: Optional[tuple[float, int]]) -> dict:
+        """view와 같이 쓸 {'threat_dist_m', 'threat_dist_band'}. yaw 기록도 여기서 갱신한다. 계산이 틀리면 두 값이 None이고 오류로 센다."""
+        out: dict = dict.fromkeys(_THREAT_DIST_KEYS)
+        try:
+            if yaw is None:
+                self._yaw_hist.clear()
+            else:
+                self._yaw_hist.append((t_ns, yaw[0]))
+                while (t_ns - self._yaw_hist[0][0]) / 1e6 > THREAT_DIST_YAW_HIST_MS:
+                    self._yaw_hist.popleft()
+            point = threat_point(self._bb.snapshot(), self._clock(), t_ns)
+            if point is None:
+                return out
+            x, y, obs_t_ns = point
+            if yaw is not None:
+                if (self._yaw_hist[0][0] - obs_t_ns) / 1e6 > THREAT_DIST_HIST_TOL_MS:
+                    return out
+                samples = list(self._yaw_hist)
+                if obs_t_ns > samples[-1][0]:                # obs가 프레임보다 새것: 지금 yaw를 임시 점으로 더한다(기록에는 안 넣는다)
+                    got = self._yaw()                        # _read_yaw는 이동 계수를 바꾸므로 부르지 않는다
+                    if not _yaw_ok(got):
+                        return out
+                    samples.append((max(self._clock(), obs_t_ns), float(got[0])))
+                times, yaws = zip(*samples)
+                delta = _wrap180(yaw[0] - float(np.interp(obs_t_ns, times, yaws)))   # 맨 앞보다 앞이면(허용 안) 맨 앞 값
+                if abs(delta) > THREAT_DIST_MAX_TURN_DEG:
+                    return out
+                x = _turned_x(x, delta, self._hfov_deg)
+                if x is None:
+                    return out
+            out['threat_dist_m'], out['threat_dist_band'] = threat_distance(cells, x, y)
+        except Exception as ex:
+            self._fail(ex)
         return out
 
     # ------------------------------------------------------------ 스레드
