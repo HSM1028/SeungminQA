@@ -611,13 +611,26 @@ class MarkerDistCardTest(unittest.TestCase):
             with self.subTest(max_taps=bad):
                 self.assertProblem(card({**base, 'retreat': {'heal': {'key': 'x', 'max_taps': bad}}}, combat=COMBAT,
                                         enemy_marker=ENEMY_MARKER), 'mission.retreat.heal.max_taps')
+        ok = card({**base, 'retreat': {'heal': {'key': 'x', 'at_ms': [1500, 3000], 'tap_ms': 150}}}, combat=COMBAT,
+                  enemy_marker=ENEMY_MARKER)
+        self.assertEqual(validate_card(ok), [])
+        for bad in ([], [0], [1500, -1], [True], 'x', 1500):
+            with self.subTest(at_ms=bad):
+                self.assertProblem(card({**base, 'retreat': {'heal': {'key': 'x', 'at_ms': bad}}}, combat=COMBAT,
+                                        enemy_marker=ENEMY_MARKER), 'mission.retreat.heal.at_ms')
+        for bad in (0, -5, 'x'):
+            with self.subTest(tap_ms=bad):
+                self.assertProblem(card({**base, 'retreat': {'heal': {'key': 'x', 'tap_ms': bad}}}, combat=COMBAT,
+                                        enemy_marker=ENEMY_MARKER), 'mission.retreat.heal.tap_ms')
 
     def test_cyberpunk_card_retreats_in_combat(self):
         c = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
         retreat = dict(c.mission()['retreat'])
         heal = retreat.pop('heal')
+        retreat.pop('note')
         self.assertEqual(retreat, {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000})
-        self.assertEqual((heal['key'], heal['max_taps']), ('x', 2))
+        self.assertEqual((heal['key'], heal['max_taps'], heal['at_ms'], heal['tap_ms']), ('x', 2, [1500, 3000], 150))
+        self.assertEqual(c.mission()['combat']['align_deg'], 5)                 # 12-05 2→5: 32차 교전 4번 사격 0발
         self.assertIsNone(c.control('heal'))                                    # SLM 기준선 행동 목록에 끼지 않는다
         self.assertEqual(c.mission()['combat']['yield_ms'], 800)
         self.assertEqual(c.control('sprint')['key'], 'shift')

@@ -6,7 +6,8 @@ import copy
 import unittest
 
 from agent.runtime.leaves import look_units
-from agent.runtime.mission_retreat import CombatRetreat, combat_on, draw_weapon, retreat_ready, weapon_draw_pending
+from agent.runtime.mission_retreat import (CombatRetreat, combat_on, draw_weapon, heal_due, retreat_ready, tap_heal,
+                                           weapon_draw_pending)
 from agent.tests.test_mission_combat import MS, FakeCard, Rig, S, F, R
 
 RETREAT = {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000}
@@ -171,49 +172,79 @@ class RetreatTest(unittest.TestCase):
 
 
 class HealTest(unittest.TestCase):
-    HEAL = {'key': 'x', 'max_taps': 2}
+    """12-05 Head: 회복은 물러나기와 떼어 전투 신호가 켜진 뒤 at_ms(+1.5초, +3.0초)에 tap_ms(150) 한 번씩 누른다."""
+    HEAL = {'key': 'x', 'max_taps': 2, 'at_ms': [1500, 3000], 'tap_ms': 150}
 
     def taps(self, rig):
-        return [(i.key, i.tag) for i in rig.all_sent if i.kind == 'tap']
+        return [(i.key, i.ms, i.tag) for i in rig.all_sent if i.kind == 'tap']
 
-    def test_taps_heal_at_retreat_start_at_most_max_taps_per_combat(self):
+    def step(self, rig, t_ms):
+        rig.t_ms = t_ms
+        ctx = rig.make_ctx()
+        return tap_heal(ctx) if heal_due(ctx) else None
+
+    def test_taps_at_each_time_after_combat_start(self):
+        rig = RetreatRig(RCard(heal=self.HEAL))
+        rig.observe(enemy_seen=True)
+        for t in range(0, 6000, 100):
+            self.step(rig, t)
+        self.assertEqual(self.taps(rig), [('x', 150, 'heal')] * 2)
+        self.assertEqual(rig.kinds('heal_tap'), [{'n': 1, 'ms': 1500}, {'n': 2, 'ms': 3000}])
+        rig.bb.set('combat_since_ns', 10_000 * MS)                              # 새 전투는 다시 센다
+        self.assertIsNone(self.step(rig, 11_000))
+        self.assertIs(self.step(rig, 11_500), F)                                 # 보내도 FAILURE(뒤 가지를 끊지 않는다)
+        self.assertEqual(rig.kinds('heal_tap')[-1], {'n': 1, 'ms': 1500})
+
+    def test_late_tick_taps_once_and_skips_the_passed_time(self):
         rig = RetreatRig(RCard(heal=self.HEAL))
         rig.observe(enemy_seen=False)
-        for _ in range(3):
-            leaf = CombatRetreat()
-            leaf.start(rig.make_ctx())
-            leaf.halt(rig.make_ctx())
-        self.assertEqual(self.taps(rig), [('x', 'heal')] * 2)
-        self.assertEqual(rig.kinds('heal_tap'), [{'n': 1}, {'n': 2}])
-        rig.bb.set('combat_since_ns', 99 * MS)                                  # 새 전투는 다시 센다
-        CombatRetreat().start(rig.make_ctx())
-        self.assertEqual(rig.kinds('heal_tap')[-1], {'n': 1})
+        self.assertIs(self.step(rig, 3200), F)                                   # 두 시각이 한꺼번에 지났다
+        self.assertIsNone(self.step(rig, 3300))                                  # 연달아 두 번 누르지 않는다
+        self.assertEqual(rig.kinds('heal_tap'), [{'n': 1, 'ms': 3200}])
 
-    def test_max_taps_defaults_to_two(self):
-        rig = RetreatRig(RCard(heal={'key': 'x'}))
+    def test_max_taps_caps_and_defaults(self):
+        rig = RetreatRig(RCard(heal={'key': 'x', 'max_taps': 1, 'at_ms': [100, 200, 300]}))
+        rig.observe()
+        for t in (100, 200, 300, 400):
+            self.step(rig, t)
+        self.assertEqual(len(rig.kinds('heal_tap')), 1)
+        rig = RetreatRig(RCard(heal={'key': 'x'}))                               # 기본 at_ms [1500, 3000], tap_ms 150, max_taps 2
+        rig.observe()
+        for t in range(0, 5000, 100):
+            self.step(rig, t)
+        self.assertEqual(self.taps(rig), [('x', 150, 'heal')] * 2)
+        self.assertEqual([d['ms'] for d in rig.kinds('heal_tap')], [1500, 3000])
+
+    def test_retreat_start_no_longer_taps(self):
+        rig = RetreatRig(RCard(heal=self.HEAL))
         rig.observe(enemy_seen=False)
-        for _ in range(3):
-            CombatRetreat().start(rig.make_ctx())
-        self.assertEqual(len(rig.kinds('heal_tap')), 2)
+        CombatRetreat().start(rig.make_ctx())
+        self.assertEqual(self.taps(rig), [])
 
     def test_no_heal_without_the_section_or_outside_combat(self):
         rig = RetreatRig()
         rig.observe(enemy_seen=False)
-        CombatRetreat().start(rig.make_ctx())
-        self.assertEqual(self.taps(rig), [])
+        self.assertIsNone(self.step(rig, 2000))
+        self.assertIs(tap_heal(rig.make_ctx()), F)
         for kw, cls in (({'combat': False}, 'gameplay'), ({'combat': 1}, 'gameplay'), ({}, 'menu')):
             with self.subTest(kw=kw, cls=cls):
                 rig = RetreatRig(RCard(heal=self.HEAL))
                 rig.set_class(cls)
                 rig.observe(**kw)
-                CombatRetreat()._heal(rig.make_ctx(), rig.card.mission()['retreat'], 0)
+                self.assertIsNone(self.step(rig, 2000))
+                self.assertIs(tap_heal(rig.make_ctx()), F)
                 self.assertEqual(self.taps(rig), [])
+        rig = RetreatRig(RCard(heal=self.HEAL))
+        rig.bb.set('combat_since_ns', None)
+        rig.observe()
+        self.assertIsNone(self.step(rig, 2000))
 
     def test_refused_tap_is_not_retried_or_reported(self):
         rig = RetreatRig(RCard(heal=self.HEAL))
         rig.refuse = {'tap'}
         rig.observe(enemy_seen=False)
-        CombatRetreat().start(rig.make_ctx())
+        self.assertIs(self.step(rig, 1500), F)
+        self.assertIsNone(self.step(rig, 1600))
         self.assertEqual(rig.kinds('heal_tap'), [])
         self.assertEqual(rig.bb.get('combat_retreat')['heals'], 1)
 

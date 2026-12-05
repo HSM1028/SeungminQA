@@ -107,8 +107,10 @@ class CyberpunkWiringTest(unittest.TestCase):
 
     def test_task_mission_starts_with_pitch_restore_then_combat(self):
         # 27차(20261205-091606): 무기를 꺼내고(mission_draw), 겨눌 적이 없으면 물러나고(mission_retreat), 그 밖의 전투 중에는 선다
-        self.assertEqual(names(self.agent.library['task_mission']['children'])[:5],
-                         ['mission_pitch', 'mission_draw', 'mission_combat', 'mission_retreat', 'mission_combat_hold'])
+        # 12-05: 회복(mission_heal)은 전투 시작 뒤 at_ms에 탭하고 늘 FAILURE라 뒤 가지를 끊지 않는다
+        self.assertEqual(names(self.agent.library['task_mission']['children'])[:6],
+                         ['mission_pitch', 'mission_draw', 'mission_heal', 'mission_combat', 'mission_retreat',
+                          'mission_combat_hold'])
 
     def test_no_control_uses_a_mouse_key(self):
         # 발사 키는 mission.combat.fire_key에만 둔다. controls에 있으면 SLM 행동 목록과 이름으로 누르는 잎에 샌다
@@ -287,8 +289,9 @@ class RetreatAgentLoopTest(unittest.TestCase):
         agent, per_tick = self.run_agent(True, 200)
         sent = [i for tick in per_tick for i in tick]
         self.assertEqual([(i.key, i.tag) for i in sent if i.kind == 'tap'],
-                         [('mouse_left', 'draw'), ('x', 'heal'), ('x', 'heal')])                       # 회복은 물러나기 시작 때 2번까지
-        self.assertEqual([d for s, k, d in self.events if k == 'heal_tap'], [{'n': 1}, {'n': 2}])
+                         [('mouse_left', 'draw'), ('x', 'heal'), ('x', 'heal')])                       # 회복은 전투 시작 뒤 +1.5·+3.0초
+        self.assertEqual([(d['n'], d['ms'] // 100) for s, k, d in self.events if k == 'heal_tap'], [(1, 15), (2, 30)])
+        self.assertEqual({i.ms for i in sent if i.kind == 'tap' and i.tag == 'heal'}, {150})
         self.assertEqual({i.tag for i in sent if i.kind == 'hold' and i.key == 'w'}, {'retreat'})      # 경로 달리기 없음
         self.assertFalse(any(i.tag in ('route', 'detour', 'sprint') for i in sent))
         ends = [d for s, k, d in self.events if k == 'retreat_end']

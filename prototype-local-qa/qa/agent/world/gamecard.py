@@ -825,6 +825,13 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                     out.append(f'{w}.retreat.heal.key: 마우스 키·enter가 아닌 비어 있지 않은 문자열이어야 함(필수)')
                 if isinstance(heal, dict) and 'max_taps' in heal:
                     pos('retreat.heal', heal, 'max_taps', True)
+                if isinstance(heal, dict) and 'tap_ms' in heal:
+                    pos('retreat.heal', heal, 'tap_ms', False)
+                at = heal.get('at_ms') if isinstance(heal, dict) else None
+                if isinstance(heal, dict) and 'at_ms' in heal and (
+                        not isinstance(at, list) or not at
+                        or not all(isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0 for t in at)):
+                    out.append(f'{w}.retreat.heal.at_ms: 양수의 비어 있지 않은 목록이어야 함(전투 시작 뒤 회복 탭 시각 ms)')
         elif name == 'loop_heading':
             offsets = sec.get('offsets_deg')
             if 'offsets_deg' in sec and (not isinstance(offsets, list) or not offsets
