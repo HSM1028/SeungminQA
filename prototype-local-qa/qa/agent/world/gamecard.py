@@ -997,6 +997,16 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                     out.append(f'{w}.combat.reticle_red: 객체여야 함')
                 else:
                     pos('combat.reticle_red', rr, 'streak', True)
+            ht = sec.get('hit_turn')
+            if ht is not None:                                  # 맞은 쪽으로 돌기(U4b): 절이 있으면 켠다
+                if not isinstance(ht, dict):
+                    out.append(f'{w}.combat.hit_turn: 객체여야 함')
+                else:
+                    pos('combat.hit_turn', ht, 'streak', True)
+                    for k in ('gap_ms', 'hold_ms', 'gain'):
+                        pos('combat.hit_turn', ht, k, False)
+                    if 'min_deg' in ht and (not _num(ht['min_deg']) or not 0 < ht['min_deg'] < 180):
+                        out.append(f'{w}.combat.hit_turn.min_deg: 0 초과 180 미만 숫자여야 함')
         elif name == 'dist_bias':
             for k in DEFAULT_MISSION['dist_bias']:
                 pos(name, sec, k, False)
@@ -1121,6 +1131,9 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
         marker = perception.get('enemy_marker') if isinstance(perception, dict) else None
         if rr is not None and not (isinstance(marker, dict) and marker.get('crosshair') is not None):
             out.append(f'{w}.combat.reticle_red: perception.enemy_marker.crosshair가 필요함(신호 reticle_state가 여기서 온다)')
+        ht = spec['combat'].get('hit_turn') if isinstance(spec['combat'], dict) else None
+        if ht is not None and not (isinstance(perception, dict) and perception.get('hit_direction') is not None):
+            out.append(f'{w}.combat.hit_turn: perception.hit_direction이 필요함(신호 hit_direction_deg가 여기서 온다)')
         fire = spec['combat'].get('fire_key') if isinstance(spec['combat'], dict) else None
         for cname, c in (controls.items() if isinstance(controls, dict) else ()):
             if fire is not None and isinstance(c, dict) and c.get('key') == fire:

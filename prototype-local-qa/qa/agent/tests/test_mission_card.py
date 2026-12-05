@@ -908,5 +908,27 @@ class ReticleRedCardTest(unittest.TestCase):
             self.assertTrue(m is None or 'reticle_red' not in m.get('combat', {}))
 
 
+class HitTurnCardTest(unittest.TestCase):
+    """12-05 Head U4b: 사이버펑크 카드의 mission.combat.hit_turn이 조회(mission())에서 그대로 나온다."""
+
+    def test_cyberpunk_card_lookup_keeps_the_clause(self):
+        c = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
+        combat = c.mission()['combat']
+        clause = combat['hit_turn']
+        self.assertEqual({k: clause[k] for k in ('min_deg', 'streak', 'gap_ms', 'hold_ms', 'gain')},
+                         {'min_deg': 60, 'streak': 2, 'gap_ms': 2000, 'hold_ms': 1200, 'gain': 1.0})
+        self.assertIsInstance(clause['note'], str)
+        self.assertIn('reticle_red', combat)                                  # 옆 절을 건드리지 않는다
+        clause['min_deg'] = 99                                                # 조회는 깊은 사본이다
+        self.assertEqual(c.mission()['combat']['hit_turn']['min_deg'], 60)
+        self.assertIsNotNone(c.hit_direction())                               # hit_direction_deg 신호는 이 지각이 낸다
+
+    def test_other_cards_have_no_hit_turn(self):
+        for game in ('arena', 'unload'):
+            c = GameCard.load(GAMES / game / 'gamecard.json')
+            m = c.mission()
+            self.assertTrue(m is None or 'hit_turn' not in m.get('combat', {}))
+
+
 if __name__ == '__main__':
     unittest.main()

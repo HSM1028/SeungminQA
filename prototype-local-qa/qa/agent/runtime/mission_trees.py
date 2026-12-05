@@ -15,6 +15,11 @@ task_mission: 과제 가지(bb.goal.type == 'mission')의 본문. 할 일이 없
   - 카드 mission.combat.reticle_red가 있으면 고립 갈매기표 교전(없으면 해골 교전) 뒤·엄폐물 돌기 앞에 조준선 빨강 발사(reticle_red_ready →
     fire_reticle_red: 전투 신호가 True인 gameplay에서 조준선 빨강이 연속 streak(기본 2)관측이고 체력 > 0·탄약 있음·재장전 대기 아님이면 해골·갈매기표 없이도
     발사 간격마다 fire_key를 탭한다, 간격 전이면 탭 없이 SUCCESS로 가지를 쥔다, 사건 fire_reticle_red, Head 12-05 U5c)를 넣는다. 절을 지우면 가지가 없다.
+  - 카드 mission.combat.hit_turn이 있으면 조준선 빨강 발사(없으면 갈매기표·해골 교전) 바로 뒤에 맞은 쪽으로 돌기(hit_turn_ready → turn_to_hit: 전투 신호가 True인
+    gameplay에서 피격 방향 호가 |각| > min_deg로 같은 부호 연속 streak관측이면 그쪽으로 가로만 돈다, gap_ms에 한 번까지, 발사 없음)와 돈 뒤 hold_ms 동안 제자리 서기
+    (hit_turn_holding → noop)를 넣는다(mission_hitturn, Head 12-05 U4b: 45차 20261205-201459 호가 등 뒤에 계속 떴는데 돌지 않아 발사 0). 엄폐물 돌기·물러나기·자리 옮기기·
+    제자리 서기보다 앞이라 서 있는 동안에도 앞의 교전·갈매기표·빨강 발사 가지는 이긴다. 서기는 엄폐물 돌기(mission_cover)도 hold_ms 동안 막는다(의도: 돈 직후 시점을 다시
+    뺏기지 않게). 절을 지우면 두 가지 모두 없다.
   - 카드 perception.enemy_marker.cover가 있으면 교전과 물러나기 사이에 엄폐물 뒤 적(갈매기표 없는 마름모) 쪽으로 돌기(cover_turn_ready →
     turn_to_cover, 쏘지 않는다)를 넣는다. mission.retreat도 있으면 combat_on과 같이 건다(전투 유지 상한 뒤에는 돌지 않는다).
   - 카드 mission.retreat.relocate가 있으면 물러나기와 제자리 서기 사이에 자리 옮기기(relocate_ready → combat_relocate: 전투 유지 중
@@ -81,6 +86,9 @@ def mission_library(card) -> dict[str, dict]:
                                   timeout(engage_ms + 500, act('engage_chevron'))))
         if spec['combat'].get('reticle_red') is not None:        # 해골·갈매기표 없이 조준선 빨강만으로 쏜다(U5c, 청록이면 조건이 거짓)
             branches.append(guard('mission_reticle_red', cond('reticle_red_ready'), act('fire_reticle_red')))
+        if spec['combat'].get('hit_turn') is not None:           # 맞은 쪽으로 돌고(U4b) 돈 뒤 잠깐 선다: 교전·빨강 발사 뒤, 나머지 전투 가지 앞
+            branches.append(guard('mission_hit_turn', cond('hit_turn_ready'), act('turn_to_hit')))
+            branches.append(guard('mission_hit_hold', cond('hit_turn_holding'), act('noop')))
         if isinstance(marker, dict) and marker.get('cover') is not None:   # 엄폐물 뒤 적 쪽으로 돌기만 한다(쏘지 않는다)
             ready = cond('cover_turn_ready')
             if 'retreat' in spec:                                  # 전투 유지 상한 뒤에는 경로 가지와 시점을 다투지 않는다

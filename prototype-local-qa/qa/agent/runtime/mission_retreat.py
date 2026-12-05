@@ -351,3 +351,5 @@ def register_retreat_leaves(registry: Any) -> None:
     register_stealth_leaves(registry)
     from agent.runtime.mission_relocate import register_relocate_leaves     # mission_relocate가 이 모듈을 가져온다
     register_relocate_leaves(registry)
+    from agent.runtime.mission_hitturn import register_hit_turn_leaves      # mission_hitturn이 mission_combat을 가져온다
+    register_hit_turn_leaves(registry)
