@@ -521,6 +521,12 @@ CARD_KEYS = {
         'ammo_empty(둘 다 0)·ammo_low(합 <= low_total)·ammo_mag_left·ammo_mag_right(두 자루 꼴만)를 낸다 '
         '(ammo()). 못 읽으면(빨간 예비만 못 읽어도) 여섯 다 None. 한 자루 꼴의 탄창 0·예비 0도 여섯 다 None(숨은 다른 자루의 탄을 알 수 없어 빈 총으로 확정하지 않는다). '
         'mission.combat이 빈 총이면 쏘지 않는 근거로 쓴다',
+    'perception.prompts':
+        '{"rect": 비율 사각형, "templates": {안내 이름: 빨강 마스크 그림(0/255, ref_width 폭 기준 크기) 또는 그 목록(모두 맞아야 일치)}, '
+        '"signals": {"in_vehicle": {"true": [안내 이름], "false": [안내 이름]}, "weapon_drawn": {같은 꼴}}(목록은 templates의 이름, 비어 있지 않고 겹치지 않는다), '
+        '"ref_width"?: 기본 1280, "red"?: [R 하한, R-G 하한, R-B 하한](셋 다 초과) 기본 [130, 60, 50], "min_pixels"?: 1 이상 정수 기본 80, "match_min"?: 0 초과 1 미만 기본 0.9} '
+        '키 안내 목록(사이버펑크 오른쪽 아래 빨간 글자 줄)을 템플릿으로 읽어 신호 in_vehicle·weapon_drawn을 낸다(prompt_hud()). 일치한 안내가 true 쪽에만 '
+        '있으면 True, false 쪽에만 있으면 False, 양쪽 다거나 없으면 None. 지각만 하며 입력을 내지 않는다',
     'perception.burn_cue':
         'perception.prompt_cue와 같은 꼴. 화상 상태 아이콘(사이버펑크: 체력 막대 오른쪽 청록 불꽃)을 찾아 신호 burn_cue·burn_cue_score·'
         'burn_cue_deny를 낸다 (burn_cue()). mission.damage가 피해 근거로 쓴다',
@@ -586,6 +592,8 @@ class Observation:
                hit_direction_deg(float|None, 피격 방향 호. 정면 0, 시계 방향 +, -180..180)  카드에 perception.hit_direction이 있을 때만,
                ammo_mag(int|None, 탄창. 두 자루면 합)·ammo_reserve(int|None, 빨간 예비)·ammo_empty(bool|None, 둘 다 0)·ammo_low(bool|None, 합 <= low_total)·
                ammo_mag_left·ammo_mag_right(int|None, 두 자루 꼴의 각 탄창. 한 자루면 None. 못 읽으면 여섯 다 None)  카드에 perception.ammo가 있을 때만,
+               in_vehicle·weapon_drawn(bool|None, 오른쪽 아래 키 안내 목록으로 본 탈것 탑승·무기 꺼냄. 안내가 없거나 서로 어긋나면 None)
+               카드에 perception.prompts가 있을 때만,
                self_motion(0..1, 카드에 perception.motion_roi가 있을 때만. 미니맵·HUD 같은 가림 영역을 뺀
                화면 변화다. 막힘·부딪힘·진행 판정은 이 값이 있으면 motion보다 먼저 쓴다).
     landmarks  {kind: {'u','v','area','width'}}. 화면에서 찾은 색 단서. u는 오른쪽이 +, v는 아래가 +(-1..1),

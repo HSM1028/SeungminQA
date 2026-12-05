@@ -346,6 +346,8 @@ def _check_perception(spec: Any, out: list[str], screen: Any = None, states: Any
         _check_hit_direction(spec['hit_direction'], out)
     if spec.get('ammo') is not None:
         _check_ammo(spec['ammo'], out, screen)
+    if spec.get('prompts') is not None:
+        _check_prompt_hud(spec['prompts'], out)
 
 
 DEFAULT_KNN = {'k': 3, 'min_confidence': 0.6}
@@ -648,6 +650,12 @@ DEFAULT_AMMO = {'ref_width': 1280, 'cyan': [110, 110, 40], 'glyph_h': [14, 26], 
                 'red_glyph_w': [3, 16], 'red_margin': 0.04, 'red_gap': 20, 'red_inner': 8}
 """perception.ammo에서 적지 않은 값. rect는 적지 않으면 screen.hud_rois.ammo다."""
 
+DEFAULT_PROMPT_HUD = {'ref_width': 1280, 'red': [130, 60, 50], 'min_pixels': 80, 'match_min': 0.9}
+"""perception.prompts에서 적지 않은 값."""
+
+PROMPT_HUD_SIGNALS = ('in_vehicle', 'weapon_drawn')
+"""perception.prompts.signals에 있어야 하는 신호 이름."""
+
 DEFAULT_COMBAT = {'on_frames': 3, 'off_frames': 10}
 """perception.combat에서 적지 않은 값."""
 
@@ -900,6 +908,49 @@ def _check_ammo(spec: Any, out: list[str], screen: Any = None) -> None:
     for k in ('low_total', 'red_gap', 'red_inner'):
         if k in spec and (not _int(spec[k]) or spec[k] < 0):
             out.append(f'{w}.{k}: 0 이상 정수여야 함')
+
+
+def _check_prompt_hud(spec: Any, out: list[str]) -> None:
+    """perception.prompts: 키 안내 목록(빨간 글자 줄)을 템플릿으로 읽는 영역·판정 값과 안내-신호 짝. rect·templates·signals는 필수."""
+    w = 'perception.prompts'
+    if not isinstance(spec, dict):
+        out.append(f'{w}: 객체가 아님')
+        return
+    if not _rect(spec.get('rect')):
+        out.append(f'{w}.rect: 비율 사각형 [x0, y0, x1, y1]이어야 함(필수)')
+    templates = spec.get('templates')
+    if not isinstance(templates, dict) or not templates:
+        out.append(f'{w}.templates: 비어 있지 않은 객체(안내 이름 -> 그림 경로)여야 함(필수)')
+        templates = {}
+    for name, path in templates.items():
+        parts = path if isinstance(path, list) else [path]
+        if not _text(name) or not parts or not all(_text(p) for p in parts):
+            out.append(f'{w}.templates.{name}: 비어 있지 않은 안내 이름과 그림 경로 문자열(또는 그 비어 있지 않은 목록)이어야 함')
+    signals = spec.get('signals')
+    if not isinstance(signals, dict) or set(signals) != set(PROMPT_HUD_SIGNALS):
+        out.append(f'{w}.signals: 키가 {"·".join(PROMPT_HUD_SIGNALS)}인 객체여야 함(필수)')
+    else:
+        for name, sides in signals.items():
+            ws = f'{w}.signals.{name}'
+            if not isinstance(sides, dict) or set(sides) != {'true', 'false'}:
+                out.append(f'{ws}: 키가 true·false인 객체여야 함')
+                continue
+            ok = True
+            for side, items in sides.items():
+                if not isinstance(items, list) or not items or not all(_text(v) and v in templates for v in items):
+                    out.append(f'{ws}.{side}: templates에 있는 안내 이름의 비어 있지 않은 목록이어야 함')
+                    ok = False
+            if ok and set(sides['true']) & set(sides['false']):
+                out.append(f'{ws}: 같은 안내가 true와 false에 함께 있으면 안 됨')
+    if 'ref_width' in spec and (not _int(spec['ref_width']) or spec['ref_width'] < 1):
+        out.append(f'{w}.ref_width: 1 이상 정수여야 함')
+    c = spec.get('red')
+    if 'red' in spec and not (isinstance(c, (list, tuple)) and len(c) == 3 and all(_int(v) and 0 <= v <= 255 for v in c)):
+        out.append(f'{w}.red: [R 하한, R-G 하한, R-B 하한] 0..255 정수 셋이어야 함')
+    if 'min_pixels' in spec and (not _int(spec['min_pixels']) or spec['min_pixels'] < 1):
+        out.append(f'{w}.min_pixels: 1 이상 정수여야 함')
+    if 'match_min' in spec and (not _num(spec['match_min']) or not 0 < spec['match_min'] < 1):
+        out.append(f'{w}.match_min: 0 초과 1 미만이어야 함')
 
 
 def _check_prompt_cue(spec: Any, out: list[str], w: str = 'perception.prompt_cue') -> None:
@@ -1647,6 +1698,16 @@ class GameCard:
         out.update(copy.deepcopy(spec))
         if 'rect' not in out:
             out['rect'] = list(self.data['screen']['hud_rois']['ammo'])
+        return out
+
+    def prompt_hud(self) -> Optional[dict]:
+        """키 안내 목록 지각 설정. perception.prompts 깊은 사본에 적지 않은 값을 DEFAULT_PROMPT_HUD로 채운다.
+        없거나 null이면 None(in_vehicle·weapon_drawn 신호를 내지 않는다)."""
+        spec = (self.data.get('perception') or {}).get('prompts')
+        if spec is None:
+            return None
+        out = copy.deepcopy(DEFAULT_PROMPT_HUD)
+        out.update(copy.deepcopy(spec))
         return out
 
     def stance(self) -> Optional[dict]:

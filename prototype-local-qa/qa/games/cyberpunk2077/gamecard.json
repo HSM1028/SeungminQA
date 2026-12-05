@@ -180,6 +180,28 @@
       "red_inner": 8,
       "note": "12-05 Head U5, A1a 의미 정정. 오른쪽 아래 탄약 HUD: 청록 세 자리는 탄창이다(쌍권총 두 자루면 '012 | 020' 왼 | 오른, 사이 빨간 막대. 치료·운전 중 한 자루만 보이면 '019'). 그 오른쪽 빨간 네 자리가 예비다(43차 20261205-185226: 0060→0040(-20)→0028(-12)→0008→0000). 청록은 ammo_digits.png(12x19, 0..9, 40~43차 프레임 22장에서 만듦), 빨강은 ammo_digits_red.png로 읽는다. 영역은 screen.hud_rois.ammo. 신호 ammo_mag(두 자루면 합)·ammo_reserve(빨간 예비)·ammo_empty(둘 다 0)·ammo_low(합이 low_total 이하)·ammo_mag_left·ammo_mag_right(두 자루 꼴만), 못 읽으면(예비만 못 읽어도) 여섯 다 None. 한 자루 꼴의 탄창 0·예비 0도 None(숨은 다른 자루를 모름). 12-06 실측: 두 자루 프레임 읽음 71~92%, 눈으로 본 표본 78장 틀림 2장(0136→736, 015→016). 이 절을 지우면 신호가 꺼진다"
     },
+    "prompts": {
+      "rect": [0.7890625, 0.6666667, 0.97265625, 0.9166666],
+      "ref_width": 1280,
+      "red": [130, 60, 50],
+      "min_pixels": 80,
+      "match_min": 0.9,
+      "templates": {
+        "draw_weapon": ["templates/prompt_draw_weapon.png", "templates/prompt_draw_word.png"],
+        "switch_camera": "templates/prompt_switch_camera.png",
+        "get_off": "templates/prompt_get_off.png",
+        "dodge_dash": "templates/prompt_dodge_dash.png",
+        "reload": "templates/prompt_reload.png",
+        "holster_weapon": "templates/prompt_holster_weapon.png",
+        "fast_attack": "templates/prompt_fast_attack.png",
+        "crouch": "templates/prompt_crouch.png"
+      },
+      "signals": {
+        "in_vehicle": {"true": ["get_off", "switch_camera", "holster_weapon"], "false": ["dodge_dash", "crouch"]},
+        "weapon_drawn": {"true": ["reload", "fast_attack", "holster_weapon"], "false": ["draw_weapon"]}
+      },
+      "note": "12-06 A1b(지각만). 오른쪽 아래 빨간 키 안내 목록(1280 기준 x 1010~1245, y 480~660). 템플릿(prompt_*.png)은 1280x720 기준 프레임에서 잘라 낸 빨강 마스크(0/255). 빨강(R>130, R-G>60, R-B>50) 화소가 80 미만이면 일치 없음, 마스크와 템플릿을 3x3 가우시안으로 흐려 TM_CCOEFF_NORMED 0.90 이상을 일치로 본다. 시제품 실프레임 3370장: 틀린 일치 최고 0.87, 밝은 배경의 흐린 진짜 글자 0.88~0.89는 놓쳐 None. draw_weapon은 전체 그림과 앞 낱말 'Draw' 그림이 모두 맞아야 한다(전체만으로는 'Cycle Weapon'이 0.926까지 맞음. 12-06 표본에서 두 그림 낮은 쪽: Cycle Weapon 63장 최고 0.888, Draw Weapon 보행 94장 모두 0.90 이상, 총을 든 보행 878장 최고 0.851). Dodge/Dash·Crouch가 맞은 보행 826장에서 holster_weapon 최고 0.858. 일치한 안내의 아래 끝은 y 611까지. 신호 in_vehicle·weapon_drawn(짝은 signals, 양쪽 다 맞거나 없으면 None). 이 절을 지우면 신호가 꺼진다"
+    },
     "hp_number": {
       "rect": [0.192, 0.045, 0.24, 0.085],
       "template": "templates/hp_digits.png",
