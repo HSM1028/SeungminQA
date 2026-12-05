@@ -23,7 +23,7 @@ MIN_WINDOWS = 10   # 구간 표: 창이 이보다 적으면 '판정 불가'(시�
 _NS = 1_000_000_000
 _NOT_RUN = 'NOT_RUN'
 _NEW_SIGNATURE = '새 후보'                     # R1 서명 전
-_PERF_KINDS = ('frame_hitch', 'stutter', 'memory_growth', 'long_loading')
+_PERF_KINDS = ('frame_hitch', 'stutter', 'memory_growth', 'handle_growth', 'long_loading')
 _INPUT_EVENTS = ('intent', 'input_sent', 'input_released')
 _SITUATION_KINDS = frozenset(('pose_est', 'observation', 'subtree_enter', 'subtree_exit', 'objective_start',
                               'objective_done', 'objective_blocked'))
@@ -53,6 +53,7 @@ DETECTORS = [
      ('frame_hitch',)),
     ('StutterDetector', '스터터', 'perf', ('session_start', 'belief_change', 'perf_frame'), ('stutter',)),
     ('MemoryGrowthDetector', '메모리 증가', 'perf', ('belief_change', 'perf_sys'), ('memory_growth',)),
+    ('HandleGrowthDetector', '핸들 증가', 'perf', ('belief_change', 'perf_sys'), ('handle_growth',)),
     ('LongLoadingDetector', '긴 로딩', 'perf', ('belief_change',), ('long_loading',)),
 ]
 _KIND_LABEL = {kind: label for _, label, _, _, kinds in DETECTORS for kind in kinds}
@@ -605,6 +606,7 @@ def _evidence(kind, d: dict) -> str | None:
         'frame_hitch': lambda: f"ft_max {f('ft_max')} ms > 문턱 {f('limit_ms')} ms",
         'stutter': lambda: f"튄 프레임 비율 {f('share')} ≥ 0.02",
         'memory_growth': lambda: f"분당 {f('slope_mb_per_min')} MB",
+        'handle_growth': lambda: f"핸들 분당 {f('slope_per_min')}개",
         'long_loading': lambda: f"{f('loading_ms')} ms > {f('limit_ms')} ms",
         'black_screen': lambda: f"화면 밝기 {f('dark')}의 어두운 화면이 {f('dark_s')}초",
         'terrain_stuck': lambda: f"끼임 복구에 {f('ms')} ms",
