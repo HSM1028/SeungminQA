@@ -10,6 +10,8 @@ task_mission: 과제 가지(bb.goal.type == 'mission')의 본문. 할 일이 없
     빠져나가기(breakaway_ready → combat_breakaway: 같은 목표에서 전투 뒤 사망이 deaths번 이어진 뒤의 전투마다 180도 돌아 run_ms 달린다,
     mission_breakaway)를 넣는다. 전투 신호가 켜진 동안 task_mission이 이겨
     route의 경로 달리기·우회가 돌지 않는다(27차 20261205-091606 253~256·258~260초에 무기를 넣은 채 적에게 달려가 죽었다).
+  - 카드 mission.stealth가 있으면 맨 앞에 웅크리기(crouch_due → tap_crouch: 같은 목표에서 진 전투가 deaths번 이어진 뒤 목숨마다
+    gameplay가 settle_ms 이어지면 전투 밖에서 key를 한 번 탭한다, mission_stealth)를 넣는다. 늘 FAILURE다.
   - 카드 mission.damage가 있으면 피해 반사(bb.damage_reflex.active, mission_damage.DamageReflex) 동안 뒤로 물러나(back_ms)
     150~180도 돌아서고 잠깐 선 뒤 걷는다(forward_ms). 반사는 전투 신호가 꺼졌을 때만 켜지니 전투 가지와 겹치지 않는다.
     안내·대화 유지 가지보다 앞이라 대화 유지 중에 불이 붙어도 반사가 이긴다.
@@ -47,6 +49,8 @@ def mission_library(card) -> dict[str, dict]:
     if not spec:
         return {}
     branches = []
+    if 'stealth' in spec:                                     # tap_crouch는 늘 FAILURE라 뒤 가지(경로 따라가기)를 끊지 않는다
+        branches.append(guard('mission_crouch', cond('crouch_due'), act('tap_crouch')))
     if 'combat' in spec:
         branches.append(guard('mission_pitch', cond('pitch_restore_pending'), act('restore_pitch')))
         engage_ms = spec['combat'].get('engage_ms', COMBAT_ENGAGE_MS)

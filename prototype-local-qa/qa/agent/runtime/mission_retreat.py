@@ -319,3 +319,5 @@ def register_retreat_leaves(registry: Any) -> None:
     registry.register_action('combat_retreat', CombatRetreat)
     from agent.runtime.mission_breakaway import register_breakaway_leaves   # mission_breakaway가 이 모듈을 가져오므로 늦게 가져온다
     register_breakaway_leaves(registry)
+    from agent.runtime.mission_stealth import register_stealth_leaves       # 같은 까닭(mission_combat을 가져온다)
+    register_stealth_leaves(registry)

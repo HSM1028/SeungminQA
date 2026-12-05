@@ -29,6 +29,7 @@ from agent.runtime.mission_leaves import register_mission_leaves
 from agent.runtime.mission_steer import register_marker_leaves
 from agent.runtime.mission_monitor import MissionMonitor
 from agent.runtime.mission_breakaway import DeathStreak, death_streak_enabled
+from agent.runtime.mission_stealth import StealthFilter, StealthMode, blocked_keys, stealth_enabled
 from agent.runtime.mission_damage import DamageReflex, damage_reflex_enabled
 from agent.runtime.mission_talk import TalkHold, talk_hold_enabled
 from agent.runtime.mission_trees import mission_library
@@ -174,6 +175,10 @@ class Agent:
         self.damage_reflex = DamageReflex(card, emit) if damage_reflex_enabled(card) else None
         # 전투 뒤 사망을 세어 combat_death를 내고, mission.retreat.breakaway가 있으면 이어진 사망 뒤 bb.breakaway를 켠다. mission.retreat이 있을 때만
         self.death_streak = DeathStreak(card, emit) if death_streak_enabled(card) else None
+        # 같은 목표에서 진 전투가 이어지면 다음 목숨부터 bb.stealth를 켠다(웅크리기 탭, 전투 밖 달리기 막기). mission.stealth가 있을 때만
+        self.stealth = StealthMode(card, emit) if stealth_enabled(card) else None
+        self.tick_actuator = (StealthFilter(self.actuator, self.bb, blocked_keys(card))
+                              if self.stealth is not None else self.actuator)
         self.slm = SlmBridge(advisor, card, emit, subtree_ok=self.subtrees.ok)
         # 지도(구조형 월드모델의 공간 부분). 게임 카드에 map이 있고 월드모델을 켰을 때만 만든다.
         # 자기 입력으로 자세를 추정하고, 다닌 곳을 노드와 방향 칸으로 남긴다. 틱 스레드만 만진다
@@ -369,7 +374,7 @@ class Agent:
             except Exception as exc:              # noqa: BLE001
                 self.monitor_errors += 1
                 self.last_monitor_error = f'{type(exc).__name__}: {exc}'
-        ctx = TickContext(self.bb, snap, now, self.actuator, self.emit, self.services)
+        ctx = TickContext(self.bb, snap, now, self.tick_actuator, self.emit, self.services)
         status = self.tree.tick(ctx)
 
         end = self.clock()
@@ -406,6 +411,8 @@ class Agent:
             self.damage_reflex.update(snap, now, self.bb)
         if self.death_streak is not None:             # 감시자 뒤: 같은 틱의 bb.combat_since_ns·objective를 본다
             self.death_streak.update(snap, now, self.bb)
+        if self.stealth is not None:                  # DeathStreak 뒤: 같은 틱의 bb.breakaway.deaths를 본다
+            self.stealth.update(snap, now, self.bb)
         # heading을 먼저 돌린다: 같은 틱에 낸 유효한 heading 편향을 DistBias가 보고 양보한다(버려질 dist 편향·사건을 안 낸다)
         if self.loop_heading is not None:
             self.loop_heading.update(snap, now, self.bb, last_look_ns=getattr(self.actuator, 'last_look_ns', None))
@@ -494,6 +501,8 @@ class Agent:
             'talk_hold': self.talk_hold.stats() if self.talk_hold is not None else None,
             'damage_reflex': self.damage_reflex.stats() if self.damage_reflex is not None else None,
             'breakaway': self.death_streak.stats() if self.death_streak is not None else None,
+            'stealth': ({**self.stealth.stats(), 'dropped': self.tick_actuator.dropped}
+                        if self.stealth is not None else None),
             'dist_bias': self.dist_bias.stats() if self.dist_bias is not None else None,
             'loop_heading': self.loop_heading.stats() if self.loop_heading is not None else None,
         }
