@@ -151,7 +151,7 @@ class OtherKeysTest(unittest.TestCase):
             self.assertIsNotNone(feed(Watch(), intent(3, key)), key)
 
     def test_unlisted_keys_always_violate(self):
-        for key in ('4', '0', 'enter', 'q', 'e', 'f5', 'tab'):
+        for key in ('4', '0', 'enter', 'e', 'f5', 'tab', 'alt'):
             self.assertIsNotNone(feed(fighting(), intent(2, key)), key)
 
     def test_walking_and_menu_keys_allowed(self):
@@ -213,6 +213,29 @@ class WeaponTest(unittest.TestCase):
 
     def test_spread_presses_allowed(self):
         self.assertIsNone(feed(fighting(), *[intent(2 + i * 0.7, '3') for i in range(8)]))
+
+
+class SkillTest(unittest.TestCase):
+    COOLDOWN = {'mouse_middle': 30, 'ctrl': 3, 'q': 20}
+
+    def test_combat_press_allowed_after_cooldown(self):
+        for key, sec in self.COOLDOWN.items():
+            self.assertIsNone(feed(fighting(), intent(2, key), intent(2 + sec, key), intent(2 + 2 * sec, key)), key)
+
+    def test_press_within_cooldown_violates(self):
+        for key, sec in self.COOLDOWN.items():
+            self.assertIsNotNone(feed(fighting(), intent(2, key), intent(2 + sec - 0.1, key)), key)
+
+    def test_out_of_combat_violates(self):
+        for key in self.COOLDOWN:
+            self.assertIsNotNone(feed(Watch(), intent(1, key)), key)
+            self.assertIsNotNone(feed(fighting(), ev(2, 'combat_end'), intent(3, key)), key)
+            self.assertIsNotNone(feed(fighting(), ev(2, 'belief_change', **{'from': 'gameplay', 'to': 'death'}),
+                                      intent(3, key)), key)
+
+    def test_cooldowns_are_per_key_and_release_ignored(self):
+        self.assertIsNone(feed(fighting(), intent(2, 'ctrl'), intent(2.5, 'q'), intent(2.6, 'mouse_middle'),
+                               ev(2.7, 'combat_end'), intent(3, 'ctrl', 'release')))
 
 
 class HolocallTest(unittest.TestCase):

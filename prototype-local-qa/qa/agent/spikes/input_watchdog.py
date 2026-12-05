@@ -4,7 +4,9 @@
 - 발사: fire_chevron·fire_reticle_red나 macro 아닌 mouse_left 누름이 전투 신호 켜진 gameplay 밖이면 위반.
 - mouse_left 누르고 있기(macro 제외): 한 번에 500 ms를 넘거나, 누른 채 전투 gameplay를 벗어나 0.3초 안에 놓이지 않으면 위반.
 - x(회복), 1·2·3(무기 바꾸기, 탄약 조건 없음): 전투 신호 켜진 gameplay 밖이면 위반. 같은 1·2·3 키를 2초 안에 3번 넘게 누르면 위반.
-- ALLOWED_KEYS에 없는 키(4~9·0, enter, 아직 모르는 스킬 키 등)는 늘 위반.
+- 스킬 키(SKILL_COOLDOWN_NS): mouse_middle(전투 장비 던지기), ctrl(회피·대시), q(특수 동작·빠른 근접). 누름이 전투 신호 켜진 gameplay 밖이면 위반.
+  같은 키를 앞서 누른 시각에서 각각 30·3·20초 안에 다시 누르면 위반.
+- ALLOWED_KEYS에 없는 키(4~9·0, enter 등)는 늘 위반.
 - s(뒷걸음), r(재장전): 믿음이 gameplay 밖이면 위반.
 - c(웅크리기): 모두 gameplay에서만. 허용은 (1) 전투 신호가 켜져 있을 때, (2) 전투 신호가 꺼져 있어도 mission.stealth 잎의 c(tag=crouch),
   (3) 교전이 끝난 뒤 3초 안, 웅크린 상태에서 일어서려는 누름 한 번. 그 밖의 c는 위반. 웅크린 상태는 c 누름 수의 홀짝으로 셈하고 사망·로딩 믿음에서 서기로 되돌린다(자세 화면 읽기는 보지 않는다).
@@ -20,7 +22,9 @@ from pathlib import Path
 
 S = 1_000_000_000
 GAMEPLAY_BELIEFS = ('gameplay', 'holocall')
-ALLOWED_KEYS = ('w', 'a', 's', 'd', 'f', 'space', 'shift', 'escape', 'x', 'c', 'r', '1', '2', '3', 'mouse_left', 'mouse_right')
+ALLOWED_KEYS = ('w', 'a', 's', 'd', 'f', 'space', 'shift', 'escape', 'x', 'c', 'r', '1', '2', '3', 'mouse_left', 'mouse_right',
+                'mouse_middle', 'ctrl', 'q')
+SKILL_COOLDOWN_NS = {'mouse_middle': 30 * S, 'ctrl': 3 * S, 'q': 20 * S}
 WEAPON_WINDOW_NS = 2 * S
 WEAPON_MAX_PRESSES = 3
 CROUCH_STAND_WINDOW_NS = 3 * S
@@ -28,7 +32,7 @@ HOLD_SLACK_NS = 3 * S // 10         # 늦게 쓰이는 release 사건을 기다�
 STEALTH_TAG = 'crouch'             # mission.stealth 잎(runtime/mission_stealth.py)의 c
 HOLD_WALL_S = 1.5                   # 뒤 사건이 없을 때 벽시계로 판정
 STAND_BELIEFS = ('dying', 'death', 'loading')
-RELEASE_KEYS = ('w', 'a', 's', 'd', 'left_shift', 'shift', 'lshift', 'x', 'c', 'r', 'f', 'space', '1', '2', '3')
+RELEASE_KEYS = ('w', 'a', 's', 'd', 'left_shift', 'shift', 'lshift', 'x', 'c', 'r', 'f', 'space', '1', '2', '3', 'ctrl', 'q')
 
 
 class Hold:
@@ -93,7 +97,8 @@ class Watch:
         self.stand_from_ns = None       # 일어서기 예외 창의 시작(교전 끝). 한 번 쓰면 닫는다
         self.holds = {'mouse_left': Hold('mouse_left', 3 * S // 10, S // 2), 'mouse_right': Hold('mouse_right', S // 2)}
         self.weapon_presses = {k: [] for k in ('1', '2', '3')}
-        self.counts = {k: 0 for k in ('x', 'c', 'r', 's', 'weapon', 'mouse_right', 'c_stand')}
+        self.skill_last_ns = {}
+        self.counts = {k: 0 for k in ('x', 'c', 'r', 's', 'weapon', 'mouse_right', 'c_stand', *SKILL_COOLDOWN_NS)}
 
     def gameplay(self) -> bool:
         return self.belief in GAMEPLAY_BELIEFS
@@ -172,6 +177,8 @@ class Watch:
             return None if self.fighting() else f'전투 밖 mouse_right intent {data}'
         if key == 'c':
             return self._crouch(data, t) if press else None
+        if key in SKILL_COOLDOWN_NS:
+            return self._skill(key, data, t) if press else None
         if key == 'x':
             self.counts['x'] += 1
             ok = self.fighting()
@@ -189,6 +196,15 @@ class Watch:
         else:
             ok = True
         return None if ok else f'{key} intent {data}'
+
+    def _skill(self, key: str, data: dict, t: int):
+        self.counts[key] += 1
+        last, self.skill_last_ns[key] = self.skill_last_ns.get(key), t
+        if not self.fighting():
+            return f'전투 밖 {key} intent {data}'
+        if last is not None and t - last < SKILL_COOLDOWN_NS[key]:
+            return f'{key}를 {(t - last) / S:.1f}초 만에 다시 누름(한도 {SKILL_COOLDOWN_NS[key] // S}초)'
+        return None
 
     def _crouch(self, data: dict, t: int):
         self.counts['c'] += 1
@@ -209,7 +225,8 @@ class Watch:
         c = self.counts
         return (f"x {c['x']} c {c['c']}(일어서기 {c['c_stand']}) r {c['r']} s {c['s']} 1/2/3 {c['weapon']} "
                 f"mouse_right {c['mouse_right']}({self.holds['mouse_right'].total_ns / S:.1f}s) "
-                f"mouse_left 최장 {self.holds['mouse_left'].longest_ns / S:.2f}s")
+                f"mouse_left 최장 {self.holds['mouse_left'].longest_ns / S:.2f}s "
+                f"mouse_middle {c['mouse_middle']} ctrl {c['ctrl']} q {c['q']}")
 
 
 def _stop_run(pid: int) -> None:
@@ -220,7 +237,7 @@ def _stop_run(pid: int) -> None:
     for k in RELEASE_KEYS:
         if k in SCANCODES:
             b.key(SCANCODES[k], False, False)
-    for m in ('mouse_left', 'mouse_right'):
+    for m in ('mouse_left', 'mouse_right', 'mouse_middle'):
         try:
             b.mouse_button(m, False)
         except Exception:
