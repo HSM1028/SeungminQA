@@ -56,6 +56,7 @@ retreat_open이 RETREAT_OPEN_MIN(0.4)보다 크면 고정 180도 대신 그 각�
 지금 전투와 다르면 새 전투로 보고 0부터 센다. running은 물러나기가 도는 중이라는 표시다: 그동안 retreat_ready는 상한·프레임
 신선도를 다시 보지 않는다(세 번째 물러나기가 시작 틱에 수를 3으로 올리자 다음 틱 가드가 끊어 180도 돈 채로 서는 일을 막는다).
 안전 규칙: 무기 꺼내기 탭은 mission_combat과 같은 조건(신호 combat이 True 그 자체이고 게임 화면)일 때만 보낸다.
+차량 확정(mission_gate.trigger_block 'in_vehicle', 12-06 Head U12) 중에는 보내지 않고 꺼낸 것으로 치지도 않는다(내린 뒤 꺼낸다).
 카드에 mission.retreat이나 mission_combat의 설정(mission.combat·perception.enemy_marker·perception.combat)이 없으면 조건은
 거짓이고 행동은 FAILURE이다.
 """
@@ -69,6 +70,7 @@ from agent.runtime.leaves import _key, _send_look, look_units
 from agent.runtime.mission_combat import _can_fire, _config, _finite, _frame_fresh, _signals, enemy_engageable
 from agent.runtime.mission_crouch import stand_before_move
 from agent.runtime.mission_firehold import fire_hold_enabled, note_tap, pressing
+from agent.runtime.mission_gate import trigger_block
 
 SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
 
@@ -92,6 +94,10 @@ def _spec(ctx) -> Optional[dict]:
     if not isinstance(spec, dict) or _config(ctx) is None:
         return None
     return spec
+
+
+REDRAW_MS = 2000                                       # 넣은 무기를 다시 꺼내기까지 앞 탭 뒤 기다림(확정에 두 관측이 든다)
+DRAW_MAX = 3                                           # 한 전투의 꺼내기 탭 상한
 
 
 def _episode(ctx) -> Optional[int]:
@@ -138,19 +144,30 @@ def combat_on(ctx) -> bool:
 
 
 def weapon_draw_pending(ctx) -> bool:
-    """전투 중이고 이 전투에서 아직 무기 꺼내기 탭을 보내지 않았다."""
+    """전투 중이고 무기 꺼내기 탭을 보낼 때다(_draw_due)."""
     episode = _episode(ctx)
-    return combat_on(ctx) and episode is not None and not _state(ctx, episode)['drawn']
+    return combat_on(ctx) and episode is not None and _draw_due(ctx, _state(ctx, episode))
+
+
+def _draw_due(ctx, state: dict) -> bool:
+    """아직 안 꺼냈거나, 무기를 넣은 것이 확정(holstered)이고 앞 탭 뒤 REDRAW_MS가 지났고 이 전투의 탭이 DRAW_MAX 미만이다."""
+    if not state['drawn']:
+        return True
+    last = state.get('draw_ns')
+    return (trigger_block(ctx) == 'holstered' and state.get('draws', 0) < DRAW_MAX
+            and (not _finite(last) or (ctx.now_ns - last) / 1e6 >= REDRAW_MS))
 
 
 def draw_weapon(ctx) -> Status:
-    """fire_key를 한 번 탭한다(무기를 넣고 있으면 꺼내고, 들고 있으면 한 발 쏜다). 이 전투에서는 다시 하지 않는다."""
+    """fire_key를 한 번 탭한다(무기를 넣고 있으면 꺼내고, 들고 있으면 한 발 쏜다). 넣은 것이 확정될 때만 다시 한다(_draw_due)."""
     episode = _episode(ctx)
     if not combat_on(ctx) or episode is None:
         return FAILURE
+    if trigger_block(ctx) == 'in_vehicle':             # 차 위에서는 누르지 않는다. 넣은 무기(holstered)는 이 탭으로 꺼낸다(U12)
+        return FAILURE
     state = _state(ctx, episode)
-    state['drawn'] = True
-    ctx.bb.set('combat_retreat', state)                # 보내기가 거절돼도 되풀이하지 않는다
+    state.update(drawn=True, draws=state.get('draws', 0) + 1, draw_ns=ctx.now_ns)
+    ctx.bb.set('combat_retreat', state)                # 보내기가 거절돼도 바로 되풀이하지 않는다
     cfg = _config(ctx)
     if pressing(ctx):                                  # 연사 누름 중이면 무기는 나와 있다: 탭은 누름의 기한만 늘린다
         return FAILURE

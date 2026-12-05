@@ -8,7 +8,8 @@
 Intent('hold', key=fire_key, ms=ms, tag='fire') 한 번이고 다시 보내지 않는다(같은 키의 hold는 기한을 늘린다). 구동기는 ms 뒤에 스스로 놓는다.
 
 fire_hold_guard는 누르는 중이면 매 틱 확인해 다음 순서로 처음 걸리는 이유가 있으면 release를 보내고 사건 fire_hold{ms, reason}를 낸다:
-combat_off(신호 combat이 True 아님), not_gameplay, dead(체력 죽음), ammo_empty(탄약 없음이나 재장전 대기), cyan, unknown(조준선이 red 아님),
+combat_off(신호 combat이 True 아님), not_gameplay, dead(체력 죽음), ammo_empty(탄약 없음이나 재장전 대기), in_vehicle·holstered(입력 안전 문
+mission_gate.trigger_block, U12), cyan, unknown(조준선이 red 아님),
 lost(교전 잎이 시작한 누름인데 지금 관측에 해골도 갈매기표도 없음), max(ms 경과: 구동기가 이미 놓았지만 release를 보낸다).
 교전 잎의 끝·halt는 engage_end로 놓는다(다른 교전 잎이 넘겨받은 경우는 건드리지 않는다). ms는 실제 누른 시간(절의 ms를 넘지 않는다).
 누르는 동안 bb.combat_fire_ns를 지금으로 갱신한다(자리 옮기기의 진척 시각, 단발 탭의 간격도 놓은 때부터 센다).
@@ -27,6 +28,7 @@ from numbers import Real
 from typing import Any, Optional
 
 from agent.contracts import Intent, Status
+from agent.runtime.mission_gate import trigger_block
 
 FAILURE = Status.FAILURE
 
@@ -111,6 +113,9 @@ def _stop_reason(ctx, state: dict) -> Optional[str]:
         return 'dead'
     if _ammo_empty(ctx) or _ammo_reloading(ctx):
         return 'ammo_empty'
+    blocked = trigger_block(ctx)
+    if blocked is not None:
+        return blocked
     reticle = signals.get('reticle_state')
     if reticle == 'cyan':
         return 'cyan'
