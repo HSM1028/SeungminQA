@@ -95,11 +95,12 @@ class Agent:
                  hz: float = 10.0, inline_perception: bool = False, seed: int = 0,
                  world_model: bool = True, goal: Optional[Mapping[str, Any]] = None,
                  ocr: Any = None, depth: Any = None, place: Any = None, marker_ocr: Any = None,
-                 prior: Optional[Mapping[str, Any]] = None) -> None:
+                 prior: Optional[Mapping[str, Any]] = None, strategy: Any = None) -> None:
         """depth: 화면 탐색(map.explorer가 visual)이거나 월드모델을 켜고 카드에 perception.depth 절이 있을 때의 깊이 지각. None이면 카드로 스스로 만들고,
         False면 만들지 않고, 객체면 그것을 쓴다(start·stop·stats·available을 가진 것). 그 밖의 구성에서는 쓰지 않는다.
         place: 돌아온 곳 확인(map.loop)을 켠 카드일 때의 장소 지각. depth와 같은 규약이고,
         지도나 map.loop가 없으면 객체를 받아도 쓰지 않는다.
+        strategy: 사망 뒤 전략 전환(mission_strategy.StrategyRunner). 감시자 맨 뒤에서 부르고 services['card']를 바꿀 수 있다.
         prior: prior.load가 돌려준 지난 실행의 표지 문서. 표지 기억이 만들어졌을 때만, 카드에 있는 종류만 미리 채운다."""
         self.card = card
         self.clock = clock
@@ -181,6 +182,8 @@ class Agent:
         self.loop_heading = LoopHeading(card, emit) if loop_heading_enabled(card) else None
         # 위층 목표 아이콘 아래 맴돌이를 재고 벗어나기 구간을 낸다. mission.upper_escape와 perception.quest_marker가 있을 때만
         self.upper_escape = UpperEscape(card, emit) if upper_escape_enabled(card) else None
+        # 같은 목표의 사망이 쌓이면 사망·메뉴 화면에서 전략을 고른다(session이 카드 mission.strategy가 켜졌을 때만 만든다)
+        self.strategy = strategy
         # 대화를 시작한 뒤(안내·선택 F, 대화 화면) 목표가 바뀌거나 대화 표시 없이 idle_ms가 지날 때까지 bb.talk_hold를 켠다. mission.talk_hold가 있을 때만
         self.talk_hold = TalkHold(card, emit) if talk_hold_enabled(card) else None
         # 전투가 아닌 gameplay에서 피해(화상 아이콘, 체력 막대 등장)를 입으면 잠깐 bb.damage_reflex를 켠다. mission.damage가 있을 때만
@@ -435,6 +438,8 @@ class Agent:
             self.dist_bias.update(snap, now, self.bb)
         if self.upper_escape is not None:
             self.upper_escape.update(snap, now, self.bb, look_total=getattr(self.actuator, 'look_dx_total', None))
+        if self.strategy is not None:                 # 맨 뒤: 예외가 나도 앞 감시자는 돈다
+            self.strategy.update(snap, now, self.bb, self.services)
 
     # ------------------------------------------------------------ 실행
 
@@ -529,4 +534,5 @@ class Agent:
             'dist_bias': self.dist_bias.stats() if self.dist_bias is not None else None,
             'loop_heading': self.loop_heading.stats() if self.loop_heading is not None else None,
             'upper_escape': self.upper_escape.stats() if self.upper_escape is not None else None,
+            'strategy': self.strategy.stats() if self.strategy is not None else None,
         }

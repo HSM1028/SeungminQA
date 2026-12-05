@@ -78,6 +78,8 @@ EVENT_KINDS = frozenset({
     'loop_heading_exhausted', 'loop_heading_rearm', 'loop_heading_stall',
     # 위층 목표 맴돌이 벗어나기(UpperEscape)
     'upper_escape_start', 'upper_escape_seg', 'upper_escape_end', 'upper_unstick',
+    # 사망 뒤 전략 전환(agent.runtime.mission_strategy)
+    'strategy_choice', 'strategy_reset',
     # 컷신 건너뛰기 효과 없음: 분류 의심(gameplay 행동 트리에 제어를 넘긴다)
     'cutscene_skip_ineffective',
     # 타임라인 자체
@@ -147,6 +149,8 @@ EVENT_DATA = {
     'engage_start': 'yaw, pitch, count',                   # engage_enemy가 교전을 시작했다(src bt). yaw·pitch는 도, count는 보인 적 수
     'engage_end': 'ms, shots, reason, by',                 # reason: budget|lost|combat_off|refused|halted|cyan (src bt). by는 halted일 때만: 닫힌 가드 절 이름 또는 preempted(mission_combat)
     'route_bias_set': 'id, src, deg, reason, m, ref_m',    # DistBias(src mission)가 bb.route_bias를 냈다. reason: closer(deg 0, 계속)|farther(deg 180, 돌아서기). m은 확정 거리, ref_m은 직전 기준
+    'strategy_choice': 'objective, candidates, chosen, by, why, ms',  # src strategy. by model|fallback, why ok|rejected|deadline|not_ready|no_model, ms는 답이 있으면 모델 시간, 없으면 물은 뒤 지난 시간
+    'strategy_reset': 'objective, from',                   # 새 목표의 사망으로 원래 카드로 되돌렸다. from은 버린 전략 이름
     'upper_escape_start': 'n, stalled_ms, m, close',  # UpperEscape(src mission)가 벗어나기를 켰다. m은 정체 동안의 최저 확정 거리(못 읽었으면 null), close는 고리 아이콘 근거가 있었는지
     'upper_escape_seg': 'n, seg, offset',  # 벗어나기의 새 방향 구간. offset은 그때 시점 기준 각도(오른쪽 +)
     'upper_escape_end': 'n, reason',  # 벗어나기 끝(reason timeout|reset: 죽음·로딩)

@@ -718,6 +718,7 @@ DEFAULT_PROMPT_CUE = {'gt': 0.7, 'ref_width': 1280, 'deny_gt': 0.1}
 
 DEFAULT_MISSION = {
     'threat': {},                                 # 위협 대응 제어기(D60). 값과 검사는 agent.control.threat가 갖는다
+    'strategy': {},                               # 사망 뒤 전략 전환(D60). 검사는 agent.slm.strategy가 갖는다
     'prompt': {'min_chars': 3, 'fresh_ms': 1500, 'retry_ms': 1500, 'tries': 2, 'block_ms': 60000},
     'quest': {'stable_reads': 2, 'min_change': 0.25, 'min_chars': 6},
     'choice': {'cooldown_ms': 1200, 'repeat_max': 4},
@@ -1302,6 +1303,22 @@ def _check_threat(sec: dict, out: list[str]) -> None:
             out.append(f'mission.threat: 검사할 수 없음({type(e).__name__}: {e})')
 
 
+def _check_strategy(sec: dict, mission: dict, out: list[str]) -> None:
+    """mission.strategy: 검사는 agent.slm.strategy의 check(section, mission)에 맡긴다(덮어쓰기 허용 목록 포함). 그 모듈이
+    없으면 enabled의 꼴만 보고, 모듈 없이 켠 카드는 거부한다."""
+    if 'enabled' in sec and not isinstance(sec['enabled'], bool):
+        out.append('mission.strategy.enabled: true 또는 false여야 함')
+    try:
+        from agent.slm.strategy import check
+        out.extend(f'mission.strategy{p}' for p in check(sec, mission))
+    except Exception as e:                  # 카드 검증은 어떤 입력에도 예외를 내지 않는다
+        if isinstance(e, ModuleNotFoundError) and e.name in ('agent.slm', 'agent.slm.strategy'):
+            if sec.get('enabled') is True:
+                out.append('mission.strategy.enabled: 전략 모듈(agent.slm.strategy)이 없음')
+        else:
+            out.append(f'mission.strategy: 검사할 수 없음({type(e).__name__}: {e})')
+
+
 def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: list[str]) -> None:
     """mission 섹션(선택). prompt·quest·choice·marker·combat·dist_bias·loop_heading·talk_hold·damage·retreat·stealth 중 하나 이상. roi는 screen.text_rois에, control은 controls의 null 아닌 조작에 있어야 한다."""
     w = 'mission'
@@ -1502,6 +1519,8 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
             _check_mission_skill(sec, ctl, perception, out)
         elif name == 'threat':
             _check_threat(sec, out)
+        elif name == 'strategy':
+            _check_strategy(sec, spec, out)
         elif name == 'safety_gate':                             # 입력 안전 문(U12): 절이 있으면 켠다
             for k in ('after_combat_ms', 'threat_ms', 'stale_ms', 'unknown_rest_ms'):
                 pos(name, sec, k, False)

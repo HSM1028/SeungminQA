@@ -112,6 +112,91 @@ class GateTests(unittest.TestCase):
             st.StrategyGate(OPTIONS).apply('fly')
 
 
+MISSION = {'retreat': {'max_retreats': 3, 'run_ms': 3500, 'breakaway': {'near_m': 80}}, 'crouch': {'key': 'c', 'hp_below': 100},
+           'stealth': {'key': 'c', 'deaths': 0}, 'threat': {'enabled': False}}
+
+
+def clause(overlay=None, **extra):
+    """옵션 둘짜리 올바른 절. overlay는 첫 옵션의 것."""
+    first = {'retreat': {'max_retreats': 1}} if overlay is None else overlay
+    return {'enabled': True, 'options': {'rush': {'describe': 'sprint', 'overlay': first},
+                                         'cover': {'describe': 'cover', 'overlay': {}}}, **extra}
+
+
+class CheckTests(unittest.TestCase):
+    def test_valid_clauses_have_no_problem(self):
+        full = clause({'retreat': {'max_retreats': 1, 'breakaway': {'near_m': 150, 'gap_ms': 10000, 'max_per_combat': 3,
+                                                                    'hp_hits': 1, 'min_deaths': 1}}}, need=2, deadline_ms=15000)
+        for good in (None, {}, full, clause({'retreat': {'breakaway': None}}), {'enabled': False}):
+            self.assertEqual(st.check(good, MISSION), [], good)
+
+    def test_overlay_outside_the_allow_list(self):
+        for overlay, where in (
+                ({'stealth': {'deaths': 0}}, 'stealth'),
+                ({'threat': {'enabled': True}}, 'threat'),
+                ({'retreat': {'run_ms': 100}}, 'retreat.run_ms'),
+                ({'retreat': {'breakaway': {'run_ms': 100}}}, 'retreat.breakaway.run_ms'),
+                ({'retreat': None}, 'retreat'),
+                ({'retreat': {'max_retreats': None}}, 'retreat.max_retreats'),
+                ({'crouch': {'hp_below': 150}}, 'crouch'),
+                ({'retreat': {'breakaway': {'near_m': None}}}, 'retreat.breakaway.near_m'),
+                ({'retreat': {'max_retreats': 0}}, 'retreat.max_retreats'),
+                ({'retreat': {'max_retreats': 1.5}}, 'retreat.max_retreats'),
+                ({'retreat': {'max_retreats': True}}, 'retreat.max_retreats'),
+                ({'retreat': {'breakaway': 3}}, 'retreat.breakaway'),
+                ({'retreat': {'breakaway': {'gap_ms': 0}}}, 'retreat.breakaway.gap_ms'),
+                ({'retreat': {'breakaway': {'hp_hits': 1.5}}}, 'retreat.breakaway.hp_hits')):
+            problems = st.check(clause(overlay), MISSION)
+            self.assertEqual(len(problems), 1, (overlay, problems))
+            self.assertTrue(problems[0].startswith(f'.options.rush.overlay.{where}: '), (overlay, problems))
+
+    def test_missing_target_sections(self):
+        for overlay, mission in (({'retreat': {'max_retreats': 1}}, {}),
+                                 ({'retreat': {'max_retreats': 1}}, {'retreat': None}),
+                                 ({'retreat': {'breakaway': None}}, {'retreat': {}}),
+                                 ({'retreat': {'breakaway': {'near_m': 1}}}, {'retreat': {'breakaway': None}})):
+            self.assertEqual(len(st.check(clause(overlay), mission)), 1, (overlay, mission))
+
+    def test_clause_shape(self):
+        option = {'describe': 'x', 'overlay': {}}
+        for bad in (clause(extra=1), clause(need=0), clause(need=True), clause(need=1.5), clause(deadline_ms=0),
+                    clause(deadline_ms=True), clause(deadline_ms=float('nan')), {**clause(), 'enabled': 1},
+                    {'enabled': True}, {'options': {'rush': option}},
+                    {'options': {f'a{"b" * i}': option for i in range(7)}},
+                    {'options': {'keep': option, 'rush': option}}, {'options': {'Rush': option, 'cover': option}},
+                    {'options': {'rush\n': option, 'cover': option}}, {'options': {'a' * 25: option, 'cover': option}},
+                    {'options': {'rush': {'describe': '', 'overlay': {}}, 'cover': option}},
+                    {'options': {'rush': {'describe': 'x' * 121, 'overlay': {}}, 'cover': option}},
+                    {'options': {'rush': {'describe': 'x'}, 'cover': option}},
+                    {'options': {'rush': {**option, 'weight': 1}, 'cover': option}}):
+            self.assertEqual(len(st.check(bad, MISSION)), 1, bad)
+
+    def test_garbage_never_raises(self):
+        for junk in (0, 1.5, True, 'x', '', [], [1], (), {1}, {None: None}, {'options': None}, {'options': 1},
+                     {'options': {1: 2, None: []}}, {'enabled': 'yes', 'options': []}, {'need': float('inf')},
+                     {'options': {'a': {'describe': 5, 'overlay': []}, 'b': {'overlay': {'retreat': 3, 5: {}}}}},
+                     {'options': {'a': {'describe': 'x', 'overlay': {'crouch': {1: 2}}}, 'b': None}}):
+            for mission in (MISSION, None, 'x', {'retreat': 1}):
+                problems = st.check(junk, mission)
+                self.assertTrue(problems, junk)
+                self.assertTrue(all(p.startswith(('.', ':')) for p in problems), problems)
+
+
+class ApplyOverlayTests(unittest.TestCase):
+    def test_merges_deletes_and_keeps_input(self):
+        mission = {'retreat': {'max_retreats': 3, 'run_ms': 1, 'breakaway': {'near_m': 80, 'gap_ms': 5}},
+                   'crouch': {'hp_below': 100}}
+        overlay = {'retreat': {'max_retreats': 1, 'breakaway': {'near_m': 150}}}
+        out = st.apply_overlay(mission, overlay)
+        self.assertEqual(out['retreat'], {'max_retreats': 1, 'run_ms': 1, 'breakaway': {'near_m': 150, 'gap_ms': 5}})
+        gone = st.apply_overlay(mission, {'retreat': {'breakaway': None}})
+        self.assertEqual(gone['retreat'], {'max_retreats': 3, 'run_ms': 1})
+        gone['crouch']['hp_below'] = 1
+        self.assertEqual(mission, {'retreat': {'max_retreats': 3, 'run_ms': 1, 'breakaway': {'near_m': 80, 'gap_ms': 5}},
+                                   'crouch': {'hp_below': 100}})
+        self.assertEqual(overlay, {'retreat': {'max_retreats': 1, 'breakaway': {'near_m': 150}}})
+
+
 class _FakeModel:
     def __init__(self, answer):
         self.answer = answer
