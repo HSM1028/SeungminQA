@@ -113,9 +113,10 @@ class CyberpunkWiringTest(unittest.TestCase):
         # 12-05 Head(H): 웅크리기(mission_crouch)는 맨 앞 곁가지다(늘 FAILURE). mission.stealth도 DeathStreak를 쓴다
         self.assertIsNotNone(self.agent.death_streak)
         self.assertIsNotNone(self.agent.stealth)
-        self.assertEqual(names(self.agent.library['task_mission']['children'])[:9],
+        # 12-05 Head U5: 자리 옮기기(mission_relocate)는 물러나기 뒤, 제자리 서기 앞이다
+        self.assertEqual(names(self.agent.library['task_mission']['children'])[:10],
                          ['mission_crouch', 'mission_pitch', 'mission_draw', 'mission_heal', 'mission_combat',
-                          'mission_chevron', 'mission_cover', 'mission_retreat', 'mission_combat_hold'])
+                          'mission_chevron', 'mission_cover', 'mission_retreat', 'mission_relocate', 'mission_combat_hold'])
 
     def test_no_control_uses_a_mouse_key(self):
         # 발사 키는 mission.combat.fire_key에만 둔다. controls에 있으면 SLM 행동 목록과 이름으로 누르는 잎에 샌다
@@ -297,15 +298,18 @@ class RetreatAgentLoopTest(unittest.TestCase):
                          [('mouse_left', 'draw'), ('x', 'heal'), ('x', 'heal')])                       # 회복은 전투 시작 뒤 +1.5·+3.0초
         self.assertEqual([(d['n'], d['ms'] // 100) for s, k, d in self.events if k == 'heal_tap'], [(1, 15), (2, 30)])
         self.assertEqual({i.ms for i in sent if i.kind == 'tap' and i.tag == 'heal'}, {150})
-        self.assertEqual({i.tag for i in sent if i.kind == 'hold' and i.key == 'w'}, {'retreat'})      # 경로 달리기 없음
+        self.assertEqual({i.tag for i in sent if i.kind == 'hold' and i.key == 'w'}, {'retreat', 'relocate'})   # 경로 달리기 없음
+        relocated = {i.key for i in sent if i.kind == 'hold' and i.tag == 'relocate'}
+        self.assertTrue({'a', 'w'} <= relocated <= {'a', 'd', 'w'}, relocated)   # U5: 물러나기 3번 뒤 옆걸음(번갈아)·전진
         self.assertFalse(any(i.tag in ('route', 'detour', 'sprint') for i in sent))
         ends = [d for s, k, d in self.events if k == 'retreat_end']
         self.assertEqual([d['reason'] for d in ends], ['done'] * 3)                 # 세 번째도 끊기지 않고 끝까지 한다
         half = look_units(agent.card, 180)
         turns = sum(i.dx for i in sent if i.kind == 'move' and i.tag == 'look')
         self.assertEqual(turns % (2 * half), 0)                                     # 끝나면 적 쪽(처음 방향)을 본다
-        holds = [i for i, tick in enumerate(per_tick) if any(x.kind == 'hold' for x in tick)]
-        self.assertFalse(any(x.kind == 'hold' for tick in per_tick[holds[-1] + 1:] for x in tick))   # 상한 뒤에는 선다
+        holds = [i for i, tick in enumerate(per_tick) if any(x.kind == 'hold' and x.tag == 'retreat' for x in tick)]
+        after = [x for tick in per_tick[holds[-1] + 1:] for x in tick if x.kind == 'hold']
+        self.assertEqual({x.tag for x in after}, {'relocate'})   # 물러나기 상한 뒤에는 서지 않고 자리를 옮긴다(U5, 진척 없음)
         self.assertLess(holds[-1], 160)
 
     def test_hold_ends_after_45_seconds_without_the_skull_and_the_route_runs(self):
@@ -315,10 +319,11 @@ class RetreatAgentLoopTest(unittest.TestCase):
         self.assertEqual(len(timeouts), 1)
         self.assertGreaterEqual(timeouts[0][1]['ms'], 45000)
         stood = per_tick[200:440]
-        self.assertFalse(any(x.kind == 'hold' for tick in stood for x in tick))          # 상한 전에는 선다
+        self.assertEqual({x.tag for tick in stood for x in tick if x.kind == 'hold'}, {'relocate'})   # 상한 전에는 경로 대신 자리 옮기기(U5)
         after = [i for tick in per_tick[460:] for i in tick]
-        self.assertTrue(any(i.kind == 'hold' and i.key == 'w' and i.tag != 'retreat' for i in after))
-        self.assertEqual([i for i in after if i.kind == 'tap'], [])                   # 풀린 뒤 무기를 다시 꺼내지 않는다
+        self.assertTrue(any(i.kind == 'hold' and i.key == 'w' and i.tag not in ('retreat', 'relocate') for i in after))
+        self.assertFalse(any(i.tag == 'relocate' and i.kind == 'hold' for i in after))  # 상한 뒤(combat_on 거짓)에는 옮기지 않는다
+        self.assertEqual([i for i in after if i.kind == 'tap' and i.key in MOUSE_KEYS], [])   # 풀린 뒤 무기를 다시 꺼내지 않는다
 
     def test_without_combat_the_route_runs_as_before(self):
         agent, per_tick = self.run_agent(False, 60)
@@ -355,13 +360,15 @@ class CoverAgentLoopTest(unittest.TestCase):
         turns = [d for s, k, d in self.events if k == 'cover_turn']
         self.assertGreaterEqual(len(turns), 10)
         self.assertEqual({i.tag for i in sent if i.kind == 'move'}, {'look'})
-        self.assertFalse(any(i.kind == 'hold' for i in sent))                  # 걷기·달리기·물러나기 없음
+        self.assertEqual({i.tag for i in sent if i.kind == 'hold'}, {'relocate'})   # 걷기·달리기·물러나기 없음(진척 없으면 U5 자리 옮기기)
 
     def test_centred_cover_marker_stands_still(self):
         agent, sent = self.run_agent(0.0)
         self.assertEqual([(i.key, i.tag) for i in sent if i.key in MOUSE_KEYS], [('mouse_left', 'draw')])
         self.assertFalse(any(k in ('retreat_start', 'cover_turn') for s, k, d in self.events))
-        self.assertFalse(any(i.kind in ('hold', 'move') for i in sent))
+        self.assertFalse(any(i.kind == 'move' for i in sent))
+        holds = [i for i in sent if i.kind == 'hold']
+        self.assertEqual({i.tag for i in holds}, {'relocate'})             # 3초 진척 없으면 자리를 옮긴다(U5)
 
 
 class ChevronAgentLoopTest(unittest.TestCase):
@@ -369,14 +376,15 @@ class ChevronAgentLoopTest(unittest.TestCase):
     전투 신호가 True, 체력 > 0일 때뿐이다."""
 
     def run_agent(self, combat=True, hp=lambda k: 200 if k < 10 else 150, chevron=lambda k: True, ticks=60,
-                  skull=lambda k: False, x=lambda k: 0.5):
+                  skull=lambda k: False, x=lambda k: 0.5, xh=None):
         state = {'k': 0}
 
         def fake(image):
             k = state['k']
             state['k'] += 1
             seen = chevron(k)
-            return {'combat': combat, 'enemy_seen': skull(k), 'enemy_count': int(skull(k)), 'enemy_yaw': 0.0, 'enemy_pitch': 0.0,
+            extra = {} if xh is None else {'reticle_state': xh(k)[0], 'hit_confirm': xh(k)[1]}
+            return {**extra, 'combat': combat, 'enemy_seen': skull(k), 'enemy_count': int(skull(k)), 'enemy_yaw': 0.0, 'enemy_pitch': 0.0,
                     'hp': hp(k), 'hp_read': hp(k), 'enemy_chevron': seen,
                     'enemy_chevron_x': x(k) if seen else -1.0, 'enemy_chevron_y': 0.36 if seen else -1.0,
                     'enemy_chevron_w': 8 if seen else 0, 'enemy_chevron_h': 5 if seen else 0, 'enemy_chevron_ring': 0.0,
@@ -430,6 +438,42 @@ class ChevronAgentLoopTest(unittest.TestCase):
         self.assertEqual(len(fired), len(self.shots(sent)))                     # 쏠 때마다 하나씩, 셀 수 있게
         self.assertEqual(fired[0], {'x': 0.5, 'y': 0.36, 'w': 8, 'h': 5, 'ring': 0.0, 'yaw': 0.0, 'pitch': 0.0})
         self.assertFalse(any(k == 'retreat_start' for s, k, d in self.events))   # 갈매기표가 보이면 등을 돌리지 않는다
+
+    def test_cyan_crosshair_blocks_fire_and_relocates_instead_of_standing(self):
+        # 12-05 Head U5: 42차 86~266초 같은 차 앞에서 34발을 모두 차체(조준선 청록)에 쐈다. 이제 쏘지 않고 3초 뒤 자리를 옮긴다
+        agent, sent = self.run_agent(xh=lambda k: ('cyan', False), ticks=120)
+        self.assertEqual(self.shots(sent), [])
+        self.assertFalse(any(k == 'fire_chevron' for s, k, d in self.events))
+        starts = [d for s, k, d in self.events if k == 'relocate_start']
+        self.assertGreaterEqual(len(starts), 2)
+        self.assertEqual([d['kind'] for d in starts[:2]], ['strafe', 'advance'])
+        first = next(i for i, tick in enumerate(self.per_tick) if any(x.tag == 'relocate' for x in tick))
+        self.assertGreaterEqual(first, 29)                                   # 전투 시작 뒤 stall_ms(3초)
+        self.assertLess(first, 40)
+        self.assertEqual({i.key for i in sent if i.tag == 'relocate' and i.kind == 'hold'} - {'a', 'd', 'w'}, set())
+        self.assertFalse(any(i.tag in ('route', 'detour', 'sprint', 'forward') for i in sent))   # 경로 걷기는 여전히 없다(U4a)
+        self.assertFalse(any(k == 'retreat_start' for s, k, d in self.events))
+
+    def test_red_crosshair_fires_and_does_not_relocate(self):
+        agent, sent = self.run_agent(xh=lambda k: ('red', False), hp=lambda k: 200 if k % 20 else 150, ticks=120)
+        self.assertTrue(self.shots(sent))
+        self.assertFalse(any(k == 'relocate_start' for s, k, d in self.events))   # 빨강이 진척이다
+
+    def test_cyan_after_a_hit_marker_keeps_firing_within_the_grace(self):
+        # 41차 178.3·179.4초: 조준선 청록인 채 HEADSHOT. 빨강·명중 뒤 2.5초 안은 청록이라도 쏜다
+        agent, sent = self.run_agent(xh=lambda k: ('red', False) if k == 8 else ('cyan', False), ticks=60)
+        times = [i for i, tick in enumerate(self.per_tick) for x in tick if x.tag == 'fire']
+        self.assertTrue(times)
+        self.assertLessEqual(max(times), 8 + 26)                             # 유예(2.5초)가 지나면 그친다
+
+    def test_cyan_relocation_never_when_combat_off_or_dying(self):
+        for combat in (False, None):
+            agent, sent = self.run_agent(combat=combat, xh=lambda k: ('cyan', False), ticks=80)
+            self.assertFalse(any(i.tag == 'relocate' for i in sent), combat)
+        agent, sent = self.run_agent(hp=lambda k: 200 if k < 10 else (150 if k == 10 else 0), xh=lambda k: ('cyan', False),
+                                     ticks=80)
+        self.assertIs(agent.bb.get('hp_dead'), True)
+        self.assertFalse(any(i.tag == 'relocate' for i in sent))             # 11번째 관측부터 체력 0(죽는 중): 3초가 지나도 옮기지 않는다
 
     def test_no_hit_never_fires(self):
         agent, sent = self.run_agent(hp=lambda k: 200)

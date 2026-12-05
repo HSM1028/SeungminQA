@@ -9,7 +9,8 @@ from agent.bt import TickContext
 from agent.bt.registry import Registry
 from agent.contracts import Belief, Blackboard, Observation, Status
 from agent.runtime.leaves import look_units
-from agent.runtime.mission_combat import (CHEVRON_HIT_MS, EngageChevron, EngageEnemy, chevron_engageable, cover_turn_ready,
+from agent.runtime.mission_combat import (CHEVRON_HIT_MS, CYAN_GRACE_MS, EngageChevron, EngageEnemy, chevron_engageable,
+                                          cover_turn_ready,
                                           enemy_engageable, pitch_restore_pending, register_combat_leaves, restore_pitch,
                                           turn_to_cover)
 
@@ -1321,6 +1322,150 @@ class ChevronEngageTest(unittest.TestCase):
         rig.tick()
         self.assertEqual(rig.state()['chevron_seen_ns'], 7)
         self.assertIsNotNone(rig.state()['last_seen_ns'])
+
+
+class CyanGateTest(unittest.TestCase):
+    """12-05 Head U5: 40~42차 갈매기표 발사 303발 중 222발이 조준선 청록(밴 문·방벽·차체)이었다. 조준선이 청록이고 빨강·명중
+    (bb.aim_good_ns) 뒤 cyan_grace_ms가 지났으면 겨눈 표적에 쏘지 않고 교전을 끝낸다. 'unknown'은 지금처럼 쏜다."""
+
+    def chev(self):
+        rig = Rig()
+        rig.leaf = EngageChevron()
+        return rig
+
+    def see(self, rig, dt_ms=100, good_age_ms=None, **sig):
+        rig.observe(dt_ms, **{**CHEV, **sig})
+        rig.bb.set('chevron_track', {'frame_id': rig.frame, 'n': 2, 'x': 0.52, 'y': 0.4})
+        rig.bb.set('hit_ns', int((rig.t_ms - 500) * MS))
+        rig.bb.set('aim_good_ns', None if good_age_ms is None else int((rig.t_ms - good_age_ms) * MS))
+
+    def test_cyan_on_target_closes_both_gates(self):
+        rig = self.chev()
+        self.see(rig, dt_ms=0, reticle_state='cyan')
+        self.assertFalse(chevron_engageable(rig.make_ctx()))
+        skull = Rig()
+        skull.observe(0, reticle_state='cyan')
+        self.assertFalse(enemy_engageable(skull.make_ctx()))
+        for xh in ('red', 'unknown', MISSING):                                     # 빨강·모름·신호 없음은 지금처럼 쏜다
+            with self.subTest(xh):
+                rig = self.chev()
+                self.see(rig, dt_ms=0, reticle_state=xh)
+                self.assertTrue(chevron_engageable(rig.make_ctx()))
+                skull = Rig()
+                skull.observe(0, reticle_state=xh)
+                self.assertTrue(skull.cond())
+
+    def test_grace_after_red_or_hit_keeps_firing_on_cyan(self):
+        # 41차 178.3·179.4초 HEADSHOT: 176.05초 빨강 뒤 조준선 청록인 채 맞았다
+        for age, ok in ((0, True), (CYAN_GRACE_MS - 1, True), (CYAN_GRACE_MS + 1, False), (-10, False)):
+            with self.subTest(age=age):
+                rig = self.chev()
+                self.see(rig, dt_ms=0, reticle_state='cyan', good_age_ms=age)
+                self.assertEqual(chevron_engageable(rig.make_ctx()), ok)
+        rig = Rig(FakeCard(cyan_grace_ms=5000))                                    # 카드 값
+        rig.leaf = EngageChevron()
+        self.see(rig, dt_ms=0, reticle_state='cyan', good_age_ms=4000)
+        self.assertTrue(chevron_engageable(rig.make_ctx()))
+
+    def test_off_target_cyan_still_turns_toward_the_marker(self):
+        rig = self.chev()
+        self.see(rig, dt_ms=0, reticle_state='cyan', enemy_chevron_yaw=10.0)
+        self.assertTrue(chevron_engageable(rig.make_ctx()))                       # 조준선 밖 표적: 돌아 겨눈다
+        rig.begin()
+        status, sent = rig.tick()
+        self.assertEqual([i.kind for i in sent], ['move'])
+        self.see(rig, reticle_state='cyan', enemy_chevron_yaw=0.0)                     # 겨눴더니 엄폐물: 쏘지 않고 끝
+        status, sent = rig.tick()
+        self.assertEqual(status, S)
+        self.assertEqual(taps(sent), [])
+        self.assertEqual(rig.kinds('engage_end')[-1][2]['reason'], 'cyan')
+        self.assertEqual(rig.kinds('fire_chevron'), [])
+
+    def test_engagement_turning_cyan_stops_without_firing(self):
+        for leaf, sig in ((EngageChevron, {}), (EngageEnemy, {'enemy_seen': True, 'enemy_yaw': 0.0, 'enemy_pitch': 0.0})):
+            with self.subTest(leaf.__name__):
+                rig = Rig()
+                rig.leaf = leaf()
+                self.see(rig, dt_ms=0, **sig)
+                rig.begin()
+                status, sent = rig.tick()
+                self.assertEqual(len(taps(sent)), 1)
+                self.assertIsNotNone(rig.bb.get('combat_fire_ns'))                # 쏜 시각은 자리 옮기기의 진척
+                fired_ns = rig.bb.get('combat_fire_ns')
+                for _ in range(3):
+                    self.see(rig, reticle_state='cyan', **sig)
+                    status, sent = rig.tick()
+                    if status != R:
+                        break
+                self.assertEqual(status, S)
+                self.assertEqual(rig.kinds('engage_end')[-1][2]['reason'], 'cyan')
+                self.assertEqual(rig.bb.get('combat_fire_ns'), fired_ns)
+                self.assertEqual(len([i for i in rig.all_sent if i.kind == 'tap']), 1)
+
+    def test_off_target_cyan_waits_after_a_cyan_end(self):
+        # 리뷰 P1: 세로로 어긋난 해골(pitch 8 > align 5)은 돌아 겨누고 cyan으로 끝나며 세로 회전을 되돌려 다시 어긋난다.
+        # 막지 않으면 교전 시작·cyan 끝이 몇 프레임마다 되풀이되고 자리 옮기기가 굶는다
+        off = {'enemy_seen': True, 'enemy_yaw': 0.0, 'enemy_pitch': 8.0, 'reticle_state': 'cyan'}
+
+        def ended():
+            rig = Rig(FakeCard(yield_ms=50))                                       # 사이버펑크 카드 값(양보가 짧다)
+            rig.bb.set('combat_since_ns', 0)
+            rig.observe(0, **off)
+            self.assertTrue(rig.cond())                                            # 처음에는 돌아 겨눈다
+            rig.begin()
+            self.assertEqual([i.kind for i in rig.tick()[1]], ['move'])
+            status, sent = rig.step(**{**off, 'enemy_pitch': 0.0})                 # 겨눴더니 청록
+            self.assertEqual(status, S)
+            self.assertEqual(rig.kinds('engage_end')[-1][2]['reason'], 'cyan')
+            self.assertEqual(rig.bb.get('combat_cyan_end_ns'), int(rig.t_ms * MS))
+            return rig
+
+        rig = ended()
+        end_ms = rig.t_ms
+        rig.observe(1000, **off)                                                   # 양보 시간(50 ms)이 지나도
+        self.assertFalse(rig.cond())
+        rig.observe(1000, **off)
+        self.assertFalse(rig.cond())
+        rig.observe(end_ms + CYAN_GRACE_MS + 1 - rig.t_ms, **off)                  # cyan_grace_ms 뒤에는 다시 겨눈다
+        self.assertTrue(rig.cond())
+        for xh in ('red', 'unknown', MISSING):                                     # 청록이 아니면 바로 겨눈다
+            with self.subTest(xh):
+                rig = ended()
+                rig.observe(1000, **{**off, 'reticle_state': xh})
+                self.assertTrue(rig.cond())
+        rig = ended()
+        rig.bb.set('combat_since_ns', int((rig.t_ms + 1) * MS))                    # 앞 전투의 cyan 끝은 세지 않는다
+        rig.observe(1000, **off)
+        self.assertTrue(rig.cond())
+
+    def test_relocating_is_not_interrupted_by_cyan_targets(self):
+        # 리뷰 P2: 옆걸음이 표적을 조준선 밖으로 밀면 교전·마름모 돌기가 자리 옮기기를 끊었다. 빨강이면 끊고 쏜다
+        off = {'enemy_seen': True, 'enemy_yaw': 8.0, 'enemy_pitch': 0.0, 'reticle_state': 'cyan'}
+        cover = {'enemy_seen': False, 'enemy_cover': True, 'enemy_cover_yaw': 20.0, 'reticle_state': 'cyan'}
+        for running, episode, xh, want in ((True, 0, 'cyan', False), (False, 0, 'cyan', True), (True, 5, 'cyan', True),
+                                           (True, 0, 'red', True), (True, 0, 'unknown', True)):
+            with self.subTest(running=running, episode=episode, xh=xh):
+                rig = Rig()
+                rig.bb.set('combat_since_ns', 0)
+                rig.bb.set('combat_relocate', {'episode': episode, 'n': 1, 'strafes': 1, 'running': running,
+                                               'last_end_ns': None})
+                rig.observe(0, **{**off, 'reticle_state': xh})
+                self.assertEqual(rig.cond(), want)
+                rig.observe(**{**cover, 'reticle_state': xh})
+                self.assertEqual(cover_turn_ready(rig.make_ctx()), want)
+
+    def test_cyan_never_opens_a_closed_gate(self):
+        # 청록 문은 막기만 한다: 피격 없음·전투 꺼짐·체력 0은 빨강이어도 그대로 닫힌다
+        for over in ({'combat': False}, {'hp': 0}, {'state': 'dying'}):
+            for xh in ('red', 'cyan', 'unknown'):
+                with self.subTest(over=over, xh=xh):
+                    rig = self.chev()
+                    self.see(rig, dt_ms=0, reticle_state=xh, good_age_ms=0, **over)
+                    self.assertFalse(chevron_engageable(rig.make_ctx()))
+        rig = self.chev()
+        rig.observe(0, reticle_state='red', **CHEV)
+        rig.bb.set('chevron_track', {'frame_id': rig.frame, 'n': 2, 'x': 0.52, 'y': 0.4})
+        self.assertFalse(chevron_engageable(rig.make_ctx()))                       # 빨강이어도 최근 피격 없으면 쏘지 않는다
 
 
 if __name__ == '__main__':

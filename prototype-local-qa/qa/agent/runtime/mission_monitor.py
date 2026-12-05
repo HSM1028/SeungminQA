@@ -47,6 +47,10 @@ mission_retreat가 전투마다 무기 꺼내기·물러나기 수를 센다). �
 있다). mission_retreat의 combat_on이 같은 값으로 전투 유지를 푼다. 전투 신호가 꺼지면 값을 비우므로 유지는 전투 밖으로 늘지 않는다.
 전투 중 bb.combat_cover_ns에는 마름모를 마지막으로 본 시각을 따로 쓴다(본 적 없으면 None, 전투가 끝나면 None).
 mission_retreat가 그 뒤 RETREAT_SEEN_MS 안에는 물러나지 않는다.
+조준 확인(12-05 Head U5, 카드에 perception.enemy_marker.crosshair가 있을 때만 신호가 온다): 전투 중 조준선이 빨강(reticle_state 'red',
+적대 대상 위)이거나 명중 X 표시(hit_confirm)가 보이면 bb.aim_good_ns에 그 시각을 쓴다(전투 시작·끝에 None, 믿음 부류가 gameplay가
+아니면 쓰지 않는다). mission_combat이
+그 뒤 cyan_grace_ms 동안만 청록 조준선으로 쏘게 하고, mission_relocate가 이 시각 뒤 stall_ms가 지나면 자리를 옮긴다.
 피격·갈매기표(12-05 Head U3, mission_combat의 engage_chevron이 쓴다. 카드에 combat_hud가 있을 때만): 유한한 확정 체력 신호 hp가
 앞 값보다 카드 perception.hp_number.tol(읽기 흔들림, 없으면 3)을 넘게 낮아지면(둘 다 0 초과) bb.hit_ns에 그 시각을 쓴다(전투 신호가
 True·False·없음 어느 때든 같다). 새 관측(frame_id가 바뀜)마다 고립 갈매기표(enemy_chevron)가 앞 관측의 자리에서 CHEVRON_TRACK_PX
@@ -299,6 +303,7 @@ class MissionMonitor:
             if bb is not None:
                 bb.set('combat_since_ns', now_ns)
                 bb.set('combat_cover_ns', None)
+                bb.set('aim_good_ns', None)
         elif not on and self._in_combat:
             self._in_combat = False
             ms = (now_ns - self._combat_t_ns) / 1e6
@@ -308,6 +313,7 @@ class MissionMonitor:
                 bb.set('combat_since_ns', None)
                 bb.set('combat_seen_ns', None)
                 bb.set('combat_cover_ns', None)
+                bb.set('aim_good_ns', None)
             return
         if not self._in_combat:
             return
@@ -321,6 +327,10 @@ class MissionMonitor:
             bb.set('combat_seen_ns', self._seen_ns)
             if signals.get('enemy_cover') is True:
                 bb.set('combat_cover_ns', now_ns)
+            belief = snap.get('belief')                # 죽는 화면 SYSTEM CRITICAL 빨간 글자는 세지 않는다
+            if ((signals.get('reticle_state') == 'red' or signals.get('hit_confirm') is True)
+                    and (belief is None or getattr(belief, 'state_class', None) == 'gameplay')):
+                bb.set('aim_good_ns', now_ns)
 
     def _enemy_marked(self, signals: Mapping) -> bool:
         """지금 관측에 적 표시가 있다: 해골, 마름모, 또는 이어진 고립 갈매기표(이 관측의 chevron_track, 한 장짜리 깜빡임은 세지 않는다)."""

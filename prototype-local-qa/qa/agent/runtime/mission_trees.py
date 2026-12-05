@@ -14,6 +14,9 @@ task_mission: 과제 가지(bb.goal.type == 'mission')의 본문. 할 일이 없
     없을 때 최근 3초 안 피격·체력 > 0·연속 2관측 등이 모두 참이면 겨누고 쏜다, fire_chevron)을 넣는다.
   - 카드 perception.enemy_marker.cover가 있으면 교전과 물러나기 사이에 엄폐물 뒤 적(갈매기표 없는 마름모) 쪽으로 돌기(cover_turn_ready →
     turn_to_cover, 쏘지 않는다)를 넣는다. mission.retreat도 있으면 combat_on과 같이 건다(전투 유지 상한 뒤에는 돌지 않는다).
+  - 카드 mission.retreat.relocate가 있으면 물러나기와 제자리 서기 사이에 자리 옮기기(relocate_ready → combat_relocate: 전투 유지 중
+    조준선 빨강·명중·발사 없이 stall_ms가 지나면 옆걸음 strafe_ms(번갈아)와 전진 advance_ms(마커가 보이면 그쪽으로 돌고)를 번갈아 한다,
+    mission_relocate, 12-05 Head U5)를 넣는다. 조준선이 청록(엄폐물)이면 교전 가지가 서지 않고 이 가지로 넘어간다.
   - 카드 mission.stealth가 있으면 맨 앞에 웅크리기(crouch_due → tap_crouch: 같은 목표에서 진 전투가 deaths번 이어진 뒤(0이면 첫 목숨부터)
     목숨마다 gameplay가 settle_ms 이어지면 전투 밖에서 key를 탭하고(이미 웅크렸으면 건너뜀), 선 자세가 이어지면 다시 탭한다, mission_stealth)를 넣는다. 늘 FAILURE다.
   - 카드 mission.damage가 있으면 피해 반사(bb.damage_reflex.active, mission_damage.DamageReflex) 동안 뒤로 물러나(back_ms)
@@ -35,6 +38,7 @@ from __future__ import annotations
 
 from agent.runtime.mission_breakaway import breakaway_ms
 from agent.runtime.mission_damage import TURN_MS, window_ms
+from agent.runtime.mission_relocate import relocate_ms
 from agent.runtime.mission_retreat import retreat_ms
 from agent.runtime.trees import ROUTE_DETOUR_MS, act, cond, cooldown, guard, seq, subtree, timeout
 
@@ -80,6 +84,9 @@ def mission_library(card) -> dict[str, dict]:
         if 'retreat' in spec:
             branches.append(guard('mission_retreat', cond('retreat_ready'),
                                   timeout(retreat_ms(spec['retreat']), act('combat_retreat'))))
+            if 'relocate' in spec['retreat']:                  # 서기 앞: 진척 없이 서 있지 않고 옆걸음·전진으로 자리를 옮긴다(U5)
+                branches.append(guard('mission_relocate', cond('relocate_ready'),
+                                      timeout(relocate_ms(spec['retreat']['relocate']), act('combat_relocate'))))
             branches.append(guard('mission_combat_hold', cond('combat_on'), act('noop')))
     if 'damage' in spec:
         # 뒤로 → 돌아서기 → TURN_MS 서기 → 걷기. 합이 DamageReflex 창과 같아 창이 끝나기 전에 순서가 다시 돌지 않는다

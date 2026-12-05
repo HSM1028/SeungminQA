@@ -627,6 +627,54 @@ class HoldMarkerTest(unittest.TestCase):
         self.assertEqual(self.r.kinds(), ['combat_start', 'combat_end'])
 
 
+class AimGoodTest(unittest.TestCase):
+    """12-05 Head U5: 전투 중 조준선 빨강이나 명중 X를 본 시각(bb.aim_good_ns). 청록 발사 유예와 자리 옮기기의 진척 시각이다."""
+
+    def setUp(self):
+        self.r = Rig(FakeCard(combat={'checks': []}, retreat={'hold_max_ms': 45000}))
+        self.frame = 0
+
+    def feed(self, combat=True, belief=None, **sig):
+        self.r.t += 100 * MS
+        self.frame += 1
+        obs = Observation(self.r.t, self.frame, 's', 1.0, {'combat': combat, 'enemy_seen': False, **sig})
+        snap = {'obs': obs} if belief is None else {'obs': obs, 'belief': Belief('s', belief, 0, 1, 1.0)}
+        self.r.mon.update(snap, self.r.t, self.r.bb)
+
+    def test_not_outside_gameplay(self):
+        self.feed(reticle_state='cyan')
+        for cls in ('dying', 'menu'):                                   # 죽는 화면 빨간 글자·줄무늬(40~43차)
+            self.feed(belief=cls, reticle_state='red', hit_confirm=True)
+            self.assertIsNone(self.r.bb.get('aim_good_ns'))
+        self.feed(belief='gameplay', reticle_state='red')
+        self.assertEqual(self.r.bb.get('aim_good_ns'), self.r.t)
+
+    def test_red_or_hit_marker_in_combat(self):
+        self.feed(reticle_state='cyan')                                     # 전투 시작: 비운다
+        self.assertIsNone(self.r.bb.get('aim_good_ns'))
+        self.feed(reticle_state='red')
+        red = self.r.t
+        self.assertEqual(self.r.bb.get('aim_good_ns'), red)
+        for xh in ('cyan', 'unknown', None):
+            self.feed(reticle_state=xh)
+        self.assertEqual(self.r.bb.get('aim_good_ns'), red)             # 청록·모름은 늘리지 않는다
+        self.feed(reticle_state='cyan', hit_confirm=True)                    # 청록인데 맞음(41차 178초)
+        self.assertEqual(self.r.bb.get('aim_good_ns'), self.r.t)
+        self.feed(reticle_state='cyan', hit_confirm=1)                       # True 그 자체만
+        self.assertEqual(self.r.bb.get('aim_good_ns'), self.r.t - 100 * MS)
+
+    def test_cleared_at_combat_start_and_end_and_not_kept_outside(self):
+        self.feed(reticle_state='red')
+        self.assertEqual(self.r.bb.get('aim_good_ns'), self.r.t)        # 시작 관측도 센다(지운 뒤 쓴다)
+        self.feed(combat=False, reticle_state='red')
+        self.assertIsNone(self.r.bb.get('aim_good_ns'))
+        for _ in range(3):
+            self.feed(combat=False, reticle_state='red', hit_confirm=True)
+        self.assertIsNone(self.r.bb.get('aim_good_ns'))
+        self.feed(reticle_state='cyan')
+        self.assertIsNone(self.r.bb.get('aim_good_ns'))                 # 새 전투는 앞 전투 값을 이어받지 않는다
+
+
 class HitAndChevronTest(unittest.TestCase):
     """12-05 Head U3: mission_combat의 chevron_engageable이 쓰는 bb.hit_ns(체력이 줄어든 시각)·bb.chevron_track(같은 자리 연속 관측 수)."""
 

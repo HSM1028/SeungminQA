@@ -68,7 +68,7 @@ EVENT_KINDS = frozenset({
     'prompt_pressed', 'prompt_blocked', 'combat_start', 'combat_end', 'engage_start', 'engage_end',
     'talk_hold_start', 'talk_hold_end', 'damage_reflex_start', 'damage_reflex_end', 'weapon_draw', 'retreat_start', 'retreat_end', 'combat_hold_timeout', 'heal_tap',
     'combat_death', 'breakaway_on', 'breakaway_off', 'breakaway_start', 'breakaway_end',
-    'stealth_on', 'stealth_off', 'crouch_tap', 'crouch_skip', 'cover_turn', 'fire_chevron',
+    'stealth_on', 'stealth_off', 'crouch_tap', 'crouch_skip', 'cover_turn', 'fire_chevron', 'relocate_start', 'relocate_end',
     # 거리 변화로 낸 route 편향(DistBias), 경로 끝 고리에서 낸 heading 편향(LoopHeading)
     'route_bias_set', 'loop_heading_set', 'loop_heading_result', 'loop_heading_retry', 'loop_heading_seek', 'loop_heading_unseen',
     'loop_heading_exhausted', 'loop_heading_rearm', 'loop_heading_stall',
@@ -154,6 +154,8 @@ EVENT_DATA = {
     'crouch_tap': 'life, ms, objective, reason, stance',   # tap_crouch(src bt)가 mission.stealth.key를 탭했다. reason first(목숨의 첫 탭)|restore(서기가 이어져 복구), stance는 그때 확정 자세. life는 은신 중 몇 번째 목숨, ms는 그 목숨 gameplay 시작부터
     'fire_chevron': 'x, y, w, h, ring, yaw, pitch',       # engage_chevron(src bt)이 고립 갈매기표를 보고 쐈다. x·y 0..1, w·h px, ring 고리 빨강 비율
     'cover_turn': 'yaw',                                   # turn_to_cover(src bt)가 갈매기표 없는 마름모(엄폐물 뒤 적) 쪽으로 돌았다. 쏘지 않는다
+    'relocate_start': 'n, kind, key, bearing',             # combat_relocate(src bt)가 전투 중 진척 없이 stall_ms가 지나 자리를 옮기기 시작했다. kind strafe|advance, bearing은 마커 쪽으로 돈 각(안 돌았으면 0.0)
+    'relocate_end': 'reason, ms, flipped',                 # 자리 옮기기가 끝났다. reason done|combat_off|refused|halted, flipped는 옆걸음이 막혀 반대쪽으로 바꿨다
     'crouch_skip': 'life, stance',                         # tap_crouch가 목숨의 첫 탭을 건너뛰었다(확정 자세가 이미 crouch, 누르면 일어선다)
     'retreat_end': 'reason, ms',                           # 물러나기가 끝났다. reason done|combat_off|refused|halted(앞 가지가 이김)
     'heal_tap': 'n',                                       # tap_heal: mission.retreat.heal.key를 탭했다(n: 이 전투에서 몇 번째, 최대 max_taps, ms: 전투 시작 뒤 ms, by: 'hp'(체력 숫자 문턱)|'time'(at_ms), hp: 그때 확정 체력|None)
@@ -367,7 +369,8 @@ CARD_KEYS = {
         'perception.marker_dist가 있어야 한다)} 경로가 안 보이면 목표 마커 쪽으로 걷는다, '
         '"combat"?: {"fire_key": MOUSE_KEYS 중 하나(controls에 넣지 않는다), "fire_ms"?: 20..6000 기본 80, "fire_interval_ms"?: 기본 250, '
         '"align_deg"?: 기본 2.0, "turn_gain"?: 기본 0.7, "pitch_scale"?: 0이 아닌 수 기본 1.0, "max_pitch_deg"?: 기본 20, '
-        '"engage_ms"?: 기본 1500, "yield_ms"?: 기본 2500, "lost_ms"?: 기본 500} 전투 신호가 켜진 동안 적 표시 쪽으로 돌아 쏜다, '
+        '"engage_ms"?: 기본 1500, "yield_ms"?: 기본 2500, "lost_ms"?: 기본 500, "cyan_grace_ms"?: 기본 2500(조준선 빨강·명중 뒤 이 안이면 청록이라도 쏜다, '
+        'perception.enemy_marker.crosshair가 있을 때)} 전투 신호가 켜진 동안 적 표시 쪽으로 돌아 쏜다, '
         '"dist_bias"?: {"step_m"?: 기본 25, "worse_hold_ms"?: 기본 3000, "turn_until_ms"?: 기본 8000, "keep_until_ms"?: 기본 20000, '
         '"turn_cooldown_ms"?: 기본 15000, "fresh_ms"?: 기본 5000} 확정 거리(objective_dist.stable_m)가 step_m 줄면 지금 방향을 유지하라는, '
         'worse_hold_ms 넘게 step_m 늘면 뒤돌라는 bb.route_bias를 낸다(DistBias), '
@@ -384,9 +387,9 @@ CARD_KEYS = {
         '"damage"?: {"back_ms"?: 기본 1500, "forward_ms"?: 기본 2500, "refractory_ms"?: 기본 6000} 전투 신호가 꺼진 gameplay에서 신호 burn_cue가 참이거나 '
         'hp_bar가 거짓에서 참으로 바뀌면 피해 반사(bb.damage_reflex)를 back_ms + 1000 + forward_ms 동안 켜고, 그동안 task_mission이 뒤로 물러나 '
         '150~180도 돌아서 걷는다. 전투 신호가 켜지면 풀고, 끝나면 refractory_ms 동안 다시 켜지 않는다(DamageReflex), '
-        '"retreat"?: {"run_ms"?: 기본 3500, "settle_ms"?: 기본 1000, "max_retreats"?: 정수 기본 3, "hold_max_ms"?: 기본 45000, "heal"?: {"key": 회복 키(마우스·enter 아님), "max_taps"?: 정수 기본 2, "at_ms"?: 양수 목록 기본 [1500, 3000], "tap_ms"?: 기본 150, "hp_frac"?: 0..1 기본 0.6, "min_gap_ms"?: 기본 2000}, "breakaway"?: {"deaths"?: 정수 기본 2, "run_ms"?: 기본 10000, "reset_ms"?: 기본 120000, "death_ms"?: 기본 15000}} 전투마다 처음 한 번 fire_key를 탭해 무기를 꺼내고, '
+        '"retreat"?: {"run_ms"?: 기본 3500, "settle_ms"?: 기본 1000, "max_retreats"?: 정수 기본 3, "hold_max_ms"?: 기본 45000, "heal"?: {"key": 회복 키(마우스·enter 아님), "max_taps"?: 정수 기본 2, "at_ms"?: 양수 목록 기본 [1500, 3000], "tap_ms"?: 기본 150, "hp_frac"?: 0..1 기본 0.6, "min_gap_ms"?: 기본 2000}, "breakaway"?: {"deaths"?: 정수 기본 2, "run_ms"?: 기본 10000, "reset_ms"?: 기본 120000, "death_ms"?: 기본 15000}, "relocate"?: {"stall_ms", "strafe_ms", "advance_ms": 양수(필수)}} 전투마다 처음 한 번 fire_key를 탭해 무기를 꺼내고, '
         '전투 신호가 켜졌는데 해골이 안 보이면 180도 돌아 run_ms 달린 뒤 다시 돌아 settle_ms 선다(전투마다 max_retreats번). '
-        '그 밖의 전투 중에는 제자리에 서서 경로 달리기를 막되 해골을 못 본 채 hold_max_ms가 지나면 푼다. heal이 있으면 확정 체력(신호 hp)이 max_hp x hp_frac 이하일 때 회복 키를 tap_ms 탭하고(두 번째는 min_gap_ms 뒤 다시 문턱 아래로 떨어졌을 때), 체력을 못 읽으면 전투 신호가 켜진 뒤 at_ms 시각마다 탭한다(전투마다 max_taps번까지, mission_retreat). breakaway가 있으면 같은 목표에서 전투 중이나 끝난 지 death_ms 안의 사망이 deaths번 이어진 뒤 전투마다 한 번 180도 돌아 run_ms 동안 forward + sprint로 달리고 돌아서지 않는다. 목표 문구가 바뀌거나 전투 없이 reset_ms가 지나면 푼다(mission_breakaway)}, '
+        '그 밖의 전투 중에는 제자리에 서서 경로 달리기를 막되 해골을 못 본 채 hold_max_ms가 지나면 푼다. heal이 있으면 확정 체력(신호 hp)이 max_hp x hp_frac 이하일 때 회복 키를 tap_ms 탭하고(두 번째는 min_gap_ms 뒤 다시 문턱 아래로 떨어졌을 때), 체력을 못 읽으면 전투 신호가 켜진 뒤 at_ms 시각마다 탭한다(전투마다 max_taps번까지, mission_retreat). breakaway가 있으면 같은 목표에서 전투 중이나 끝난 지 death_ms 안의 사망이 deaths번 이어진 뒤 전투마다 한 번 180도 돌아 run_ms 동안 forward + sprint로 달리고 돌아서지 않는다. 목표 문구가 바뀌거나 전투 없이 reset_ms가 지나면 푼다(mission_breakaway). relocate가 있으면 전투 유지 중 진척(조준선 빨강·명중, 발사)이 stall_ms 동안 없을 때 controls의 left·right를 strafe_ms(번갈아)와 forward를 advance_ms(마커가 보이면 먼저 그쪽으로 돈다) 번갈아 눌러 자리를 옮긴다(mission_relocate)}, '
         '"stealth"?: {"key": 웅크리기 키(마우스·enter 아님, controls에 넣지 않아 SLM 행동 목록에 안 나온다), "deaths"?: 0 이상 정수 기본 2, "tap_ms"?: 기본 150, "settle_ms"?: 기본 1000, '
         '"block"?: controls 조작 이름 목록 기본 ["sprint"], "restore_ms"?: 기본 3000, "cooldown_ms"?: 기본 10000, "max_taps"?: 정수 기본 5} 같은 목표에서 진 전투(combat_death)가 deaths번 이어지면 다음 목숨부터 '
         '은신(bb.stealth)을 켜고(deaths 0이면 첫 목숨부터 실행 내내), 목숨마다 gameplay가 settle_ms 이어지면 전투 밖에서 key를 tap_ms 탭한다(확정 자세 신호 stance가 이미 crouch면 건너뛴다). '
@@ -459,7 +462,11 @@ CARD_KEYS = {
         '이 크기·채움·가로세로비인 것(갈매기표 없는 마름모, 엄폐물 뒤 적)을 신호 enemy_cover·enemy_cover_yaw로 낸다(발사 근거가 아니다), '
         '"lone_chevron"?: {"w_px", "h_px", "fill", "aspect": [최소, 최대], "region": 비율 사각형(중심), "ring_px": 고리 폭, "ring_max": 0 초과 1 이하, '
         '"loose_ranges": 고리 검사용 HSV 범위 목록, "aim_dy_px": 조준점 아래 px} 있으면 해골에 딸리지 않은 고립 갈매기표를 신호 enemy_chevron·'
-        'enemy_chevron_x·_y·_w·_h·_ring·_yaw·_pitch로 낸다(engage_chevron만 쓴다)} '
+        'enemy_chevron_x·_y·_w·_h·_ring·_yaw·_pitch로 낸다(engage_chevron만 쓴다), '
+        '"crosshair"?: {"tick_half_px": 가로 눈금 줄 |dy| 상한, "tick_dx_px": [최소, 최대] 눈금 칸 |dx|, "min_px": 색으로 볼 한 줄 화소 수, '
+        '"mark_d_px": [최소, 최대] 명중 X 대각선 거리, "mark_min": 대각선 하나의 빨강 화소 하한(정수), "mark_quads": 1..4 정수, '
+        '"red": [R 하한, R-G 하한, R-B 하한], "cyan": [G 하한, B 하한, G-R 하한, |G-B| 상한]}(거리는 ref_width 폭 기준 px) 있으면 조준선 색과 '
+        '명중 X 표시를 신호 reticle_state·hit_confirm으로 낸다(mission_combat의 청록 문과 MissionMonitor의 aim_good_ns만 쓴다)} '
         '있으면 지각이 신호 enemy_seen·enemy_count·enemy_x·enemy_y·enemy_yaw·enemy_pitch를 낸다 (enemy_marker()). '
         '채널마다 lo <= hi, 색상은 돌아 넘지 않는다',
 }
@@ -491,6 +498,8 @@ class Observation:
                갈매기표 없는 마름모(엄폐물 뒤 적)가 보인다. 돌기에만 쓰고 발사 근거로 쓰지 않는다,
                enemy_chevron(bool)·enemy_chevron_x·_y(0..1, 없으면 -1.0)·_w·_h(int px)·_ring(0..1)·_yaw·_pitch(조준점 도)
                카드에 perception.enemy_marker.lone_chevron이 있을 때만. 해골에 딸리지 않은 고립 갈매기표(engage_chevron만 쓴다),
+               reticle_state('red'|'cyan'|'unknown', 조준선 색: 적대 대상 위 빨강)·hit_confirm(bool, 명중 X 표시)  카드에
+               perception.enemy_marker.crosshair가 있을 때만. 청록이면 쏘지 않는 문(mission_combat)에만 쓰고 발사 근거로 쓰지 않는다,
                prompt_cue(bool)·prompt_cue_score(0..1)·prompt_cue_deny(0..1, 키 상자의 거를 색 비율)·prompt_cue_x(맞춘 자리 왼쪽 끝 x 비율, 없으면 -1.0)  카드에 perception.prompt_cue가
                있을 때만. 거를 색이 아닌 상호작용 안내 키 상자가 보인다,
                talk_cue(bool)·talk_cue_score·talk_cue_deny·talk_cue_x  카드에 perception.talk_cue가 있을 때만. 대사 중 HUD 안내가 보인다,
