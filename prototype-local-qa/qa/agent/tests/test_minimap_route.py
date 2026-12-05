@@ -1,14 +1,17 @@
 """perception.minimap_route 단위 시험. 1280x720 검은 프레임에 화살표와 경로를 그려 방향을 검증한다."""
 import copy
 import dataclasses
+import json
 import math
 import re
 import unittest
+from pathlib import Path
 
 import cv2
 import numpy as np
 
-from agent.perception.minimap_route import THUMB_N, RouteParams, detect_route, make_signals, route_thumb
+from agent.perception.minimap_route import (THUMB_N, RouteParams, detect_route, make_signals, route_thumb,
+                                              threat_icons)
 from agent.runtime.route_leaves import thumb_diff
 from agent.tests.test_gamecard import VIRTUAL_CARD
 from agent.world.gamecard import validate_card
@@ -645,6 +648,213 @@ class RouteThumbTest(unittest.TestCase):
         self.assertEqual(len([p for p in validate_card(d) if 'stall' in p]), 1)
         d['perception'] = {'minimap_route': dict(copy.deepcopy(SPEC), stall=None)}
         self.assertEqual([p for p in validate_card(d) if 'stall' in p], [])
+
+
+_MISSING = object()                         # problems()의 인자에서 "이 키를 뺀다"는 표지
+THREAT = {'hsv_lo': [5, 25, 110], 'hsv_hi': [25, 85, 210], 'area_px': [4, 80], 'min_dist_px': 6, 'top_band': 0.12,
+          'hold_px': 45, 'front_deg': 90, 'hold_ms': 8000, 'face_deadzone_deg': 8, 'cooldown_ms': 45000}
+SPEC_THREAT = dict(SPEC, threat=THREAT)
+ICON_HSV = (15, 40, 140)                     # 실측 아이콘 픽셀: H 11~19, S 35~50, V 120~160
+THREAT_KW = dict(hsv_lo=THREAT['hsv_lo'], hsv_hi=THREAT['hsv_hi'], area_px=THREAT['area_px'],
+                 min_dist_px=THREAT['min_dist_px'], top_band=THREAT['top_band'], bottom_band=PARAMS.bottom_band)
+
+
+def draw_icon(img, cx, cy, w=5, h=5, hsv=ICON_HSV):
+    """ROI 좌표 (cx, cy)가 중심인 w x h 사각 아이콘(w, h가 홀수면 중심이 정확히 cx, cy)."""
+    x, y = _pt((cx - w // 2, cy - h // 2))
+    img[y:y + h, x:x + w] = _rgb(hsv)
+
+
+def threat(img, arrow=ARROW_XY, **over):
+    return threat_icons(img, ROI, arrow, **dict(THREAT_KW, **over))
+
+
+class ThreatIconsTest(unittest.TestCase):
+    def test_nearest_icon_bearing_and_distance(self):
+        img = blank()
+        draw_arrow(img)
+        draw_icon(img, 76 + 30, 100 - 40)                       # 앞 오른쪽: atan2(30, 40) = 36.87도, 거리 50
+        draw_icon(img, 76 - 46, 100 - 60)                       # 더 먼 왼쪽 앞
+        bearing, dist = threat(img)
+        self.assertAlmostEqual(bearing, math.degrees(math.atan2(30, 40)), delta=0.5)
+        self.assertAlmostEqual(dist, 50.0, delta=0.5)
+
+    def test_bearing_sign_and_range(self):
+        for (dx, dy), want in (((0, -30), 0.0), ((30, 0), 90.0), ((-30, 0), -90.0)):
+            with self.subTest(dx=dx, dy=dy):
+                img = blank()
+                draw_icon(img, ARROW_XY[0] + dx, ARROW_XY[1] + dy)
+                bearing, dist = threat(img)
+                self.assertAlmostEqual(bearing, want, delta=0.5)
+                self.assertAlmostEqual(dist, 30.0, delta=0.5)
+        behind = blank()
+        draw_icon(behind, ARROW_XY[0], ARROW_XY[1] + 30)
+        self.assertAlmostEqual(abs(threat(behind)[0]), 180.0, delta=0.5)
+
+    def test_returns_python_floats(self):
+        img = blank()
+        draw_icon(img, 106, 60)
+        bearing, dist = threat(img)
+        self.assertIs(type(bearing), float)
+        self.assertIs(type(dist), float)
+
+    def test_no_arrow_gives_none(self):
+        img = blank()
+        draw_icon(img, 106, 60)
+        self.assertIsNone(threat(img, arrow=None))
+
+    def test_no_icon_gives_none(self):
+        img = blank()
+        draw_arrow(img)
+        self.assertIsNone(threat(img))
+
+    def test_too_small_and_too_large_blobs_are_ignored(self):
+        img = blank()
+        draw_icon(img, 106, 60, w=2, h=1)                       # 넓이 2 < 4
+        draw_icon(img, 46, 60, w=13, h=13)                      # 넓이 169 > 80
+        self.assertIsNone(threat(img))
+        draw_icon(img, 106, 40, w=4, h=1)                       # 넓이 4는 경계 안(양 끝 포함)
+        self.assertIsNotNone(threat(img))
+        only_edge_big = blank()
+        draw_icon(only_edge_big, 106, 60, w=8, h=10)            # 넓이 80은 경계 안
+        self.assertIsNotNone(threat(only_edge_big))
+
+    def test_route_and_road_colours_are_ignored(self):
+        img = blank()
+        draw_icon(img, 106, 60, hsv=ROUTE_HSV)                  # 경로 선(주황·노랑): 채도 높음
+        draw_icon(img, 46, 60, hsv=(95, 10, 100))               # 도로 선(회색 도는 청록): 색상·밝기 밖
+        draw_icon(img, 46, 40, hsv=ARROW_HSV)                   # 화살표 초록
+        draw_icon(img, 106, 40, hsv=(0, 200, 200))              # 경보가 켜진 붉은 원
+        self.assertIsNone(threat(img))
+
+    def test_hsv_range_ends_are_inclusive(self):
+        img = blank()
+        draw_icon(img, 106, 60)
+        x, y = _pt((106, 60))
+        actual = [int(v) for v in cv2.cvtColor(img[y:y + 1, x:x + 1], cv2.COLOR_RGB2HSV)[0, 0]]   # 그려진 실제 HSV
+        self.assertIsNotNone(threat(img, hsv_lo=actual, hsv_hi=actual))                 # 양 끝 포함
+        for ch in range(3):
+            with self.subTest(channel=ch):
+                lo, hi = list(actual), list(actual)
+                lo[ch] += 1
+                hi[ch] += 1
+                self.assertIsNone(threat(img, hsv_lo=lo, hsv_hi=hi))
+                lo, hi = list(actual), list(actual)
+                lo[ch] -= 1
+                hi[ch] -= 1
+                self.assertIsNone(threat(img, hsv_lo=lo, hsv_hi=hi))
+        for hsv in ((15, 40, 100), (15, 20, 140), (15, 100, 140), (15, 40, 230)):
+            with self.subTest(out=hsv):
+                other = blank()
+                draw_icon(other, 106, 60, hsv=hsv)
+                self.assertIsNone(threat(other))
+
+    def test_top_and_bottom_bands_are_ignored(self):
+        # ROI 높이 169: 위 12% = 20행, 아래 20% = 135행부터
+        top, bottom = blank(), blank()
+        draw_icon(top, 106, 8)
+        draw_icon(bottom, 106, 150)
+        self.assertIsNone(threat(top))
+        self.assertIsNone(threat(bottom))
+        self.assertIsNotNone(threat(top, top_band=0.0))
+        self.assertIsNotNone(threat(bottom, bottom_band=0.0))
+        inside = blank()
+        draw_icon(inside, 106, 40)
+        draw_icon(inside, 46, 125)
+        self.assertIsNotNone(threat(inside))
+
+    def test_icons_closer_than_min_dist_are_ignored(self):
+        img = blank()
+        draw_arrow(img)
+        draw_icon(img, 76 + 16, 100)                            # 화살표 중심에서 16
+        self.assertIsNotNone(threat(img, min_dist_px=6))
+        self.assertIsNone(threat(img, min_dist_px=20))
+        draw_icon(img, 76, 100 - 40)                            # 40 떨어진 아이콘은 남는다
+        bearing, dist = threat(img, min_dist_px=20)
+        self.assertAlmostEqual(bearing, 0.0, delta=0.5)
+        self.assertAlmostEqual(dist, 40.0, delta=0.5)
+
+    def test_make_signals_adds_the_keys_only_with_threat(self):
+        img = blank()
+        draw_arrow(img)
+        draw_icon(img, 106, 60)
+        base = {'route_visible', 'route_bearing', 'route_arrow'}
+        self.assertEqual(set(make_signals(SPEC)(img)), base)
+        self.assertEqual(set(make_signals(dict(SPEC, threat=None))(img)), base)
+        out = make_signals(SPEC_THREAT)(img)
+        self.assertEqual(set(out), base | {'threat_icon_bearing_deg', 'threat_icon_dist'})
+        arrow = detect_route(img, ROI, params=PARAMS).arrow
+        want = threat_icons(img, ROI, arrow, **THREAT_KW)
+        self.assertEqual((out['threat_icon_bearing_deg'], out['threat_icon_dist']), want)
+        self.assertIs(type(out['threat_icon_bearing_deg']), float)
+        self.assertIs(type(out['threat_icon_dist']), float)
+        self.assertEqual({k: v for k, v in out.items() if k in base}, make_signals(SPEC)(img))
+        self.assertEqual(set(make_signals(dict(SPEC_RING, stall=STALL, threat=THREAT))(img)),
+                         base | {'route_branches', 'route_thumb', 'threat_icon_bearing_deg', 'threat_icon_dist'})
+
+    def test_make_signals_gives_none_without_arrow_or_icon(self):
+        no_icon = blank()
+        draw_arrow(no_icon)
+        self.assertEqual(make_signals(SPEC_THREAT)(no_icon)['threat_icon_bearing_deg'], None)
+        self.assertEqual(make_signals(SPEC_THREAT)(no_icon)['threat_icon_dist'], None)
+        no_arrow = blank()
+        draw_icon(no_arrow, 106, 60)
+        out = make_signals(SPEC_THREAT)(no_arrow)
+        self.assertIsNone(out['threat_icon_bearing_deg'])
+        self.assertIsNone(out['threat_icon_dist'])
+        self.assertFalse(out['route_arrow'])
+
+    def test_card_check_for_threat(self):
+        def problems(**over):
+            d = copy.deepcopy(VIRTUAL_CARD)
+            th = dict(copy.deepcopy(THREAT), **over)
+            d['perception'] = {'minimap_route': dict(copy.deepcopy(SPEC), threat={k: v for k, v in th.items()
+                                                                                  if v is not _MISSING})}
+            return [p for p in validate_card(d) if 'perception.minimap_route.threat' in p]
+
+        self.assertEqual(problems(), [])
+        self.assertEqual(problems(hsv_lo=[0, 0, 0], hsv_hi=[180, 255, 255], area_px=[1, 1], min_dist_px=0, top_band=0,
+                                  hold_px=0.5, front_deg=180, hold_ms=1, face_deadzone_deg=0, cooldown_ms=1), [])
+        self.assertEqual(problems(hold_ms=8000, cooldown_ms=8000), [])        # cooldown_ms == hold_ms는 허용
+        self.assertEqual(problems(top_band=1, front_deg=0.5, min_dist_px=2.5), [])
+        for key in THREAT:                                         # 키가 하나 없으면 오류 하나
+            with self.subTest(missing=key):
+                self.assertEqual(len(problems(**{key: _MISSING})), 1)
+        bad_cases = (
+            dict(hsv_lo=[5, 25]), dict(hsv_lo=[181, 25, 110], hsv_hi=[182, 85, 210]), dict(hsv_hi=[25, 256, 210]),
+            dict(hsv_lo=[5, -1, 110]), dict(hsv_lo=[5.5, 25, 110]), dict(hsv_lo=[5, True, 110]), dict(hsv_lo='x'),
+            dict(hsv_lo=[26, 25, 110]), dict(hsv_lo=[5, 86, 110]), dict(hsv_lo=[5, 25, 211]),
+            dict(area_px=[4]), dict(area_px=[0, 80]), dict(area_px=[-1, 80]), dict(area_px=[81, 80]),
+            dict(area_px=[4.5, 80]), dict(area_px='4'),
+            dict(min_dist_px=-1), dict(min_dist_px=True), dict(min_dist_px='6'), dict(min_dist_px=float('nan')),
+            dict(top_band=-0.1), dict(top_band=1.1), dict(top_band='0.12'),
+            dict(hold_px=0), dict(hold_px=-5), dict(hold_px=True),
+            dict(front_deg=0), dict(front_deg=181), dict(front_deg=-90), dict(front_deg='90'),
+            dict(hold_ms=0), dict(hold_ms=-1), dict(hold_ms=True),
+            dict(face_deadzone_deg=-1), dict(face_deadzone_deg=True), dict(face_deadzone_deg='8'),
+            dict(cooldown_ms=-1), dict(cooldown_ms=False), dict(cooldown_ms=float('inf')),
+            dict(cooldown_ms=0), dict(hold_ms=8000, cooldown_ms=7999),         # hold_ms보다 작으면 같은 아이콘 앞에서 끝없이 멈춘다
+        )
+        for bad in bad_cases:
+            with self.subTest(bad=bad):
+                self.assertTrue(problems(**bad), bad)
+        d = copy.deepcopy(VIRTUAL_CARD)
+        d['perception'] = {'minimap_route': dict(copy.deepcopy(SPEC), threat=[1])}
+        self.assertEqual(len([p for p in validate_card(d) if 'threat' in p]), 1)
+        d['perception'] = {'minimap_route': dict(copy.deepcopy(SPEC), threat=None)}
+        self.assertEqual([p for p in validate_card(d) if 'threat' in p], [])
+
+    def test_real_cyberpunk_card_threat_is_valid_and_documented(self):
+        path = Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json'
+        data = json.loads(path.read_text(encoding='utf-8'))
+        th = data['perception']['minimap_route']['threat']
+        # 재생 보정값(R7, 39–46차): 넓이 하한 10(경로선 가장자리 4–6 px 제외), hold_px 35. 나머지는 THREAT와 같다
+        self.assertEqual({k: v for k, v in th.items() if k != 'note'}, dict(THREAT, area_px=[10, 80], hold_px=35))
+        self.assertTrue(th['note'])
+        self.assertEqual([p for p in validate_card(data) if 'threat' in p], [])
+        # 카드 값으로 만든 신호 함수가 실제로 돈다
+        spec = dict(SPEC, threat={k: v for k, v in th.items() if k != 'note'})
+        self.assertIn('threat_icon_dist', make_signals(spec)(blank()))
 
 
 if __name__ == '__main__':

@@ -64,6 +64,7 @@ EVENT_KINDS = frozenset({
     # 미니맵 경로 잎(follow_minimap_route)
     'route_detour', 'route_detour_end', 'route_bias', 'route_reanchor', 'route_end', 'route_end_switch',
     'route_heading', 'route_heading_end', 'route_stall', 'route_stall_veto', 'route_detour_marker',
+    'route_threat_hold', 'route_threat_hold_end',
     # 미션 행동(안내 누르기, 전투 감시, 전투 대응)
     'prompt_pressed', 'prompt_blocked', 'combat_start', 'combat_end', 'engage_start', 'engage_end',
     'talk_hold_start', 'talk_hold_end', 'damage_reflex_start', 'damage_reflex_end', 'weapon_draw', 'retreat_start', 'retreat_end', 'combat_hold_timeout', 'heal_tap',
@@ -125,6 +126,8 @@ EVENT_DATA = {
     'route_heading': 'id, src, deg, applied, reason',      # bb route_bias(mode heading)를 다뤘다. reason: ok|no_frame|expired|no_counter
     'route_heading_end': 'id, reason, ms',                 # heading이 끝났다. reason: until|new_bias|halted|released|lost
     'route_stall': 'ms, diff, src',                        # 전진 중 막혔다(src bt). src thumb: 미니맵 축소 그림이 ms 동안 안 변했다(diff: 칸당 평균 자릿수 차). src depth: 깊이 front_blocked가 ms 동안 이어졌다(diff None). 돌아가기를 시작한다
+    'route_threat_hold': 'bearing, dist',                  # 경로 잎이 위협 아이콘(경계 전 NPC의 흐린 베이지 미니맵 아이콘. 빨간 경보 원은 뺀다) 앞에서 전진을 떼고 멈췄다(src bt). 방위(도, 오른쪽 +)·거리(미니맵 ROI px)
+    'route_threat_hold_end': 'reason, ms',                 # 멈춤이 끝났다(src bt). reason: timeout(hold_ms 경과, 다시 걷는다)|halted(잎이 멈췄다: halt·경로 잃음·gameplay 아님·입력 거절)|combat(잎이 스스로 combat True를 봤다)
     'route_stall_veto': 'ms, diff, front',                 # 썸네일 막힘이 났지만 깊이 front(가운데 grid 최댓값)가 트였다고 해 돌아가기를 하지 않았다(src bt)
     'prompt_pressed': 'text, tries',                       # press_prompt가 안내를 눌렀다(src bt). tries는 같은 글자를 누른 횟수. press_prompt_cue는 text '(cue)'
     'prompt_blocked': 'text, tries, block_ms',             # 눌러도 안내가 남아(src bt) 또는 누름 뒤 대화가 확인되지 않아(src mission, TalkHold no_talk) block_ms 동안 그 글자를 누르지 않는다
@@ -346,6 +349,14 @@ CARD_KEYS = {
         '"stall_ms": 500..60000 정수}(있으면 다섯 키 모두 필수. 지각이 미니맵 16x16 4비트 축소 그림을 신호 route_thumb으로 내고, '
         '경로 잎이 전진하는 중 그림이 stall_ms 동안 안 변하면 벽에 걸린 것으로 보아 detour를 시작한다. detour가 없으면 쓰지 않는다. '
         '없으면 route_thumb을 내지 않는다), '
+        '"threat"?: {"hsv_lo": [h 0..180, s 0..255, v 0..255] 정수, "hsv_hi": 같은 꼴(채널마다 lo <= hi), "area_px": [최소, 최대] 0 < 최소 <= 최대 정수, '
+        '"min_dist_px": 숫자 >= 0(화살표 중심에서 이보다 가까운 것은 뺀다), "top_band": 0..1 숫자(미니맵 위에서 뺄 비율), '
+        '"hold_px": 숫자 > 0, "front_deg": 0 초과 180 이하, "hold_ms": 숫자 > 0, "face_deadzone_deg": 숫자 >= 0, '
+        '"cooldown_ms": 숫자 >= hold_ms}(있으면 열 키 모두 필수. 지각은 hsv_lo·hsv_hi·area_px·min_dist_px·top_band로 경계 전 NPC의 '
+        '흐린 베이지 미니맵 아이콘(빨간 경보 원은 뺀다)을 찾아 신호 threat_icon_bearing_deg·threat_icon_dist를 내고, 경로 잎은 '
+        'hold_px·front_deg·hold_ms·face_deadzone_deg·cooldown_ms를 읽는다. 아이콘이 앞쪽 front_deg 안, 거리 hold_px 안이면 경로 잎이 '
+        '전진을 떼고 서서 최대 hold_ms 동안 아이콘 쪽으로 마우스만 돌리고(|방위| <= face_deadzone_deg면 돌지 않는다), 끝난 뒤 cooldown_ms '
+        '동안은 다시 멈추지 않는다. 이 절이 없으면 두 신호를 내지 않고(키가 없다) 멈춰 서기도 하지 않는다), '
         '"roi"?: 사각형(기본 screen.hud_rois.minimap, 둘 다 없으면 오류)} '
         '있으면 지각이 신호 route_visible·route_bearing·route_arrow를 내고 BT 가지 follow_route가 켜진다 (minimap_route()). '
         '픽셀 값은 모두 ROI 안의 픽셀이다. 코어에 기본값이 없어(기본값이 곧 한 게임의 상수가 된다) '
@@ -497,6 +508,8 @@ class Observation:
                route_arrow(bool, route_visible과 같은 조건. 미니맵에서 플레이어 화살표를 찾았다 = 미니맵 HUD가 보인다),
                route_branches(list[도], 카드에 branch_ring_px가 있을 때만. 첫 원소가 route_bearing, 안 보이면 []),
                route_thumb(str, 카드에 minimap_route.stall이 있을 때만. 미니맵 16x16 4비트 축소 그림, 16진 256자. 경로가 안 보여도 낸다),
+               threat_icon_bearing_deg(도, 정면 0·오른쪽 +, 아이콘이 없으면 None)·threat_icon_dist(미니맵 ROI px, 없으면 None)  카드에
+               perception.minimap_route.threat가 있을 때만. 미니맵의 위협 아이콘 중 가까운 것. follow_minimap_route가 앞쪽 front_deg 안 hold_px 안이면 멈춰 서서 아이콘을 향한다,
                near_wall(0..1, 1이 바로 앞), prompt_on(bool, 안내 상자가 떠 있다),
                door_seen(bool), door_bearing(도, 정면 0·왼쪽 음수), door_width(0..1 화면 폭 비율),
                marker_seen(bool, 카드에 perception.quest_marker가 있을 때만. 목표 마커가 보인다),
