@@ -30,6 +30,15 @@
   견주는 규칙으로는 막지 못한다). 33·35·39·40차 저장 프레임에서 '0'으로 읽은 글자 1053개 가운데 0.5 이상은 40차
   106·109·160(화면 168)과 39차 160(화면 168), 35차 21.1초 90(화면 98)(모두 0.60~0.73), 그리고 max_hp 밖 '700'(0.51)
   하나였다. 나머지는 모두 0.45 아래였고 그중 0.40~0.45를 눈으로 본 4개(160·0·90·105)는 진짜 0이었다.
+- 밝은 바탕(R - G/2의 5% 백분위가 BRIGHT_LO 80 이상, 베이지·흰 바탕)에서는 밝힘식·문턱 BRIGHT_VOTES 여섯 가지로 따로 읽어
+  BRIGHT_AGREE(2)개 이상이 같은 값일 때만 그 값을 낸다(가장 많은 값이 하나여야 하고, 한 자리 값은 BRIGHT_AGREE_ONE 3개). 흰색은 R - G/2가 약 120이라 분홍 글자
+  (약 160)와 대비가 무너져 글자가 조각난다. 255 - G는 분홍 글자(G 약 90)를 바탕(G 약 190)과 또렷이 가르고(G는 거의 밝기라
+  JPEG 색 흐림이 적다), sqrt((255 - G)·(R - G))는 G가 낮은 갈색 그림자를 빨강 정도로 거른다. 어느 하나만 쓰면 '81'을 '8',
+  '36'을 '16'으로 읽는 틀림이 섞여(42차 확정 사건 88개 중 5~6개) 둘 이상 맞을 때만 받는다. 42차 20261205-184418 95~250초
+  읽기 15 -> 228장(1356장 중), 확정 프레임 40 -> 781장, 확정 사건 47개를 눈으로 보아 틀림 0(옛 읽기 2개는 틀림: 36->16,
+  21->7). 40차 239~252초 읽기 14 -> 73장(135장 중), 확정 프레임 47 -> 126장, 확정 사건 13개 틀림 0. 32~42차 저장 프레임
+  재생에서 이 구간 밖 새 확정 사건도 눈으로 보아 틀림 0이었고, 33차 라벨 대조·하강 지연 중앙값·살아 있는 hp 0 확정 0은
+  그대로였다.
 
 확정(HpStabilizer, objective_dist와 같은 꼴):
 - 형식에 맞는(0..max_hp) 읽기가 연달아 두 번, 서로 tol 안이면 뒤 값을 확정한다.
@@ -69,6 +78,10 @@ MAX_DIGITS = 4
 MIN_HEIGHT = 0.35     # 글자로 볼 연결 요소의 최소 높이(영역 높이 비율)
 DROP_READS = 5        # 자리가 빠진 꼴의 같은 읽기(두 자리 이상)가 이만큼 잇따르면 받는다
 MIN_CONTRAST = 40     # 밝힌 값의 5%·99.5% 백분위 차이가 이보다 작으면 글자가 없다
+BRIGHT_LO = 80        # 밝힘(R - G/2)의 5% 백분위가 이 값 이상이면 밝은 바탕이다(42차 베이지 구간 80~130, 어두운 바탕·하늘은 대부분 45 아래)
+BRIGHT_VOTES = (('rg2', None), ('ng', 0.6), ('ngrg', 0.5), ('ngrg', 0.6), ('ngrg2', 0.5), ('ngrg2', 0.6))  # (밝힘식, 문턱), None은 인자 level
+BRIGHT_AGREE = 2      # 밝은 바탕에서 같은 값을 낸 읽기가 이만큼 있어야 받는다
+BRIGHT_AGREE_ONE = 3  # 한 자리 값은 이만큼(끝자리를 잃은 '12' -> '1', '86' -> '8'은 서로 닮은 두 식만 맞았다)
 ZERO_CENTER_MAX = 0.5  # '0'으로 읽은 글자 가운데의 편 밝힘값(0~1) 평균이 이 값 이상이면 8의 가로획이 흐려진 읽기다
 LEFT_MAX = 13         # 첫 글자가 영역 왼쪽 끝에서 이 px(ref_width 기준)보다 오른쪽에서 시작하면 앞자리를 잃은 읽기다(사이버펑크 카드 rect 왼쪽 0.192 기준 값. rect를 옮기면 다시 잰다)
 
@@ -103,13 +116,26 @@ def digit_mask(crop: np.ndarray, level: float, height: int) -> Optional[np.ndarr
     return bands[0] if bands is not None else None
 
 
-def _digit_bands(crop: np.ndarray, level: float, height: int) -> Optional[tuple[np.ndarray, np.ndarray]]:
+def _feature(crop: np.ndarray, kind: str) -> np.ndarray:
+    """글자를 밝히는 값(uint8). rg2: R - G/2, ng: 255 - G, ngrg: sqrt((255 - G)(R - G)), ngrg2: sqrt((255 - G)(R - G/2))."""
+    r = crop[..., 0].astype(np.int16)
+    g = crop[..., 1].astype(np.int16)
+    rg2 = np.clip(r - g // 2, 0, 255)
+    if kind == 'ng':
+        return (255 - g).astype(np.uint8)
+    if kind == 'ngrg':
+        return np.sqrt((255 - g).astype(np.float32) * np.clip(r - g, 0, 255)).astype(np.uint8)
+    if kind == 'ngrg2':
+        return np.sqrt((255 - g).astype(np.float32) * rg2).astype(np.uint8)
+    return rg2.astype(np.uint8)
+
+
+def _digit_bands(crop: np.ndarray, level: float, height: int,
+                 kind: str = 'rg2') -> Optional[tuple[np.ndarray, np.ndarray]]:
     """(digit_mask의 글자 줄, 같은 자리의 밝힘값을 5%·99.5% 백분위 사이 0~1로 편 줄). 글자가 없으면 None."""
     if crop.ndim != 3 or crop.shape[0] < 3 or crop.shape[1] < 3:
         return None
-    r = crop[..., 0].astype(np.int16)
-    g = crop[..., 1].astype(np.int16)
-    v = np.clip(r - g // 2, 0, 255).astype(np.uint8)
+    v = _feature(crop, kind)
     lo, hi = np.percentile(v, 5), np.percentile(v, 99.5)
     if hi - lo < MIN_CONTRAST:
         return None
@@ -201,8 +227,28 @@ def _score_split(run: np.ndarray, kinds: tuple[int, ...], digits: np.ndarray) ->
 
 def read_number(crop: np.ndarray, digits: np.ndarray, level: float, match_min: float) -> tuple[Optional[int], str, float]:
     """(값|None, 읽은 숫자 글자, 가장 낮은 숫자 점수). 글자가 없거나 점수가 match_min 아래거나 MAX_DIGITS를 넘거나
-    첫 글자가 LEFT_MAX보다 오른쪽에서 시작하거나 가운데가 밝은 '0'(ZERO_CENTER_MAX)이 있으면 값은 None."""
-    bands = _digit_bands(crop, level, digits.shape[1])
+    첫 글자가 LEFT_MAX보다 오른쪽에서 시작하거나 가운데가 밝은 '0'(ZERO_CENTER_MAX)이 있으면 값은 None.
+    밝은 바탕(BRIGHT_LO)이면 BRIGHT_VOTES로 따로 읽어 BRIGHT_AGREE개(한 자리는 BRIGHT_AGREE_ONE개) 이상 같은 값
+    (가장 많은 값이 하나)일 때만 그 값."""
+    if crop.ndim != 3 or crop.shape[0] < 3 or crop.shape[1] < 3:
+        return None, '', 0.0
+    if np.percentile(_feature(crop, 'rg2'), 5) < BRIGHT_LO:
+        return _read(crop, digits, level, match_min, 'rg2')
+    reads = [_read(crop, digits, level if lv is None else lv, match_min, kind) for kind, lv in BRIGHT_VOTES]
+    vals = [r[0] for r in reads if r[0] is not None]
+    if vals:
+        counts = {v: vals.count(v) for v in set(vals)}
+        top = max(counts.values())
+        winners = [v for v, c in counts.items() if c == top]
+        if len(winners) == 1 and top >= (BRIGHT_AGREE if winners[0] >= 10 else BRIGHT_AGREE_ONE):
+            return next(r for r in reads if r[0] == winners[0])
+    return (None,) + reads[0][1:]
+
+
+def _read(crop: np.ndarray, digits: np.ndarray, level: float, match_min: float,
+          kind: str) -> tuple[Optional[int], str, float]:
+    """밝힘식 kind 하나로 읽는다(read_number 설명의 None 조건)."""
+    bands = _digit_bands(crop, level, digits.shape[1], kind)
     if bands is None:
         return None, '', 0.0
     mask, light = bands
