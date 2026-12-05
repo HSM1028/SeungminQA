@@ -7,9 +7,11 @@
 from __future__ import annotations
 
 import bisect
+import difflib
 import math
 import statistics
 from collections import defaultdict, deque
+from types import MappingProxyType
 from typing import Any, Iterable, Optional
 
 _NS = 1_000_000_000
@@ -196,8 +198,125 @@ def _effective(evs: list, t1: int) -> _Eff:
     return _Eff(_subtract(_gameplay_intervals(evs, t1), probes))
 
 
-def _progress_times(evs: list) -> list:
+def _progress_times(evs: list, progress: str = 'v1') -> list:
+    if progress == 'v2':
+        return progress_v2_times(evs)
+    if progress != 'v1':
+        raise ValueError(f'알 수 없는 진행 정의: {progress!r}')
     return [e['t_ns'] for e in evs if e.get('kind') == 'progress']
+
+
+# ---------------------------------------------------------------- 진행 v2 (새 장면)
+
+# v1의 progress(self_motion)는 이동 키가 눌린 채 화면이 변하면 난다. 제자리에서 시점이 돌거나 벽에 걸려 화면이
+# 흔들려도 진행이 된다(실측: 12-06 30분 실행 세 개는 위치가 거의 안 바뀌었는데 progress가 100~150번 났다).
+# v2는 "새로운 곳이 보인다"를 진행으로 센다. 문턱은 12-06 오전 기록에 맞춘 값이고, 판정에 쓰기 전에 사전 등록한다.
+PROGRESS_V2 = MappingProxyType({
+    'look_gap_s': 0.4,     # 마지막 시점 입력이 이보다 가까운 관측은 세지 않는다(v1의 turned 400 ms와 같다)
+    'window_s': 60.0,      # 이 창 안에
+    'new_scenes': 5,       # 자격 있는 새 장면이 이만큼 모이면 그 관측은 진행
+    'scene_bits': 10,      # 세션에서 앞서 본 모든 장면 해시(64비트)와 이 비트 수보다 많이 다르면 새 장면
+    'same_text': 0.75,     # 앞선 목표 글과 이만큼 닮았거나 한쪽이 다른 쪽을 담으면 새 목표가 아니다
+})
+_V2_MOVE_KEYS = frozenset('wasd')
+
+
+class NoSceneHashes(ValueError):
+    """gameplay 관측에 장면 해시(signals.place)가 없어 진행 v2를 계산할 수 없다."""
+
+
+def _scene(data: dict) -> Optional[int]:
+    signals = data.get('signals')
+    try:
+        return int(signals.get('place'), 16)
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _squash(text: Any) -> str:
+    return ''.join(ch for ch in str(text or '').lower() if ch.isalnum())
+
+
+def _seen_text(text: str, earlier: list, same: float) -> bool:
+    return any(text in old or old in text or difflib.SequenceMatcher(None, old, text).ratio() >= same
+               for old in earlier)
+
+
+def progress_v2_times(events: list, look_gap_s: float = PROGRESS_V2['look_gap_s'],
+                      window_s: float = PROGRESS_V2['window_s'], new_scenes: int = PROGRESS_V2['new_scenes'],
+                      scene_bits: int = PROGRESS_V2['scene_bits'], same_text: float = PROGRESS_V2['same_text']) -> list:
+    """진행 v2의 시각 목록(ns, 오름차순).
+
+    (1) 기록된 progress 가운데 signal이 route_remaining인 것.
+    (2) objective_start 가운데 글이 세션의 앞선 어느 목표 글과도 닮지 않은 것. v1의 objective 진행은 쓰지 않는다:
+        목표 글 OCR이 흔들리거나 A→B→A로 돌아오면 확정할 때마다 진행이 나서 가뭄을 가린다.
+    (3) gameplay 관측 가운데 장면 해시(signals.place)가 새것이고, 이동 키(w·a·s·d)가 눌려 있고, 마지막 시점
+        입력(dx·dy)이 look_gap_s 이상 전이며, 탐침 중이 아닌 "자격 있는 새 장면"이 최근 window_s 안에 new_scenes개
+        이상이 된 관측. 장면은 자격과 상관없이 gameplay에서 본 것을 모두 기억한다(돌아보다 본 곳은 나중에 새것이
+        아니다). 기억은 세션 내내 남는다: 사망 뒤 같은 길을 다시 걷는 것은 앞서 간 곳을 넘기 전까지 진행이 아니다.
+
+    gameplay 관측이 있는데 장면 해시가 하나도 없으면 NoSceneHashes를 낸다(모든 구간이 가뭄으로 보이므로).
+    """
+    out = []
+    seen: list = []
+    texts: list = []
+    held: set = set()
+    last_look = None
+    cls = None
+    probes = 0
+    played = hashed = False
+    recent: deque = deque()
+    for e in events:
+        k = e.get('kind')
+        d = _data(e)
+        t = e.get('t_ns')
+        if k == 'progress':
+            if d.get('signal') == 'route_remaining':
+                out.append(t)
+        elif k == 'objective_start':
+            text = _squash(d.get('text'))
+            if text:
+                if not _seen_text(text, texts, same_text):
+                    out.append(t)
+                texts.append(text)
+        elif k == 'belief_change':
+            cls = d.get('state_class')
+        elif k == 'probe_start':
+            probes += 1
+        elif k == 'probe_end':
+            probes = max(0, probes - 1)
+        elif k == 'input_sent':
+            key = d.get('key')
+            if key is None:
+                if (_num(d.get('dx')) or 0) or (_num(d.get('dy')) or 0):
+                    last_look = t
+            elif key in _V2_MOVE_KEYS:
+                if d.get('down') is True:
+                    held.add(key)
+                elif d.get('down') is False:
+                    held.discard(key)
+        elif k == 'input_released':
+            keys = d.get('keys') or ()
+            held.difference_update((keys,) if isinstance(keys, str) else keys)
+        elif k == 'observation' and cls == 'gameplay':
+            played = True
+            scene = _scene(d)
+            if scene is None:
+                continue
+            hashed = True
+            if not all((scene ^ old).bit_count() > scene_bits for old in seen):
+                continue
+            seen.append(scene)
+            if probes or not held or (last_look is not None and t - last_look < look_gap_s * _NS):
+                continue
+            recent.append(t)
+            while t - recent[0] > window_s * _NS:
+                recent.popleft()
+            if len(recent) >= new_scenes:
+                out.append(t)
+    if played and not hashed:
+        raise NoSceneHashes('장면 해시(signals.place)가 없는 기록이라 진행 v2를 계산할 수 없습니다')
+    return sorted(out)
 
 
 # ---------------------------------------------------------------- M1 무개입 연속 진행
@@ -218,14 +337,14 @@ def _find_drought(eff: _Eff, prog: list, a: int, b: int, drought_ns: int) -> Opt
     return None
 
 
-def uninterrupted_segments(events: list, drought_s: float = 120) -> list:
+def uninterrupted_segments(events: list, drought_s: float = 120, progress: str = 'v1') -> list:
     """무개입 구간 목록 [{start_ns, end_ns, seconds, reason}].
     reason: operator_input | intervention_mark | stop_latched | drought | session_end | log_end."""
     evs, t0, t1 = _scope(events)
     if not evs:
         return []
     eff = _effective(evs, t1)
-    prog = _progress_times(evs)
+    prog = _progress_times(evs, progress)
     drought_ns = int(drought_s * _NS)
     terms = []
     for e in evs:
@@ -257,9 +376,9 @@ def uninterrupted_segments(events: list, drought_s: float = 120) -> list:
     return out
 
 
-def m1_summary(events: list, drought_s: float = 120) -> dict:
+def m1_summary(events: list, drought_s: float = 120, progress: str = 'v1') -> dict:
     """최장, 중앙값, MTBI(총 시간 ÷ 종료 사건 수, session_end·log_end 제외)."""
-    segs = uninterrupted_segments(events, drought_s)
+    segs = uninterrupted_segments(events, drought_s, progress)
     secs = [s['seconds'] for s in segs]
     ends = sum(1 for s in segs if s['reason'] not in ('session_end', 'log_end'))
     total = sum(secs)
@@ -275,14 +394,14 @@ def m1_summary(events: list, drought_s: float = 120) -> dict:
 
 # ---------------------------------------------------------------- M2 정지 비율
 
-def stall_ratio(events: list, gap_s: float = 30) -> Optional[float]:
+def stall_ratio(events: list, gap_s: float = 30, progress: str = 'v1') -> Optional[float]:
     """게임플레이 시간(탐침 제외) 중 진행 없이 gap_s 이상 지난 구간의 비율. 게임플레이가 없으면 None."""
     evs, t0, t1 = _scope(events)
     eff = _effective(evs, t1)
     if eff.total <= 0:
         return None
     gap_ns = gap_s * _NS
-    pts = [0] + [eff.at(p) for p in _progress_times(evs)] + [eff.total]
+    pts = [0] + [eff.at(p) for p in _progress_times(evs, progress)] + [eff.total]
     stalled = sum(b - a for a, b in zip(pts, pts[1:]) if b - a >= gap_ns)
     return stalled / eff.total
 
@@ -456,13 +575,17 @@ def probe_stats(events: list) -> dict:
 
 # ---------------------------------------------------------------- 한꺼번에
 
-def summarize(events: list, drought_s: float = 120, gap_s: float = 30) -> dict:
-    """모든 지표를 한 번에. 빈 입력이어도 같은 키를 돌려준다."""
+def summarize(events: list, drought_s: float = 120, gap_s: float = 30, progress: str = 'v1') -> dict:
+    """모든 지표를 한 번에. 빈 입력이어도 같은 키를 돌려준다.
+
+    progress='v2'면 M1·M2의 진행을 progress_v2_times로 바꾸고 progress_def(정의와 drought_s·gap_s)를 더한다.
+    장면 해시가 없는 기록에서는 NoSceneHashes(ValueError)를 낸다."""
+    events = list(events)
     evs, t0, t1 = _scope(events)
-    return {
+    out = {
         'span': {'events': len(evs), 'start_ns': t0, 'end_ns': t1, 'seconds': (t1 - t0) / _NS},
-        'm1': m1_summary(events, drought_s),
-        'm2': {'stall_ratio': stall_ratio(events, gap_s)},
+        'm1': m1_summary(events, drought_s, progress),
+        'm2': {'stall_ratio': stall_ratio(events, gap_s, progress)},
         'recovery': recovery_stats(events),
         'objective': objective_stats(events),
         'control': control_health(events),
@@ -470,3 +593,6 @@ def summarize(events: list, drought_s: float = 120, gap_s: float = 30) -> dict:
         'safety': safety_stats(events),
         'probe': probe_stats(events),
     }
+    if progress == 'v2':
+        out['progress_def'] = {'version': 'v2', **PROGRESS_V2, 'drought_s': drought_s, 'gap_s': gap_s}
+    return out
