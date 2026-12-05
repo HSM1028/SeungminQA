@@ -32,6 +32,23 @@
   먼저 한다: 조금 잘린 확정('with placide’s people.')도 고쳐 두어야 반대쪽이 잘린 읽기('meet with plac')가 걸린다.
   GROW_READS가 지난 뒤면 바뀜으로 센다: 잘린 확정 뒤 그 글자를 품은 다음 목표('placide’s people.' -> 'follow
   placide’s people.', 'get in the car' -> 'get in the car with jackie')를 놓치지 않게.
+- 깨진 읽기: 연속 수가 닿았고 읽기가 확정 글자보다 짧지 않은데(공백 뺀 길이로 비교) 앞 고정 비율(prefix_ratio: 공백을 센
+  값과 뺀 값 중 작은 쪽)이 STABLE_JITTER보다 크고 min_change 이하면, 확정 글자가 읽기의 앞에서부터 깨진 채 들어 있는
+  읽기로 보고 같은 목표로 둔다(garbled_reads). 사건을 내지 않고 글자 묶음에도 넣지 않는다. 44차 20261205-193144
+  45.8~52.3초 확정 'enter the mall'의 퀘스트 칸이 약 5초 'enterthelmaglinny'·'enter thélmaliany'처럼 11번 깨져 읽혔다.
+  읽기끼리는 0.1 안이라 연속 수를 채웠고 확정 글자와의 편집 비율은 0.31~0.50이라 51.4초에 목표가 바뀐 것으로(quest:2
+  'Enterthelmalinny') 잡혔다가 다시 'enter the mall.'을 읽어 quest:3이 됐다(둘 다 오탐). 그 읽기들의 앞 고정 비율은
+  0.17~0.25다(공백 센 값 0.21~0.36, 뺀 값 0.17~0.25). 앞 고정인 이유: 깨진 읽기는 확정 글자의 앞('enterthe')을 지키고
+  뒤가 깨진다. 'talk to placide’s people.' -> 'meet with placide’s people.'처럼 뒤가 같은 진짜 바뀜은 앞이 달라(0.29, 공백을 뺀 값은 0.35)
+  걸리지 않는다. 진짜 늘어난 다음 목표('placide’s people.' -> 'follow placide’s people.' 0.43, 'enter the mall' -> 'enter
+  the mall and find' 0.0, 'get in the car' -> 'get in the car with jackie' 0.0)와 진짜 다른 목표('enter the mall' <->
+  'talk to placide’s people' 0.71)도 걸리지 않는다. 봐 주는 것은 잠깐뿐이다: 규칙이 이어서 걸린 읽기 수(_garble_run)가
+  GARBLE_READS(10, 2 Hz에서 5초쯤)를 넘는 읽기가 오면 규칙을 건너뛰어 바뀜으로 센다. 같은 목표로 판정되는 읽기(늘리기,
+  같은 글자·묶음, 잘린 읽기)가 오거나 목표가 확정되면 이 수는 0으로 돌아간다. 대가: 앞이 같고 끝만 조금 다른 새 목표
+  ('leave the bar' -> 'leave the building' 0.15, 'find dex' -> 'find delamain' 0.13처럼 앞 고정 비율이 0.1 초과 min_change
+  이하)는 GARBLE_READS번 더 읽힐 때까지(약 5초) 늦게 잡힌다. 이전 목표를 품은 다음 목표가 확정 부분까지 OCR로 깨져 읽혀도
+  덜 깨진 읽기가 연속 수를 채울 때까지 늦어진다. 깨진 읽기가 GARBLE_READS보다 오래 이어지면 다시 오탐이 날 수 있다. 상한이
+  min_change를 따라가므로 카드의 min_change를 바꾸면 이 규칙의 폭도 바뀐다.
 - 부분 비율 = 짧은 글자와 긴 글자의 어느 연속 부분 사이 편집거리의 최솟값 / 짧은 글자 길이.
 - 바뀌면 이전 목표가 있을 때 objective_done(id, ok=True, ms) -> objective_start(id='quest:<n>', type='quest', text)
   -> progress(signal='objective', value=n) 순으로 src 'mission' 사건을 내고 bb.objective를 쓴다.
@@ -83,6 +100,9 @@ FAMILY_KEEP = 8
 GROW_READS = 10
 """잘려 확정된 글자를 사건 없이 긴 글자로 바꿀 수 있는, 확정 뒤 받아들인 읽기 수(2 Hz에서 5초쯤). 시간이 아니라 읽기로 재야
 gameplay가 아니어서 버린 동안 창이 닳지 않는다. 16차에서 잘린 읽기는 1~2초 안에 온전한 읽기로 돌아왔다."""
+GARBLE_READS = 10
+"""깨진 읽기 규칙이 같은 목표로 봐 주는 연속 읽기 수(2 Hz에서 5초쯤). 이 수를 넘으면 규칙을 건너뛰어 바뀜으로 센다.
+44차 20261205-193144의 깨진 읽기는 연속 수를 채운 것이 한 번뿐이었다."""
 
 
 def _normalize(text: Any) -> str:
@@ -122,6 +142,19 @@ def partial_ratio(short: str, long: str) -> float:
     if not short:
         return 0.0
     prev = [0] * (len(long) + 1)                 # long의 어디서 시작해도 비용 0
+    for i, cs in enumerate(short, 1):
+        cur = [i]
+        for j, cl in enumerate(long, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (cs != cl)))
+        prev = cur
+    return min(prev) / len(short)                # long의 어디서 끝나도 된다
+
+
+def prefix_ratio(short: str, long: str) -> float:
+    """short와 long의 맨 앞에서 시작하는(끝은 어디든) 부분 사이 편집거리의 최솟값 / short 길이. short가 비면 0.0."""
+    if not short:
+        return 0.0
+    prev = list(range(len(long) + 1))            # long의 맨 앞에서만 시작한다
     for i, cs in enumerate(short, 1):
         cur = [i]
         for j, cl in enumerate(long, 1):
@@ -175,7 +208,9 @@ class MissionMonitor:
         self._ignored = 0
         self._not_gameplay = 0
         self._partial = 0
-        self._reads_since_confirm = 0              # 확정 뒤 받아들인(gameplay, min_chars 넘는) 읽기 수
+        self._garbled = 0
+        self._garble_run = 0                       # 깨진 읽기 규칙이 이어서 건너뛴 읽기 수(같은 목표로 판정되거나 확정되면 0)
+        self._reads_since_confirm = 0             # 확정 뒤 받아들인(gameplay, min_chars 넘는) 읽기 수
         self._in_combat = False
         self._combat_t_ns = 0
         self._combat_episodes = 0
@@ -244,15 +279,24 @@ class MissionMonitor:
             if len(confirmed) < len(norm) and self._reads_since_confirm <= GROW_READS \
                     and partial_ratio(confirmed, norm) <= STABLE_JITTER:
                 self._partial += 1
+                self._garble_run = 0
                 self._confirmed, self._last_text = norm, text
                 bb.set('objective', {'id': self._cur['id'], 'type': 'quest', 'text': text, 't_ns': self._cur['t_ns']})
                 return
             if any(_close(norm, f, q['change']) for f in (confirmed, *self._family)):
+                self._garble_run = 0
                 if _close(norm, confirmed, 2 * q['change']):
                     self._remember(norm)
                 return
             if len(norm) < len(confirmed) and partial_ratio(norm, confirmed) <= STABLE_JITTER:
                 self._partial += 1
+                self._garble_run = 0
+                return
+            if self._garble_run < GARBLE_READS and len(_squash(norm)) >= len(_squash(confirmed)) \
+                    and STABLE_JITTER < min(prefix_ratio(confirmed, norm),
+                                            prefix_ratio(_squash(confirmed), _squash(norm))) <= q['change']:
+                self._garble_run += 1
+                self._garbled += 1
                 return
         self._confirm(norm, text, now_ns, bb)
 
@@ -270,6 +314,7 @@ class MissionMonitor:
         self._n += 1
         oid = f'quest:{self._n}'
         self._reads_since_confirm = 0
+        self._garble_run = 0
         self._confirmed = norm
         self._family = []
         self._cur = {'id': oid, 't_ns': now_ns}
@@ -383,4 +428,5 @@ class MissionMonitor:
         return {'objectives': self._n, 'last_objective': self._last_text,
                 'combat_episodes': self._combat_episodes, 'combat_ms': self._combat_ms,
                 'quest_reads': self._quest_reads, 'ignored_reads': self._ignored,
-                'not_gameplay_reads': self._not_gameplay, 'partial_reads': self._partial}
+                'not_gameplay_reads': self._not_gameplay, 'partial_reads': self._partial,
+                'garbled_reads': self._garbled}

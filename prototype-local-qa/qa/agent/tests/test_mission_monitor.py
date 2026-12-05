@@ -2,7 +2,7 @@
 import unittest
 
 from agent.contracts import Belief, Blackboard, Observation
-from agent.runtime.mission_monitor import FAMILY_KEEP, HOLD_CHEVRON_STREAK, MissionMonitor, edit_ratio, partial_ratio
+from agent.runtime.mission_monitor import FAMILY_KEEP, GARBLE_READS, HOLD_CHEVRON_STREAK, MissionMonitor, edit_ratio, partial_ratio, prefix_ratio
 
 MS = 1_000_000
 A = 'Find the terminal in the lab'
@@ -72,6 +72,15 @@ class EditRatioTest(unittest.TestCase):
         self.assertAlmostEqual(partial_ratio('placide s peopie', 'meet with placide s people'), 1 / 16)
         self.assertAlmostEqual(partial_ratio('placide s peoplen', 'meet with placide s people'), 1 / 17)
         self.assertEqual(partial_ratio('abc', 'xyz'), 1.0)
+
+    def test_prefix_values(self):
+        self.assertEqual(prefix_ratio('', 'abc'), 0.0)
+        self.assertEqual(prefix_ratio('abc', 'abcdef'), 0.0)
+        self.assertEqual(prefix_ratio('def', 'abcdef'), 1.0)        # 맨 앞에서 시작하지 않으면 걸리지 않는다
+        self.assertAlmostEqual(prefix_ratio('enterthemall', 'enterthelmalinny'), 2 / 12)    # 44차 깨진 읽기
+        self.assertAlmostEqual(prefix_ratio('talktoplacidespeople', 'meetwithplacidespeople'), 7 / 20)
+        self.assertAlmostEqual(prefix_ratio('placidespeople', 'followplacidespeople'), 6 / 14)
+        self.assertEqual(prefix_ratio('enterthemall', 'enterthemallandfindjackie'), 0.0)
 
 
 class QuestTest(unittest.TestCase):
@@ -291,6 +300,86 @@ class QuestTest(unittest.TestCase):
         r.read('Get in the car with Jackie')
         r.read('Get in the car with Jackie')
         self.assertEqual(r.mon.stats()['objectives'], 2)
+
+    def test_garbled_reads_of_the_confirmed_text_are_not_a_change(self):
+        # 44차 20261205-193144 45.8~52.3초: 확정 'Enter the mall.' 뒤 퀘스트 칸이 약 5초 깨져 읽혀 51.4초에 목표가 바뀐 것으로
+        # 잡혔다(앞 고정 비율 0.17~0.25, 확정 글자와의 편집 비율 0.31~0.50)
+        r = quest_rig(stable_reads=4, min_change=0.25)
+        for _ in range(4):
+            r.read('Enter the mall.')
+        for raw in ('enterthelmaglinn', 'enterthelmgiinny', 'enterthelmaglinny', 'enterthelmglinny',
+                    'enter thelimgiinns', 'enter thélmaliany', 'enterthelmglinny', 'enterthelmdlinny',
+                    'enterthelmglinny', 'enterthelmalinny', 'enterthelmgiinny'):
+            r.read(raw)
+        for _ in range(4):
+            r.read('enter the mall.')
+        self.assertEqual(r.kinds(), ['objective_start', 'progress'])
+        self.assertEqual(r.bb.get('objective')['id'], 'quest:1')
+        self.assertEqual(r.mon.stats()['garbled_reads'], 1)       # 연속 수를 채운 읽기는 10번째 하나뿐
+
+    def test_garble_run_resets_when_the_confirmed_text_is_read_again(self):
+        r = quest_rig(stable_reads=4, min_change=0.25)
+        for _ in range(4):
+            r.read('Enter the mall.')
+        for _ in range(2):
+            for _ in range(GARBLE_READS + 2):           # 연속 수를 채운 읽기 GARBLE_READS - 1번(한도 안)
+                r.read('enterthelmalinny')
+            for _ in range(4):                          # 확정 글자를 다시 읽으면 한도가 새로 시작한다
+                r.read('enter the mall.')
+        self.assertEqual(r.kinds(), ['objective_start', 'progress'])
+        self.assertEqual(r.mon.stats()['garbled_reads'], 2 * (GARBLE_READS - 1))
+
+    def test_clean_new_objective_with_the_same_start_is_a_late_change(self):
+        # 앞 고정 비율이 0.1 초과 min_change 이하인 깨끗한 새 문구는 GARBLE_READS번만 봐 주고 바뀜으로 센다
+        for old, new in (('Leave the bar', 'Leave the building'), ('Find Dex', 'Find Delamain')):
+            r = quest_rig(stable_reads=4, min_change=0.25)
+            for _ in range(12):
+                r.read(old)
+            for _ in range(20):
+                r.read(new)
+            self.assertEqual(r.mon.stats()['objectives'], 2, old)
+            self.assertEqual(r.mon.stats()['garbled_reads'], GARBLE_READS, old)
+            self.assertEqual(r.bb.get('objective')['id'], 'quest:2', old)
+
+    def test_new_objective_after_a_misread_confirm_is_a_late_change(self):
+        # 확정이 오독 'griter the mall.'이고 묶음에 'enter the mall.'이 든 뒤의 진짜 늘어난 목표
+        r = quest_rig(stable_reads=4, min_change=0.25)
+        for _ in range(4):
+            r.read('griter the mall.')
+        for _ in range(4):
+            r.read('enter the mall.')
+        for _ in range(20):
+            r.read('Enter the mall and find Jackie')
+        self.assertEqual(r.mon.stats()['objectives'], 2)
+
+    def test_same_end_new_objective_changes_right_away(self):
+        r = quest_rig(stable_reads=4, min_change=0.25)
+        for _ in range(4):
+            r.read('Talk to Placide’s people.')
+        for _ in range(4):
+            r.read('Meet with Placide’s people.')
+        self.assertEqual(r.mon.stats()['objectives'], 2)
+        self.assertEqual(r.mon.stats()['garbled_reads'], 0)
+
+    def test_extension_that_keeps_the_confirmed_text_intact_is_still_a_change(self):
+        r = quest_rig(stable_reads=4, min_change=0.25)
+        for _ in range(12):                             # GROW_READS(10)가 지났다
+            r.read('Enter the mall')
+        for _ in range(4):
+            r.read('Enter the mall and find Jackie')
+        self.assertEqual(r.mon.stats()['objectives'], 2)
+        self.assertEqual(r.mon.stats()['garbled_reads'], 0)
+
+    def test_really_different_objective_is_still_a_change(self):
+        r = quest_rig(stable_reads=4, min_change=0.25)
+        for _ in range(4):
+            r.read('Talk to Placide’s people.')
+        for _ in range(4):
+            r.read('Enter the mall.')
+        self.assertEqual(r.kinds(), ['objective_start', 'progress',
+                                     'objective_done', 'objective_start', 'progress'])
+        self.assertEqual(r.bb.get('objective')['id'], 'quest:2')
+        self.assertEqual(r.mon.stats()['garbled_reads'], 0)
 
     def test_new_objective_inside_the_old_one_is_missed(self):
         # 알려진 대가: 잘린 읽기와 구별할 수 없다
@@ -765,7 +854,8 @@ class DisabledTest(unittest.TestCase):
         self.assertIsNone(r.bb.get('objective'))
         self.assertEqual(r.mon.stats(), {'objectives': 0, 'last_objective': '', 'combat_episodes': 0,
                                          'combat_ms': 0.0, 'quest_reads': 0, 'ignored_reads': 0,
-                                         'not_gameplay_reads': 0, 'partial_reads': 0})
+                                         'not_gameplay_reads': 0, 'partial_reads': 0,
+                                         'garbled_reads': 0})
 
     def test_card_without_methods_does_nothing(self):
         r = Rig(object())
