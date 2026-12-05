@@ -3,10 +3,12 @@
 import json
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
 from agent.perception import registry, vocab
+from agent.runtime.agent import Agent
 from agent.world.gamecard import CardError, GameCard, validate_card
 
 GAMES = Path(__file__).resolve().parents[2] / 'games'
@@ -139,6 +141,30 @@ class PluginTest(unittest.TestCase):
         fns = registry.build_signals(card)
         self.assertEqual(fns[-1](None), {'target_seen': True})
         self.assertEqual(len(fns), 2)
+
+    def test_agent_shutdown_closes_detectors(self):
+        closed = []
+
+        def build(spec, card):
+            def signals(image):
+                return {}
+
+            def close():
+                closed.append(spec['gt'])
+                if spec['gt'] == 1:
+                    raise RuntimeError('못 닫음')
+            signals.close = close
+            return signals
+
+        registry.register('fake_thread', ('enemy',), build=build)
+        self.addCleanup(registry.TYPES.pop, 'fake_thread')
+        card = GameCard.from_dict(small({'enemy': {'detectors': [{'detector': 'fake_thread', 'gt': 1},
+                                                                {'detector': 'fake_thread', 'gt': 2}]}}))
+        agent = Agent(card, mock.MagicMock(), mock.MagicMock(), inline_perception=True, world_model=False, depth=False,
+                      place=False)
+        agent.shutdown()
+        self.assertEqual(closed, [1, 2])
+        self.assertEqual(agent.monitor_errors, 1)
 
     def test_check_that_raises_is_a_problem(self):
         def boom(spec):

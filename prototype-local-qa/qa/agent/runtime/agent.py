@@ -282,7 +282,10 @@ class Agent:
         # 빠른 지각 신호: 카드가 고른 탐지기(perception.registry). 앞에 두어 호출자의 신호가 덮어쓸 수 있다
         route_spec, marker_spec = card.minimap_route(), card.quest_marker()
         self.route_stats: Optional[dict] = {} if route_spec is not None else None
-        extra_signals = [*registry_signals.build_signals(card), *(extra_signals or [])]
+        built = registry_signals.build_signals(card)
+        # 스레드나 모델을 가진 탐지기는 함수에 close()를 둔다. shutdown이 부른다
+        self._signal_closers = [fn.close for fn in built if callable(getattr(fn, 'close', None))]
+        extra_signals = [*built, *(extra_signals or [])]
         self.perception = FastPerception(
             source, classifier or build_classifier(card), self._on_observation,
             clock=clock, emit=emit, hz=hz, extra_signals=extra_signals,
@@ -472,6 +475,12 @@ class Agent:
                 self.depth.stop()
             if self.place is not None:
                 self.place.stop()
+        for close in self._signal_closers:
+            try:
+                close()
+            except Exception as ex:      # 탐지기 하나가 못 닫혀도 나머지는 닫는다
+                self.monitor_errors += 1
+                self.last_monitor_error = f'{type(ex).__name__}: {ex}'
 
     def report(self) -> dict:
         return {
