@@ -491,7 +491,7 @@ MAX_AGE_MS = 500
 
 
 def check(spec: Mapping) -> list[str]:
-    """카드의 탐지기 항목 검사. 문제 문자열 목록(없으면 []). hfov_deg는 비우면 카드 카메라 값을 쓴다."""
+    """카드의 탐지기 항목 검사. 문제 문자열 목록(없으면 []). hfov_deg는 비우면 카드의 적 표시(enemy_marker) 값, 그것도 없으면 카메라 값을 쓴다."""
     rest = dict(spec)
     age = rest.pop('max_age_ms', MAX_AGE_MS)
     problems = []
@@ -548,7 +548,8 @@ def make_signals(spec: Mapping, card: Any = None, model: Any = None, clock: Cloc
     if 'hfov_deg' not in rest:
         if card is None:
             raise ValueError('hfov_deg가 필요하다')
-        rest['hfov_deg'] = card.camera()['hfov_deg']
+        marker = card.enemy_marker()                  # 화면 조준각에 쓰는 값. 카메라(map.camera)는 안 적으면 다른 기본값이다
+        rest['hfov_deg'] = marker['hfov_deg'] if marker is not None else card.camera()['hfov_deg']
     if rest.get('link') and evidence is None:
         if card is None:
             raise ValueError('link에는 카드가 필요하다')

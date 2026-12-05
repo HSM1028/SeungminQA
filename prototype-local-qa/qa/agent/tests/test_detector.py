@@ -222,9 +222,10 @@ class SignalsTest(unittest.TestCase):
         self.assertEqual(check({'model_dir': 'm', 'max_age_ms': 300}), [])
         self.assertTrue(check({'max_age_ms': 0}))
         self.assertIn('model_dir', check({'model_dir': '${SQA_NO_SUCH_VAR}/m'})[0])
-        card = type('C', (), {'camera': lambda self: {'hfov_deg': 70}})()
-        fn = make_signals({'model_dir': 'm'}, card, model=FakeModel(), start=False)
-        self.assertEqual(fn.perception.params.hfov_deg, 70)
+        for marker, expected in ((None, 70), ({'hfov_deg': 80}, 80)):          # 적 표시 값이 카메라 값보다 먼저다
+            card = type('C', (), {'camera': lambda self: {'hfov_deg': 70}, 'enemy_marker': lambda self, m=marker: m})()
+            fn = make_signals({'model_dir': 'm'}, card, model=FakeModel(), start=False)
+            self.assertEqual(fn.perception.params.hfov_deg, expected)
 
 
 class LinkTest(unittest.TestCase):
