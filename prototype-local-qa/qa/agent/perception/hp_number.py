@@ -18,6 +18,11 @@
   방법을 모두 보아 템플릿 점수(1 - 평균 절대차) 평균이 가장 큰 나눔을 고른다. 글리치 번짐으로 숫자끼리 붙어도 읽게 하려는
   것이다(32차 '200'은 '20'이 한 덩어리였다).
 - 가장 낮은 숫자 점수가 match_min 아래면 None이다.
+- 첫 글자 덩어리가 영역 왼쪽 끝에서 LEFT_MAX(13 px)보다 오른쪽에서 시작하면 None이다. 숫자는 왼쪽 정렬이라(카드 rect로는
+  9~11 px에서 시작한다) 그보다 오른쪽에서 시작한 읽기는 밝은 배경에 앞자리가 묻혀 끝자리만 남은 것이다. 39차 20261205-165235
+  283~300초 밝은 하늘 앞에서 실제 HP 172~200을 '4'·'0'(첫 글자 26~30 px)으로 두 번씩 읽어 4·0을 확정했고, 실게임 기록도
+  확정 0·1·3·5·8이었다. 32~39차 저장 프레임의 읽기 3734개 가운데 3690개가 9~11 px에서 시작했고, 13 px 넘는 31개는 모두
+  한 자리 읽기(16~48 px)였다. 9 px보다 왼쪽인 13개는 그대로 둔다.
 
 확정(HpStabilizer, objective_dist와 같은 꼴):
 - 형식에 맞는(0..max_hp) 읽기가 연달아 두 번, 서로 tol 안이면 뒤 값을 확정한다.
@@ -57,6 +62,7 @@ MAX_DIGITS = 4
 MIN_HEIGHT = 0.35     # 글자로 볼 연결 요소의 최소 높이(영역 높이 비율)
 DROP_READS = 5        # 자리가 빠진 꼴의 같은 읽기(두 자리 이상)가 이만큼 잇따르면 받는다
 MIN_CONTRAST = 40     # 밝힌 값의 5%·99.5% 백분위 차이가 이보다 작으면 글자가 없다
+LEFT_MAX = 13         # 첫 글자가 영역 왼쪽 끝에서 이 px(ref_width 기준)보다 오른쪽에서 시작하면 앞자리를 잃은 읽기다(사이버펑크 카드 rect 왼쪽 0.192 기준 값. rect를 옮기면 다시 잰다)
 
 
 def load_digits(path: Any, base_dir: Optional[Path] = None) -> np.ndarray:
@@ -160,12 +166,15 @@ def _score_split(run: np.ndarray, kinds: tuple[int, ...], digits: np.ndarray) ->
 
 
 def read_number(crop: np.ndarray, digits: np.ndarray, level: float, match_min: float) -> tuple[Optional[int], str, float]:
-    """(값|None, 읽은 숫자 글자, 가장 낮은 숫자 점수). 글자가 없거나 점수가 match_min 아래거나 MAX_DIGITS를 넘으면 값은 None."""
+    """(값|None, 읽은 숫자 글자, 가장 낮은 숫자 점수). 글자가 없거나 점수가 match_min 아래거나 MAX_DIGITS를 넘거나
+    첫 글자가 LEFT_MAX보다 오른쪽에서 시작하면 값은 None."""
     mask = digit_mask(crop, level, digits.shape[1])
     if mask is None:
         return None, '', 0.0
+    runs = column_runs(mask)
+    left = runs[0][0] if runs else 0
     text, worst = '', 1.0
-    for a, b in column_runs(mask):
+    for a, b in runs:
         run = mask[:, a:b]
         best = None
         for kinds in width_splits(b - a):
@@ -177,7 +186,7 @@ def read_number(crop: np.ndarray, digits: np.ndarray, level: float, match_min: f
             return None, text + '?', 0.0
         text += best[1]
         worst = min(worst, best[2])
-    if not text or worst < match_min or len(text) > MAX_DIGITS:
+    if not text or worst < match_min or len(text) > MAX_DIGITS or left > LEFT_MAX:
         return None, text, worst
     return int(text), text, worst
 
