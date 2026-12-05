@@ -765,6 +765,127 @@ class AimGoodTest(unittest.TestCase):
         self.assertIsNone(self.r.bb.get('aim_good_ns'))                 # 새 전투는 앞 전투 값을 이어받지 않는다
 
 
+class ReticleRedStreakTest(unittest.TestCase):
+    """12-05 Head U5c: gameplay에서 전투 신호가 True인 관측의 조준선 빨강 연속 수(bb.reticle_red_streak). 전투 밖 빨강은 세지 않는다(리뷰 P3)."""
+
+    NEW, ABSENT = object(), object()
+
+    def setUp(self):
+        self.r = Rig(FakeCard(combat={'checks': []}))
+        self.frame = 0
+
+    def feed(self, state='red', belief='gameplay', frame=NEW, bb=True, **sig):
+        """관측 하나(전투 신호는 기본 True, combat=ABSENT면 키 없음). frame을 주지 않으면 새 frame_id, state는 reticle_state 값(ABSENT면 신호 없음),
+        belief None이면 믿음 없는 snap."""
+        self.r.t += 100 * MS
+        if frame is self.NEW:
+            self.frame += 1
+            frame = self.frame
+        signals = {'combat': True, **sig}
+        if signals['combat'] is self.ABSENT:
+            del signals['combat']
+        if state is not self.ABSENT:
+            signals['reticle_state'] = state
+        obs = Observation(self.r.t, frame, 's', 1.0, signals)
+        snap = {'obs': obs} if belief is None else {'obs': obs, 'belief': Belief('s', belief, 0, 1, 1.0)}
+        self.r.mon.update(snap, self.r.t, self.r.bb if bb else None)
+
+    def streak(self):
+        return self.r.bb.get('reticle_red_streak')
+
+    def test_consecutive_red_observations_count_up_with_frame_and_time(self):
+        self.feed()
+        self.assertEqual(self.streak(), {'n': 1, 'frame_id': 1, 't_ns': self.r.t})
+        self.feed()
+        self.assertEqual(self.streak(), {'n': 2, 'frame_id': 2, 't_ns': self.r.t})
+        self.feed()
+        self.assertEqual(self.streak()['n'], 3)
+
+    def test_the_same_frame_is_counted_once(self):
+        self.feed()
+        t = self.streak()['t_ns']
+        for _ in range(4):
+            self.feed(frame=1)                                              # 틱마다 같은 관측을 다시 먹인다
+        self.assertEqual(self.streak(), {'n': 1, 'frame_id': 1, 't_ns': t})
+        self.feed()
+        self.assertEqual(self.streak()['n'], 2)
+
+    def test_anything_but_red_resets_to_zero_and_counts_again_from_one(self):
+        for other in ('cyan', 'unknown', None, 'RED', True, self.ABSENT):
+            with self.subTest(state=other):
+                self.feed()
+                self.feed()
+                self.assertGreaterEqual(self.streak()['n'], 2)
+                self.feed(state=other)
+                self.assertEqual(self.streak()['n'], 0)
+                self.assertEqual(self.streak()['frame_id'], self.frame)
+                self.feed()
+                self.assertEqual(self.streak()['n'], 1)
+                self.feed(state='cyan')
+
+    def test_not_gameplay_belief_resets(self):
+        for cls in ('dead', 'menu', 'dialog', 'forbidden', 'unknown', None):
+            with self.subTest(belief=cls):
+                self.feed()
+                self.feed()
+                self.assertGreaterEqual(self.streak()['n'], 2)
+                self.feed(belief=cls)                                       # 죽는 화면 빨간 글자·줄무늬도 빨강으로 읽힌다(40~43차)
+                self.assertEqual(self.streak()['n'], 0)
+                self.feed()
+                self.assertEqual(self.streak()['n'], 1)
+                self.feed(state='cyan')
+
+    def test_counts_only_while_the_combat_signal_is_true_itself(self):
+        for combat in (False, None, 'x', 1, self.ABSENT):                   # 전투 밖·신호 없음·True 아닌 값은 세지 않고 끊는다
+            with self.subTest(combat=combat):
+                self.feed(state='cyan')
+                self.feed()
+                self.feed()
+                self.assertEqual(self.streak()['n'], 2)
+                self.feed(combat=combat)
+                self.assertEqual(self.streak()['n'], 0)
+                self.feed(combat=combat)
+                self.assertEqual(self.streak()['n'], 0)
+                self.feed()
+                self.assertEqual(self.streak()['n'], 1)
+
+    def test_red_outside_combat_does_not_carry_into_the_first_combat_observation(self):
+        for _ in range(4):
+            self.feed(combat=False)                                         # 전투 밖 빨강(막 적대로 바뀐 경비원 같은 경우)
+            self.assertEqual(self.streak()['n'], 0)
+        self.feed()                                                         # 전투 첫 관측: 1이라 아직 쏘지 않는다
+        self.assertEqual(self.streak()['n'], 1)
+        self.feed()
+        self.assertEqual(self.streak()['n'], 2)
+
+    def test_bad_frame_ids_reset_and_never_count(self):
+        for bad in (None, True, 'a', 1.5):
+            with self.subTest(frame=bad):
+                self.feed()
+                self.feed()
+                self.feed(frame=bad)
+                self.assertEqual(self.streak()['n'], 0)
+                self.feed(frame=bad)                                        # 알 수 없는 frame_id는 같은 프레임으로도 세지 않는다
+                self.assertEqual(self.streak()['n'], 0)
+
+    def test_no_reticle_signal_ever_writes_nothing(self):
+        for _ in range(3):
+            self.feed(state=self.ABSENT)
+        self.assertIsNone(self.streak())
+        self.feed()                                                         # 신호가 한 번 오면 그 뒤로는 센다
+        self.assertEqual(self.streak()['n'], 1)
+
+    def test_no_blackboard_is_harmless(self):
+        self.feed(bb=False)
+        self.feed(bb=False)
+        self.assertIsNone(self.streak())
+
+    def test_malformed_input_never_raises(self):
+        self.r.mon.update({'obs': None}, 1, self.r.bb)
+        self.r.mon.update({'obs': Observation(1, 1, 's', 1.0, {'reticle_state': 'red'})}, 1, self.r.bb)   # 믿음 없음
+        self.assertEqual(self.streak()['n'], 0)
+
+
 class HitAndChevronTest(unittest.TestCase):
     """12-05 Head U3: mission_combat의 chevron_engageable이 쓰는 bb.hit_ns(체력이 줄어든 시각)·bb.chevron_track(같은 자리 연속 관측 수)."""
 

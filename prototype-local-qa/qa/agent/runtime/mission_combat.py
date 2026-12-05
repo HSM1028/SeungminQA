@@ -1,7 +1,7 @@
 """전투 중 화면의 적(해골 표시)을 겨눠 쏘는 BT 잎.
 
-  조건  enemy_engageable, pitch_restore_pending, cover_turn_ready, chevron_engageable
-  행동  engage_enemy(지속형), restore_pitch(즉시형), turn_to_cover(즉시형), engage_chevron(지속형)
+  조건  enemy_engageable, pitch_restore_pending, cover_turn_ready, chevron_engageable, reticle_red_ready
+  행동  engage_enemy(지속형), restore_pitch(즉시형), turn_to_cover(즉시형), engage_chevron(지속형), fire_reticle_red(즉시형)
 
 지각이 내는 신호(snap['obs'].signals의 combat, enemy_seen, enemy_yaw, enemy_pitch, enemy_count)를 읽는다.
 설정은 카드의 mission.combat 절에서만 읽고, 카드에 mission.combat·perception.enemy_marker·perception.combat 가운데 하나라도
@@ -71,6 +71,17 @@ EngageChevron도 같은 길이다.
 바뀌면 bb.ammo_reload_until_ns(게임 자동 재장전 AMMO_RELOAD_WAIT_MS 대기)를 쓴다. bb.ammo_empty가 True 그 자체면 enemy_engageable·
 chevron_engageable은 거짓이고, _fire는 ammo_empty이거나 재장전 대기 중이면 탭하지 않고 True를 돌려준다(교전은 이어진다). 자리 옮기기는
 ammo_empty이면 조준선 빨강·발사를 진척으로 치지 않는다(mission_relocate). 카드에 perception.ammo가 없으면 신호도 bb 키도 없어 아무것도 달라지지 않는다.
+조준선 빨강 발사(Head 12-05 U5c): 카드 mission.combat.reticle_red가 있으면 해골·갈매기표·마름모가 없어도 조준선이 빨강이면 쏜다. main-detect D2
+측정(32~43차 48649장): 쏜 순간 조준선이 빨강이면 0.35초 안 명중 65%(33/51), 청록이면 3%(22/649)였고, 전투 밖 빨강은 막 적대로 바뀐 경비원 2사례,
+시민 위 빨강은 0이었다. MissionMonitor가 관측마다 gameplay에서 reticle_state가 'red'이면 bb.reticle_red_streak {'n','frame_id','t_ns'}의 n을 하나
+올리고 아니면 0으로 쓴다. reticle_red_ready는 모두 참일 때만 참이다: 설정이 다 있고 카드에 reticle_red 절이 있고, 발사 조건(combat is True, 게임 화면:
+카드의 dying·death 상태는 게임 화면이 아니다), 체력으로 죽지 않았고(_hp_dead), 탄약이 비지 않았고(bb.ammo_empty가 True 그 자체가 아님) 재장전 대기
+중이 아니고, 지금 관측의 reticle_state가 'red'이고 streak의 frame_id가 지금 obs.frame_id이고 n이 절의 streak(기본 RETICLE_STREAK=2) 이상이다.
+fire_reticle_red(즉시형)는 발사 간격(fire_interval_ms)이 지났으면 fire_key를 fire_ms 탭하고(hold 연사 없음) bb.combat_fire_ns에 시각을 쓰고 사건
+fire_reticle_red{streak}를 낸다. 마지막 발사 시각 bb.combat_fire_ns는 교전 잎과 공유한다: 교전 잎(해골·갈매기표)의 _fire도 자기 마지막 발사와 이 값 중 늦은 시각으로 간격을
+본다(리뷰 P2: 빨강 탭 직후 해골이 정렬돼도, 해골에서 갈매기표로 넘겨받아도 간격 안에서는 쏘지 않는다). 그래서 교전 잎이 방금 쏜 뒤 간격 안이면 탭하지 않는다. 간격 전이면
+탭하지 않고 SUCCESS를 돌려 가지를 쥔다(뒤 가지의 자리 옮기기·물러나기가 끼어들지 않게). 조건이 거절되거나 보내기가 거절되면 FAILURE. 시점은 돌리지
+않고 이동 키도 누르지 않는다. 청록 발사 금지(U5)는 그대로다(청록이면 조건이 거짓이다).
 해골·갈매기표 잎이 서로 넘겨받을 때(ReactiveFallback은 앞 가지를 시작한 뒤에 돌던 가지를 멈춘다) bb.combat_engage.owner가 다른
 잎이면 멈춘 잎은 발사 키 release·양보·상태 쓰기를 하지 않고 못 되돌린 세로 회전만 pitch_pending_units에 더한다.
 """
@@ -100,6 +111,7 @@ COVER_ALIGN_DEG = 5.0                                 # 마름모가 이 안이�
 CHEVRON_HIT_MS = 3000                                 # 고립 갈매기표로 쏘려면 이 안에 피격(체력 감소)이 있어야 한다
 CHEVRON_STREAK = 2                                    # 고립 갈매기표가 같은 자리에서 이어져야 하는 관측 수
 CYAN_GRACE_MS = 2500                                  # 빨강·명중 뒤 이 안이면 청록 조준선으로도 쏜다(U5)
+RETICLE_STREAK = 2                                    # 조준선 빨강이 이어져야 쏘는 관측 수의 기본값(U5c, 카드 mission.combat.reticle_red.streak)
 MIN_TAP_MS, MAX_TAP_MS = 20, 6000
 FRAME_FRESH_MS = 200                                  # 루트 blind 가지(trees.py frame_stale ms=200)와 같은 기준
 
@@ -139,6 +151,11 @@ def _config(ctx) -> Optional[dict]:
     fire_ms = section.get('fire_ms', DEFAULT_FIRE_MS)
     if not _finite(fire_ms) or not MIN_TAP_MS <= fire_ms <= MAX_TAP_MS:
         fire_ms = DEFAULT_FIRE_MS
+    reticle = section.get('reticle_red')
+    reticle_streak = None                                 # 카드에 reticle_red 절이 없으면 조준선 빨강 발사는 꺼진다(U5c)
+    if isinstance(reticle, dict):
+        streak = reticle.get('streak', RETICLE_STREAK)
+        reticle_streak = int(streak) if _finite(streak) and streak >= 1 and streak == int(streak) else RETICLE_STREAK
     pitch_scale = section.get('pitch_scale', DEFAULT_PITCH_SCALE)
     if not _finite(pitch_scale) or pitch_scale == 0:
         pitch_scale = DEFAULT_PITCH_SCALE
@@ -154,6 +171,7 @@ def _config(ctx) -> Optional[dict]:
         'yield_ms': _pos(section, 'yield_ms', DEFAULT_YIELD_MS),
         'lost_ms': _pos(section, 'lost_ms', DEFAULT_LOST_MS),
         'cyan_grace_ms': _pos(section, 'cyan_grace_ms', CYAN_GRACE_MS),
+        'reticle_streak': reticle_streak,
     }
 
 
@@ -397,6 +415,45 @@ def chevron_engageable(ctx) -> bool:
     return _finite(seen) and (ctx.now_ns - seen) / 1e6 <= cfg['lost_ms']
 
 
+def _reticle_red_n(ctx, cfg: Optional[dict]) -> int:
+    """지금 조준선 빨강으로 쏠 수 있으면 빨강 연속 관측 수, 문 하나라도 어긋나면 0(모듈 설명 U5c)."""
+    if cfg is None or cfg['reticle_streak'] is None:
+        return 0
+    if not _can_fire(ctx) or _hp_dead(ctx) or _ammo_empty(ctx) or _ammo_reloading(ctx):
+        return 0
+    if _signals(ctx).get('reticle_state') != 'red':
+        return 0
+    bb = getattr(ctx, 'bb', None)
+    streak = bb.get('reticle_red_streak') if bb is not None else None
+    obs = ctx.snap.get('obs')
+    if (obs is None or not isinstance(streak, dict) or streak.get('frame_id') != obs.frame_id
+            or not _finite(streak.get('n')) or streak['n'] < cfg['reticle_streak']):
+        return 0
+    return int(streak['n'])
+
+
+def reticle_red_ready(ctx) -> bool:
+    """조준선 빨강으로 쏠 만하다: 카드에 reticle_red 절이 있고 조준선 빨강이 연속 관측이고 발사 조건·생존·탄약 문이 모두 열렸다(_reticle_red_n)."""
+    return _reticle_red_n(ctx, _config(ctx)) > 0
+
+
+def fire_reticle_red(ctx) -> Status:
+    """조준선 빨강이면 발사 간격이 지났을 때 fire_key를 fire_ms 탭한다(시점·이동 없음, 사건 fire_reticle_red{streak}).
+    간격 전이면 탭하지 않고 SUCCESS(가지를 쥔다). 문이 닫혔거나 보내기가 거절되면 FAILURE."""
+    cfg = _config(ctx)
+    n = _reticle_red_n(ctx, cfg)
+    if n == 0:
+        return FAILURE
+    last = ctx.bb.get('combat_fire_ns')                    # 교전 잎과 공유하는 마지막 발사 시각
+    if _finite(last) and (ctx.now_ns - last) / 1e6 < cfg['fire_interval_ms']:
+        return SUCCESS
+    if not ctx.actuator.send(Intent('tap', key=cfg['fire_key'], ms=cfg['fire_ms'], tag='fire')):
+        return FAILURE
+    ctx.bb.set('combat_fire_ns', ctx.now_ns)
+    ctx.emit('bt', 'fire_reticle_red', {'streak': n})
+    return SUCCESS
+
+
 # ---------------------------------------------------------------- 지속형 행동
 
 class EngageEnemy:
@@ -522,8 +579,11 @@ class EngageEnemy:
         cfg = self._cfg
         if _ammo_empty(ctx) or _ammo_reloading(ctx):       # 탄약 없음·재장전 대기: 누르지 않고 교전은 잇는다(U5 탄약)
             return True
-        if (self._last_fire_ns is not None
-                and (ctx.now_ns - self._last_fire_ns) / 1e6 < cfg['fire_interval_ms']):
+        last = self._last_fire_ns                          # 자기 마지막 발사와 bb.combat_fire_ns(다른 교전 잎·fire_reticle_red) 중 늦은 시각
+        shared = ctx.bb.get('combat_fire_ns') if getattr(ctx, 'bb', None) is not None else None
+        if _finite(shared) and (last is None or shared > last):
+            last = shared
+        if last is not None and (ctx.now_ns - last) / 1e6 < cfg['fire_interval_ms']:
             return True
         self._pressed = True
         if not ctx.actuator.send(Intent('tap', key=cfg['fire_key'], ms=cfg['fire_ms'], tag='fire')):
@@ -634,5 +694,7 @@ def register_combat_leaves(registry: Registry) -> None:
     registry.register_condition('chevron_engageable', chevron_engageable)
     registry.register_action('engage_chevron', EngageChevron)
     registry.register_action('turn_to_cover', turn_to_cover, instant=True)
+    registry.register_condition('reticle_red_ready', reticle_red_ready)
+    registry.register_action('fire_reticle_red', fire_reticle_red, instant=True)
     from agent.runtime.mission_retreat import register_retreat_leaves     # mission_retreat이 이 모듈을 가져오므로 늦게 가져온다
     register_retreat_leaves(registry)

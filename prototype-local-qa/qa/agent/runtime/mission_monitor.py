@@ -87,6 +87,12 @@ AMMO_RELOAD_WAIT_MS(게임 자동 재장전을 기다린다), 확정 mag > 0이�
 mission_relocate가 ammo_empty이면 조준선 빨강·발사를 진척으로 치지 않는다.
 죽으면(믿음 부류가 dead[카드 상태 dying·death]이거나 체력 죽음 bb.hp_dead) 확정과 센 읽기를 모두 비우고(ammo_confirmed·ammo_empty·
 ammo_reload_until_ns는 None) 죽어 있는 동안 읽기를 받지 않는다: 리스폰 뒤 앞 생의 빈 탄약이 남지 않는다(리뷰 P2).
+조준선 빨강 연속 관측(12-05 Head U5c, 카드에 perception.enemy_marker.crosshair가 있을 때만 신호 reticle_state가 온다):
+관측마다(같은 frame_id는 한 번만) 믿음 부류가 gameplay이고 그 관측의 전투 신호 combat이 True 그 자체이고(전투 밖 빨강이 전투 첫 관측 발사로 이어지지
+않게, 리뷰 P3) reticle_state가 'red'이면 bb.reticle_red_streak {'n', 'frame_id', 't_ns'}의 n을 하나
+올리고, 빨강이 아니거나(청록·모름·없음) gameplay 밖이거나 combat이 True가 아니거나 frame_id가 정수가 아니면 n을 0으로 쓴다(끊긴 관측을 건너 이어 세지 않는다).
+mission_combat의 reticle_red_ready가 n이 카드 streak 이상이고 frame_id가 지금 관측일 때만 쏘게 한다. 전투 신호·체력·탄약 문은 그쪽이 본다.
+reticle_state 신호가 한 번도 없는 카드는 bb 키를 쓰지 않는다.
 """
 from __future__ import annotations
 
@@ -211,6 +217,9 @@ class MissionMonitor:
         self._ammo_cand: Optional[tuple] = None     # 후보 (탄창, 예비)와 잇따른 관측 수
         self._ammo_run = 0
         self._ammo_conf: Optional[tuple] = None     # 확정 (탄창, 예비)
+        self._red_n = 0                             # 조준선 빨강 연속 관측 수(U5c)
+        self._red_frame: Any = None                 # 조준선 빨강을 마지막으로 센 frame_id
+        self._red_seen = False                      # reticle_state 신호를 한 번이라도 받았다
         hp_spec = self._section(card, 'hp_number')
         self._hit_tol = _num(hp_spec.get('tol'), 3.0, 0.0) if isinstance(hp_spec, Mapping) else 3.0
         self._track: Optional[dict] = None          # 고립 갈매기표 연속 관측
@@ -350,6 +359,7 @@ class MissionMonitor:
             return
         self._update_hit_and_chevron(obs, signals, now_ns, bb)
         self._update_ammo(snap, obs, signals, now_ns, bb)
+        self._update_reticle(snap, obs, signals, now_ns, bb)
         if not isinstance(signals.get('combat'), bool):
             return
         on = signals['combat']
@@ -429,6 +439,21 @@ class MissionMonitor:
             self._track = {'frame_id': frame_id, 'n': 0, 'x': -1.0, 'y': -1.0}
         if bb is not None:
             bb.set('chevron_track', dict(self._track))
+
+    def _update_reticle(self, snap: Mapping[str, Any], obs, signals: Mapping, now_ns: int, bb) -> None:
+        """조준선 빨강 연속 관측 수(모듈 설명 U5c). 카드에 crosshair 지각이 없으면(reticle_state 신호가 없으면) bb 키를 건드리지 않는다."""
+        if bb is None or (not self._red_seen and 'reticle_state' not in signals):
+            return
+        self._red_seen = True
+        frame_id = getattr(obs, 'frame_id', None)
+        valid = isinstance(frame_id, int) and not isinstance(frame_id, bool)
+        if valid and frame_id == self._red_frame:     # 같은 프레임을 틱마다 다시 세지 않는다
+            return
+        self._red_frame = frame_id if valid else None
+        gameplay = getattr(snap.get('belief'), 'state_class', None) == 'gameplay'
+        red = valid and gameplay and signals.get('combat') is True and signals.get('reticle_state') == 'red'
+        self._red_n = self._red_n + 1 if red else 0
+        bb.set('reticle_red_streak', {'n': self._red_n, 'frame_id': frame_id, 't_ns': now_ns})
 
     def _update_ammo(self, snap: Mapping[str, Any], obs, signals: Mapping, now_ns: int, bb) -> None:
         """탄약 읽기 확정(모듈 설명). 카드에 perception.ammo가 없으면 신호가 없어 bb 키를 건드리지 않는다."""

@@ -17,6 +17,9 @@ CHEVRON = {'w_px': [3, 12], 'h_px': [2, 10], 'dx_px': 5, 'dy_px': [12, 30]}
 COMBAT = {'checks': [{'rect': [0.4, 0.9, 0.6, 0.95], 'ranges': [[[0, 120, 100], [10, 255, 255]],
                                                                 [[170, 120, 100], [179, 255, 255]]], 'gt': 0.3}]}
 FIRE = {'fire_key': 'mouse_left'}
+CROSSHAIR = {'tick_half_px': 5, 'tick_dx_px': [6, 44], 'min_px': 5, 'mark_d_px': [6, 17], 'mark_min': 3, 'mark_quads': 3,
+             'red': [60, 45, 40], 'cyan': [90, 90, 40, 70]}
+ENEMY_XH = dict(ENEMY, crosshair=CROSSHAIR)
 
 
 def card(mission=None, **perception):
@@ -262,6 +265,55 @@ class CombatCardTest(unittest.TestCase):
     def test_fire_chevron_event_registered(self):
         self.assertIn('fire_chevron', EVENT_KINDS)
         self.assertEqual(EVENT_DATA['fire_chevron'], 'x, y, w, h, ring, yaw, pitch')
+
+    def test_fire_reticle_red_event_and_card_key_registered(self):
+        # 12-05 Head U5c: 조준선 빨강 발사
+        self.assertIn('fire_reticle_red', EVENT_KINDS)
+        self.assertEqual(EVENT_DATA['fire_reticle_red'], 'streak')
+        self.assertIsNone(validate_event({'t_ns': 1, 'src': 'bt', 'kind': 'fire_reticle_red', 'session': 's',
+                                          'data': {'streak': 2}}))
+        self.assertIn('mission.combat.reticle_red', CARD_KEYS)
+        self.assertIn('streak', CARD_KEYS['mission.combat.reticle_red'])
+
+    def test_reticle_red_accepted_and_rejections(self):
+        for clause in ({}, {'streak': 1}, {'streak': 2, 'note': '근거'}, {'streak': 5}, None):    # null은 절이 없는 것
+            with self.subTest(clause=clause):
+                d = combat_card({'reticle_red': clause}, ENEMY_XH)
+                self.assertEqual(validate_card(d), [])
+                GameCard.from_dict(d)
+        c = GameCard.from_dict(combat_card({'reticle_red': {'streak': 3, 'note': 'x'}}, ENEMY_XH))
+        self.assertEqual(c.mission()['combat']['reticle_red'], {'streak': 3, 'note': 'x'})
+        self.assertNotIn('reticle_red', GameCard.from_dict(combat_card()).mission()['combat'])
+        for bad in (0, -1, 1.5, '2', True, None):
+            with self.subTest(streak=bad):
+                self.assertProblem(combat_card({'reticle_red': {'streak': bad}}, ENEMY_XH), 'combat.reticle_red.streak')
+        for bad in (2, [2], 'streak', True):
+            with self.subTest(clause=bad):
+                self.assertProblem(combat_card({'reticle_red': bad}, ENEMY_XH), 'combat.reticle_red: 객체여야 함')
+        with self.assertRaises(CardError):
+            GameCard.from_dict(combat_card({'reticle_red': {'streak': 0}}, ENEMY_XH))
+
+    def test_reticle_red_needs_the_crosshair_perception(self):
+        # 리뷰 P3: reticle_state 신호는 perception.enemy_marker.crosshair가 낸다. 없으면 절이 조용히 죽으니 검증이 거부한다
+        text = 'combat.reticle_red: perception.enemy_marker.crosshair가 필요함'
+        self.assertProblem(combat_card({'reticle_red': {}}), text)                              # 마커는 있고 crosshair가 없다
+        self.assertProblem(combat_card({'reticle_red': {'streak': 2}}, dict(ENEMY, crosshair=None)), text)
+        self.assertEqual(validate_card(combat_card({'reticle_red': {}}, ENEMY_XH)), [])
+        for absent in (combat_card(), combat_card({'reticle_red': None})):                      # 절이 없으면 crosshair 없이도 통과
+            self.assertFalse(any('reticle_red' in p for p in validate_card(absent)))
+        with self.assertRaises(CardError):
+            GameCard.from_dict(combat_card({'reticle_red': {}}))
+
+    def test_cyberpunk_card_has_the_reticle_red_clause_and_its_note(self):
+        import json
+        base = json.loads((GAMES / 'cyberpunk2077' / 'gamecard.json').read_text(encoding='utf-8'))
+        clause = base['mission']['combat']['reticle_red']
+        self.assertEqual(clause['streak'], 2)
+        self.assertIn('65%', clause['note'])
+        self.assertTrue(any('fire_reticle_red' in n and '연속 2관측' in n and '청록' in n and '탄약' in n for n in base['notes']))
+        self.assertEqual(validate_card(base), [])
+        del base['mission']['combat']['reticle_red']                          # 절을 지워도 카드는 통과한다(꺼질 뿐)
+        self.assertEqual(validate_card(base), [])
 
     # ---------------------------------------------------------- combat 거부
 

@@ -888,5 +888,25 @@ class LoopHeadingCardTest(unittest.TestCase):
         self.assertEqual(c.mission()['loop_heading'], self.DEFAULTS)
 
 
+class ReticleRedCardTest(unittest.TestCase):
+    """12-05 Head U5c: 사이버펑크 카드의 mission.combat.reticle_red가 조회(mission())에서 그대로 나오고 발사 설정이 기본값으로 채워진다."""
+
+    def test_cyberpunk_card_lookup_keeps_the_clause_next_to_the_filled_combat_defaults(self):
+        c = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
+        combat = c.mission()['combat']
+        self.assertEqual(combat['reticle_red']['streak'], 2)
+        self.assertIsInstance(combat['reticle_red']['note'], str)
+        self.assertEqual((combat['fire_key'], combat['fire_ms'], combat['fire_interval_ms']), ('mouse_left', 80, 250))
+        combat['reticle_red']['streak'] = 9                                   # 조회는 깊은 사본이다
+        self.assertEqual(c.mission()['combat']['reticle_red']['streak'], 2)
+        self.assertIsNotNone(c.enemy_marker().get('crosshair'))               # reticle_state 신호는 이 지각이 낸다
+
+    def test_other_cards_have_no_reticle_red(self):
+        for game in ('arena', 'unload'):
+            c = GameCard.load(GAMES / game / 'gamecard.json')
+            m = c.mission()
+            self.assertTrue(m is None or 'reticle_red' not in m.get('combat', {}))
+
+
 if __name__ == '__main__':
     unittest.main()
