@@ -92,6 +92,7 @@
 <ul>
   <li><b>진행 지표의 한계:</b> <code>self_motion</code>은 시점 회전·화면 변화를 진행으로 셀 수 있다. 직전 2초 안에 시점 입력이 있던 self_motion 진행은 base1 134/152, upper30 112/113, unstick30 67/104(상관일 뿐, 건별 원인 미확인). 위치가 안 바뀐 구간에도 진행이 났으므로 가뭄 수는 실제 막힘보다 적게 센다. 판정 방향(FAIL)은 같다.</li>
   <li>세 실행은 빌드가 서로 다르고 사전 등록한 판정 실행(EXP-011)이 아니다. <code>position_stuck</code>은 실행 때 없던 탐지기이고 값은 main <code>9ffa8fd</code> 재생이다.</li>
+  <li><code>position_stuck</code>의 놓침: d60unstick10(10분)은 창의 새 장면 비율 최소가 0.042로 문턱 0.04 바로 위라 발화하지 않았다.</li>
 </ul>
 
 <h2>3. G1 지각 측정</h2>
@@ -166,7 +167,7 @@
   <tr><td><code>fb49f15</code></td><td>06:35</td><td>위층 목표 맴돎 대응 + 일시정지 거부 보정</td><td>브랜치 전체 5414 OK</td></tr>
   <tr><td><code>51a2f96</code></td><td>07:09</td><td>일시정지 거부 보정 후속(새 허용 경로는 실게임 미확인)</td><td>브랜치 전체 5425 OK</td></tr>
   <tr><td><code>ab5ee00</code></td><td>07:17</td><td>갇힘 빠져나오기</td><td>브랜치 전체 5427 OK</td></tr>
-  <tr><td><code>9ffa8fd</code></td><td>08:08</td><td>R0 끼임 탐지 <code>position_stuck</code> S2</td><td>브랜치 파일별 OK. 전체 시험 <span class="pend">확인 중</span></td></tr>
+  <tr><td><code>9ffa8fd</code></td><td>08:08</td><td>R0 끼임 탐지 <code>position_stuck</code> S2</td><td>main 전체 5435 OK(08:12)</td></tr>
   <tr><td>최종 main</td><td></td><td><span class="pend">확인 중</span></td><td>최종 전체 시험 <span class="pend">확인 중</span></td></tr>
 </table></div>
 <p class="src">"브랜치 전체"는 병합 전 작업 브랜치에서 돈 전체 시험이다.</p>
@@ -198,7 +199,7 @@
   <tr><td>로비에서 27분 멈춤(d60base1)</td><td>미니맵 경로선 조각이 최소 크기(14px) 미만, 얇은 고리형 목표 아이콘을 채운 원 검출기가 버림, 거리 없음</td><td>고리 아이콘 대응 병합. 짧은 경로선은 고치지 않음</td></tr>
   <tr><td>▲ 위층 목표 맴돎(사용자 확인)</td><td>방위만 보고 아이콘 아래로 걸음(추정). 올라가는 수단 없음</td><td>미해결</td></tr>
   <tr><td>같은 모서리에 갇힘(d60upper30)</td><td>좁은 틈에 물리적으로 갇힌 것으로 추정. 잦은 시점 회전이 막힘 판정 시계를 계속 풀어 기존 막힘 대응 사다리가 첫 단계에서 끊김</td><td>d60unstick10에서 부분 개선, d60unstick30에서는 거의 그대로. 미해결</td></tr>
-  <tr><td>R0가 끼임을 못 잡음</td><td>30분 끼임에 handle_growth 1건뿐. 위치 정체를 보는 탐지기가 없었던 탓으로 추정. d60base1의 27분 목표 정체에도 목표 막힘 사건 없음(판정 조건 미확인)</td><td><code>position_stuck</code> 추가(main <code>9ffa8fd</code>). 재생 95개 중 11개 발화(프레임상 모두 끼임·맴돎), 문턱은 이 기록에 맞춘 사후 값</td></tr>
+  <tr><td>R0가 끼임을 못 잡음</td><td>30분 끼임에 handle_growth 1건뿐. 위치 정체를 보는 탐지기가 없었던 탓으로 추정. d60base1의 27분 목표 정체에도 목표 막힘 사건 없음(판정 조건 미확인)</td><td><code>position_stuck</code> 추가(main <code>9ffa8fd</code>). 재생 95개 중 11개 발화(프레임상 모두 끼임·맴돎), 문턱은 이 기록에 맞춘 사후 값(d60unstick10은 0.042로 놓침)</td></tr>
   <tr><td>일시정지 도구 거부</td><td>HOSTILE 띠 글자에 미니맵 시야 원뿔이 겹쳐 점수 0.674 &lt; 0.70</td><td>보정 병합. 새 경로의 실게임 확인 없음</td></tr>
   <tr><td>첫 실행의 감시기 표준출력 유실</td><td>실행 스크립트가 출력을 넘기지 않음</td><td>판정은 타임라인 재생으로 대신</td></tr>
   <tr><td>규칙 이탈</td><td>시스템 python 사용(live 1회, control의 Main·worker·reviewer 몇 차례), control architect가 heavy.lock 확인 전 .venv python 1회</td><td>노트에 기록</td></tr>
