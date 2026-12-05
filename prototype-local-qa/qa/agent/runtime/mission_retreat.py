@@ -67,6 +67,7 @@ from agent.contracts import Intent, Status
 from agent.perception.depth import cover_cues
 from agent.runtime.leaves import _key, _send_look, look_units
 from agent.runtime.mission_combat import _can_fire, _config, _finite, _frame_fresh, _signals, enemy_engageable
+from agent.runtime.mission_crouch import stand_before_move
 
 SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
 
@@ -308,6 +309,7 @@ class CombatRetreat:
         self._phase_t0 = ctx.now_ns
         self._active = True
         ctx.emit('bt', 'retreat_start', {'n': state['retreats'], 'deg': self._deg, 'src': src})
+        stand_before_move(ctx)                             # 웅크렸으면 첫 이동 키보다 먼저 일어선다(U8a)
 
     def tick(self, ctx) -> Status:
         if not self._active:
@@ -383,3 +385,5 @@ def register_retreat_leaves(registry: Any) -> None:
     register_hit_turn_leaves(registry)
     from agent.runtime.mission_weapon import register_weapon_leaves         # mission_weapon이 mission_combat을 가져온다
     register_weapon_leaves(registry)
+    from agent.runtime.mission_crouch import register_crouch_leaves         # 위 잎들과 같은 사슬
+    register_crouch_leaves(registry)

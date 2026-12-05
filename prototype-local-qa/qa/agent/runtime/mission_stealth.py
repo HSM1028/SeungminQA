@@ -33,7 +33,8 @@ StealthMode 규칙(읽는 것: snap['belief'].state_class, bb.breakaway.deaths(D
   탭이 max_taps보다 적을 때. 못 읽으면(None) 복구하지 않는다(추측으로 누르지 않는다). 점프의 약 0.6초 서기는 restore_ms에 못 미친다.
 - 누를 때는 block 조작을 먼저 떼고(release) stealth.key를 tap_ms 탭한다. 거절돼도 그 차례는 쓴 것으로 친다.
   사건 crouch_tap{life, ms(그 목숨 gameplay 시작부터), objective, reason, stance}. 늘 FAILURE라 뒤 가지(경로 따라가기)를 끊지 않는다.
-블랙보드(이 잎만 쓴다): bb['stealth_crouch'] {'episode', 'life', 'taps': 그 목숨 탭 수, 'last_ns': 앞 탭 시각|None}
+블랙보드(이 잎만 쓴다): bb['stealth_crouch'] {'episode', 'life', 'taps': 그 목숨 탭 수, 'last_ns': 앞 탭 시각|None,
+'sent_ns': 그 목숨에서 마지막으로 받아들여진 탭 시각(없으면 키 없음, mission_crouch가 자세 믿음에 읽는다)}
 (다시 켜지면 목숨 번호가 1부터라 회차로 가른다).
 
 입력 막기(StealthFilter): 은신 중이고 전투 밖(bb.combat_since_ns 없음)이면 block 조작 키(기본 sprint)의 hold·tap을 보내지 않고
@@ -231,6 +232,7 @@ def tap_crouch(ctx) -> Status:
         ctx.actuator.send(Intent('release', key=key, tag='stealth'))
     if not ctx.actuator.send(Intent('tap', key=spec['key'], ms=spec.get('tap_ms', STEALTH_TAP_MS), tag='crouch')):
         return FAILURE
+    ctx.bb.set('stealth_crouch', dict(rec, sent_ns=ctx.now_ns))       # 받아들여진 탭만(mission_crouch가 읽는다)
     since = flag.get('life_since_ns')
     ms = int((ctx.now_ns - since) / 1e6) if _finite(since) else None
     ctx.emit('bt', 'crouch_tap', {'life': flag['life'], 'ms': ms, 'objective': flag.get('objective'), 'reason': reason,

@@ -71,7 +71,7 @@ EVENT_KINDS = frozenset({
     'talk_hold_start', 'talk_hold_end', 'damage_reflex_start', 'damage_reflex_end', 'weapon_draw', 'retreat_start', 'retreat_end', 'combat_hold_timeout', 'heal_tap',
     'combat_death', 'breakaway_on', 'breakaway_off', 'breakaway_start', 'breakaway_end',
     'stealth_on', 'stealth_off', 'crouch_tap', 'crouch_skip', 'cover_turn', 'fire_chevron', 'relocate_start', 'relocate_end',
-    'fire_reticle_red', 'hit_turn', 'weapon_switch', 'reload',
+    'fire_reticle_red', 'hit_turn', 'weapon_switch', 'reload', 'crouch_on', 'crouch_off',
     # 거리 변화로 낸 route 편향(DistBias), 경로 끝 고리에서 낸 heading 편향(LoopHeading)
     'route_bias_set', 'loop_heading_set', 'loop_heading_result', 'loop_heading_retry', 'loop_heading_seek', 'loop_heading_unseen',
     'loop_heading_exhausted', 'loop_heading_rearm', 'loop_heading_stall',
@@ -173,6 +173,8 @@ EVENT_DATA = {
     'cover_turn': 'yaw',                                   # turn_to_cover(src bt)가 갈매기표 없는 마름모(엄폐물 뒤 적) 쪽으로 돌았다. 쏘지 않는다
     'relocate_start': 'n, kind, key, bearing, src, side_l, side_r, front_blocked',  # combat_relocate(src bt)가 전투 중 진척 없이 stall_ms가 지나 자리를 옮기기 시작했다. kind strafe|advance, bearing은 마커 쪽으로 돈 각(안 돌았으면 0.0), src depth|alt(깊이가 방향·전진을 바꿨나), side_l·side_r·front_blocked는 그때 읽은 깊이 신호(없으면 None)
     'relocate_end': 'reason, ms, flipped',                 # 자리 옮기기가 끝났다. reason done|combat_off|refused|halted, flipped는 옆걸음이 막혀 반대쪽으로 바꿨다
+    'crouch_on': 'reason, hp',                             # combat_posture(src bt)가 전투 중 앞이 가까이 막힌 곳에서 mission.crouch.key(c)를 탭해 웅크렸다(U8a). reason reload|low_hp|hit
+    'crouch_off': 'reason',                                # 웅크림을 풀었다. reason move(자리 옮기기·물러나기 직전)|combat_end(교전 끝 창 안)|route(전투 유지 상한 뒤 경로 걷기)|uncovered(엄폐 아님이 이어짐)는 c를 탭했고, dead(죽음, 키 없음)
     'crouch_skip': 'life, stance',                         # tap_crouch가 목숨의 첫 탭을 건너뛰었다(확정 자세가 이미 crouch, 누르면 일어선다)
     'retreat_end': 'reason, ms',                           # 물러나기가 끝났다. reason done|combat_off|refused|halted(앞 가지가 이김)
     'heal_tap': 'n',                                       # tap_heal: mission.retreat.heal.key를 탭했다(n: 이 전투에서 몇 번째, 최대 max_taps, ms: 전투 시작 뒤 ms, by: 'hp'(체력 숫자 문턱)|'time'(at_ms), hp: 그때 확정 체력|None)

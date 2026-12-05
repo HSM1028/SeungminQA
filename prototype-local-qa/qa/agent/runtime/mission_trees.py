@@ -9,6 +9,8 @@ task_mission: 과제 가지(bb.goal.type == 'mission')의 본문. 할 일이 없
     reload_ready → tap_reload: 탄창 0·예비 > 0이고 게임 자동 재장전 대기가 지난 gameplay에서 r)을 넣는다(mission_weapon, Head 12-05 U6: 43차 탄약 000|000에서
     163발을 눌렀고 U5가 빈총 발사를 막았지만 쏠 수단이 없었다). 둘 다 즉시형이고 늘 FAILURE라 뒤 가지를 끊지 않는다(tap_heal 꼴). 재장전은 전투 신호가 필요 없어
     mission.combat이 없어도 돈다(그때는 맨 앞 웅크리기 뒤). 하위 절을 지우면 그 가지만 없고 weapon을 지우면 둘 다 없다.
+  - 카드 mission.crouch가 있으면(mission.combat과 함께) 무기 가지 뒤·회복 앞(retreat이 없으면 세로 회전 되돌리기·무기 가지 뒤, 교전 앞)에 전투 중 웅크리기
+    (combat_posture_enabled → combat_posture, mission_crouch: 막혔고 재장전·낮은 체력·피격이면 c, 전투 끝·경로 걷기 전·엄폐물을 벗어나면 일어선다)를 넣는다. 늘 FAILURE다.
   - 카드 mission.retreat이 있으면(mission.combat과 함께) 전투 가지 앞에 무기 꺼내기(weapon_draw_pending → draw_weapon: 전투마다
     fire_key 한 번)와 회복(heal이 있으면 heal_ready → tap_heal: 체력 숫자가 문턱 아래일 때, 못 읽으면 전투 시작 뒤 at_ms 시각에), 뒤에 물러나기(retreat_ready → combat_retreat: 겨눌 적이 없으면 180도 돌아 run_ms 달리고 다시 돌아 선다, 이 전투에서 본 해골을 놓친 지
     RETREAT_SEEN_MS 안이면 물러나지 않고 선다, 전투마다 max_retreats번)와 전투 중 제자리 서기(combat_on → noop)를 넣는다. retreat.breakaway가 있으면 회복 뒤·교전 앞에
@@ -91,11 +93,13 @@ def mission_library(card) -> dict[str, dict]:
     if 'combat' in spec:
         branches.append(guard('mission_pitch', cond('pitch_restore_pending'), act('restore_pitch')))
         engage_ms = spec['combat'].get('engage_ms', COMBAT_ENGAGE_MS)
+        posture = ([guard('mission_combat_posture', cond('combat_posture_enabled'), act('combat_posture'))]
+                   if 'crouch' in spec else [])                # combat_posture는 늘 FAILURE라 뒤 가지를 끊지 않는다(U8a)
         if 'retreat' not in spec:
-            branches += weapon
+            branches += weapon + posture
         if 'retreat' in spec:
             branches.append(guard('mission_draw', cond('weapon_draw_pending'), act('draw_weapon')))
-            branches += weapon                                # 무기 꺼내기 뒤, 회복·교전 앞(U6)
+            branches += weapon + posture                      # 무기 꺼내기 뒤, 회복·교전 앞(U6, U8a)
             if 'heal' in spec['retreat']:                     # tap_heal은 늘 FAILURE라 뒤 가지를 끊지 않는다
                 branches.append(guard('mission_heal', cond('heal_ready'), act('tap_heal')))
             if 'breakaway' in spec['retreat']:                # 교전보다 앞: 달리는 동안 해골이 보여도 서지 않는다

@@ -677,6 +677,7 @@ DEFAULT_MISSION = {
     'stealth': {'deaths': 2, 'tap_ms': 150, 'settle_ms': 1000, 'block': ['sprint'], 'restore_ms': 3000, 'cooldown_ms': 10000,
                 'max_taps': 5},
     'weapon': {},
+    'crouch': {},
 }
 """mission 절에서 적지 않은 값. 절이 카드에 있을 때만 채운다."""
 

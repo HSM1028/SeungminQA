@@ -44,6 +44,7 @@ from typing import Any, Mapping, Optional
 from agent.contracts import Emit, Intent, Status
 from agent.runtime.leaves import _key, _send_look, look_units
 from agent.runtime.mission_combat import _can_fire, _finite, _frame_fresh
+from agent.runtime.mission_crouch import stand_before_move
 from agent.runtime.mission_retreat import LEASE_MS, TURN_DEG, _episode, _spec
 
 SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
@@ -194,6 +195,7 @@ class CombatBreakaway:
         self._phase_t0 = ctx.now_ns
         self._active = True
         ctx.emit('bt', 'breakaway_start', {'n': state['n']})
+        stand_before_move(ctx)                             # 웅크렸으면 첫 이동 키보다 먼저 일어선다(U8a)
 
     def tick(self, ctx) -> Status:
         if not self._active:
