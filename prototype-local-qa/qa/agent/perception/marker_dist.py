@@ -23,6 +23,15 @@ bb['objective_dist'] = {'m': 이번 읽기(int|None), 'raw': OCR 원문, 'valid'
 '500M'을 '0M'으로 10번 넘게 읽어 0 M가 확정됐고, 가짜 작은 값은 M2 거짓 성공과 LoopHeading 거짓 성공으로 바로 이어진다.
 걸어서 500에서 0이나 50으로 가려면 그 사이 값(475, 450, …, 100, 90, …)을 지나고 그 값들은 이 꼴이 아니라 차례로 확정된다.
 대가: 새 목표의 거리가 마침 지난 확정값의 일부 숫자면(500 -> 50) 숫자가 그 꼴에서 벗어날 때까지(걸어서 45 M 등) 확정되지 않는다.
+크게 줄어든 읽기: 확정값의 1/5(shrink_frac) 이하로 줄어든 읽기는, 마커가 화면 끝(left·right·behind)에 있거나 확정 뒤 지난
+시간에 걸어서(walk_mps) 못 줄 만큼 줄었으면 jump_m 안이어도 큰 변화처럼 jump_reads번 이어져야 확정한다. 36차(20261205-155347)
+225·249초와 37차(20261205-160311) 162초에 50·30 M를 '5M'·'3M'으로 두 번 읽어 5·3 M가 확정됐다(1~2초 뒤 50·30으로 돌아옴,
+249·162초는 마커가 왼쪽 끝 '<' 옆, 225초 재생은 마커가 등 뒤이고 50을 0.5초 전에 확정). 30 -> 3은 차이 27 M라 jump_m 안이고
+40 -> 3은 자리 빠짐 꼴도 아니다. 화면 가운데 마커의 묵은 확정값에서는 받는다: 33차 75초 80 -> 15(40초), 35차 81초 50 -> 10(15초),
+133초 60 -> 10(9.5초)은 마커가 가려진 동안 걸어 들어간 진짜 값이다(사이 읽기 20·15가 빈 읽기에 짝이 끊겨 확정되지 못했다).
+미룬 읽기는 두 번 확정의 짝으로 세지 않는다. 가운데 마커의 미룸은 걸어서 설명될 때까지만이다(30 확정 뒤 '3M'이 이어지면
+약 2.7초 뒤부터 다시 두 번으로 확정한다). 늘어나는 쪽(경유 지점이 바뀌어 15 -> 100)은 건드리지 않는다. 남는 오독: 32차(20261205-103036) 799초 묵은 80(20초) 뒤 가운데
+마커의 60을 '6M'으로 두 번 읽은 것은 걸러지지 않는다.
 격자(카드 grid_m, grid_from_m): grid_from_m 이상인 값이 grid_m의 배수가 아니면 형식에 맞지 않은 읽기로 본다(m None, 짝을 끊는다).
 사이버펑크는 100 M 이상을 25 M 단위로 보인다(사람 녹화 20261204-000857: 950·900·…·650, 475·450·425·400·375, 550·500만 두 번 넘게
 이어졌고 730·590·508·460·430·153은 한두 번 튄 오독). 20차(20261205-065130) 왼쪽 끝 '500M'을 '590M'으로 읽은 확정 3번이 이것으로 걸린다.
@@ -69,12 +78,13 @@ class DistParams:
     hz: float = 2.0
     grid_m: Optional[int] = None    # grid_from_m 이상의 거리는 grid_m의 배수여야 한다. None이면 검사하지 않는다
     grid_from_m: int = 100
-    jump_m: int = 50            # 아래 여섯은 카드에서 읽지 않는다(실측으로 정한 판정 규칙)
+    jump_m: int = 50            # 아래 일곱은 카드에서 읽지 않는다(실측으로 정한 판정 규칙)
     jump_reads: int = 10
     jump_band_m: int = 25
     walk_mps: float = 10.0
     near_band_m: int = 100
     near_tol_m: int = 5
+    shrink_frac: float = 0.2    # 확정값의 이 비율 이하로 줄어든 읽기(화면 끝 마커이거나 걸어서 못 줄 때)는 jump_reads번 이어져야 확정한다
 
     @classmethod
     def from_spec(cls, spec: Mapping) -> "DistParams":
@@ -204,6 +214,16 @@ class MarkerDistReader:
         allow = p.jump_m + p.walk_mps * max(0.0, (t_ns - self._stable_t_ns) / 1e9)
         return abs(m - self._stable_m) > allow
 
+    def _shrunk(self, m: int, t_ns: int, edge: str) -> bool:
+        """stable_m의 shrink_frac(1/5) 이하로 줄었고(30 -> 3, 50 -> 5: '0'이 빠진 오독 꼴), 마커가 화면 끝(left·right·behind)에
+        있거나 stable_t_ns부터 walk_mps로 걸어서는 못 줄 만큼 줄었다."""
+        s, p = self._stable_m, self._params
+        if s is None or m >= s or m > s * p.shrink_frac:
+            return False
+        if edge != 'none':
+            return True
+        return s - m > p.walk_mps * max(0.0, (t_ns - self._stable_t_ns) / 1e9)
+
     def _suspect_read(self, m: int) -> bool:
         """확정값과 jump_m보다 크게 다르면서 0이거나 자리가 빠진 꼴이다(500 -> 0·00·50). 확정에 쓰지 않는다."""
         return (self._stable_m is not None and abs(m - self._stable_m) > self._params.jump_m
@@ -234,7 +254,8 @@ class MarkerDistReader:
             self._last_frame_id = frame.frame_id
             try:
                 image = np.asarray(frame.image)
-                crop = label_crop(image, detect_marker(image, self._marker), self._params)
+                obs = detect_marker(image, self._marker)
+                crop = label_crop(image, obs, self._params)
                 binary = binarize(crop, self._params) if crop is not None else None
             except Exception as ex:
                 self._fail(ex)
@@ -269,11 +290,14 @@ class MarkerDistReader:
                 else:
                     self._run_len = self._run_len + 1 if self._agrees(m, self._run_m) else 1
                     self._run_m = m
-                    if self._far_change(m, frame.t_ns):
+                    shrunk = self._shrunk(m, frame.t_ns, obs.edge)
+                    if self._far_change(m, frame.t_ns) or shrunk:
                         self._far_len = self._far_len + 1 if (self._far_m is not None and
                                                               abs(m - self._far_m) <= self._params.jump_band_m) else 1
                         self._far_m = m
                         confirm = self._far_len >= self._params.jump_reads
+                        if shrunk:
+                            self._run_len = 0     # 미룬 읽기는 두 번 확정의 짝으로 세지 않는다(마커가 끝에서 벗어나도 새로 센다)
                     else:
                         self._far_m, self._far_len = None, 0
                         confirm = self._run_len >= 2

@@ -284,13 +284,72 @@ class ReaderTest(unittest.TestCase):
                 self.assertEqual([e[2]['m'] for e in rig.events], [500])
 
     def test_walking_down_through_the_values_reaches_small_distances(self):
-        texts = ['500M', '500M', '475M', '475M', '450M', '450M', '100M', '100M', '90M', '90M', '50M', '50M', '0M', '0M']
+        texts = ['500M', '500M', '475M', '475M', '450M', '450M', '100M', '100M', '90M', '90M', '50M', '50M', '15M', '15M',
+                 '5M', '5M']
         rig = Rig(texts)
         t = 0
         for i, text in enumerate(texts):
             t += 40_000_000_000 if text == '100M' and texts[i - 1] == '450M' else 3_000_000_000   # 450 -> 100은 40초 걸어서
             rig.step(t_ns=t)
-        self.assertEqual([e[2]['m'] for e in rig.events], [500, 475, 450, 100, 90, 50, 0])
+        self.assertEqual([e[2]['m'] for e in rig.events], [500, 475, 450, 100, 90, 50, 15, 5])
+
+    def test_reads_shrunk_to_a_fifth_need_ten_reads(self):
+        # 36차(20261205-155347) 225·249초, 37차(20261205-160311) 162초: 왼쪽 끝 마커('<' 붙음)의 50·40·30 M를 '5M'·'3M'으로
+        # 두 번 읽어 확정됐다. 1/5 이하로 줄어든 읽기는 큰 변화처럼 10번 이어져야 한다
+        for stable, bad in (('50M', '5M'), ('40M', '3M'), ('30M', '3M')):
+            with self.subTest(stable=stable):
+                rig = Rig([stable, stable, bad, bad, bad, stable, stable])
+                outs = [rig.step()['stable_m'] for _ in range(7)]
+                self.assertEqual(outs, [None] + [int(stable[:-1])] * 6)
+                self.assertEqual(rig.reader.stats()['suspect_reads'], 0)
+
+    def test_shrunk_reads_confirm_after_ten_reads_and_growth_is_untouched(self):
+        rig = Rig(['30M', '30M'] + ['5M'] * 10)                 # 마커가 안 보이는 동안 걸어 들어갔으면 5초 늦게 확정한다
+        rig.step(); rig.step()
+        self.assertEqual([rig.step()['stable_m'] for _ in range(10)], [30] * 9 + [5])
+        rig = Rig(['30M', '30M', '0M', '0M'])                    # 0 M도 같다(자리 빠짐 꼴이지만 jump_m 안)
+        self.assertEqual([rig.step()['stable_m'] for _ in range(4)], [None, 30, 30, 30])
+        rig = Rig(['15M', '15M', '80M', '80M'])                  # 경유 지점이 바뀌어 늘어나는 쪽은 그대로(65 M, 두 번)
+        rig.step(t_ns=0); rig.step(t_ns=500_000_000)
+        rig.step(t_ns=2_000_000_000)
+        self.assertEqual(rig.step(t_ns=2_500_000_000)['stable_m'], 80)
+        rig = Rig(['15M', '15M', '3M', '3M'])                    # 1/5(3 M)과 같으면 미룬다
+        self.assertEqual([rig.step()['stable_m'] for _ in range(4)], [None, 15, 15, 15])
+
+    def test_shrunk_read_after_a_stale_value_needs_the_marker_off_the_edge(self):
+        # 35차(20261205-114609) 81초: 50 확정 15초 뒤 가운데 마커의 10 M(가려진 동안 걸어 들어감)는 두 번이면 된다
+        rig = Rig(['50M', '50M', '10M', '10M'])
+        rig.step(t_ns=0); rig.step(t_ns=500_000_000)
+        rig.step(t_ns=15_000_000_000)
+        self.assertEqual(rig.step(t_ns=15_500_000_000)['stable_m'], 10)
+        # 36차(20261205-155347) 248초: 40 확정 6초 뒤 왼쪽 끝 마커('<' 옆)의 30 M를 '3M'으로 읽었다. 끝 마커면 미룬다
+        rig = Rig(['40M', '40M', '3M', '3M'])
+        rig.step(t_ns=0); rig.step(t_ns=500_000_000)
+        rig.seen_img = marker_frame(cx=10)
+        rig.step(t_ns=6_000_000_000)
+        self.assertEqual(rig.step(t_ns=6_500_000_000)['stable_m'], 40)
+
+    def test_deferred_read_does_not_pair_after_the_marker_leaves_the_edge(self):
+        # 12-05 reviewer: 끝에서 미룬 '3M' 뒤 마커가 가운데로 와서 '3M'을 한 번 더 읽어도 그 둘을 짝으로 확정하지 않는다
+        rig = Rig(['40M', '40M', '3M', '3M', '3M'])
+        rig.step(t_ns=0); rig.step(t_ns=500_000_000)
+        rig.seen_img = marker_frame(cx=10)
+        rig.step(t_ns=6_000_000_000)
+        rig.seen_img = marker_frame()
+        self.assertEqual(rig.step(t_ns=6_500_000_000)['stable_m'], 40)
+        self.assertEqual(rig.step(t_ns=7_000_000_000)['stable_m'], 3)     # 가운데 마커 두 번(묵은 값이라 걸어서 설명된다)
+
+    def test_zero_stable_keeps_refreshing_at_the_edge(self):
+        rig = Rig(['10M', '10M', '0M', '0M', '0M', '0M'])
+        rig.step(t_ns=0); rig.step(t_ns=500_000_000)
+        rig.seen_img = marker_frame(cx=10)
+        rig.step(t_ns=5_000_000_000); rig.step(t_ns=5_500_000_000)       # 10 -> 0: 끝 마커라 미룬다
+        self.assertEqual(rig.reader.stats()['stable_m'], 10)
+        rig = Rig(['0M', '0M', '0M', '0M'])
+        rig.seen_img = marker_frame(cx=10)
+        outs = [rig.step(t_ns=i * 500_000_000) for i in range(4)]
+        self.assertEqual([(o['stable_m'], o['stable_t_ns']) for o in outs],
+                         [(None, None), (0, 500_000_000), (0, 1_000_000_000), (0, 1_500_000_000)])   # 0 확정은 계속 새로 확인된다
 
     def test_stale_other_values_still_use_the_time_allowance(self):
         rig = Rig(['500M', '500M', '300M', '300M'])
