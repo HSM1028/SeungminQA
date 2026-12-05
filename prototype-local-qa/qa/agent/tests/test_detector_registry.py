@@ -1,6 +1,8 @@
 """카드 perception.concepts 절과 탐지기 등록표 시험(D60 단위 B).
 시험: python -m unittest agent.tests.test_detector_registry"""
 import json
+import sys
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -123,6 +125,28 @@ class FlattenTest(unittest.TestCase):
         flats = {k.flat for k in registry.TYPES.values() if k.flat} | {s for k in registry.TYPES.values() for s, _ in k.signals}
         self.assertEqual(flats, set(MOVED))
         self.assertEqual({k for k, _ in registry.FAST}, set(MOVED) - {'marker_dist'})
+
+
+class ThreatClauseTest(unittest.TestCase):
+    """mission.threat 검사는 제어기 모듈(agent.control.threat.check)에 맡긴다."""
+
+    def card(self, clause):
+        d = raw_card()
+        d['mission']['threat'] = clause
+        return d
+
+    def test_check_is_delegated(self):
+        fake = types.ModuleType('agent.control.threat')
+        fake.check = lambda spec: [] if spec.get('policy') == 'fight' else ['policy: fight여야 함']
+        with mock.patch.dict(sys.modules, {'agent.control': types.ModuleType('agent.control'), 'agent.control.threat': fake}):
+            self.assertEqual(validate_card(self.card({'enabled': False, 'policy': 'fight'})), [])
+            self.assertEqual(validate_card(self.card({'policy': 'x'})), ['mission.threat: policy: fight여야 함'])
+
+    def test_without_the_module_only_a_disabled_clause_passes(self):
+        with mock.patch.dict(sys.modules, {'agent.control': None, 'agent.control.threat': None}):
+            self.assertEqual(validate_card(self.card({'enabled': False, 'policy': 'fight'})), [])
+            self.assertIn('없음', ' '.join(validate_card(self.card({'enabled': True}))))
+            self.assertIn('true 또는 false', ' '.join(validate_card(self.card({'enabled': 1}))))
 
 
 class PluginTest(unittest.TestCase):

@@ -685,6 +685,7 @@ DEFAULT_PROMPT_CUE = {'gt': 0.7, 'ref_width': 1280, 'deny_gt': 0.1}
 """perception.prompt_cue에서 적지 않은 값."""
 
 DEFAULT_MISSION = {
+    'threat': {},                                 # 위협 대응 제어기(D60). 값과 검사는 agent.control.threat가 갖는다
     'prompt': {'min_chars': 3, 'fresh_ms': 1500, 'retry_ms': 1500, 'tries': 2, 'block_ms': 60000},
     'quest': {'stable_reads': 2, 'min_change': 0.25, 'min_chars': 6},
     'choice': {'cooldown_ms': 1200, 'repeat_max': 4},
@@ -1229,6 +1230,22 @@ def _check_enemy_marker(spec: Any, out: list[str]) -> None:
                 out.append(f'{wc}.loose_ranges: [[H, S, V], [H, S, V]] 두 점(lo <= hi)의 목록이어야 함(필수)')
 
 
+def _check_threat(sec: dict, out: list[str]) -> None:
+    """mission.threat: 검사는 제어기 모듈의 check(spec)에 맡긴다. 그 모듈이 아직 없으면 enabled의 꼴만 보고,
+    모듈 없이 켠 카드는 거부한다."""
+    if 'enabled' in sec and not isinstance(sec['enabled'], bool):
+        out.append('mission.threat.enabled: true 또는 false여야 함')
+    try:
+        from agent.control.threat import check
+    except ModuleNotFoundError as e:
+        if e.name not in ('agent.control', 'agent.control.threat'):
+            raise
+        if sec.get('enabled') is True:
+            out.append('mission.threat.enabled: 위협 대응 제어기(agent.control.threat)가 없음')
+        return
+    out.extend(f'mission.threat: {p}' for p in check(sec))
+
+
 def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: list[str]) -> None:
     """mission 섹션(선택). prompt·quest·choice·marker·combat·dist_bias·loop_heading·talk_hold·damage·retreat·stealth 중 하나 이상. roi는 screen.text_rois에, control은 controls의 null 아닌 조작에 있어야 한다."""
     w = 'mission'
@@ -1427,6 +1444,8 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
             if spec.get('combat') is None:
                 out.append(f'{w}.skill: mission.combat이 필요함')
             _check_mission_skill(sec, ctl, perception, out)
+        elif name == 'threat':
+            _check_threat(sec, out)
         elif name == 'safety_gate':                             # 입력 안전 문(U12): 절이 있으면 켠다
             for k in ('after_combat_ms', 'threat_ms', 'stale_ms', 'unknown_rest_ms'):
                 pos(name, sec, k, False)
