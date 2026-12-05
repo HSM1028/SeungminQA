@@ -86,6 +86,7 @@ class CardTest(unittest.TestCase):
 
     def test_without_the_section_it_is_off(self):
         data = dict(CARD.data, perception={k: v for k, v in CARD.data['perception'].items() if k != 'hit_direction'})
+        data['mission'] = dict(data['mission'], combat={k: v for k, v in data['mission']['combat'].items() if k != 'hit_turn'})
         self.assertIsNone(GameCard.from_dict(data, base_dir=CARD.base_dir).hit_direction())
 
     def test_section_validation(self):

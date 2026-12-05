@@ -20,6 +20,7 @@ FIRE = {'fire_key': 'mouse_left'}
 CROSSHAIR = {'tick_half_px': 5, 'tick_dx_px': [6, 44], 'min_px': 5, 'mark_d_px': [6, 17], 'mark_min': 3, 'mark_quads': 3,
              'red': [60, 45, 40], 'cyan': [90, 90, 40, 70]}
 ENEMY_XH = dict(ENEMY, crosshair=CROSSHAIR)
+HIT_DIRECTION = {'edge_r': [128, 132], 'ring_r': [128, 140], 'window_r': [112, 156]}
 
 
 def card(mission=None, **perception):
@@ -313,6 +314,72 @@ class CombatCardTest(unittest.TestCase):
         self.assertTrue(any('fire_reticle_red' in n and '연속 2관측' in n and '청록' in n and '탄약' in n for n in base['notes']))
         self.assertEqual(validate_card(base), [])
         del base['mission']['combat']['reticle_red']                          # 절을 지워도 카드는 통과한다(꺼질 뿐)
+        self.assertEqual(validate_card(base), [])
+
+    # ---------------------------------------------------------- 맞은 쪽으로 돌기(U4b)
+
+    @staticmethod
+    def hit_card(clause, hit_direction=HIT_DIRECTION):
+        """mission.combat.hit_turn 절과 그에 필요한 perception(enemy_marker·combat, hit_direction은 None이면 뺀다)을 갖춘 카드."""
+        sec = dict(FIRE, hit_turn=clause)
+        extra = {} if hit_direction is None else {'hit_direction': hit_direction}
+        return card({'combat': sec}, enemy_marker=ENEMY, combat=COMBAT, **extra)
+
+    def test_hit_turn_event_and_card_key_registered(self):
+        # 12-05 Head U4b: 맞은 쪽으로 돌기
+        self.assertIn('hit_turn', EVENT_KINDS)
+        self.assertEqual(EVENT_DATA['hit_turn'], 'deg, units')
+        self.assertIsNone(validate_event({'t_ns': 1, 'src': 'bt', 'kind': 'hit_turn', 'session': 's',
+                                          'data': {'deg': -118.0, 'units': -1180}}))
+        self.assertIn('mission.combat.hit_turn', CARD_KEYS)
+        for key in ('min_deg', 'streak', 'gap_ms', 'hold_ms', 'gain', 'perception.hit_direction'):
+            self.assertIn(key, CARD_KEYS['mission.combat.hit_turn'])
+
+    def test_hit_turn_accepted_and_rejections(self):
+        full = {'min_deg': 60, 'streak': 2, 'gap_ms': 2000, 'hold_ms': 1200, 'gain': 1.0, 'note': '근거'}
+        for clause in ({}, full, {'min_deg': 179.5}, {'min_deg': 0.5}, {'gain': 0.5}, {'streak': 3}, None):   # null은 절이 없는 것
+            with self.subTest(clause=clause):
+                d = self.hit_card(clause)
+                self.assertEqual(validate_card(d), [])
+                GameCard.from_dict(d)
+        self.assertEqual(GameCard.from_dict(self.hit_card(full)).mission()['combat']['hit_turn'], full)
+        self.assertNotIn('hit_turn', GameCard.from_dict(combat_card()).mission()['combat'])
+        for key, bads in (('min_deg', (0, -1, 180, 200, 180.5, '60', True, None)), ('streak', (0, -1, 1.5, '2', True, None)),
+                          ('gap_ms', (0, -1, '2000', True, None)), ('hold_ms', (0, -1, '1200', True, None)),
+                          ('gain', (0, -1, 0.0, '1', True, None))):
+            for bad in bads:
+                with self.subTest(key=key, bad=bad):
+                    self.assertProblem(self.hit_card({key: bad}), f'combat.hit_turn.{key}')
+        for bad in (2, [2], 'min_deg', True):
+            with self.subTest(clause=bad):
+                self.assertProblem(self.hit_card(bad), 'combat.hit_turn: 객체여야 함')
+        with self.assertRaises(CardError):
+            GameCard.from_dict(self.hit_card({'streak': 0}))
+
+    def test_hit_turn_needs_the_hit_direction_perception(self):
+        # 신호 hit_direction_deg는 perception.hit_direction이 낸다. 없으면 절이 조용히 죽으니 검증이 거부한다
+        text = 'combat.hit_turn: perception.hit_direction이 필요함'
+        self.assertProblem(self.hit_card({}, None), text)
+        self.assertProblem(self.hit_card({'min_deg': 60}, None), text)
+        self.assertEqual(validate_card(self.hit_card({})), [])
+        self.assertFalse(any('hit_turn' in p for p in validate_card(self.hit_card(None, None))))   # 절이 없으면 지각 없이도 통과
+        self.assertFalse(any('hit_turn' in p for p in validate_card(combat_card())))
+        with self.assertRaises(CardError):
+            GameCard.from_dict(self.hit_card({}, None))
+
+    def test_cyberpunk_card_has_the_hit_turn_clause_and_its_note(self):
+        import json
+        base = json.loads((GAMES / 'cyberpunk2077' / 'gamecard.json').read_text(encoding='utf-8'))
+        clause = base['mission']['combat']['hit_turn']
+        self.assertEqual({k: clause[k] for k in ('min_deg', 'streak', 'gap_ms', 'hold_ms', 'gain')},
+                         {'min_deg': 60, 'streak': 2, 'gap_ms': 2000, 'hold_ms': 1200, 'gain': 1.0})
+        self.assertIn('45차', clause['note'])
+        self.assertIn('220', clause['note'])
+        self.assertEqual(validate_card(base), [])
+        del base['perception']['hit_direction']                               # 지각이 없으면 카드가 거부한다
+        self.assertTrue(any('combat.hit_turn: perception.hit_direction이 필요함' in p for p in validate_card(base)))
+        base = json.loads((GAMES / 'cyberpunk2077' / 'gamecard.json').read_text(encoding='utf-8'))
+        del base['mission']['combat']['hit_turn']                             # 절을 지워도 카드는 통과한다(꺼질 뿐)
         self.assertEqual(validate_card(base), [])
 
     # ---------------------------------------------------------- combat 거부

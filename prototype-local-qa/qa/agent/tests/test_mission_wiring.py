@@ -115,10 +115,11 @@ class CyberpunkWiringTest(unittest.TestCase):
         self.assertIsNotNone(self.agent.stealth)
         # 12-05 Head U5: 자리 옮기기(mission_relocate)는 물러나기 뒤, 제자리 서기 앞이다
         # 12-05 Head U5c: 조준선 빨강 발사(mission_reticle_red)는 고립 갈매기표 교전 뒤, 엄폐물 돌기 앞이다
-        self.assertEqual(names(self.agent.library['task_mission']['children'])[:11],
+        # 12-05 Head U4b: 맞은 쪽으로 돌기(mission_hit_turn)와 돈 뒤 서기(mission_hit_hold)는 조준선 빨강 발사 바로 뒤, 엄폐물 돌기 앞이다
+        self.assertEqual(names(self.agent.library['task_mission']['children'])[:13],
                          ['mission_crouch', 'mission_pitch', 'mission_draw', 'mission_heal', 'mission_combat',
-                          'mission_chevron', 'mission_reticle_red', 'mission_cover', 'mission_retreat', 'mission_relocate',
-                          'mission_combat_hold'])
+                          'mission_chevron', 'mission_reticle_red', 'mission_hit_turn', 'mission_hit_hold', 'mission_cover',
+                          'mission_retreat', 'mission_relocate', 'mission_combat_hold'])
 
     def test_reticle_red_branch_follows_the_card_clause(self):
         # 12-05 Head U5c: 카드 mission.combat.reticle_red 절이 있을 때만 가지가 있다. 절을 지우면 없다
@@ -133,6 +134,26 @@ class CyberpunkWiringTest(unittest.TestCase):
         without = names(lib['task_mission']['children'])
         self.assertNotIn('mission_reticle_red', without)
         self.assertEqual(without, [n for n in names(children) if n != 'mission_reticle_red'])
+
+    def test_hit_turn_branches_follow_the_card_clause(self):
+        # 12-05 Head U4b: 카드 mission.combat.hit_turn 절이 있을 때만 두 가지가 있다. 절을 지우면 둘 다 없다
+        children = self.agent.library['task_mission']['children']
+        by_name = dict(zip(names(children), children))
+        self.assertEqual(by_name['mission_hit_turn'], trees.guard('mission_hit_turn', trees.cond('hit_turn_ready'),
+                                                                  trees.act('turn_to_hit')))
+        self.assertEqual(by_name['mission_hit_hold'], trees.guard('mission_hit_hold', trees.cond('hit_turn_holding'),
+                                                                  trees.act('noop')))
+        data = json.loads((GAMES / 'cyberpunk2077' / 'gamecard.json').read_text(encoding='utf-8'))
+        clause = data['mission']['combat']['hit_turn']
+        self.assertEqual({k: clause[k] for k in ('min_deg', 'streak', 'gap_ms', 'hold_ms', 'gain')},
+                         {'min_deg': 60, 'streak': 2, 'gap_ms': 2000, 'hold_ms': 1200, 'gain': 1.0})
+        self.assertIn('45차', clause['note'])
+        del data['mission']['combat']['hit_turn']
+        lib = mission_library(GameCard.from_dict(data))
+        without = names(lib['task_mission']['children'])
+        self.assertNotIn('mission_hit_turn', without)
+        self.assertNotIn('mission_hit_hold', without)
+        self.assertEqual(without, [n for n in names(children) if n not in ('mission_hit_turn', 'mission_hit_hold')])
 
     def test_no_control_uses_a_mouse_key(self):
         # 발사 키는 mission.combat.fire_key에만 둔다. controls에 있으면 SLM 행동 목록과 이름으로 누르는 잎에 샌다
@@ -385,6 +406,104 @@ class CoverAgentLoopTest(unittest.TestCase):
         self.assertFalse(any(i.kind == 'move' for i in sent))
         holds = [i for i in sent if i.kind == 'hold']
         self.assertEqual({i.tag for i in holds}, {'relocate'})             # 3초 진척 없으면 자리를 옮긴다(U5)
+
+
+class HitTurnAgentLoopTest(unittest.TestCase):
+    """Agent.tick 전체로 돈다. 12-05 Head U4b, 45차 20261205-201459: 해골이 잠깐 보인 뒤 사라지고 피격 방향 호가 등 뒤(-118도)에 계속 뜬다.
+    사이버펑크 카드 값(min_deg 60, streak 2, gap 2000 ms, hold 1200 ms)으로 한 번 돌고, 서 있는 동안 자리 옮기기·물러나기·경로가 돌지 않는다."""
+
+    ARC_FROM = 5                                                              # 관측 번호: 이때부터 호가 -118도로 이어진다
+
+    def run_agent(self, ticks=80, deg=-118.0, hp_drop_k=None):
+        """deg는 호 각(숫자 또는 관측 번호 -> 각), hp_drop_k는 이 관측 번호부터 체력이 200 -> 150(새 피격)."""
+        state = {'k': 0}
+
+        def fake(image):
+            k = state['k']
+            state['k'] += 1
+            skull = k < 3
+            hp = 150 if hp_drop_k is not None and k >= hp_drop_k else 200
+            return {'combat': True, 'enemy_seen': skull, 'enemy_count': int(skull), 'enemy_yaw': 0.0, 'enemy_pitch': 0.0,
+                    'hp': hp, 'hp_read': hp, 'enemy_chevron': False, 'enemy_chevron_x': -1.0, 'enemy_chevron_y': -1.0,
+                    'enemy_chevron_w': 0, 'enemy_chevron_h': 0, 'enemy_chevron_ring': 0.0, 'enemy_chevron_yaw': 0.0,
+                    'enemy_chevron_pitch': 0.0, 'route_visible': True, 'route_bearing': 0.0,
+                    'marker_seen': True, 'marker_bearing': 0.0, 'marker_edge': 'none', 'marker_x': 0.5, 'marker_y': 0.4,
+                    'hit_direction_deg': (deg(k) if callable(deg) else deg) if k >= self.ARC_FROM else None}
+        self.events = []
+        self.stamped = []
+        self.per_tick = []
+
+        def emit(src, kind, data):
+            self.events.append((src, kind, data))
+            self.stamped.append((len(self.per_tick), kind, data))
+        agent = build_agent('cyberpunk2077', extra_signals=[fake], emit=emit)
+        game, clock = agent.source, agent.clock
+        for _ in range(ticks):
+            n = len(game.intents)
+            agent.tick()
+            clock.advance(100)
+            game.step()
+            self.per_tick.append(game.intents[n:])
+        return agent
+
+    def turns(self):
+        return [(k, d) for k, kind, d in self.stamped if kind == 'hit_turn']
+
+    def test_turns_once_toward_the_arc_and_stands_for_hold_ms_without_relocating_or_retreating(self):
+        agent = self.run_agent()
+        card = game_files('cyberpunk2077')[0]
+        turns = self.turns()
+        self.assertGreaterEqual(len(turns), 1)
+        k_turn, data = turns[0]
+        self.assertGreaterEqual(k_turn, self.ARC_FROM + 1)                    # 연속 2관측이 있어야 돈다
+        self.assertEqual(data, {'deg': -118.0, 'units': look_units(card, -118.0)})
+        moves = [i for i in self.per_tick[k_turn] if i.kind == 'move']
+        self.assertEqual(sum(i.dx for i in moves), data['units'])             # 가로만, 세로·발사 없음
+        self.assertTrue(all(i.dy == 0 for i in moves))
+        self.assertFalse([i for i in self.per_tick[k_turn] if i.key in MOUSE_KEYS])
+        self.assertEqual(len([1 for k, d in turns if k < k_turn + 20]), 1)    # 2초 미만에는 다시 돌지 않는다(정확히 2초째 틱은 gap이 지나 돈다)
+        self.assertGreaterEqual(agent.bb.get('hit_dir_streak')['n'], 2)
+        busy = ('relocate', 'retreat', 'route', 'detour', 'sprint', 'forward')
+        for k in range(k_turn + 1, k_turn + 12):                              # 돈 뒤 1.2초
+            self.assertEqual([i for i in self.per_tick[k] if i.tag in busy], [], k)
+        self.assertFalse(any(kind in ('relocate_start', 'retreat_start') and k_turn <= k <= k_turn + 11
+                             for k, kind, d in self.stamped))
+
+    def test_an_unbroken_arc_with_a_new_hit_turns_again_after_gap_ms_but_not_before(self):
+        # 12-05 Main: 첫 돌기가 덜 돌았거나 공격자가 계속 등 뒤면 호가 -118도로 이어진다. 돌기 뒤 streak관측이 다시 모이고 2초가 지나고
+        # 돌기 뒤 새 피격(체력 감소)이 있으면 다시 돈다
+        self.run_agent(hp_drop_k=15)
+        turns = self.turns()
+        self.assertGreaterEqual(len(turns), 2)
+        (k1, _), (k2, _) = turns[0], turns[1]
+        self.assertGreaterEqual(k2 - k1, 20)                                  # 틱 100 ms, gap_ms 2000
+        self.assertLessEqual(k2 - k1, 24)                                     # 돌기 뒤 관측이 바로 다시 모여 gap이 끝나는 틱에 돈다
+
+    def test_an_unbroken_arc_without_a_new_hit_or_angle_change_turns_only_once(self):
+        # 12-05 Main(리뷰 P2): 호가 화면에 고정돼 돌아도 같은 각으로 남으면 2초마다 빙빙 돌지 않는다
+        self.run_agent()
+        self.assertEqual(len(self.turns()), 1)
+
+    def test_an_angle_change_of_30_degrees_turns_again_without_a_hit(self):
+        self.run_agent(deg=lambda k: -118.0 if k < 25 else 118.0)
+        turns = self.turns()
+        self.assertEqual(len(turns), 2)
+        self.assertEqual(turns[1][1]['deg'], 118.0)
+
+    def test_a_sign_flip_near_180_still_turns_once(self):
+        # 12-05 Main(리뷰 P1): 공격자가 바로 뒤라 호가 179 / -179로 번갈아 읽혀도 한 번 돈다(마지막 값 쪽으로)
+        self.run_agent(deg=lambda k: 179.0 if k % 2 else -179.0)
+        turns = self.turns()
+        self.assertEqual(len(turns), 1)
+        self.assertEqual(abs(turns[0][1]['deg']), 179.0)
+
+    def test_no_turn_without_two_observations_or_for_a_small_angle(self):
+        agent = self.run_agent(deg=-40.0)                                      # 호가 60도 안쪽(앞쪽 옆)이다
+        self.assertEqual(self.turns(), [])
+        self.assertIsNotNone(agent.bb.get('hit_dir_streak'))
+        self.assertEqual(agent.bb.get('hit_dir_streak')['n'], 0)
+        agent = self.run_agent(ticks=self.ARC_FROM + 1)                        # 호 관측이 하나뿐이다
+        self.assertEqual(self.turns(), [])
 
 
 class ChevronAgentLoopTest(unittest.TestCase):
@@ -817,6 +936,33 @@ class MissionLibraryTest(unittest.TestCase):
             lib.update(mission_library(MarkerCard({'combat': {'fire_key': 'mouse_left', 'reticle_red': {}}}, bare)))
             self.assertEqual(names(lib['task_mission']['children']), ['mission_pitch', 'mission_combat', 'mission_reticle_red'])
             self.assert_valid(lib)
+
+    def test_hit_turn_branches_only_with_the_clause_right_after_reticle_red(self):
+        # 12-05 Head U4b: 맞은 쪽으로 돌기·서기. 카드 mission.combat.hit_turn이 있을 때만, 조준선 빨강(없으면 갈매기표·해골 교전) 바로 뒤
+        class MarkerCard(FakeCard):
+            def enemy_marker(self):
+                return {'hfov_deg': 80, 'lone_chevron': {'w_px': [5, 10]}, 'cover': {'w_px': [16, 18]}}
+
+        retreat = {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3}
+        for combat in ({'fire_key': 'mouse_left'}, {'fire_key': 'mouse_left', 'hit_turn': None}):   # 절이 없거나 null이면 가지가 없다
+            lib = mission_library(MarkerCard({'combat': combat, 'retreat': retreat}))
+            self.assertFalse({'mission_hit_turn', 'mission_hit_hold'} & set(names(lib['task_mission']['children'])))
+        spec = {'combat': {'fire_key': 'mouse_left', 'reticle_red': {}, 'hit_turn': {'min_deg': 60}}, 'retreat': retreat}
+        lib = dict(trees.core_library(self.cyber))
+        lib.update(mission_library(MarkerCard(spec)))
+        children = lib['task_mission']['children']
+        self.assertEqual(names(children), ['mission_pitch', 'mission_draw', 'mission_combat', 'mission_chevron',
+                                           'mission_reticle_red', 'mission_hit_turn', 'mission_hit_hold', 'mission_cover',
+                                           'mission_retreat', 'mission_combat_hold'])
+        self.assertEqual(children[5], trees.guard('mission_hit_turn', trees.cond('hit_turn_ready'), trees.act('turn_to_hit')))
+        self.assertEqual(children[6], trees.guard('mission_hit_hold', trees.cond('hit_turn_holding'), trees.act('noop')))
+        self.assert_valid(lib)
+        spec = {'combat': {'fire_key': 'mouse_left', 'hit_turn': {}}}                       # 조준선 빨강·물러나기 없이도 교전 바로 뒤에 선다
+        lib = dict(trees.core_library(self.cyber))
+        lib.update(mission_library(FakeCard(spec)))
+        self.assertEqual(names(lib['task_mission']['children']),
+                         ['mission_pitch', 'mission_combat', 'mission_hit_turn', 'mission_hit_hold'])
+        self.assert_valid(lib)
 
     def test_choice_adds_mission_dialog_and_denied_branch_needs_prompt(self):
         with_prompt = self.library(prompt=self.PROMPT, choice=self.CHOICE)

@@ -1221,5 +1221,239 @@ class DisabledTest(unittest.TestCase):
         self.assertEqual(r.events, [])
 
 
+class HitCard(FakeCard):
+    """mission.combat.hit_turn 절(clause가 None이면 절 없음)이 있는 카드."""
+
+    def __init__(self, clause=None, **kw):
+        super().__init__(combat={'checks': []}, **kw)
+        self._clause = clause
+
+    def mission(self):
+        combat = {'fire_key': 'mouse_left'}
+        if self._clause is not None:
+            combat['hit_turn'] = dict(self._clause)
+        return {'combat': combat}
+
+
+class HitDirStreakTest(unittest.TestCase):
+    """12-05 Head U4b: 전투 신호가 True인 gameplay에서 |hit_direction_deg| > min_deg가 같은 부호로 이어진 관측 수(bb.hit_dir_streak).
+    45차 20261205-201459: 호가 등 뒤(-118도 안팎)에 계속 떴다."""
+
+    NEW = object()
+
+    def setUp(self):
+        self.r = Rig(HitCard({'min_deg': 60}))
+        self.frame = 0
+
+    def feed(self, deg=-118.0, belief='gameplay', frame=NEW, combat=True, obs_t=None, **sig):
+        """관측 하나(100 ms 뒤). deg는 hit_direction_deg(None도 그대로 넣는다), obs_t는 프레임 시각(기본은 지금)."""
+        self.r.t += 100 * MS
+        if frame is self.NEW:
+            self.frame += 1
+            frame = self.frame
+        signals = {'combat': combat, 'hit_direction_deg': deg, **sig}
+        obs = Observation(self.r.t if obs_t is None else obs_t, frame, 's', 1.0, signals)
+        snap = {'obs': obs} if belief is None else {'obs': obs, 'belief': Belief('s', belief, 0, 1, 1.0)}
+        self.r.mon.update(snap, self.r.t, self.r.bb)
+
+    def streak(self):
+        return self.r.bb.get('hit_dir_streak')
+
+    def test_same_sign_observations_count_up_and_keep_the_start_time(self):
+        self.feed(-118.0)
+        t0 = self.r.t
+        self.assertEqual(self.streak(), {'n': 1, 'sign': -1, 'deg': -118.0, 'frame_id': 1, 't0_ns': t0, 't_ns': t0,
+                                         'recent_ns': [t0]})
+        self.feed(-100.0)
+        self.assertEqual(self.streak(), {'n': 2, 'sign': -1, 'deg': -100.0, 'frame_id': 2, 't0_ns': t0, 't_ns': self.r.t,
+                                         'recent_ns': [t0, self.r.t]})
+        self.feed(-170.0)
+        self.assertEqual((self.streak()['n'], self.streak()['deg'], self.streak()['t0_ns']), (3, -170.0, t0))
+
+    def test_a_sign_change_counts_again_from_one_with_a_new_start(self):
+        self.feed(-118.0)
+        self.feed(-118.0)
+        self.feed(100.0)
+        t = self.r.t
+        self.assertEqual(self.streak(), {'n': 1, 'sign': 1, 'deg': 100.0, 'frame_id': 3, 't0_ns': t, 't_ns': t,
+                                         'recent_ns': [t]})
+        self.feed(90.0)
+        self.assertEqual((self.streak()['n'], self.streak()['t0_ns']), (2, t))
+
+    def test_a_sign_flip_between_two_behind_angles_keeps_counting(self):
+        # 12-05 Main(리뷰 P1): 공격자가 바로 뒤면 178.5 -> -179.0처럼 ±180 근처에서 부호가 뒤집힌다. 둘 다 |각| >= 150이면 이어 센다
+        self.feed(178.5)
+        t0 = self.r.t
+        self.feed(-179.0)
+        self.assertEqual(self.streak(), {'n': 2, 'sign': -1, 'deg': -179.0, 'frame_id': 2, 't0_ns': t0, 't_ns': self.r.t,
+                                         'recent_ns': [t0, self.r.t]})
+        self.feed(179.0)
+        self.assertEqual((self.streak()['n'], self.streak()['sign'], self.streak()['deg'], self.streak()['t0_ns']), (3, 1, 179.0, t0))
+        self.feed(-150.0)                                                   # 150 정각도 등 뒤다
+        self.assertEqual(self.streak()['n'], 4)
+
+    def test_a_sign_flip_not_between_two_behind_angles_restarts(self):
+        for first, second in ((-149.9, 149.9), (-170.0, 100.0), (100.0, -170.0), (-118.0, 118.0), (170.0, -149.0)):
+            with self.subTest(first=first, second=second):
+                self.setUp()
+                self.feed(first)
+                self.feed(second)
+                self.assertEqual((self.streak()['n'], self.streak()['deg']), (1, second))
+
+    def test_small_angle_none_or_bad_values_reset_to_zero(self):
+        for bad in (60.0, -60.0, 10.0, 0.0, None, float('nan'), float('inf'), True, 'x'):
+            with self.subTest(deg=bad):
+                self.feed(-118.0)
+                self.feed(-118.0)
+                self.assertGreaterEqual(self.streak()['n'], 2)
+                self.feed(bad)
+                self.assertEqual(self.streak()['n'], 0)
+                self.assertEqual(self.streak()['sign'], 0)
+                self.assertIsNone(self.streak()['t0_ns'])
+                self.assertEqual(self.streak()['recent_ns'], [])
+                self.assertEqual(self.streak()['frame_id'], self.frame)
+                self.feed(-118.0)
+                self.assertEqual(self.streak()['n'], 1)
+                self.feed(None)
+
+    def test_just_above_min_deg_counts(self):
+        self.feed(60.1)
+        self.assertEqual(self.streak()['n'], 1)
+
+    def test_min_deg_comes_from_the_card(self):
+        r = Rig(HitCard({'min_deg': 90}))
+        self.r = r
+        self.feed(-80.0)
+        self.assertEqual(self.streak()['n'], 0)
+        self.feed(-91.0)
+        self.assertEqual(self.streak()['n'], 1)
+        self.r = Rig(HitCard({}))                                           # 값이 없으면 기본 60
+        self.feed(-61.0)
+        self.assertEqual(self.streak()['n'], 1)
+        self.feed(-59.0)
+        self.assertEqual(self.streak()['n'], 0)
+
+    def test_the_same_frame_is_counted_once(self):
+        self.feed()
+        before = self.streak()
+        for _ in range(4):
+            self.feed(frame=1)                                              # 틱마다 같은 관측을 다시 먹인다
+        self.assertEqual(self.streak(), before)
+        self.feed()
+        self.assertEqual(self.streak()['n'], 2)
+
+    def test_not_gameplay_or_not_combat_true_resets(self):
+        for label, kw in (('menu', {'belief': 'menu'}), ('dead', {'belief': 'dead'}), ('no belief', {'belief': None}),
+                          ('combat off', {'combat': False}), ('combat none', {'combat': None}), ('combat 1', {'combat': 1})):
+            with self.subTest(label):
+                self.feed()
+                self.feed()
+                self.assertEqual(self.streak()['n'], 2)
+                self.feed(**kw)
+                self.assertEqual(self.streak()['n'], 0)
+                self.feed()
+                self.assertEqual(self.streak()['n'], 1)
+                self.feed(None)
+
+    def test_a_non_integer_frame_id_resets_and_is_not_counted(self):
+        for bad in (None, 'a', 1.5, True):
+            with self.subTest(frame=bad):
+                self.feed()
+                self.feed()
+                self.feed(frame=bad)
+                self.assertEqual(self.streak()['n'], 0)
+                self.feed()
+
+    def test_times_are_the_frame_capture_times(self):
+        self.feed(obs_t=1234 * MS)                                          # 프레임을 찍은 시각이 지금 시각보다 앞선다
+        self.assertEqual((self.streak()['t0_ns'], self.streak()['t_ns']), (1234 * MS, 1234 * MS))
+        self.feed(obs_t=1334 * MS)
+        self.assertEqual((self.streak()['t0_ns'], self.streak()['t_ns']), (1234 * MS, 1334 * MS))
+
+    def test_recent_ns_keeps_the_last_eight_valid_observation_times_oldest_first(self):
+        times = []
+        for _ in range(10):
+            self.feed()
+            times.append(self.r.t)
+        self.assertEqual(self.streak()['n'], 10)
+        self.assertEqual(self.streak()['recent_ns'], times[-8:])
+        self.feed(100.0)                                                    # 연속이 새로 시작되면 비운다
+        self.assertEqual(self.streak()['recent_ns'], [self.r.t])
+        self.feed(None)
+        self.assertEqual(self.streak()['recent_ns'], [])
+
+    def test_skipped_observations_before_the_turn_are_not_in_recent_ns(self):
+        self.feed(obs_t=100 * MS)
+        self.feed(obs_t=200 * MS)
+        self.turned_at(1000)
+        self.feed(obs_t=900 * MS)                                           # 건너뜀
+        self.assertEqual(self.streak()['recent_ns'], [100 * MS, 200 * MS])
+        self.feed(obs_t=1101 * MS)                                          # 앞 연속은 버리고 새로 시작
+        self.assertEqual(self.streak()['recent_ns'], [1101 * MS])
+        self.feed(obs_t=1201 * MS)
+        self.assertEqual(self.streak()['recent_ns'], [1101 * MS, 1201 * MS])
+
+    def test_settle_constant_matches_look_settle_ms(self):
+        from agent.runtime.mission_monitor import HIT_TURN_SETTLE_MS
+        from agent.runtime.mission_steer import LOOK_SETTLE_MS
+        self.assertEqual(HIT_TURN_SETTLE_MS, LOOK_SETTLE_MS)
+
+    def turned_at(self, ms):
+        self.r.bb.set('combat_hit_turn', {'t_ns': ms * MS, 'deg': -118.0, 'frame_id': 1})
+
+    def test_observations_before_the_last_turn_are_skipped_not_counted_or_cut(self):
+        # 12-05 Main: 돌기 + 안정 시간 이전에 찍은 관측은 세지도 끊지도 않는다(bb 값은 그대로)
+        self.feed(obs_t=100 * MS)
+        self.feed(obs_t=200 * MS)
+        before = self.streak()
+        self.turned_at(1000)
+        self.feed(obs_t=900 * MS)                                           # 돌기 전에 찍힌 프레임
+        self.feed(obs_t=1100 * MS)                                          # 돌기 + 100 ms 정각: 아직 낡았다
+        self.assertEqual(self.streak(), before)
+        self.feed(None, obs_t=1050 * MS)                                    # 호가 없는 낡은 관측도 연속을 끊지 않는다
+        self.assertEqual(self.streak(), before)
+
+    def test_a_streak_started_before_the_turn_restarts_from_one_after_it(self):
+        self.feed(obs_t=100 * MS)
+        self.feed(obs_t=200 * MS)
+        self.assertEqual(self.streak()['n'], 2)
+        self.turned_at(1000)
+        self.feed(obs_t=1101 * MS)                                          # 돌기 뒤 첫 유효 관측: 앞 연속을 잇지 않는다
+        self.assertEqual((self.streak()['n'], self.streak()['t0_ns'], self.streak()['t_ns']), (1, 1101 * MS, 1101 * MS))
+        self.feed(obs_t=1201 * MS)                                          # 같은 부호로 이어지면 돌기 뒤 관측만으로 다시 모인다
+        self.assertEqual((self.streak()['n'], self.streak()['t0_ns']), (2, 1101 * MS))
+        self.feed(obs_t=1301 * MS)
+        self.assertEqual(self.streak()['n'], 3)
+
+    def test_a_streak_started_after_the_turn_is_not_restarted(self):
+        self.turned_at(1000)
+        self.feed(obs_t=1500 * MS)
+        self.feed(obs_t=1600 * MS)
+        self.assertEqual((self.streak()['n'], self.streak()['t0_ns']), (2, 1500 * MS))
+
+    def test_a_bad_turn_record_is_ignored(self):
+        for bad in ('x', {'t_ns': None}, {'t_ns': float('nan')}, {'t_ns': True}):
+            with self.subTest(bad=bad):
+                self.r = Rig(HitCard({'min_deg': 60}))
+                self.r.bb.set('combat_hit_turn', bad)
+                self.feed()
+                self.feed()
+                self.assertEqual(self.streak()['n'], 2)
+
+    def test_no_clause_writes_no_bb_key(self):
+        for card in (HitCard(None), FakeCard(combat={'checks': []})):
+            with self.subTest(card=type(card).__name__):
+                self.r = Rig(card)
+                for _ in range(3):
+                    self.feed()
+                self.assertIsNone(self.streak())
+
+    def test_without_a_blackboard_does_nothing(self):
+        self.r.t += 100 * MS
+        obs = Observation(self.r.t, 1, 's', 1.0, {'combat': True, 'hit_direction_deg': -118.0})
+        self.r.mon.update({'obs': obs, 'belief': Belief('s', 'gameplay', 0, 1, 1.0)}, self.r.t, None)
+        self.assertIsNone(self.streak())
+
+
 if __name__ == '__main__':
     unittest.main()
