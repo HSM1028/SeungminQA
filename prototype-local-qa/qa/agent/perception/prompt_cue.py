@@ -10,6 +10,8 @@ prompt_cue는 거짓이다. 사이버펑크의 빨간 안내(불법 'Break in', 
 왜 있나: 안내는 그 대상을 마주 볼 때만 0.3~0.6초 떠서 2 Hz 느린 OCR(text_rois.prompt)이 놓치거나 깨진 글자로 읽는다
 (25차 20261205-082910: 안내 두 번, 살아 있는 prompt 읽기 281번 가운데 허용 단어 0번). 빠른 지각(10 Hz)은 매 프레임 본다.
 글자를 읽지 않으므로 어떤 안내인지는 모른다(줍기 '[F] Take'도 같다). 누를지는 미션 쪽이 목표 거리로 거른다.
+같은 계산을 다른 HUD 표시에도 쓴다: make_signals(spec, base_dir, name='talk_cue')는 신호 이름만 talk_cue·talk_cue_score·
+talk_cue_deny로 바꾼다(카드 perception.talk_cue: 사이버펑크 대사 중 오른쪽 아래 'Skip Ahead [Y]' 안내).
 
 시험: python -m unittest agent.tests.test_prompt_cue
 """
@@ -75,8 +77,10 @@ def color_frac(box: Optional[np.ndarray], ranges) -> float:
     return float(np.count_nonzero(mask)) / mask.size
 
 
-def make_signals(spec: Mapping, base_dir: Optional[Path] = None) -> Callable[[np.ndarray], dict]:
-    """카드 perception.prompt_cue spec(GameCard.prompt_cue())으로 프레임 -> 신호 dict 함수를 만든다."""
+def make_signals(spec: Mapping, base_dir: Optional[Path] = None,
+                 name: str = 'prompt_cue') -> Callable[[np.ndarray], dict]:
+    """카드 perception.prompt_cue spec(GameCard.prompt_cue())으로 프레임 -> 신호 dict 함수를 만든다.
+    신호 이름은 name, name_score, name_deny다(perception.talk_cue는 name='talk_cue')."""
     template = load_template(spec['template'], base_dir)
     rect = tuple(float(v) for v in spec['rect'])
     gt = float(spec['gt'])
@@ -88,7 +92,7 @@ def make_signals(spec: Mapping, base_dir: Optional[Path] = None) -> Callable[[np
     def signals(image: np.ndarray) -> dict:
         score, box = cue_match(np.asarray(image), template, rect, ref_width, cache)
         deny = color_frac(box, deny_ranges)
-        return {'prompt_cue': score > gt and not deny > deny_gt, 'prompt_cue_score': round(score, 3),
-                'prompt_cue_deny': round(deny, 3)}
+        return {name: score > gt and not deny > deny_gt, f'{name}_score': round(score, 3),
+                f'{name}_deny': round(deny, 3)}
 
     return signals

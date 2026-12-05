@@ -66,6 +66,7 @@ EVENT_KINDS = frozenset({
     'route_heading', 'route_heading_end', 'route_stall',
     # 미션 행동(안내 누르기, 전투 감시, 전투 대응)
     'prompt_pressed', 'prompt_blocked', 'combat_start', 'combat_end', 'engage_start', 'engage_end',
+    'talk_hold_start', 'talk_hold_end',
     # 거리 변화로 낸 route 편향(DistBias), 경로 끝 고리에서 낸 heading 편향(LoopHeading)
     'route_bias_set', 'loop_heading_set', 'loop_heading_result', 'loop_heading_retry', 'loop_heading_seek', 'loop_heading_unseen',
     'loop_heading_exhausted', 'loop_heading_rearm', 'loop_heading_stall',
@@ -134,6 +135,8 @@ EVENT_DATA = {
     'loop_heading_unseen': 'edge, turned_deg, sends, start_m',  # 한 바퀴 돌아도(또는 찾기를 seek_max_sends번 보내도) 마커가 화면 안에 안 들어와 이 고리 에피소드를 포기했다
     'loop_heading_exhausted': 'tried, loops, start_m',     # 쓸 오프셋이 다 떨어졌다(loop_heading_rearm까지 더 내지 않는다)
     'loop_heading_rearm': 'cause, after_ms, ends, tried, exhausted',  # 소진 뒤 exhausted_reset_ms가 지났거나(cause time) route_end가 exhausted_reset_ends번 늘어(ends) 실패 기억을 비우고 새 에피소드로 끝을 센다. exhausted는 누적 소진 수
+    'talk_hold_start': 'cause, objective',                 # TalkHold(src mission)가 대화 유지를 시작했다. cause press(안내·선택 F)|dialog(선택지 화면), objective는 그때 bb.objective.id
+    'talk_hold_end': 'reason, ms',                         # 대화 유지를 풀었다. reason objective(목표 바뀜)|combat|idle(대화 표시 없이 idle_ms)|max(max_ms 상한)
     'loop_heading_stall': 'stall_ms, min_m, m',            # 확정 거리 최저(min_m)가 stall_ms 넘게 안 내려가 route_end 수와 상관없이 에피소드를 시작했다. m은 지금 확정 거리(낡았으면 None)
     'cutscene_skip_ineffective': 'skips, handover_ms',     # 건너뛰기를 skips번 눌러도 믿음이 cutscene이다(src bt). 분류 의심. handover_ms 동안 gameplay 가지를 돈다
     'slm_request': 'id, kind, belief_version',
@@ -342,8 +345,11 @@ CARD_KEYS = {
         '"settle_ms"?: 기본 100, "max_resend"?: 정수 기본 5, "far_m"?: 기본 75, "min_walk_ms"?: 기본 10000, "max_interrupts"?: 정수 기본 5, "seek_deg"?: 기본 60, '
         '"seek_behind_deg"?: 기본 150, "seek_ms"?: 기본 2000, "seek_turn_max_deg"?: 기본 360, "seek_max_sends"?: 정수 기본 12, '
         '"exhausted_reset_ms"?: 기본 120000, "exhausted_reset_ends"?: 정수 기본 4, "objective_reset_m"?: 기본 100, "stall_ms"?: 기본 75000, "stall_near_m"?: 기본 100} route 잎이 남기는 bb.route_end가 거리 진전 없이 loop_window_ms 안에 loops번 늘거나 '
-        '확정 거리 최저가 stall_ms 넘게 안 내려가면(둘 다 마지막 확정 거리가 stall_near_m 이하면 시작하지 않는다) 마커 방위 + offsets_deg 방향의 heading 편향(bb.route_bias mode heading)을 차례로 낸다(LoopHeading)} '
-        '일곱 절 가운데 하나 이상 있어야 하고, 절이 없으면 그 기능은 꺼진다. 숫자는 모두 양수다(pitch_scale은 0만 아니면 된다). '
+        '확정 거리 최저가 stall_ms 넘게 안 내려가면(둘 다 마지막 확정 거리가 stall_near_m 이하면 시작하지 않는다) 마커 방위 + offsets_deg 방향의 heading 편향(bb.route_bias mode heading)을 차례로 낸다(LoopHeading), '
+        '"talk_hold"?: {"idle_ms"?: 기본 20000, "max_ms"?: 기본 180000} 안내·선택 키를 누르거나 선택지 화면이 보이면 대화 유지(bb.talk_hold)를 켜고 '
+        '목표가 바뀌거나, 전투 신호가 켜지거나, 대화 표시(선택지 화면·누름·신호 talk_cue) 없이 gameplay로 idle_ms가 지나거나, max_ms가 지나면 푼다. '
+        '유지 동안 task_mission이 제자리에 선다(TalkHold)} '
+        '여덟 절 가운데 하나 이상 있어야 하고, 절이 없으면 그 기능은 꺼진다. 숫자는 모두 양수다(pitch_scale은 0만 아니면 된다). '
         'marker는 perception.quest_marker가, combat은 perception.enemy_marker와 perception.combat이, dist_bias는 perception.marker_dist가, '
         'loop_heading은 perception.marker_dist와 perception.quest_marker가 있어야 한다 (mission())',
     'perception.quest_marker':
@@ -372,6 +378,9 @@ CARD_KEYS = {
         '회색조 TM_CCOEFF_NORMED 최댓값이 gt보다 크면 신호 prompt_cue가 참, prompt_cue_score는 그 값이다 (prompt_cue()). '
         '맞춘 자리 상자 화소 가운데 deny_ranges 색 비율(prompt_cue_deny)이 deny_gt보다 크면 prompt_cue는 거짓이다. '
         '글자를 읽지 않으니 어떤 안내인지는 모른다. 누를지는 mission.prompt.cue_m이 정한다',
+    'perception.talk_cue':
+        'perception.prompt_cue와 같은 꼴. 대사가 이어지는 동안의 HUD 안내(사이버펑크 Skip Ahead [Y])를 찾아 신호 talk_cue·talk_cue_score·'
+        'talk_cue_deny를 낸다 (talk_cue()). mission.talk_hold가 유지를 이어 가는 근거로 쓴다(시작하지는 않는다)',
     'perception.enemy_marker':
         '{"ranges": [[[h, s, v], [h, s, v]], ...] 색 범위 목록(합집합, 1개 이상), "w_px": [최소, 최대] 해골 성분 너비, "h_px": [최소, 최대] 높이'
         '(ref_width 폭 기준 px), "hfov_deg": 0 초과 180 미만(핀홀 가로 시야각), "ref_width"?: 기본 1280, "aspect"?: [최소, 최대] w/h 기본 [0.5, 1.5], '
@@ -406,6 +415,7 @@ class Observation:
                없으면 0.0)  카드에 perception.enemy_marker가 있을 때만. 조준점이 화면 중심에 가장 가까운 해골이 대상이다,
                prompt_cue(bool)·prompt_cue_score(0..1)·prompt_cue_deny(0..1, 키 상자의 거를 색 비율)  카드에 perception.prompt_cue가
                있을 때만. 거를 색이 아닌 상호작용 안내 키 상자가 보인다,
+               talk_cue(bool)·talk_cue_score·talk_cue_deny  카드에 perception.talk_cue가 있을 때만. 대사 중 HUD 안내가 보인다,
                self_motion(0..1, 카드에 perception.motion_roi가 있을 때만. 미니맵·HUD 같은 가림 영역을 뺀
                화면 변화다. 막힘·부딪힘·진행 판정은 이 값이 있으면 motion보다 먼저 쓴다).
     landmarks  {kind: {'u','v','area','width'}}. 화면에서 찾은 색 단서. u는 오른쪽이 +, v는 아래가 +(-1..1),

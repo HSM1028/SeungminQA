@@ -133,6 +133,40 @@ class CyberpunkWiringTest(unittest.TestCase):
         self.assertEqual(self.agent.report()['loop_heading']['state'], 'idle')
 
 
+class TalkHoldAgentLoopTest(unittest.TestCase):
+    """Agent.tick 전체로 돈다. 대화 키를 누른 뒤(bb.talk_pressed_ns) 대화 표시 없이 idle_ms(20초)가 지날 때까지 걷지 않는다.
+    26차(20261205-085507): 선택지 F 뒤 걸어 나가 대사가 끊겼다."""
+
+    def test_press_stops_walking_until_idle(self):
+        def fake(image):
+            return {'combat': False, 'route_visible': False, 'marker_seen': True, 'marker_bearing': 0.0,
+                    'marker_edge': 'none', 'marker_x': 0.5, 'marker_y': 0.4}
+        agent = build_agent('cyberpunk2077', extra_signals=[fake])
+        self.assertIsNotNone(agent.talk_hold)
+        game, clock = agent.source, agent.clock
+
+        def run(ticks) -> list:
+            out = []
+            for _ in range(ticks):
+                n = len(game.intents)
+                agent.tick()
+                clock.advance(100)
+                game.step()
+                out.append(game.intents[n:])
+            return out
+
+        def walks(per_tick) -> bool:
+            return any(i.key == 'w' and i.kind == 'hold' for tick in per_tick for i in tick)
+
+        self.assertTrue(walks(run(30)))                               # 마커가 정면이라 걷는다
+        agent.bb.set('talk_pressed_ns', clock())
+        held = run(195)
+        self.assertTrue(agent.bb.get('talk_hold')['active'])
+        self.assertFalse(walks(held[2:]))                             # 제자리에 선다
+        self.assertTrue(walks(run(30)))                               # 20초 뒤 풀려 다시 걷는다
+        self.assertEqual(agent.report()['talk_hold'], {'starts': 1, 'ends': {'idle': 1}, 'active': False})
+
+
 class OtherCardsTest(unittest.TestCase):
     def check(self, name: str) -> None:
         card, game_trees = game_files(name)
@@ -149,6 +183,8 @@ class OtherCardsTest(unittest.TestCase):
         self.assertIsNone(agent.report()['dist_bias'])
         self.assertIsNone(agent.loop_heading)
         self.assertIsNone(agent.report()['loop_heading'])
+        self.assertIsNone(agent.talk_hold)
+        self.assertIsNone(agent.report()['talk_hold'])
         self.assertEqual(mission_library(card), {})
 
     def test_arena(self):
@@ -207,6 +243,15 @@ class MissionLibraryTest(unittest.TestCase):
         self.assertEqual(children[1], trees.guard('mission_prompt_cue', trees.cond('prompt_cue_near'),
                                                   trees.timeout(5000, trees.act('press_prompt_cue'))))
         self.assert_valid(lib)
+
+    def test_talk_hold_branch_stands_still_after_the_prompt_branches(self):
+        lib = self.library(prompt=dict(self.PROMPT, cue_m=50), marker=self.MARKER, talk_hold={'idle_ms': 20000})
+        children = lib['task_mission']['children']
+        self.assertEqual(names(children), ['mission_prompt', 'mission_prompt_cue', 'mission_talk_hold', 'mission_marker'])
+        self.assertEqual(children[2], trees.guard('mission_talk_hold', trees.cond('bb_true', path='talk_hold.active'),
+                                                  trees.act('noop')))
+        self.assert_valid(lib)
+        self.assertEqual(names(self.library(talk_hold={})['task_mission']['children']), ['mission_talk_hold'])
 
     def test_choice_adds_mission_dialog_and_denied_branch_needs_prompt(self):
         with_prompt = self.library(prompt=self.PROMPT, choice=self.CHOICE)
