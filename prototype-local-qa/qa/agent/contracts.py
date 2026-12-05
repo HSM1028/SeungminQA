@@ -493,7 +493,7 @@ CARD_KEYS = {
         'mission.combat이 있어야 하고, gadget은 perception.skill, dodge는 controls의 left·right·back이 있어야 한다. 전투 신호가 True인 신선한 gameplay에서 '
         '체력이 0이 아니고 신호 in_vehicle이 True가 아니고 weapon_drawn이 False가 아닐 때, 서로 다른 깊이 읽기 두 번(depth.threat_cues)이 거리 조건을 '
         '채우면 한 틱에 하나만(dodge > special > gadget) 쓴다. dodge는 hit_ms 안의 피격과 near이고 자리 옮기기·물러나기·돌파가 돌지도 지금 시작할 수도 '
-        '없을 때, 방향 키(좌우 트임이 둘 다 있고 차가 mission_relocate.SIDE_MARGIN 이상이면 트인 쪽, 그 밖에는 back)를 move_ms 누르고 ctrl, '
+        '없고 웅크리지 않았을 때(bb.crouched True나 신호 stance crouch면 안 한다), 방향 키(좌우 트임이 둘 다 있고 차가 mission_relocate.SIDE_MARGIN 이상이면 트인 쪽, 그 밖에는 back)를 move_ms 누르고 ctrl, '
         'special은 near나 near_m 이하이고 표적이 align_deg 안(조준선 청록 아님)일 때 q, gadget은 신호 gadget_ready이고 대역 mid이고 거리(m)를 알고 '
         'dist_m 안이고 표적 조건이 같을 때 mouse_middle. 대기 시간은 스킬마다 실행 전체이고 거절돼도 건다(combat_skill, 사건 gadget_throw·dodge·special_q). '
         '하위 절을 지우면 그 스킬만, skill을 지우면 모두 꺼진다. 키는 controls에 두지 않는다 (mission())',
