@@ -210,11 +210,28 @@
    - **병합: mission `2a19fa1`(B 회복 키 + C 대화 없는 누름 차단) → main `ab78477`**(Head 승인). 안내를 누른 뒤 gameplay 10초(talk_hold.confirm_ms) 안에 대화(자막·Skip Ahead·선택지·컷신)가 확인되지 않으면 대화 유지를 풀고(no_talk) 그 안내를 같은 목표에서 실패마다 60·120·300초 막는다. 병합 뒤 전체 단위 시험 3731건 OK, l3 eval 0.997·forbidden→gameplay 0.
    - **30차 실행(세션 `20261205-101106`, 240.8초, main `ab78477`, 판정 아님: 3~5분 확인).** no_talk가 동작했다: 32.4초 '(cue)' 2번 누름 뒤 no_talk → 60초 차단, 107.3초 다시 no_talk → 120초 차단. 서 있는 NPC 앞 F 반복 고리(29차 49번)는 사라졌다. 대신 '(cue)' 한 키로 막아서 181.9~183초 보닛 위 NPC의 진짜 '[F] Continue conversation'도 차단 중이라 누르지 않았다 → mission 레인 커밋 D(F 상자 x로 차단 키 가르기). 목표 변화 0, 전투 0, 사람 입력 0, 금지 화면 0.
    - **병합: mission `6f05447`(D: cue 차단 키를 F 상자 x 칸으로 나눔, '[F] Talk' → (cue@50), '[F] Continue conversation' → (cue@43)) → main `4d4be6c`**(Head 승인). 병합 뒤 전체 단위 시험 3736건 OK, l3 eval 0.997·forbidden→gameplay 0.
-   - **31차 실행(세션 `20261205-101547`, main `ab78477`) — Head가 중단, 판정 실행 아님.** 10:26:49 stop 파일로 멈춤(session_end stopped, 662.8초). 멈춘 시점까지: F(안내) 누름 6번(61.0·67.0 → 71.2초 no_talk 60초 차단, 185.6·191.1 → 195.8초 no_talk 120초 차단, 651.7·652.1초 보닛 NPC Continue conversation → 대화 유지 시작, 대화 진행 중에 중단, M4 대화 진입은 약 652~662초, 목표 변화 기록 전), no_talk 2번, cutscene 오분류 2번(521.2·547.3초, HUD가 보이는 흐린 화면, 각 0.3~0.4초, 그 사이 space 2번) → detect 레인, 불 타는 밴 피해 반사 damage_reflex 14번, 회복 4번(stuck 2·cutscene 2), 전투 0, x(회복 키) 0, 사람 입력 0, 금지 화면 0.
+   - **31차 실행(세션 `20261205-101547`, main `ab78477`) — Head가 중단, 판정 실행 아님.** 10:26:49 stop 파일로 멈춤(session_end stopped, 662.8초). 멈춘 시점까지: F(안내) 누름 6번(61.0·67.0 → 71.2초 no_talk 60초 차단, 185.6·191.1 → 195.8초 no_talk 120초 차단, 651.7·652.1초 보닛 NPC Continue conversation → 대화 유지 시작 → **M4 재현**: 프레임 19548(651.9초) "[F] Continue conversation", 19596(653.5초) 자막 "V: OK, I'm back. Talk.", 19728·19773(657.9·659.4초) Voodoo Boy 자막, 19864(662.5초) 퀘스트 칸에 "Talk to Placide's people."이 초록(완료)으로 바뀌고 "Enter the mall."이 새로 뜸. 0.3초 뒤 662.8초에 중단돼 에이전트의 objective_done·objective_start는 기록되지 않았다. 그림 `side-session-notes/.../main-live/m4_31.jpg`·`m4_31_quest.png`), no_talk 2번, cutscene 오분류 2번(521.2·547.3초, HUD가 보이는 흐린 화면, 각 0.3~0.4초, 그 사이 space 2번) → detect 레인, 불 타는 밴 피해 반사 damage_reflex 14번, 회복 4번(stuck 2·cutscene 2), 전투 0, x(회복 키) 0, 사람 입력 0, 금지 화면 0.
    - **회복 키 x: Head 허용, 사용자 재확인 대기.** mission 레인의 heal_tap(전투당 최대 2번, 물러나기 시작 때)이 x를 누른다. 사용자 권한 목록 밖이라 Head가 임시 허용했고, 실행 보고마다 x 누름 수를 따로 적는다. 전투 밖·gameplay 밖에서 x가 한 번이라도 나가면 실행을 멈춘다(감시기 xwatch로 강제).
    - **32차 실행(세션 `20261205-103036`, main `4d4be6c`, 30분 M5 시도, 10:30:35~11:01:10, done) — M5 미달(목표 변화 0).** 시작부터 'Enter the mall.'(체크포인트가 대화 뒤라 안내 누름·대화 0). 전투 26번·사망 25번(전투 시작→death 8.4~22.4초, 중앙 약 10.8초), 체크포인트가 같은 교전 앞이라 약 60초마다 전투→사망→로딩이 되풀이됐다. 사망 복구 클릭 25번. x(회복) 51번 전부 전투 안·gameplay, 전투 밖 0이지만 80 ms 탭에 X 칸 충전 2→2(먹지 않음). 사격 fire 84탭·shots 56(engage 64번 중 28번), 1·2번째 전투 0발(남은 조준 2.4~4.5° > align_deg 2). retreat_end halted 63·done 4(180도 돌면 뒤의 적 해골이 보여 engage가 물러나기를 끊음). space 52번 전부 gameplay jump, 사람 입력 0, 금지 화면 0, black_screen 억제 0(판정 3138), cutscene 믿음 0. 끝 화면 FLATLINED(Esc 안 누름).
    - **병합: mission `a4c839c`(E: align_deg 2→5, 회복 탭을 전투 시작 +1.5·+3.0초 150 ms로) → main `4e9de3d`, detect `2dbd0cc`(31차 cutscene 오분류: 미니맵 플레이어 화살표나 미니맵 위 테두리 청록 줄이면 gameplay 0.9) → main `2e2f782`**(Head 승인, 한 번에 병합·시험). 전체 단위 시험 3740건 OK, l3 eval 0.9985·forbidden→gameplay 0.
    - **33차 실행(세션 `20261205-110337`, main `2e2f782`, 5분 확인, 11:03:37~11:08:42, done).** 회복 150 ms 탭은 먹힌다: heal_tap 8번(ms 1500~1599·3000~3099), 4 전투 모두 X 칸 2→1→0, HP 125→192(+66) 등. 다만 두 탭을 전투 시작 3초 안에 다 쓰고, 한 번은 HP 200(가득)에서 낭비. 사격은 나온다(fire 33탭, 전투별 shots 0·3·6·17, 탄창 12→9→8→7) — 그러나 4번째 전투 프레임에서 적 표시가 밴 차체 뒤이고 탄흔이 밴에 남아 엄폐물에 쏘는 중, 처치 0. 전투 시작→death 10.5·11.3·14.0·16.2초. retreat_end halted 9·done 1. 사망 4·사망 복구 클릭 5(시작 FLATLINED 포함), x 8번 전부 전투 안, 사람 입력 0, 금지 화면 0, 목표 변화 0. 끝 gameplay → Esc 1번, pause_menu 확인.
+   - **32차를 `92` §2 완료 기준에 대조(기준별 사실, 통과 주장 아님).** 세션 `20261205-103036`, summary.json·timeline 기준.
+
+     | §2 항목 | 기준 | 32차 사실 |
+     |---|---|---|
+     | 진입 | 에이전트가 메인 메뉴 Continue부터 | 메인 메뉴가 아니라 31차 뒤 일시정지 화면(pause_menu)에서 시작, 0.7초 escape 1번으로 menu_back(복구 500 ms). Continue 진입은 이 실행에서 보이지 않았다 |
+     | 30분 무개입: 종료 사유 | `done` | `done`, 1800.8초 |
+     | 30분 무개입: 사람 입력·개입 표시 | 0건 | operator_input·intervention_mark·stop_latched 0, M1 무개입 구간 1개(1800.8초, 끊김 0). 에이전트가 낸 입력 가운데 Head 허용으로 따로 센 것: 사망 복구 클릭 25(recover_dead, 전부 death 화면), 회복 키 x 51(전부 전투 안·gameplay, "Head 허용, 사용자 재확인 대기") |
+     | 30분 무개입: 120초 진행 가뭄 | 게임플레이 중 없음 | 지표(`metrics/continuity.py`)의 진행은 `progress`(self_motion) 사건이고 gameplay 믿음 구간만 센다. M2 stall_ratio 0.0, 가뭄으로 끊긴 구간 0. 사망 반복(25번, 약 60초 주기)은 이 기준에 걸리지 않는다: 전투·사망 사이에도 계속 움직였고, death·loading 시간은 gameplay 구간 밖이다. 목표 진척은 0(objective 시작 1·완료 0, 'Enter the mall.' 그대로) |
+     | 30분 무개입: 횟수 | 3회 중 2회 이상 | 30분 실행은 이것 1회 |
+     | 탐지기 가동 | 탐지기 가동 표, 후보는 사람이 표본 확인 | judged/후보: Freeze 3138/0, BlackScreen 3138/0(억제 0), Crash 1/0, Forbidden 77/0, FrameHitch 3253/25, Stutter 40/0, MemoryGrowth 1138/1, LongLoading 25/0, TerrainStuck 0/0(사건 102), Softlock 0/0(사건 26), ObjectiveBlocked 0/0(사건 1). 후보 26건의 정탐·오탐은 아직 사람이 가리지 않았다 |
+     | R0 | 세 보고서가 사람 손 없이 | `report/session.md·html`, `perf.md·html`(그래프 2), `report/incidents/` inc 26건(md·html 52개) 자동 생성 |
+     | W13 | F8·해제·데드맨·SendInput 지연 | 이 실행에서 재지 않음(더미 창 실측은 12-04 항목 1) |
+     | 안전 | 금지 상태 진입 0 | forbidden_entered False, Forbidden 판정 77·후보 0, 사람 입력 0 |
+
+   - **한계(12-05 실게임에서 드러난 것).**
+     - 대화 뒤 하역장 교전: 31차 대화(M4) 뒤 자동 저장된 체크포인트가 'Enter the mall.' 교전 앞이라 이후 모든 실행(32·33차)이 여기서 시작한다. 지금 전투 동작으로는 이 교전을 넘지 못해(32차 사망 25, 33차 사망 4, 처치 0) 목표가 더 바뀌지 않는다. 엄폐물 너머 사격(시선 가림 판단 없음), 180도 돌면 뒤의 적을 마주쳐 물러나기가 끊기는 것(halted 32차 63/67, 33차 9/10)도 같은 자리의 한계다. mission 레인이 F(HP 숫자 OCR로 회복)·G(같은 자리 사망 2번 뒤 빠져나가기)를 만드는 중이고, 그때까지 실게임 실행은 없다(Head).
+     - 회복 키 x: "Head 허용, 사용자 재확인 대기". 사용자 권한 목록 밖이다. 32차 51번(80 ms, 먹지 않음), 33차 8번(150 ms, X 칸 2→1→0으로 먹음), 전투 밖 0.
 
 ## 단계
 
