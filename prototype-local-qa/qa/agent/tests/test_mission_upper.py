@@ -1,0 +1,213 @@
+"""UpperEscape(mission_upper) 시험: 위층 아이콘 아래 정체 판정, 벗어나기 구간·방향 기억, upper_turn, BT 가지, 카드 검사.
+카드·블랙보드는 가짜이고 시계는 직접 올린다. 시험: python -m unittest agent.tests.test_mission_upper"""
+import json
+import unittest
+from pathlib import Path
+
+from agent.bt import TickContext
+from agent.contracts import Belief, Blackboard, Observation, Status, null_emit
+from agent.runtime.mission_trees import mission_library
+from agent.runtime.mission_upper import UpperEscape, UpperTurn, upper_escape_active, upper_escape_enabled
+from agent.world.gamecard import GameCard
+
+MS = 1_000_000
+NOW = 100_000 * MS
+CARD_DIR = Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077'
+
+
+class UCard:
+    def __init__(self, section={}) -> None:                       # noqa: B006 (읽기만 한다)
+        self._mission = {'upper_escape': section}
+
+    def mission(self):
+        return self._mission
+
+    def quest_marker(self):
+        return {'hfov_deg': 80}
+
+    def control(self, name):
+        return {'units_per_degree': 10} if name == 'look' else None
+
+
+class Actuator:
+    def __init__(self, total=0) -> None:
+        self.look_dx_total = total
+        self.sent = []
+
+    def send(self, intent) -> bool:
+        self.sent.append(intent)
+        self.look_dx_total += intent.dx
+        return True
+
+
+class UpperEscapeTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.make({})
+
+    def make(self, section) -> None:
+        self.events = []
+        self.bb = Blackboard({'belief': Belief('gameplay', 'gameplay', 0, 1, 1.0)})
+        self.card = UCard(section)
+        self.u = UpperEscape(self.card, lambda src, kind, data: self.events.append((kind, data)))
+        self.t = 0
+        self.total = 0
+
+    def tick(self, over=True, m=None, y=0.05, edge='none', combat=False, state='gameplay', dt_ms=500) -> None:
+        self.t += dt_ms
+        now = NOW + self.t * MS
+        self.bb.set('belief', Belief(state, state, 0, 1, 1.0))
+        self.bb.set('objective_dist', None if m is None else
+                    {'m': m, 'stable_m': m, 'stable_t_ns': now, 't_ns': now, 'valid': True})
+        self.bb.set('obs', Observation(now, self.t, state, 1.0, {
+            'combat': combat, 'objective_close': True if over else None, 'marker_seen': True, 'marker_edge': edge,
+            'marker_y': y}))
+        self.u.update(self.bb.snapshot(), now, self.bb, look_total=self.total)
+
+    def hold(self, ms, **kw) -> None:
+        for _ in range(ms // 500):
+            self.tick(**kw)
+
+    def state(self):
+        return self.bb.get('upper_escape')
+
+    def kinds(self):
+        return [k for k, _ in self.events]
+
+    def test_stalled_under_overhead_icon_starts_escape(self):
+        self.hold(59_000)
+        self.assertIsNone(self.state())
+        self.hold(2000)
+        self.assertTrue(self.state()['active'])
+        self.assertEqual(self.kinds(), ['upper_escape_start', 'upper_escape_seg'])
+        self.assertEqual(self.events[1][1]['offset'], 180.0)
+        self.assertEqual(self.state()['target'], 1800)
+
+    def test_icon_flicker_within_hold_still_counts(self):
+        for _ in range(20):
+            self.tick()
+            self.hold(4000, over=False, edge='left')
+        self.assertTrue(self.state()['active'])
+
+    def test_no_overhead_or_low_icon_never_starts(self):
+        for kw in ({'over': False}, {'y': 0.5}, {'edge': 'top'}, {'y': -1.0}):
+            with self.subTest(kw=kw):
+                self.make({})
+                self.hold(120_000, **kw)
+                self.assertIsNone(self.state())
+
+    def test_gap_longer_than_hold_resets(self):
+        self.hold(50_000)
+        self.hold(12_000, over=False)
+        self.hold(50_000)
+        self.assertIsNone(self.state())
+
+    def test_distance_progress_resets(self):
+        self.hold(40_000, m=40)
+        self.hold(40_000, m=25)
+        self.assertIsNone(self.state())
+        self.hold(22_000, m=20)                      # 5 M는 진척이 아니다
+        self.assertTrue(self.state()['active'])
+
+    def test_combat_and_menus_are_not_counted(self):
+        self.hold(40_000)
+        self.hold(60_000, combat=True)
+        self.hold(60_000, state='pause_menu')
+        self.assertIsNone(self.state())
+        self.hold(22_000)
+        self.assertTrue(self.state()['active'])
+
+    def test_segments_avoid_tried_directions_then_end(self):
+        self.hold(61_000)
+        targets = [self.state()['target']]
+        self.total = targets[-1]                     # 돌았다
+        self.hold(30_000, over=False)
+        targets.append(self.state()['target'])
+        self.total = targets[-1]
+        self.hold(30_000, over=False)
+        targets.append(self.state()['target'])
+        for i, a in enumerate(targets):
+            for b in targets[i + 1:]:
+                d = abs(a - b) % 3600
+                self.assertGreaterEqual(min(d, 3600 - d), 600, targets)
+        self.hold(31_000, over=False)
+        self.assertFalse(self.state()['active'])
+        self.assertEqual(self.kinds()[-1], 'upper_escape_end')
+        self.hold(55_000)                            # 끝난 뒤에는 다시 stall_ms를 잰다
+        self.assertFalse(self.state()['active'])
+        self.hold(8000)
+        self.assertTrue(self.state()['active'])
+
+    def test_death_or_loading_ends_escape(self):
+        for state in ('death', 'loading'):
+            with self.subTest(state=state):
+                self.make({})
+                self.hold(61_000)
+                self.tick(state=state)
+                self.assertFalse(self.state()['active'])
+                self.assertEqual(self.events[-1], ('upper_escape_end', {'n': 1, 'reason': 'reset'}))
+                self.hold(55_000)
+                self.assertFalse(self.state()['active'])
+
+    def test_missing_look_counter_does_nothing(self):
+        self.total = None
+        self.hold(120_000)
+        self.assertIsNone(self.state())
+
+
+class UpperTurnTest(unittest.TestCase):
+    def ctx(self, bb, actuator):
+        return TickContext(bb, bb.snapshot(), NOW, actuator, null_emit, {'card': UCard()})
+
+    def test_turns_once_per_segment_by_the_short_way(self):
+        bb, act, leaf = Blackboard(), Actuator(3500), UpperTurn()
+        bb.set('upper_escape', {'active': True, 'seg': 1, 'target': 100})
+        ctx = self.ctx(bb, act)
+        self.assertTrue(upper_escape_active(ctx))
+        self.assertEqual(leaf.tick(ctx), Status.SUCCESS)
+        self.assertEqual(sum(i.dx for i in act.sent), 200)
+        sent = len(act.sent)
+        self.assertEqual(leaf.tick(ctx), Status.SUCCESS)
+        self.assertEqual(len(act.sent), sent)
+        bb.set('upper_escape', {'active': True, 'seg': 2, 'target': 3500})
+        self.assertEqual(leaf.tick(self.ctx(bb, act)), Status.SUCCESS)
+        self.assertEqual(sum(i.dx for i in act.sent), 0)
+
+    def test_combat_signal_closes_the_branch(self):
+        bb = Blackboard()
+        bb.set('upper_escape', {'active': True, 'seg': 1, 'target': 0})
+        bb.set('obs', Observation(NOW, 1, 'gameplay', 1.0, {'combat': True}))
+        self.assertFalse(upper_escape_active(self.ctx(bb, Actuator())))
+
+    def test_inactive_fails(self):
+        bb = Blackboard()
+        bb.set('upper_escape', {'active': False, 'seg': 1, 'target': None})
+        ctx = self.ctx(bb, Actuator())
+        self.assertFalse(upper_escape_active(ctx))
+        self.assertEqual(UpperTurn().tick(ctx), Status.FAILURE)
+
+
+class CardTest(unittest.TestCase):
+    def test_cyberpunk_card_has_branch_before_marker_and_can_be_turned_off(self):
+        data = json.loads((CARD_DIR / 'gamecard.json').read_text(encoding='utf-8'))
+        card = GameCard.from_dict(data, CARD_DIR)
+        self.assertTrue(upper_escape_enabled(card))
+        names = [c['name'] for c in mission_library(card)['task_mission']['children']]
+        self.assertLess(names.index('mission_upper'), names.index('mission_marker'))
+        branch = mission_library(card)['task_mission']['children'][names.index('mission_upper')]
+        self.assertGreater(branch['children'][1]['ms'], 4 * card.mission()['upper_escape']['escape_ms'])
+        data['mission']['upper_escape'] = None
+        off = GameCard.from_dict(data, CARD_DIR)
+        self.assertFalse(upper_escape_enabled(off))
+        self.assertNotIn('mission_upper', [c['name'] for c in mission_library(off)['task_mission']['children']])
+
+    def test_bad_values_are_rejected(self):
+        for bad in ({'top_y': 1.5}, {'stall_ms': -1}, {'offsets_deg': []}):
+            with self.subTest(bad=bad):
+                data = json.loads((CARD_DIR / 'gamecard.json').read_text(encoding='utf-8'))
+                data['mission']['upper_escape'] = bad
+                with self.assertRaises(ValueError):
+                    GameCard.from_dict(data, CARD_DIR)
+
+
+if __name__ == '__main__':
+    unittest.main()

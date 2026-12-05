@@ -32,6 +32,7 @@ from agent.runtime.mission_heading import LoopHeading, loop_heading_enabled
 from agent.runtime.mission_input import input_feed
 from agent.runtime.mission_leaves import register_mission_leaves
 from agent.runtime.mission_steer import RouteHidden, register_marker_leaves
+from agent.runtime.mission_upper import UpperEscape, register_upper_leaves, upper_escape_enabled
 from agent.runtime.mission_monitor import MissionMonitor
 from agent.runtime.mission_breakaway import DeathStreak, death_streak_enabled
 from agent.runtime.mission_stealth import StealthFilter, StealthMode, blocked_keys, stealth_enabled
@@ -137,6 +138,7 @@ class Agent:
         register_route_leaves(registry)
         register_mission_leaves(registry)          # 카드에 mission 절이 없으면 조건이 거짓, 행동이 FAILURE다
         register_marker_leaves(registry)
+        register_upper_leaves(registry)
         register_combat_leaves(registry)           # 카드에 mission.combat·perception.enemy_marker·perception.combat가 없으면 꺼진다
         register_combat_skill_leaves(registry)     # 카드에 mission.skill이 없으면 꺼진다
         register_threat_leaves(registry)           # 카드에 mission.threat이 꺼져 있으면(기본) 조건이 거짓
@@ -177,6 +179,8 @@ class Agent:
         self.dist_bias = DistBias(card, emit) if dist_bias_enabled(card) else None
         # 경로 끝 고리가 같은 거리에서 되풀이되면 heading 편향을 내는 생산자. mission.loop_heading, perception.marker_dist, perception.quest_marker가 모두 있을 때만 만든다
         self.loop_heading = LoopHeading(card, emit) if loop_heading_enabled(card) else None
+        # 위층 목표 아이콘 아래 맴돌이를 재고 벗어나기 구간을 낸다. mission.upper_escape와 perception.quest_marker가 있을 때만
+        self.upper_escape = UpperEscape(card, emit) if upper_escape_enabled(card) else None
         # 대화를 시작한 뒤(안내·선택 F, 대화 화면) 목표가 바뀌거나 대화 표시 없이 idle_ms가 지날 때까지 bb.talk_hold를 켠다. mission.talk_hold가 있을 때만
         self.talk_hold = TalkHold(card, emit) if talk_hold_enabled(card) else None
         # 전투가 아닌 gameplay에서 피해(화상 아이콘, 체력 막대 등장)를 입으면 잠깐 bb.damage_reflex를 켠다. mission.damage가 있을 때만
@@ -429,6 +433,8 @@ class Agent:
             self.loop_heading.update(snap, now, self.bb, last_look_ns=getattr(self.actuator, 'last_look_ns', None))
         if self.dist_bias is not None:
             self.dist_bias.update(snap, now, self.bb)
+        if self.upper_escape is not None:
+            self.upper_escape.update(snap, now, self.bb, look_total=getattr(self.actuator, 'look_dx_total', None))
 
     # ------------------------------------------------------------ 실행
 
@@ -522,4 +528,5 @@ class Agent:
                         if self.stealth is not None else None),
             'dist_bias': self.dist_bias.stats() if self.dist_bias is not None else None,
             'loop_heading': self.loop_heading.stats() if self.loop_heading is not None else None,
+            'upper_escape': self.upper_escape.stats() if self.upper_escape is not None else None,
         }

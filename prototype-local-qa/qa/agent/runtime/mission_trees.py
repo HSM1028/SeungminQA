@@ -49,6 +49,8 @@ task_mission: 과제 가지(bb.goal.type == 'mission')의 본문. 할 일이 없
   - 미니맵 경로가 ROUTE_HIDDEN_MS(1초) 넘게 안 보이고 목표 마커가 보이면 마커 쪽으로 걷는다(steer_to_marker, 조건 route_hidden).
     경로가 보이면 route 가지가 맡는다(한 관측 깜빡임으로 경로 잎을 끊지 않는다: 12-05 Head B).
     카드 mission.marker.near_m이 있으면 목표가 가까울 때(marker_near)만 걷는다(멀면 마커 방향이 건물을 뚫고 가리킨다).
+  - 카드 mission.upper_escape가 있으면 마커 걷기 앞에 위층 맴돌이 벗어나기(upper_escape_active, 경로 안 보임 → upper_turn 뒤 explore_roam, mission_upper)를
+    넣는다. 전투 가지보다 뒤다.
 mission_dialog: dialog 부류의 기본 행동(카드 default_actions.dialog). 강조된 선택지를 고르고, 막힌 안내면 비켜선다.
 
 돌파(bb['breakthrough'], R17) 중에는 물러나기·자리 옮기기·제자리 서기(combat_hold_ready, hit_turn_holding) 가지의 조건이 거짓이다.
@@ -64,6 +66,8 @@ from agent.runtime.trees import ROUTE_DETOUR_MS, act, cond, cooldown, guard, seq
 
 PROMPT_MS = 5000
 MARKER_MS = 20_000
+UPPER_MS = 600_000
+"""위층 벗어나기 가지의 Repeat를 감싸는 안전 상한. 카드 escape_ms(생산자가 끄는 시간)보다 훨씬 길다: 먼저 터지면 그 틱에 마커 가지가 끼어든다."""
 DENIED_BACKOFF_MS = 3000
 COMBAT_ENGAGE_MS = 1500
 
@@ -151,6 +155,11 @@ def mission_library(card) -> dict[str, dict]:
                                   timeout(PROMPT_MS, act('press_prompt_cue'))))
     if 'talk_hold' in spec:
         branches.append(guard('mission_talk_hold', cond('bb_true', path='talk_hold.active'), act('noop')))
+    if 'upper_escape' in spec:
+        # 위층 아이콘 아래 맴돌이를 벗어나는 동안(mission_upper): 경로가 안 보이면 새 방향으로 돌고 탐색한다. 마커 걷기보다 앞이다
+        branches.append(guard('mission_upper', seq('upper_escaping', cond('upper_escape_active'), cond('route_hidden')), timeout(
+            UPPER_MS, {'type': 'ReactiveSequence', 'name': 'upper_walk',
+                       'children': [act('upper_turn'), {'type': 'Repeat', 'child': subtree('explore_roam')}]})))
     if 'marker' in spec:
         guards = [cond('route_hidden'), cond('bb_true', path='obs.signals.marker_seen')]
         if 'near_m' in spec['marker']:
