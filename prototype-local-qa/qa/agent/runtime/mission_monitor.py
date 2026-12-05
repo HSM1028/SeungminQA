@@ -39,11 +39,14 @@
 
 전투: 카드에 perception.combat가 있으면 obs.signals['combat']의 상승에서 combat_start(frac=combat_frac), 하강에서
 combat_end(ms=지속 ms)를 낸다. 전투 중에는 bb.combat_since_ns에 시작 시각을, 끝나면 None을 쓴다(전투 한 번을 가르는 값:
-mission_retreat가 전투마다 무기 꺼내기·물러나기 수를 센다). 전투 중 bb.combat_seen_ns에는 해골(enemy_seen)을 마지막으로 본
-시각(전투 시작 때는 시작 시각)을 쓴다. 카드에 mission.retreat이 있고 해골을 못 본 채 hold_max_ms가 지나면 combat_hold_timeout(ms)을
-한 번 낸다(해골을 다시 보면 다시 셀 수 있다). mission_retreat의 combat_on이 같은 값으로 전투 유지를 푼다.
-전투 중 bb.combat_cover_ns에는 갈매기표 없는 마름모(enemy_cover, 엄폐물 뒤 적)를 마지막으로 본 시각을 쓴다(본 적 없으면 None,
-전투가 끝나면 None). mission_retreat가 그 뒤 RETREAT_SEEN_MS 안에는 물러나지 않는다. 전투 유지 상한(hold_max_ms)에는 쓰지 않는다.
+mission_retreat가 전투마다 무기 꺼내기·물러나기 수를 센다). 전투 중 bb.combat_seen_ns에는 적 표시를 마지막으로 본 시각(전투
+시작 때는 시작 시각)을 쓴다. 적 표시는 해골(enemy_seen), 갈매기표 없는 마름모(enemy_cover, U2), 같은 자리에서 HOLD_CHEVRON_STREAK
+관측 이어진 고립 갈매기표(enemy_chevron, bb.chevron_track.n, U3)다(12-05 Head U4a: 40차 20261205-181721 213~230초 갈매기표 교전
+31발이 해골만 세는 유지 시각을 늘리지 못해 232.6초에 유지가 풀렸고, 234~255초 전투 중 경로 이동 41번 끝에 등 뒤에서 맞아 죽었다).
+카드에 mission.retreat이 있고 적 표시를 못 본 채 hold_max_ms가 지나면 combat_hold_timeout(ms)을 한 번 낸다(다시 보면 다시 셀 수
+있다). mission_retreat의 combat_on이 같은 값으로 전투 유지를 푼다. 전투 신호가 꺼지면 값을 비우므로 유지는 전투 밖으로 늘지 않는다.
+전투 중 bb.combat_cover_ns에는 마름모를 마지막으로 본 시각을 따로 쓴다(본 적 없으면 None, 전투가 끝나면 None).
+mission_retreat가 그 뒤 RETREAT_SEEN_MS 안에는 물러나지 않는다.
 피격·갈매기표(12-05 Head U3, mission_combat의 engage_chevron이 쓴다. 카드에 combat_hud가 있을 때만): 유한한 확정 체력 신호 hp가
 앞 값보다 카드 perception.hp_number.tol(읽기 흔들림, 없으면 3)을 넘게 낮아지면(둘 다 0 초과) bb.hit_ns에 그 시각을 쓴다(전투 신호가
 True·False·없음 어느 때든 같다). 새 관측(frame_id가 바뀜)마다 고립 갈매기표(enemy_chevron)가 앞 관측의 자리에서 CHEVRON_TRACK_PX
@@ -69,6 +72,7 @@ _DEFAULT_STABLE_READS = 2
 _DEFAULT_MIN_CHANGE = 0.25
 _DEFAULT_MIN_CHARS = 6
 CHEVRON_TRACK_PX = 20                               # 연속 관측의 고립 갈매기표가 같은 것으로 보는 거리(1280x720 기준 px)
+HOLD_CHEVRON_STREAK = 2                             # 전투 유지 시각을 늘리는 고립 갈매기표 연속 관측 수(mission_combat.CHEVRON_STREAK와 같다)
 HP_DEAD_MS = 1000                                   # 0 읽기가 이보다 길게 이어지면(첫·마지막 0 읽기 사이) 체력으로 죽은 것으로 본다
 HP_FALL_MS = 3000                                   # 0 구간은 이 안에 tol보다 큰 체력이 있었을 때만 시작한다(떨어지는 흐름)
 HP_GAP_MS = 300                                     # 0 읽기 사이가 이보다 벌어지면(못 읽은 프레임만 있어도) 구간을 새로 시작한다
@@ -307,7 +311,7 @@ class MissionMonitor:
             return
         if not self._in_combat:
             return
-        if signals.get('enemy_seen') is True:
+        if self._enemy_marked(signals):
             self._seen_ns = now_ns
             self._hold_out = False
         elif self._hold_max_ms > 0 and not self._hold_out and (now_ns - self._seen_ns) / 1e6 >= self._hold_max_ms:
@@ -317,6 +321,14 @@ class MissionMonitor:
             bb.set('combat_seen_ns', self._seen_ns)
             if signals.get('enemy_cover') is True:
                 bb.set('combat_cover_ns', now_ns)
+
+    def _enemy_marked(self, signals: Mapping) -> bool:
+        """지금 관측에 적 표시가 있다: 해골, 마름모, 또는 이어진 고립 갈매기표(이 관측의 chevron_track, 한 장짜리 깜빡임은 세지 않는다)."""
+        if signals.get('enemy_seen') is True or signals.get('enemy_cover') is True:
+            return True
+        track = self._track
+        return (signals.get('enemy_chevron') is True and track is not None
+                and track['n'] >= HOLD_CHEVRON_STREAK)
 
     def _update_hit_and_chevron(self, obs, signals: Mapping, now_ns: int, bb) -> None:
         hp = signals.get('hp')

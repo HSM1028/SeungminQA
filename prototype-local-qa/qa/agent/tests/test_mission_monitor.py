@@ -2,7 +2,7 @@
 import unittest
 
 from agent.contracts import Belief, Blackboard, Observation
-from agent.runtime.mission_monitor import FAMILY_KEEP, MissionMonitor, edit_ratio, partial_ratio
+from agent.runtime.mission_monitor import FAMILY_KEEP, HOLD_CHEVRON_STREAK, MissionMonitor, edit_ratio, partial_ratio
 
 MS = 1_000_000
 A = 'Find the terminal in the lab'
@@ -523,7 +523,8 @@ class CombatTest(unittest.TestCase):
         self.assertEqual(r.bb.get('combat_cover_ns'), r.t)
         for _ in range(12):
             r.combat(True, seen=False, cover=True)
-        self.assertEqual(r.kinds().count('combat_hold_timeout'), 1)             # 마름모는 전투 유지 상한을 늘리지 않는다
+        self.assertNotIn('combat_hold_timeout', r.kinds())                      # U4a: 마름모도 전투 유지 시각을 늘린다
+        self.assertEqual(r.bb.get('combat_seen_ns'), r.t)
         r.combat(False)
         self.assertIsNone(r.bb.get('combat_cover_ns'))
         r.combat(True, seen=False)
@@ -561,6 +562,69 @@ class CombatTest(unittest.TestCase):
         r.mon.update({'text': {'quest': {'raw': A, 't_ns': 1}}}, 1, r.bb)
         self.assertEqual(r.events, [])
         self.assertEqual(r.mon.stats()['quest_reads'], 0)
+
+
+class HoldMarkerTest(unittest.TestCase):
+    """12-05 Head U4a: 전투 유지 시각(bb.combat_seen_ns, mission_retreat.combat_on의 hold_max_ms)은 해골만이 아니라 마름모와
+    같은 자리에서 이어진 고립 갈매기표도 늘린다. 40차 20261205-181721 213~230초 갈매기표 교전 31발 뒤 232.6초에 유지가 풀렸다."""
+
+    def setUp(self):
+        self.r = Rig(FakeCard(combat={'checks': []}, retreat={'hold_max_ms': 1000}))
+        self.frame = 0
+
+    def feed(self, combat=True, **sig):
+        self.r.t += 100 * MS
+        self.frame += 1
+        obs = Observation(self.r.t, self.frame, 's', 1.0, {'combat': combat, **sig})
+        self.r.mon.update({'obs': obs}, self.r.t, self.r.bb)
+
+    def chev(self, x=0.5, y=0.4, combat=True):
+        self.feed(combat, enemy_seen=False, enemy_chevron=True, enemy_chevron_x=x, enemy_chevron_y=y)
+
+    def test_streak_must_match_the_engage_streak(self):
+        from agent.runtime.mission_combat import CHEVRON_STREAK
+        self.assertEqual(HOLD_CHEVRON_STREAK, CHEVRON_STREAK)
+
+    def test_a_steady_chevron_keeps_the_hold(self):
+        self.feed(enemy_seen=False)                                     # 전투 시작
+        self.chev()
+        first = self.r.t
+        self.assertNotEqual(self.r.bb.get('combat_seen_ns'), first)     # 한 장(n 1)은 세지 않는다
+        self.chev()
+        self.assertEqual(self.r.bb.get('combat_seen_ns'), self.r.t)     # 같은 자리 두 장째부터 센다
+        for _ in range(30):
+            self.chev()
+        self.assertNotIn('combat_hold_timeout', self.r.kinds())
+        self.assertEqual(self.r.bb.get('combat_seen_ns'), self.r.t)
+
+    def test_a_jumping_or_absent_chevron_does_not_keep_the_hold(self):
+        self.feed(enemy_seen=False)
+        start = self.r.t
+        for k in range(12):
+            self.chev(x=0.2 if k % 2 else 0.8)                          # 자리를 뛰는 깜빡임: n은 늘 1
+        self.assertEqual(self.r.bb.get('combat_seen_ns'), start)
+        self.assertEqual(self.r.kinds().count('combat_hold_timeout'), 1)
+        for _ in range(12):
+            self.feed(enemy_seen=False, enemy_chevron=False, enemy_chevron_x=-1.0, enemy_chevron_y=-1.0)
+        self.assertEqual(self.r.kinds().count('combat_hold_timeout'), 1)
+        self.chev()
+        self.chev()                                                     # 다시 이어지면 다시 센다(timeout 다시 낼 수 있게)
+        self.assertEqual(self.r.bb.get('combat_seen_ns'), self.r.t)
+        for _ in range(11):
+            self.feed(enemy_seen=False)
+        self.assertEqual(self.r.kinds().count('combat_hold_timeout'), 2)
+
+    def test_no_hold_outside_combat(self):
+        self.feed(enemy_seen=False)
+        self.chev()
+        self.chev()
+        self.feed(combat=False)
+        self.assertIsNone(self.r.bb.get('combat_seen_ns'))
+        for _ in range(5):
+            self.chev(combat=False)                                     # 전투 신호가 꺼진 뒤에는 유지가 늘지 않는다
+            self.feed(combat=False, enemy_cover=True)
+        self.assertIsNone(self.r.bb.get('combat_seen_ns'))
+        self.assertEqual(self.r.kinds(), ['combat_start', 'combat_end'])
 
 
 class HitAndChevronTest(unittest.TestCase):

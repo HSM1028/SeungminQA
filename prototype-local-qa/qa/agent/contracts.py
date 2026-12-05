@@ -156,7 +156,7 @@ EVENT_DATA = {
     'crouch_skip': 'life, stance',                         # tap_crouch가 목숨의 첫 탭을 건너뛰었다(확정 자세가 이미 crouch, 누르면 일어선다)
     'retreat_end': 'reason, ms',                           # 물러나기가 끝났다. reason done|combat_off|refused|halted(앞 가지가 이김)
     'heal_tap': 'n',                                       # tap_heal: mission.retreat.heal.key를 탭했다(n: 이 전투에서 몇 번째, 최대 max_taps, ms: 전투 시작 뒤 ms, by: 'hp'(체력 숫자 문턱)|'time'(at_ms), hp: 그때 확정 체력|None)
-    'combat_hold_timeout': 'ms',                           # MissionMonitor: 전투 신호가 켜진 채 해골을 ms 동안 못 봐(hold_max_ms) 전투 중 서기를 푼다
+    'combat_hold_timeout': 'ms',                           # MissionMonitor: 전투 신호가 켜진 채 적 표시(해골·마름모·고립 갈매기표)를 ms 동안 못 봐(hold_max_ms) 전투 중 서기를 푼다
     'loop_heading_stall': 'stall_ms, min_m, m',            # 확정 거리 최저(min_m)가 stall_ms 넘게 안 내려가 route_end 수와 상관없이 에피소드를 시작했다. m은 지금 확정 거리(낡았으면 None)
     'cutscene_skip_ineffective': 'skips, handover_ms',     # 건너뛰기를 skips번 눌러도 믿음이 cutscene이다(src bt). 분류 의심. handover_ms 동안 gameplay 가지를 돈다
     'slm_request': 'id, kind, belief_version',

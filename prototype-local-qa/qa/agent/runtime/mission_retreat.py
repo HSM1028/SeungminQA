@@ -19,11 +19,13 @@
   시작 시각이다)와 교전 잎의 combat_engage.last_seen_ns(전투 시작 이후), 갈매기표 없는 마름모(엄폐물 뒤 적, U2)를 본
   bb.combat_cover_ns(전투 시작 이후) 중 늦은 것이다. 지금 마름모가 보이면(enemy_cover) 물러나지 않는다(mission_combat의 turn_to_cover가
   그쪽으로 돈다). 고립 갈매기표(enemy_chevron, U3)도 같다: 보이면 물러나지 않고, engage_chevron이 쓴 combat_engage.chevron_seen_ns도
-  본 시각으로 친다. 한계: 전투 첫 틱의 관측에만 해골이 있고
+  본 시각으로 친다. U4a부터 bb.combat_seen_ns는 마름모와 같은 자리에서 이어진 고립 갈매기표로도 늘어나므로, 쏘지 않은(피격 없는)
+  갈매기표도 사라진 뒤 RETREAT_SEEN_MS 동안 물러나지 않게 한다(본 적에게 등을 돌리지 않는다는 U1과 같은 뜻). 한계: 전투 첫 틱의 관측에만 해골이 있고
   (그 틱은 무기 꺼내기 가지가 이겨 교전이 시작되지 않는다) 다음 틱에 새 프레임에서 사라지면 본 것으로 치지 않는다.
 - 전투 신호가 켜져 있는 동안 위 둘이 아니면 제자리에 선다(combat_on → noop). task_mission이 이기니 route의 follow_route·우회·
-  달리기가 돌지 않는다. 해골을 못 본 채 hold_max_ms가 지나면(bb.combat_seen_ns, MissionMonitor가 쓴다) 서기를 풀어 경로·대화·
-  마커 가지가 다시 돈다(전투 신호가 붙어 버리면 영영 서 있지 않게). 해골이 다시 보이면 서기로 돌아간다.
+  달리기가 돌지 않는다. 적 표시(해골·마름모·이어진 고립 갈매기표, U4a)를 못 본 채 hold_max_ms가 지나면(bb.combat_seen_ns,
+  MissionMonitor가 쓴다) 서기를 풀어 경로·대화·마커 가지가 다시 돈다(전투 신호가 붙어 버리면 영영 서 있지 않게). 적 표시가 다시
+  보이면 서기로 돌아간다.
 - 카드 mission.retreat.heal {key, max_taps 기본 2, at_ms 기본 [1500, 3000], tap_ms 기본 150, hp_frac 기본 0.6, min_gap_ms 기본 2000}이
   있으면 전투 중 heal.key를 tap_ms 탭한다(heal_ready → tap_heal, 사건 heal_tap{n, ms, by, hp}). 물러나기와 상관없다.
   체력 숫자(신호 hp, perception.hp_number)를 읽으면(by 'hp'): HP가 max_hp x hp_frac 이하일 때 한 번 누르고, 두 번째는 앞 탭에서
@@ -99,7 +101,7 @@ def _state(ctx, episode: int) -> dict:
 
 
 def combat_on(ctx) -> bool:
-    """카드에 mission.retreat이 있고 전투 중이고(combat is True, 게임 화면), 해골을 못 본 시간이 hold_max_ms 안이다."""
+    """카드에 mission.retreat이 있고 전투 중이고(combat is True, 게임 화면), 적 표시를 못 본 시간이 hold_max_ms 안이다."""
     spec = _spec(ctx)
     if spec is None or not _can_fire(ctx):
         return False
@@ -215,7 +217,7 @@ def tap_heal(ctx) -> Status:
 
 
 def _last_seen_ns(ctx, episode: int) -> Optional[float]:
-    """이 전투에서 해골이나 갈매기표 없는 마름모를 마지막으로 본 시각. 본 적이 없으면 None."""
+    """이 전투에서 적 표시(해골, 갈매기표 없는 마름모, 고립 갈매기표)를 마지막으로 본 시각. 본 적이 없으면 None."""
     seen = ctx.bb.get('combat_seen_ns')
     engage = ctx.bb.get('combat_engage')
     times = [seen] if _finite(seen) and seen > episode else []
@@ -228,7 +230,7 @@ def _last_seen_ns(ctx, episode: int) -> Optional[float]:
 
 def retreat_ready(ctx) -> bool:
     """전투 유지 중이고(combat_on) 해골이 안 보이고(enemy_seen 거짓, enemy_engageable 거짓), 엄폐물 뒤 마름모(enemy_cover)도 안 보이고,
-    이 전투에서 본 해골·마름모를 RETREAT_SEEN_MS 이상 못 봤거나 본 적이 없고, 이 전투에서 빠져나가기(mission_breakaway)를
+    이 전투에서 본 적 표시(해골·마름모·고립 갈매기표)를 RETREAT_SEEN_MS 이상 못 봤거나 본 적이 없고, 이 전투에서 빠져나가기(mission_breakaway)를
     하지 않았고, 물러나기가 도는 중이거나 프레임이 신선하고 이 전투의 물러나기가 max_retreats번 남았다."""
     spec = _spec(ctx)
     episode = _episode(ctx)
