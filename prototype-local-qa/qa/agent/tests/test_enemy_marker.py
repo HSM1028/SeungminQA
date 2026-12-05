@@ -10,7 +10,7 @@ from agent.perception.enemy_marker import EnemyParams, detect_enemy, find_enemie
 RED = (255, 0, 0)           # RGB. HSV(OpenCV)는 H 0, S 255, V 255
 RED_H175 = (255, 0, 43)     # H 175 (두 번째 범위 [172, 179])
 
-# 사이버펑크 카드 값(mission_spec.md perception.enemy_marker)
+# 사이버펑크 카드의 12-05 WU-2 이전 값(알고리즘 시험용). 지금 카드 값은 CyberpunkCardMarkerTest가 카드에서 읽는다
 SPEC = {
     'ranges': [[[0, 150, 150], [8, 255, 255]], [[172, 150, 150], [179, 255, 255]]],
     'w_px': [8, 12], 'h_px': [9, 14], 'aspect': [0.6, 1.05], 'fill': [0.70, 0.92],
@@ -196,6 +196,52 @@ class DetectEnemyTest(unittest.TestCase):
         sig = make_signals(SPEC)(skull(blank(), 320, 360))
         self.assertEqual((sig['enemy_seen'], sig['enemy_count']), (True, 1))
         self.assertAlmostEqual(sig['enemy_x'], 0.25, delta=0.002)
+
+
+def diamond_patch() -> np.ndarray:
+    """18x19 빨간 마름모(채움 약 0.63). 12-05 35차 근거리 적 머리 위 표시(16~18x17~19 px, 채움 0.56~0.64)."""
+    w, h = 18, 19
+    yy, xx = np.mgrid[0:h, 0:w]
+    return ((np.abs(xx - (w - 1) / 2) / ((w - 1) / 2) + np.abs(yy - (h - 1) / 2) / ((h - 1) / 2)) <= 1.2).astype(np.uint8)
+
+
+class CyberpunkCardMarkerTest(unittest.TestCase):
+    """지금 사이버펑크 카드(perception.enemy_marker) 값으로 돈다. 12-05 Head WU-2: 근거리 마름모를 잡고, 리스폰 자리의 녹슨 빨간 차처럼
+    주황빛(H 5~6)·어두운(V 170~180) 빨강은 버린다."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        from pathlib import Path
+        from agent.world.gamecard import GameCard
+        card = GameCard.load(Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json')
+        cls.params = EnemyParams.from_spec(card.enemy_marker())
+
+    def marker(self, chevron=True, color=RED):
+        img = blank()
+        paste(img, diamond_patch(), 700, 300, color=color)
+        if chevron:
+            paste(img, chevron_patch(), 700, 322, color=color)
+        return img
+
+    def test_near_diamond_with_chevron_is_found(self):
+        found = find_enemies(self.marker(), self.params)
+        self.assertEqual(len(found), 1)
+        c = found[0]
+        self.assertEqual((c.w, c.h), (18, 19))
+        self.assertTrue(0.55 <= c.area / (c.w * c.h) <= 0.65)
+
+    def test_diamond_without_chevron_is_rejected(self):
+        self.assertEqual(find_enemies(self.marker(chevron=False), self.params), [])
+
+    def test_orange_or_dark_red_is_rejected(self):
+        for name, color in (('hue 6 (rusty car paint)', (255, 51, 0)), ('V 180', (180, 0, 0))):
+            with self.subTest(name):
+                self.assertEqual(find_enemies(self.marker(color=color), self.params), [])
+                self.assertEqual(find_enemies(skull(blank(), 640, 300, color=color), self.params), [])
+
+    def test_far_skull_is_still_found(self):
+        self.assertEqual(len(find_enemies(skull(blank(), 640, 300), self.params)), 1)
+        self.assertEqual(len(find_enemies(skull(blank(), 640, 300, color=RED_H175), self.params)), 1)
 
 
 if __name__ == '__main__':
