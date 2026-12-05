@@ -7,6 +7,8 @@
                       in_vehicle(확정 True) | combat(전투 신호) | after_combat(전투가 꺼진 뒤 after_combat_ms 안)
                       | threat(해골 enemy_seen·갈매기표 enemy_chevron을 지금 보거나 threat_ms 안에 봤다, 마름모 enemy_cover는 크기만
                       보는 신호라 새 관측 confirm번 잇따라야 본 것으로 친다)
+  cue_block(ctx)      글자 없는 F 안내(press_prompt_cue)만 더 막는다(U12b): prompt_block의 이유, 아니면 area_hostile(적대 구역 띠,
+                      신호 area_hostile True 그 자체. None·False는 막지 않는다). 글자를 확인한 안내(press_prompt)는 그대로다.
   trigger_block(ctx)  방아쇠를 막는 이유 in_vehicle(확정 True) | holstered(weapon_drawn 확정 False) 또는 None(mission_firehold가
                       누름을 놓는다, 무기 꺼내기 탭은 in_vehicle만 막는다: 넣은 무기는 그 탭으로 꺼낸다)
   fire_block(ctx)     trigger_block 또는 reticle_unknown(전투 중 조준선이 'unknown'인 채 unknown_rest_ms를 넘었다. 'red'·'cyan'을
@@ -17,8 +19,8 @@
 다른 bool이 confirm번 잇따를 때까지 유지한다. None(키 없음 포함)·bool 아닌 값은 아무것도 확정하지 않고 연속을 끊는다. 확정값과 같은
 읽기가 stale_ms 동안 하나도 없으면 확정을 버린다(낡은 True가 영영 막지 않게). 확정값이 없으면 F는 전투·위협 조건만 보고 발사는 막지 않는다.
 
-MissionMonitor.update가 MissionGate.update를 불러 bb['safety_gate']를 쓴다(BT 틱보다 앞). 막는 이유(F, 발사)가 바뀔 때만 사건
-safety_gate를 낸다(src mission). 카드에 절이 없으면 bb 키도 사건도 없고 세 함수는 늘 None이다.
+MissionMonitor.update가 MissionGate.update를 불러 bb['safety_gate']를 쓴다(BT 틱보다 앞). 막는 이유(F, 발사, 글자 없는 F)가 바뀔 때만 사건
+safety_gate를 낸다(src mission, cue는 글자 없는 안내를 막는 이유). 카드에 절이 없으면 bb 키도 사건도 없고 네 함수는 늘 None이다.
 카드 mission.safety_gate {"after_combat_ms": 10000, "threat_ms": 2000, "confirm": 2, "stale_ms": 5000, "unknown_rest_ms": 3000, "note"}.
 """
 from __future__ import annotations
@@ -80,6 +82,13 @@ def _prompt_reason(spec: dict, state: Mapping, signals: Mapping, now_ns: int) ->
     return None
 
 
+def _cue_reason(spec: dict, state: Mapping, signals: Mapping, now_ns: int) -> Optional[str]:
+    reason = _prompt_reason(spec, state, signals, now_ns)
+    if reason is None and signals.get('area_hostile') is True:
+        return 'area_hostile'
+    return reason
+
+
 def _trigger_reason(state: Mapping, now_ns: int) -> Optional[str]:
     if _confirmed(state, 'in_vehicle', now_ns) is True:
         return 'in_vehicle'
@@ -117,6 +126,12 @@ def prompt_block(ctx) -> Optional[str]:
     return None if found is None else _prompt_reason(found[0], found[1], _signals(ctx.snap), ctx.now_ns)
 
 
+def cue_block(ctx) -> Optional[str]:
+    """글자 없는 F 안내를 지금 보내면 안 되는 이유(prompt_block의 이유 또는 area_hostile). 보내도 되면 None."""
+    found = _context(ctx)
+    return None if found is None else _cue_reason(found[0], found[1], _signals(ctx.snap), ctx.now_ns)
+
+
 def trigger_block(ctx) -> Optional[str]:
     """차에 탔거나(in_vehicle) 무기를 넣어(holstered) 방아쇠를 당기면 안 되는 이유. 아니면 None."""
     found = _context(ctx)
@@ -143,7 +158,7 @@ class MissionGate:
         self._frame: Any = None                                # 차량·무기·마름모 읽기를 마지막으로 센 frame_id
         self._cover_run = 0                                    # 마름모를 잇따라 본 새 관측 수
         self._tracks = {name: {'value': None, 'cand': None, 'run': 0, 'seen_ns': 0} for name in CONFIRMED}
-        self._blocks = ('', '')                                # 앞에 낸 (F, 발사) 막는 이유
+        self._blocks = ('', '', '')                            # 앞에 낸 (F, 발사, 글자 없는 F) 막는 이유
 
     def update(self, snap: Mapping[str, Any], now_ns: int, bb, emit: Emit) -> None:
         signals = _signals(snap)
@@ -171,10 +186,11 @@ class MissionGate:
                                          else track['seen_ns'] + int(self._spec['stale_ms'] * 1_000_000))
         bb.set(BB_KEY, state)
         blocks = (_prompt_reason(self._spec, state, signals, now_ns) or '',
-                  _fire_reason(self._spec, state, signals, now_ns) or '')
+                  _fire_reason(self._spec, state, signals, now_ns) or '',
+                  _cue_reason(self._spec, state, signals, now_ns) or '')
         if blocks != self._blocks:
             self._blocks = blocks
-            emit('mission', 'safety_gate', {'prompt': blocks[0], 'fire': blocks[1],
+            emit('mission', 'safety_gate', {'prompt': blocks[0], 'fire': blocks[1], 'cue': blocks[2],
                                             'in_vehicle': state['in_vehicle'], 'weapon_drawn': state['weapon_drawn']})
 
     def _update_confirmed(self, obs, signals: Mapping, now_ns: int) -> None:
