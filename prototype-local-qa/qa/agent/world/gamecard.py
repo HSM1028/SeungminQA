@@ -348,6 +348,8 @@ def _check_perception(spec: Any, out: list[str], screen: Any = None, states: Any
         _check_ammo(spec['ammo'], out, screen)
     if spec.get('prompts') is not None:
         _check_prompt_hud(spec['prompts'], out)
+    if spec.get('skill') is not None:
+        _check_skill_hud(spec['skill'], out)
 
 
 DEFAULT_KNN = {'k': 3, 'min_confidence': 0.6}
@@ -653,6 +655,9 @@ DEFAULT_AMMO = {'ref_width': 1280, 'cyan': [110, 110, 40], 'glyph_h': [14, 26], 
 DEFAULT_PROMPT_HUD = {'ref_width': 1280, 'red': [130, 60, 50], 'min_pixels': 80, 'match_min': 0.9}
 """perception.prompts에서 적지 않은 값."""
 
+DEFAULT_SKILL_HUD = {'cyan': [110, 110, 40], 'ready_gt': 0.06}
+"""perception.skill에서 적지 않은 값."""
+
 PROMPT_HUD_SIGNALS = ('in_vehicle', 'weapon_drawn')
 """perception.prompts.signals에 있어야 하는 신호 이름."""
 
@@ -688,8 +693,19 @@ DEFAULT_MISSION = {
     'weapon': {},
     'crouch': {},
     'safety_gate': {'after_combat_ms': 10000, 'threat_ms': 2000, 'confirm': 2, 'stale_ms': 5000, 'unknown_rest_ms': 3000},
+    'skill': {},
 }
 """mission 절에서 적지 않은 값. 절이 카드에 있을 때만 채운다."""
+
+SKILL_KEYS = {'gadget': 'mouse_middle', 'dodge': 'ctrl', 'special': 'q'}
+"""mission.skill 하위 절의 key는 이 값만 쓴다(사용자가 허용한 입력)."""
+
+SKILL_DEFAULTS = {
+    'gadget': {'tap_ms': 80, 'cooldown_ms': 31000, 'align_deg': 10, 'dist_m': [8, 25]},
+    'dodge': {'tap_ms': 80, 'move_ms': 250, 'cooldown_ms': 3500, 'hit_ms': 2000},
+    'special': {'tap_ms': 80, 'cooldown_ms': 21000, 'align_deg': 10, 'near_m': 10},
+}
+"""mission.skill 하위 절에서 적지 않은 값. cooldown_ms는 하한이기도 하다(감시기 input_watchdog.SKILL_COOLDOWN_NS보다 여유를 둔 값)."""
 
 
 def _pair(v: Any, lo_ok: Any) -> bool:
@@ -983,6 +999,56 @@ def _check_prompt_hud(spec: Any, out: list[str]) -> None:
         out.append(f'{w}.min_pixels: 1 이상 정수여야 함')
     if 'match_min' in spec and (not _num(spec['match_min']) or not 0 < spec['match_min'] < 1):
         out.append(f'{w}.match_min: 0 초과 1 미만이어야 함')
+
+
+def _check_skill_hud(spec: Any, out: list[str]) -> None:
+    """perception.skill: 전투 장비 칸의 청록 화소 비율을 보는 영역과 판정 값. rect는 필수."""
+    w = 'perception.skill'
+    if not isinstance(spec, dict):
+        out.append(f'{w}: 객체가 아님')
+        return
+    if not _rect(spec.get('rect')):
+        out.append(f'{w}.rect: 비율 사각형 [x0, y0, x1, y1]이어야 함(필수)')
+    c = spec.get('cyan')
+    if 'cyan' in spec and not (isinstance(c, (list, tuple)) and len(c) == 3 and all(_int(v) and 0 <= v <= 255 for v in c)):
+        out.append(f'{w}.cyan: [G 하한, B 하한, G-R 하한] 0..255 정수 셋이어야 함')
+    if 'ready_gt' in spec and (not _num(spec['ready_gt']) or not 0 <= spec['ready_gt'] < 1):
+        out.append(f'{w}.ready_gt: 0 이상 1 미만이어야 함')
+
+
+def _check_mission_skill(spec: dict, controls: dict, perception: Any, out: list[str]) -> None:
+    """mission.skill: 하위 절 gadget·dodge·special은 각각 있으면 켠다. key는 SKILL_KEYS만, cooldown_ms는 SKILL_DEFAULTS 이상."""
+    w = 'mission.skill'
+    for name, key in SKILL_KEYS.items():
+        sub = spec.get(name)
+        if sub is None:
+            continue
+        if not isinstance(sub, dict):
+            out.append(f'{w}.{name}: 객체여야 함')
+            continue
+        if sub.get('key') != key:
+            out.append(f'{w}.{name}.key: "{key}"만 가능함(필수)')
+        for field, default in SKILL_DEFAULTS[name].items():
+            if field not in sub:
+                continue
+            v = sub[field]
+            if field in ('tap_ms', 'move_ms'):
+                if not _num(v) or not 20 <= v <= 6000:
+                    out.append(f'{w}.{name}.{field}: 20..6000이어야 함')
+            elif field == 'cooldown_ms':
+                if not _num(v) or v < default:
+                    out.append(f'{w}.{name}.cooldown_ms: {default} 이상이어야 함(입력 감시기의 재누름 한도)')
+            elif field == 'dist_m':
+                if not _pair(v, lambda c: c > 0):
+                    out.append(f'{w}.{name}.dist_m: 양수 [최소, 최대]여야 함')
+            elif not _num(v) or v <= 0:
+                out.append(f'{w}.{name}.{field}: 양수여야 함')
+    if spec.get('gadget') is not None and (not isinstance(perception, dict) or perception.get('skill') is None):
+        out.append(f'{w}.gadget: perception.skill이 필요함(신호 gadget_ready가 여기서 온다)')
+    if spec.get('dodge') is not None:
+        for c in ('left', 'right', 'back'):                       # 회피 방향 키
+            if not isinstance(controls.get(c), dict) or not _text(controls[c].get('key')):
+                out.append(f'{w}.dodge: controls.{c}.key가 있어야 함')
 
 
 def _check_prompt_cue(spec: Any, out: list[str], w: str = 'perception.prompt_cue') -> None:
@@ -1279,6 +1345,10 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
             names = block if isinstance(block, list) else DEFAULT_MISSION['stealth']['block']
             if _text(key) and any(isinstance(ctl.get(b), dict) and ctl[b].get('key') == key for b in names if _text(b)):
                 out.append(f'{w}.stealth.key: block 조작의 키와 같으면 안 됨(막기가 웅크리기 탭을 버린다)')
+        elif name == 'skill':                                   # 하위 절 gadget·dodge·special은 각각 있으면 켠다(A3)
+            if spec.get('combat') is None:
+                out.append(f'{w}.skill: mission.combat이 필요함')
+            _check_mission_skill(sec, ctl, perception, out)
         elif name == 'safety_gate':                             # 입력 안전 문(U12): 절이 있으면 켠다
             for k in ('after_combat_ms', 'threat_ms', 'stale_ms', 'unknown_rest_ms'):
                 pos(name, sec, k, False)
@@ -1755,6 +1825,16 @@ class GameCard:
         if spec is None:
             return None
         out = copy.deepcopy(DEFAULT_PROMPT_HUD)
+        out.update(copy.deepcopy(spec))
+        return out
+
+    def skill_hud(self) -> Optional[dict]:
+        """전투 장비 칸 지각 설정. perception.skill 깊은 사본에 적지 않은 값을 DEFAULT_SKILL_HUD로 채운다.
+        없거나 null이면 None(gadget_ready 신호를 내지 않는다)."""
+        spec = (self.data.get('perception') or {}).get('skill')
+        if spec is None:
+            return None
+        out = copy.deepcopy(DEFAULT_SKILL_HUD)
         out.update(copy.deepcopy(spec))
         return out
 

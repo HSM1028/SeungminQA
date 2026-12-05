@@ -119,9 +119,10 @@ class CyberpunkWiringTest(unittest.TestCase):
         # 12-05 Head U6: 무기 바꾸기(mission_weapon_switch)와 재장전(mission_reload)은 무기 꺼내기 뒤, 회복·교전 앞이다(늘 FAILURE)
         # 12-05 Head U8a: 전투 중 웅크리기(mission_combat_posture)는 무기 가지 뒤, 회복 앞이다(늘 FAILURE)
         # 12-06 Head U10: 발사 누름 감시(mission_fire_hold)는 맨 앞 곁가지다(늘 FAILURE)
-        self.assertEqual(names(self.agent.library['task_mission']['children'])[:18],
+        # A3: 전투 스킬(mission_skill)은 웅크리기 가지 뒤, 회복 앞이다(늘 FAILURE)
+        self.assertEqual(names(self.agent.library['task_mission']['children'])[:19],
                          ['mission_fire_hold', 'mission_crouch', 'mission_pitch', 'mission_draw', 'mission_weapon_switch', 'mission_reload',
-                          'mission_combat_posture', 'mission_heal', 'mission_breakaway', 'mission_combat',
+                          'mission_combat_posture', 'mission_skill', 'mission_heal', 'mission_breakaway', 'mission_combat',
                           'mission_chevron', 'mission_reticle_red', 'mission_hit_turn', 'mission_hit_hold', 'mission_cover',
                           'mission_retreat', 'mission_relocate', 'mission_combat_hold'])
 

@@ -24,6 +24,7 @@ from agent.runtime.skills import register_skill_leaves
 from agent.runtime.landmark_leaves import register_landmark_leaves
 from agent.runtime.route_leaves import register_route_leaves
 from agent.runtime.mission_combat import register_combat_leaves
+from agent.runtime.mission_skill import register_combat_skill_leaves
 from agent.runtime.mission_dist import DistBias, dist_bias_enabled, register_dist_leaves
 from agent.runtime.mission_heading import LoopHeading, loop_heading_enabled
 from agent.runtime.mission_leaves import register_mission_leaves
@@ -134,6 +135,7 @@ class Agent:
         register_mission_leaves(registry)          # 카드에 mission 절이 없으면 조건이 거짓, 행동이 FAILURE다
         register_marker_leaves(registry)
         register_combat_leaves(registry)           # 카드에 mission.combat·perception.enemy_marker·perception.combat가 없으면 꺼진다
+        register_combat_skill_leaves(registry)     # 카드에 mission.skill이 없으면 꺼진다
         register_dist_leaves(registry)
         library = dict(trees.core_library(card))
         self.director = None
@@ -332,6 +334,10 @@ class Agent:
         if prompt_hud_spec is not None:
             from agent.perception import prompt_hud
             extra_signals = [prompt_hud.make_signals(prompt_hud_spec, card.base_dir), *(extra_signals or [])]
+        skill_spec = card.skill_hud() if hasattr(card, 'skill_hud') else None
+        if skill_spec is not None:
+            from agent.perception import skill_hud
+            extra_signals = [skill_hud.make_signals(skill_spec), *(extra_signals or [])]
         self.perception = FastPerception(
             source, classifier or build_classifier(card), self._on_observation,
             clock=clock, emit=emit, hz=hz, extra_signals=extra_signals,
