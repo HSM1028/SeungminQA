@@ -42,7 +42,7 @@ chevron_engageable → engage_chevron은 engage_enemy와 같이 겨누고 쏘되
 hp 0 이하·bb.hp_dead), 해골이 안 보이고(해골은 engage_enemy),
 양보 시간이 지났고, 최근 CHEVRON_HIT_MS 안에 체력이 깎였고(bb.hit_ns, MissionMonitor), 지금 관측의 고립 갈매기표가 같은 자리에서
 CHEVRON_STREAK 관측 이어졌다(bb.chevron_track). 교전 중에는 갈매기표를 lost_ms 안에 보았으면 이어 간다. 쏠 때는 그 관측의 갈매기표가
-위 조건을 다시 채워야 하고(연속 관측), 쏠 때마다 사건 fire_chevron{x, y, w, h, ring, yaw, pitch}을 낸다. 본 시각은
+위 조건을 다시 채워야 하고(연속 관측), 쏠 때마다 사건 fire_chevron{x, y, w, h, ring, yaw, pitch, reticle}을 낸다. 본 시각은
 bb.combat_engage.chevron_seen_ns(해골의 last_seen_ns와 따로)에 쓴다.
 조준선 청록 문(Head 12-05 U5): 카드에 perception.enemy_marker.crosshair가 있으면 지각이 조준선 색 reticle_state('red'|'cyan'|'unknown')와
 명중 X hit_confirm을 내고, MissionMonitor가 전투 중 빨강·명중을 본 시각을 bb.aim_good_ns에 쓴다(자리 옮기기의 진척 시각. 발사 문은 이 값을 보지
@@ -67,6 +67,21 @@ bb.combat_cyan_end_ns가 안 쓰였다. 그러면 _undo_pitch가 세로를 되�
 표적이 안 보이고 이 잎이 마지막으로 판단한(_judge) 관측의 표적이 조준선 안이었으면(self._last_aligned) combat_cyan_end_ns도 쓴다
 (세로를 되돌리기 전에 판정). 표적이 안 보이는 것만으로는 쓰지 않는다(리뷰 P1: 노출된 적이 한 프레임 빠졌다고 2.5초 막지 않는다).
 EngageChevron도 같은 길이다.
+붙든 청록과 미세 조준(Head 12-05 U5d): 57차 20261205-224529는 조준선이 청록(엄폐물·배경 위)인데 갈매기표 발사가 6발 나갔다. 청록은 프레임마다
+깜박여(243.10 청록, 243.20~243.53 모름, 243.63 청록, 243.73 모름) 모름 틱에 _judge가 쏘았고, 표적은 조준선에서 yaw -2.2, pitch +2.2~3.1도 비켜
+있었다(align_deg 5 안이라 바로 쏨, 실제로는 작은 먼 적에서 2~3도 비껴 배경을 쏨). 그래서 _cyan_blocked는 지금 관측이 'cyan'이면 참, 'red'이면 거짓이고,
+그 밖('unknown'·없음)이면 붙든 청록일 때 참이다(위의 "'unknown'은 쏜다"는 붙든 청록이 아닐 때만이다). 붙든 청록은 bb.reticle_last(MissionMonitor)가
+'cyan'이고 CYAN_HOLD_MS 안이고 그 청록 프레임 뒤에 시점을 돌리지 않은 것이다(actuator.last_look_ns가 그 청록의 t_ns보다 크면 돌린 뒤의 조준선은 다른
+곳이라 풀린다). 청록일 때 표적이 FINE_ALIGN_DEG(min(그 값, align_deg)) 밖이면 엄폐물이라고 보지 않고 쏘지 않은 채 미세 조준한다(_at_cover가 열리고
+_judge가 _turn을 부른다. 진짜 적이 2~3도 비껴 있으면 조준을 마저 맞춰 빨강이 된 뒤 쏜다). FINE 안이면 지금처럼 cyan으로 끝난다(_finish의 cyan_halt도 같은
+기준). 엄폐물 판정(_at_cover의 FINE 안 닫기, _judge의 cyan 끝, _finish의 cyan_halt)은 지금 관측이 청록일 때만 한다(_cyan_now): 붙든 청록만으로 끝내면
+combat_cyan_end_ns가 찍혀 시점 회전 없이 걸어 들어온 정당한 표적까지 cyan_grace_ms 동안 막힌다(리뷰 P2). 교전 잎은 _cyan_lock을 둔다: _judge가 표적이 align_deg 안인 관측에서
+청록(지금 또는 붙든)을 한 번이라도 보면 켜지고(먼 표적으로 돌기 전 배경 청록은 표적과 무관해 잠그지 않는다) 지금 관측이 'red'일 때만 풀린다. 잎이 낸 회전(미세 조준·세로 되돌리기)은 last_look_ns를 청록 프레임보다 늦게 만들어 붙든
+청록을 풀므로(실제 런타임은 캡처 -> 판단 -> 송신이라 늘 그렇다, 리뷰 P1) 이 잠금이 그 뒤를 잇는다. 잠금은 bb.combat_cyan_lock{'episode', 't_ns'}에도 써서
+(_set_cyan_lock) 같은 전투 안에서 CYAN_HOLD_MS 동안 다음 교전에도 잇는다(_cyan_locked): 앞 교전이 cyan으로 끝나며 세로를 되돌리면 붙든 청록이 풀려 다음 교전
+첫 모름 틱에 쏘았다(리뷰 P1 교전 경계). 지금 'red'면 둘 다 풀린다. 지금 'cyan'이면 FINE 안은 cyan 끝, FINE 밖은 미세 조준하고
+보낼 move가 없으면(세로 상한 등) cyan 끝이다(리뷰 P2-1). 지금 모름·없음이고 잠금이나 붙든 청록이면 쏘지 않는다: FINE 밖은 미세 조준(보낼 move가 없으면 기다림),
+FINE 안은 기다린다(쏘지도 끝내지도 않고 budget·lost·가드가 끝을 정한다). 지금 'red'면 잠금을 풀고 쏜다. fire_chevron 사건은 끝에 발사 틱의 reticle_state('none'이면 신호 없음)를 낸다. fire_reticle_red는 지금 관측이 빨강일 때만 쏘므로 그대로다.
 탄약 문(Head 12-05 U5 탄약): 43차 탄약이 빈 뒤에도 발사를 163발 눌렀고, 44차는 73발 중 64발이 청록이었다. 카드에 perception.ammo가
 있으면 지각이 ammo_mag·ammo_reserve·ammo_empty·ammo_low를 내고, MissionMonitor가 gameplay에서 같은 (mag, reserve) 읽기가 AMMO_CONFIRM_READS 관측
 이어지면 bb.ammo_confirmed {'mag','reserve','t_ns'}로 확정해 (0,0)이면 bb.ammo_empty=True(아니면 False)를, 확정이 mag 0·reserve > 0으로 새로
@@ -113,6 +128,8 @@ COVER_ALIGN_DEG = 5.0                                 # 마름모가 이 안이�
 CHEVRON_HIT_MS = 3000                                 # 고립 갈매기표로 쏘려면 이 안에 피격(체력 감소)이 있어야 한다
 CHEVRON_STREAK = 2                                    # 고립 갈매기표가 같은 자리에서 이어져야 하는 관측 수
 CYAN_GRACE_MS = 2500                                  # cyan으로 끝난 뒤 이 안이면 조준선 밖 표적도 다시 겨누지 않는다(U5, _cyan_ended_recently)
+CYAN_HOLD_MS = 2000                                   # 마지막 청록 판독을 이 안에서는 모름 틱에도 청록으로 붙든다(57차 20261205-224529 243.3·243.6·244.3·150.1초 청록-모름 깜박임)
+FINE_ALIGN_DEG = 1.0                                  # 청록에서 표적이 이 안이면 엄폐물로 보고 끝낸다, 밖이면 미세 조준한다(57차 2~3도 비킨 작은 적)
 RETICLE_STREAK = 2                                    # 조준선 빨강이 이어져야 쏘는 관측 수의 기본값(U5c, 카드 mission.combat.reticle_red.streak)
 MIN_TAP_MS, MAX_TAP_MS = 20, 6000
 FRAME_FRESH_MS = 200                                  # 루트 blind 가지(trees.py frame_stale ms=200)와 같은 기준
@@ -231,10 +248,65 @@ def _set_pending(ctx, units: int) -> None:
 
 
 def _cyan_blocked(ctx, cfg: dict) -> bool:
-    """조준선이 청록(reticle_state 'cyan')이다. 빨강·명중 시각(bb.aim_good_ns)이나 유예와 상관없이 참이고, 'cyan'이 아니면('unknown' 포함) 거짓.
-    48차 20261205-204831 233.63·234.17초 밴 차체의 불꽃이 명중 X로 오인되어 aim_good_ns가 갱신되고 유예가 236초대까지 늘어 청록에서 16발을
-    쐈으므로 유예를 두지 않는다. cfg는 호출부와 같은 모양을 지키려고 받는다."""
+    """조준선이 청록이다. 지금 관측 reticle_state가 'cyan'이면 참, 'red'이면 거짓이고, 그 밖('unknown'·없음)이면 붙든 청록(_cyan_held)일 때 참이다.
+    빨강·명중 시각(bb.aim_good_ns)이나 유예와 상관없다. 48차 20261205-204831 233.63·234.17초 밴 차체의 불꽃이 명중 X로 오인되어 aim_good_ns가
+    갱신되고 유예가 236초대까지 늘어 청록에서 16발을 쐈으므로 유예를 두지 않는다. 57차 20261205-224529는 청록이 프레임마다 깜박여 모름 틱에 쏘았으므로
+    마지막 청록 판독을 붙든다. bb가 없으면 지금 관측만 본다. cfg는 호출부와 같은 모양을 지키려고 받는다."""
+    state = _signals(ctx).get('reticle_state')
+    if state == 'cyan':
+        return True
+    if state == 'red':
+        return False
+    return _cyan_held(ctx)
+
+
+def _cyan_now(ctx) -> bool:
+    """지금 관측 reticle_state가 'cyan'이다. 엄폐물 판정(_at_cover의 FINE 안 닫기, _judge의 cyan 끝, _finish의 cyan_halt)은 붙든 청록이 아니라 이것만 본다:
+    붙든 청록만으로 닫거나 끝내면 combat_cyan_end_ns가 찍혀 시점 회전 없이 걸어 들어온 정당한 표적까지 cyan_grace_ms 동안 막힌다(U5d 리뷰 P2)."""
     return _signals(ctx).get('reticle_state') == 'cyan'
+
+
+def _cyan_held(ctx) -> bool:
+    """붙든 청록: bb.reticle_last가 'cyan'이고, t_ns가 유한하고 지금까지 0 이상 CYAN_HOLD_MS 이하이고, 그 청록 프레임 뒤에 시점을 돌리지 않았다
+    (actuator.last_look_ns가 유한하고 t_ns보다 크면 돌린 뒤의 조준선은 다른 곳이라 붙들지 않는다)."""
+    bb = getattr(ctx, 'bb', None)
+    last = bb.get('reticle_last') if bb is not None else None
+    if not isinstance(last, dict) or last.get('state') != 'cyan':
+        return False
+    t_ns = last.get('t_ns')
+    if not _finite(t_ns) or not 0 <= (ctx.now_ns - t_ns) / 1e6 <= CYAN_HOLD_MS:
+        return False
+    looked = getattr(getattr(ctx, 'actuator', None), 'last_look_ns', None)
+    return not (_finite(looked) and looked > t_ns)
+
+
+def _cyan_locked(ctx) -> bool:
+    """전투 단위 청록 잠금(bb.combat_cyan_lock {'episode', 't_ns'}, 리뷰 P1 교전 경계): 같은 전투(bb.combat_since_ns)이고 마지막으로 잠근 뒤
+    CYAN_HOLD_MS가 안 지났고, 그 뒤에 찍힌 빨강 판독(bb.reticle_last)이 없다. 교전 잎의 _cyan_lock은 교전마다 지워지고 앞 교전의 세로 되돌리기가 붙든 청록을 풀므로, 다음 교전의 첫 모름 틱을 이것이 막는다."""
+    bb = getattr(ctx, 'bb', None)
+    lock = bb.get('combat_cyan_lock') if bb is not None else None
+    if not isinstance(lock, dict) or not _finite(lock.get('t_ns')):
+        return False
+    since = bb.get('combat_since_ns')
+    episode = int(since) if _finite(since) else None
+    if lock.get('episode') != episode or not 0 <= (ctx.now_ns - lock['t_ns']) / 1e6 <= CYAN_HOLD_MS:
+        return False
+    last = bb.get('reticle_last')                     # 교전 사이에 모니터만 본 빨강도 잠금을 푼다(리뷰 P3)
+    return not (isinstance(last, dict) and last.get('state') == 'red' and _finite(last.get('t_ns')) and last['t_ns'] > lock['t_ns'])
+
+
+def _set_cyan_lock(ctx, on: bool) -> None:
+    """전투 단위 청록 잠금을 지금 시각으로 켜거나(on) 지운다."""
+    bb = getattr(ctx, 'bb', None)
+    if bb is None:
+        return
+    since = bb.get('combat_since_ns')
+    bb.set('combat_cyan_lock', {'episode': int(since) if _finite(since) else None, 't_ns': ctx.now_ns} if on else None)
+
+
+def _fine_deg(cfg: dict) -> float:
+    """청록에서 표적이 조준선 위라고 볼 각도: min(FINE_ALIGN_DEG, align_deg)."""
+    return min(FINE_ALIGN_DEG, cfg['align_deg'])
 
 
 def _ammo_empty(ctx) -> bool:
@@ -251,12 +323,13 @@ def _ammo_reloading(ctx) -> bool:
 
 
 def _at_cover(ctx, cfg: dict, target: Optional[tuple[float, float]]) -> bool:
-    """청록에 막혔고(_cyan_blocked) 표적이 조준선 안(|yaw|·|pitch| <= align_deg)이거나, 방금 cyan으로 끝났거나
-    (_cyan_ended_recently) 자리 옮기기가 도는 중이다(_relocating): 겨눈 곳이 엄폐물이다. 표적이 안 보이는 프레임은 청록만으로는
-    막지 않는다(조준선 밖 표적과 같다)."""
+    """청록에 막혔고(_cyan_blocked) 표적이 조준선 위(|yaw|·|pitch| <= _fine_deg이고 지금 관측이 청록, _cyan_now, U5d)이거나, 방금 cyan으로
+    끝났거나(_cyan_ended_recently) 자리 옮기기가 도는 중이다(_relocating): 겨눈 곳이 엄폐물이다. 앞의 둘은 붙든 청록으로도 막는다(_cyan_blocked 기준).
+    표적이 안 보이는 프레임은 청록만으로는 막지 않는다(조준선 밖 표적과 같다). FINE 밖이거나 지금 모름이면 가드가 열려 잎이 미세 조준을 하거나 기다린다."""
     if not _cyan_blocked(ctx, cfg):
         return False
-    if target is not None and abs(target[0]) <= cfg['align_deg'] and abs(target[1]) <= cfg['align_deg']:
+    fine = _fine_deg(cfg)
+    if target is not None and abs(target[0]) <= fine and abs(target[1]) <= fine and _cyan_now(ctx):
         return True
     return _cyan_ended_recently(ctx, cfg) or _relocating(ctx)
 
@@ -465,12 +538,13 @@ class EngageEnemy:
     3. 새 관측(frame_id가 바뀜)이고 t_ns > last_look_ns + LOOK_SETTLE_MS(모르면 지난 것으로 본다)일 때만 판단한다.
        적이 보이면 last_seen을 갱신하고, |yaw|·|pitch|가 모두 align_deg 이내면 간격이 지났을 때 fire_key를 fire_ms 탭한다
        (간격 전이면 기다린다). 아니면 시점을 한 번 돌린다(세로 누적은 ±max_pitch_deg로 자른다). 한 관측에 하나만 한다.
-       조준선 안인데 청록에 막혔으면(_cyan_blocked, U5) 쏘지 않고 끝(cyan, SUCCESS). 탄약이 없거나(bb.ammo_empty) 재장전을 기다리는
+       조준선 안인데 지금 청록이면(U5) 쏘지 않고, 표적이 FINE_ALIGN_DEG 안이면 끝(cyan, SUCCESS), 밖이면 미세 조준한다(보낼 move가 없으면 끝). 지금 모름인데
+       잠금(_cyan_lock)이나 붙든 청록이면 쏘지 않고 미세 조준하거나 기다린다(U5d, 모듈 설명). 탄약이 없거나(bb.ammo_empty) 재장전을 기다리는
        중이면(bb.ammo_reload_until_ns) 탭하지 않고 이어 간다(U5 탄약).
     4. 적이 lost_ms 넘게 안 보이면 끝(lost, SUCCESS). 입력 보내기가 거절되면 끝(refused, FAILURE).
     끝·halt 때 쏜 적이 있으면 fire_key를 떼고, 게임 화면이고 프레임이 신선하면 누적 세로 회전을 되돌리고(못 되돌린 남은 단위는
     bb pitch_pending_units에 두어 restore_pitch가 나중에 되돌린다), now + yield_ms까지 양보 시간을 두고, engage_end를 낸다.
-    halt인데 청록에 막혔고 표적이 조준선 안이면(표적이 안 보이면 마지막 판단 관측이 그랬을 때만) bb.combat_cyan_end_ns도 쓴다(가드가 먼저
+    halt인데 지금 청록이고 표적이 FINE 안이면(표적이 안 보이면 마지막 판단 관측이 그랬을 때만) bb.combat_cyan_end_ns도 쓴다(가드가 먼저
     닫힌 cyan 끝, P1).
     한 번 끝난 인스턴스는 더 보내지 않는다. 시작할 때 남은 pitch_pending_units가 있으면 자기 누적에 합치고 0으로 지운다.
     """
@@ -492,6 +566,9 @@ class EngageEnemy:
         self._pitch_units = 0                         # 이 교전이 보낸 세로 이동의 합(단위, 되돌리기용)
         self._cyan = False                            # 겨눈 곳이 엄폐물이라 쏘지 않았다(U5)
         self._last_aligned = False                    # 마지막으로 판단한 관측의 표적이 조준선 안이었다(표적이 없었으면 거짓)
+        self._last_fine = False                       # 마지막으로 판단한 관측의 표적이 FINE 안이었다(U5d, cyan_halt용)
+        self._cyan_lock = False                       # 이 교전이 조준선 근처 표적에서 청록(지금 또는 붙든)을 본 뒤 아직 빨강을 못 봤다(U5d)
+        self._turn_sent = False                       # 마지막 _turn이 move를 실제로 보냈다(U5d)
 
     def start(self, ctx) -> None:
         self._reset()
@@ -560,21 +637,38 @@ class EngageEnemy:
 
     def _judge(self, ctx, signals) -> bool:
         """새로 가라앉은 관측 하나로 쏘거나 돈다(둘 중 하나만). 입력이 거절되면 False."""
+        state = signals.get('reticle_state')
+        if state == 'red':                                # 지금 빨강일 때만 청록 잠금이 풀린다(U5d)
+            self._cyan_lock = False
+            _set_cyan_lock(ctx, False)
         target = self._target(ctx, signals)
         if target is None:
             self._last_aligned = False
+            self._last_fine = False
             return True
         yaw, pitch = target
         cfg = self._cfg
         self._last_seen = ctx.now_ns
         self._publish(ctx, '')
         self._last_aligned = abs(yaw) <= cfg['align_deg'] and abs(pitch) <= cfg['align_deg']
-        if self._last_aligned:
-            if _cyan_blocked(ctx, cfg):                   # 겨눈 곳이 엄폐물: 쏘지 않고 끝낸다(U5)
+        self._last_fine = abs(yaw) <= _fine_deg(cfg) and abs(pitch) <= _fine_deg(cfg)
+        if not self._last_aligned:
+            return self._turn(ctx, yaw, pitch)
+        if state == 'cyan' or (state != 'red' and _cyan_held(ctx)):   # 표적이 조준선 근처일 때 본 청록만 잠근다(먼 표적으로 돌기 전 배경 청록은 표적과 무관): 잎이 낸 회전으로는 안 풀린다
+            self._cyan_lock = True
+            _set_cyan_lock(ctx, True)                     # 다음 교전까지 CYAN_HOLD_MS 잇는다(리뷰 P1 교전 경계)
+        if state == 'cyan':
+            if self._last_fine:                           # 겨눈 곳이 엄폐물: 쏘지 않고 끝낸다(U5)
                 self._cyan = True
                 return True
-            return self._fire(ctx, signals)
-        return self._turn(ctx, yaw, pitch)
+            if not self._turn(ctx, yaw, pitch):           # 조준선에서 2~3도 비킨 표적: 쏘지 않고 미세 조준한다(U5d)
+                return False
+            if not self._turn_sent:                       # 보낼 move가 없다(세로 상한 등): 더 맞출 수 없으니 cyan으로 끝낸다
+                self._cyan = True
+            return True
+        if state != 'red' and (self._cyan_lock or _cyan_locked(ctx)):   # 모름·없음: 잠긴 청록이면 쏘지 않는다. FINE 밖이면 미세 조준, 안이면 기다린다(끝내지 않는다)
+            return True if self._last_fine else self._turn(ctx, yaw, pitch)
+        return self._fire(ctx, signals)
 
     def _fire(self, ctx, signals) -> bool:
         cfg = self._cfg
@@ -598,6 +692,8 @@ class EngageEnemy:
         return True
 
     def _turn(self, ctx, yaw: float, pitch: float) -> bool:
+        """시점을 한 번 돌린다. 입력이 거절되면 False. 실제로 move를 보냈는지는 self._turn_sent에 둔다."""
+        self._turn_sent = False
         cfg, card = self._cfg, ctx.services['card']
         limit = cfg['max_pitch_deg']
         target = max(-limit, min(limit, self._pitch_deg + pitch * cfg['turn_gain']))
@@ -610,6 +706,7 @@ class EngageEnemy:
             return False
         self._pitch_deg = target
         self._pitch_units += dy
+        self._turn_sent = True
         return True
 
     def _undo_pitch(self, ctx) -> int:
@@ -634,10 +731,11 @@ class EngageEnemy:
             ctx.actuator.send(Intent('release', key=cfg['fire_key'], tag='fire'))
         self._pressed = False
         cyan_halt = False
-        if reason == 'halted' and not superseded and getattr(ctx, 'bb', None) is not None and _cyan_blocked(ctx, cfg):
+        if reason == 'halted' and not superseded and getattr(ctx, 'bb', None) is not None and _cyan_now(ctx):
             target = self._target(ctx, _signals(ctx))     # 가드가 먼저 거짓이 된 cyan 끝: 세로를 되돌리기 전에 겨눈 곳을 본다(P1)
-            cyan_halt = (self._last_aligned if target is None
-                         else abs(target[0]) <= cfg['align_deg'] and abs(target[1]) <= cfg['align_deg'])
+            fine = _fine_deg(cfg)
+            cyan_halt = (self._last_fine if target is None
+                         else abs(target[0]) <= fine and abs(target[1]) <= fine)
         left = self._undo_pitch(ctx)
         if superseded:
             bb = getattr(ctx, 'bb', None)
@@ -683,7 +781,8 @@ class EngageChevron(EngageEnemy):
             'x': _deg(signals.get('enemy_chevron_x')), 'y': _deg(signals.get('enemy_chevron_y')),
             'w': int(_deg(signals.get('enemy_chevron_w'))), 'h': int(_deg(signals.get('enemy_chevron_h'))),
             'ring': _deg(signals.get('enemy_chevron_ring')),
-            'yaw': _deg(signals.get('enemy_chevron_yaw')), 'pitch': _deg(signals.get('enemy_chevron_pitch'))})
+            'yaw': _deg(signals.get('enemy_chevron_yaw')), 'pitch': _deg(signals.get('enemy_chevron_pitch')),
+            'reticle': signals.get('reticle_state') if isinstance(signals.get('reticle_state'), str) else 'none'})
 
 
 def register_combat_leaves(registry: Registry) -> None:
