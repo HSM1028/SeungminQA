@@ -322,6 +322,12 @@ class CyberpunkCardMarkerTest(unittest.TestCase):
             with self.subTest(name):
                 self.assertFalse(make_signals(self.card_spec)(img)['enemy_chevron'])
 
+    def test_the_run_54_far_chevron_position_is_inside_the_wider_region(self):
+        # 54차 20261205-215246 272.0초: 뒤쪽 갱 머리 위 갈매기표 중심 (424, 464)는 옛 region(x 0.34~0.66, y 0.2~0.63) 밖이라 놓쳤다
+        sig = make_signals(self.card_spec)(self.lone(424, 464))
+        self.assertTrue(sig['enemy_chevron'])
+        self.assertAlmostEqual(sig['enemy_chevron_x'], 424 / 1280, delta=0.002)
+
     def test_nearest_lone_chevron_to_the_aim_is_chosen(self):
         img = self.lone(500, 300)
         self.lone(650, 330, img)
