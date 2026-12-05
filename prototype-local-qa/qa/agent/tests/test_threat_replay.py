@@ -423,6 +423,24 @@ class FireViolationTest(unittest.TestCase):
                          ['turn', 'pressing', 'hold_gap'])
         self.assertEqual(self.check(self.ctx(), 'tap', since_fire_ms=0.0), ['tap_interval'])
 
+    def test_chevron_tap_needs_streak_hp_recent_hit_and_two_degrees(self):
+        base = {'reticle_state': 'unknown', 'enemy_seen': False, 'enemy_chevron': True, 'enemy_chevron_yaw': 0.0,
+                'enemy_chevron_pitch': 0.0, 'enemy_chevron_x': 0.5, 'enemy_chevron_y': 0.45, 'hp': 100}
+
+        def run(n=2, hit=True, **sig):
+            ctx = self.ctx(**{**base, **sig})
+            ctx.bb.set('chevron_track', {'frame_id': 1, 'n': n})
+            if hit:
+                ctx.bb.set('hit_ns', 10**9)
+            ctx = TickContext(ctx.bb, ctx.bb.snapshot(), ctx.now_ns, None, null_emit, ctx.services)
+            return self.check(ctx, 'tap')
+
+        self.assertEqual(run(), [])
+        self.assertEqual(run(n=1), ['no_marker'])
+        self.assertEqual(run(hit=False), ['hit_old'])
+        self.assertEqual(run(hp=None), ['no_hp'])
+        self.assertEqual(run(enemy_chevron_yaw=3.0), ['marker_off'])
+
     def test_tap_needs_aligned_marker_after_own_turn_or_on_its_box(self):
         ctx = self.ctx(reticle_state='unknown', enemy_yaw=8.0)
         self.assertEqual(self.check(ctx, 'tap'), ['marker_off'])

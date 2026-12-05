@@ -7,12 +7,13 @@ pitch는 수평이 0이다.
 
 트랙: 세계 방위(yaw_at_frame + Seen.yaw)가 gate_deg 안인 가장 가까운 트랙에 붙인다(둘 다 박스가 있으면 IoU도). 해골이 먼저 붙는다.
   마지막으로 본 뒤 memory_ms까지 기억한다. 적대 근거는 src 'marker'(게임 적 표시)의 hostile과, 이번 관측에 보인 지금 표적이 정렬된 채
-  조준선 빨강이 이어지는 것이다(뒤의 것은 tap 근거가 아니다). 마름모(occluded)는 트랙이 아니고 찾아 돌기만 한다.
+  조준선 빨강이 이어지는 것이다(뒤의 것은 tap 근거가 아니다). 기존 갈매기표 발사 문(U3)을 채운 'weak'(hostile True)도 적대 근거다. 마름모(occluded)는 트랙이 아니고 찾아 돌기만 한다.
 시점: 새 관측(frame_id)마다 많아야 한 번 돈다. 우선순위는 보이는 새 적대 표적 > 약속한 찾기 > 피격 찾기 > 기억한 적대 표적 >
   마름모 찾기 > 적대가 아닌 표적. 찾기(피격·기억·마름모)를 시작하면 한 번에 크게 돌고 seek_hold_ms 동안 다른 찾기를 받지 않는다.
   조준선 빨강인 관측과 그 뒤 RED_KEEP_MS 동안은 FIRE_TURN_DEG보다 큰 회전을 하지 않고 새 찾기도 시작하지 않는다. 빨강이 red_streak
   이어지면 하던 찾기를 버린다.
-발사: 근거는 조준선 빨강 연속(hold)과, 이번 프레임의 해골이 붙은 정렬된 트랙(tap)뿐이다. 탐지기·갈매기표·마름모만으로는 쏘지 않는다.
+발사: 근거는 조준선 빨강 연속(hold)과, 이번 프레임의 해골이 붙은 정렬된 트랙(tap), U3 문을 채운 갈매기표가 붙고 CHEVRON_ALIGN_DEG 안인
+  트랙(tap, chevron_ok)뿐이다. 탐지기·마름모·문을 못 채운 갈매기표만으로는 쏘지 않는다.
   hold_ok·tap_ok(화면·생존·탄약·안전 문·청록 잠금·간격·누름 중)는 어댑터가 계산해 넘긴다. 둘 다 새 관측에서 회전이 FIRE_TURN_DEG 이하일 때만 낸다.
 
 Command.events는 (사건 이름, 자료) 쌍이다: ctrl_track{id, kind new|switch|drop|reacquire, src, hostile, world_yaw}(지금 표적의 변화만),
@@ -41,6 +42,7 @@ HOLD_LIVE_MS = 500                     # hold를 낸 뒤 이 안이면 누르고
 ASPECT = 9.0 / 16.0                    # 박스 세로 각 환산에 쓰는 화면 비
 RED_KEEP_MS = 250                  # 조준선 빨강이 한두 관측 깜박여도 이 시간 동안은 빨강으로 보고 다른 곳으로 돌지 않는다
 SEEK_STEP_DEG = 180.0                  # 찾기(피격·기억·마름모) 회전의 한 번 상한(조준의 max_step_deg와 따로)
+CHEVRON_ALIGN_DEG = 2.0               # 갈매기표 탭은 표시가 이 안(align_deg가 더 좁으면 그쪽)일 때만
 MS = 1_000_000
 
 # 카드 mission.threat의 하위 절: 이름 -> (하한, 상한, Params 필드)
@@ -124,7 +126,7 @@ class Seen:
     yaw: float
     pitch: Optional[float]
     src: str                           # 'det'|'marker'|'weak'|'occluded'
-    hostile: bool                      # 'marker'(enemy_seen)만 True
+    hostile: bool                      # 'marker'(enemy_seen)와, 기존 갈매기표 발사 문(U3)을 채운 'weak'만 True
     score: float = 1.0
     box: Optional[tuple] = None
 
@@ -150,6 +152,7 @@ class Inputs:
     side_open: tuple                   # (왼쪽, 오른쪽) 트임, 모르면 None
     blocked: bool
     rest: bool                         # 입력 쉼·거부 백오프
+    chevron_ok: bool = False           # 갈매기표 탭의 문(몸·청록·간격·정렬·U3)이 모두 열렸다
 
 
 @dataclass(frozen=True)
@@ -177,6 +180,7 @@ class _Track:
     src: str = 'det'
     box: Optional[tuple] = None        # 마지막 관측의 박스(세계 각)
     marker_frame: Optional[int] = None # 해골이 마지막으로 붙은 관측
+    chevron_frame: Optional[int] = None  # 발사 문을 채운 갈매기표가 마지막으로 붙은 관측
     aimed_ns: int = 0                  # 적대 확인 없이 겨눈 누적 시간
     ignore_until_ns: Optional[int] = None
 
@@ -402,6 +406,10 @@ class ThreatCore:
                 self._mark_hostile(t, now)
                 if pitch is not None:
                     t.marker_frame = inp.frame_id
+            elif s.src == 'weak' and s.hostile is True:
+                self._mark_hostile(t, now)
+                if pitch is not None:
+                    t.chevron_frame = inp.frame_id
             if t.id == self._cur and gap > UNSEEN_MS:
                 self._stats['reacquires'] += 1
                 events.append(self._event(t, 'reacquire'))
@@ -627,8 +635,16 @@ class ThreatCore:
         t = self._tracks.get(self._cur)
         return t is not None and t.marker_frame == self._frame and self._aligned(t, inp)
 
+    def _chevron_aligned(self, inp: Inputs) -> bool:
+        """지금 표적에 이번 관측의 갈매기표(U3 문을 채운 것)가 붙어 있고 보상한 오차가 CHEVRON_ALIGN_DEG 안이다."""
+        t = self._tracks.get(self._cur)
+        if t is None or t.chevron_frame != self._frame or t.pitch is None:
+            return False
+        limit = min(self.params.align_deg, CHEVRON_ALIGN_DEG)
+        return abs(_wrap(t.yaw - inp.yaw_now)) <= limit and abs(t.pitch - inp.pitch_now) <= limit
+
     def _trigger(self, inp: Inputs, new: bool, turn: float) -> tuple:
-        """(trigger, 발사 근거). 근거는 hold 'red', tap 'marker', 그 밖은 ''."""
+        """(trigger, 발사 근거). 근거는 hold 'red', tap 'marker'|'chevron', 그 밖은 ''."""
         now = inp.now_ns
         calm = turn <= FIRE_TURN_DEG
         cyan = inp.reticle == 'cyan'
@@ -638,6 +654,8 @@ class ThreatCore:
                 return 'hold', 'red'
             if inp.tap_ok and self._marker_aligned(inp):
                 return 'tap', 'marker'
+            if inp.chevron_ok and self._chevron_aligned(inp):
+                return 'tap', 'chevron'
         if self._hold_ns is not None and (inp.rest or cyan or not calm):
             live = _since_ms(now, self._hold_ns) <= HOLD_LIVE_MS
             self._hold_ns = None
