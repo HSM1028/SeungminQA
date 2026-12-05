@@ -157,6 +157,17 @@ class BannerTemplateTest(unittest.TestCase):
         self.assertIsNone(E.banner_kind(E.banner_scores(self.frame(), self.templates)))
         self.assertIsNone(E.banner_kind(E.banner_scores(np.zeros((720, 1280, 3), np.uint8), self.templates)))
 
+    def test_clean_hostile_template_alone_reads_hostile(self):
+        t = E.cv2.imread(str(E.TEMPLATE_DIR / E.EXTRA_HOSTILE), E.cv2.IMREAD_GRAYSCALE)
+        img = self.frame()
+        img[175:175 + t.shape[0], 1130:1130 + t.shape[1]] = t[:, :, None]
+        self.assertEqual(E.banner_kind(E.banner_scores(img, self.templates)), 'hostile')
+
+    def test_combat_strong_banner_colour_is_never_hostile(self):
+        self.assertEqual(E.banner_kind({'hostile': 0.9, 'combat': 0.3}, 0.50, 0.62), 'hostile')
+        self.assertIsNone(E.banner_kind({'hostile': 0.9, 'combat': 0.3}, 0.62, 0.62))
+        self.assertEqual(E.banner_kind({'hostile': 0.3, 'combat': 0.9}, 0.74, 0.62), 'combat')
+
     def test_close_scores_are_unread(self):
         self.assertIsNone(E.banner_kind({'hostile': 0.75, 'combat': 0.65}))
         self.assertIsNone(E.banner_kind({'hostile': 0.65, 'combat': 0.2}))
@@ -167,6 +178,7 @@ class ReaderTest(unittest.TestCase):
         out = E.Reader().read(np.zeros((720, 1280, 3), np.uint8), 1.0)
         self.assertEqual(out['t'], 1.0)
         self.assertIsNone(out['banner'])
+        self.assertEqual(out['banner_frac'], 0.0)
         self.assertIn('hit_direction_deg', out['signals'])
         for name in E.THREAT_FLAGS + ('reticle_state',):
             self.assertIn(name, out['signals'])

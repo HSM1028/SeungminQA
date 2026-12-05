@@ -28,6 +28,10 @@ REF_SIZE = (1280, 720)
 BANNER_SEARCH = (1090, 164, 1234, 200)                  # 1280x720 기준 x0, y0, x1, y1
 # 12-06 실측: 아래 BANNER_MIN·BANNER_MARGIN은 저장 프레임에서 정했다.
 BANNER_MIN, BANNER_MARGIN = 0.70, 0.20
+# 'hostile' 템플릿 원본에는 미니맵 시야 원뿔이 겹쳐 있어, 원뿔이 다른 글자를 가리면 점수가 BANNER_MIN 밑으로 간다(12-06 0.674).
+# 원뿔 없는 템플릿(회전 미니맵 138프레임의 화소별 중앙값)과의 점수 중 큰 쪽을 쓴다. COMBAT 띠를 거르려고 띠 색 비율이
+# 카드의 hostile_max_frac 이상이면 hostile로 읽지 않는다. 12-05·06 저장 프레임 5,188장의 COMBAT 띠 중 hostile로 읽은 것 0.
+EXTRA_HOSTILE = 'minimap_area_hostile_clean.png'
 THREAT_FLAGS = ('enemy_seen', 'enemy_chevron', 'enemy_cover')
 
 
@@ -44,7 +48,8 @@ def minimap_colours(img) -> tuple:
 
 def load_templates(folder: Path = TEMPLATE_DIR) -> dict:
     out = {}
-    for kind, name in (('hostile', 'minimap_area_hostile.png'), ('combat', 'minimap_combat.png')):
+    for kind, name in (('hostile', 'minimap_area_hostile.png'), ('combat', 'minimap_combat.png'),
+                       ('hostile_clean', EXTRA_HOSTILE)):
         t = cv2.imdecode(np.fromfile(str(folder / name), np.uint8), cv2.IMREAD_GRAYSCALE)
         if t is None:
             raise FileNotFoundError(folder / name)
@@ -63,14 +68,16 @@ def banner_scores(img, templates: dict) -> dict:
     for kind, t in templates.items():
         score = float(cv2.matchTemplate(crop, t, cv2.TM_CCOEFF_NORMED).max())
         out[kind] = score if np.isfinite(score) else 0.0
+    if 'hostile_clean' in out:
+        out['hostile'] = max(out['hostile'], out.pop('hostile_clean'))
     return out
 
 
-def banner_kind(scores: dict):
-    """'hostile' | 'combat' | None(못 읽음)."""
+def banner_kind(scores: dict, frac: float = 0.0, max_frac: float = 1.0):
+    """'hostile' | 'combat' | None(못 읽음). 띠 색 비율 frac이 max_frac 이상이면 글자가 hostile 같아도 못 읽은 것으로 친다."""
     best, other = ('hostile', 'combat') if scores['hostile'] >= scores['combat'] else ('combat', 'hostile')
     if scores[best] >= BANNER_MIN and scores[best] - scores[other] >= BANNER_MARGIN:
-        return best
+        return None if best == 'hostile' and frac >= max_frac else best
     return None
 
 
@@ -110,7 +117,7 @@ class Reader:
     """카드의 분류기·지각 신호로 RGB 프레임 한 장을 표본 dict로 만든다."""
 
     def __init__(self):
-        from agent.perception import enemy_marker, hit_direction
+        from agent.perception import combat_hud, enemy_marker, hit_direction
         from agent.spikes import l3_labels as L
         from agent.world.gamecard import GameCard
         self._L = L
@@ -126,6 +133,11 @@ class Reader:
         self._signals = (enemy_marker.make_signals(card.enemy_marker()),
                          hit_direction.make_signals(card.hit_direction()))
         self._templates = load_templates()
+        spec = card.combat_hud()
+        check = spec['checks'][0]
+        max_frac = float(spec['banner']['hostile_max_frac'])
+        self._banner_frac = lambda rgb: combat_hud.combat_ratio(rgb, check['rect'], check['ranges'])
+        self._max_frac = max_frac
 
     def read(self, rgb, t: float) -> dict:
         state, _ = self._clf.predict(rgb, self._L.frame_signals(rgb, self._extra))
@@ -134,8 +146,10 @@ class Reader:
             signals.update(fn(rgb))
         red, cyan = minimap_colours(rgb)
         scores = banner_scores(rgb, self._templates)
+        frac = self._banner_frac(rgb)
         return {'t': t, 'state': state, 'state_class': self._data['states'].get(state, {}).get('class'),
-                'banner': banner_kind(scores), 'scores': scores, 'signals': signals, 'red': red, 'cyan': cyan}
+                'banner': banner_kind(scores, frac, self._max_frac), 'scores': scores, 'banner_frac': frac,
+                'signals': signals, 'red': red, 'cyan': cyan}
 
 
 def run(grab, reader, backend, hwnd, clock=time.monotonic, sleep=time.sleep, out=print) -> bool:

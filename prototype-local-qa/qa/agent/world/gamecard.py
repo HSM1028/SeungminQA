@@ -713,6 +713,7 @@ DEFAULT_MISSION = {
     'crouch': {},
     'safety_gate': {'after_combat_ms': 10000, 'threat_ms': 2000, 'confirm': 2, 'stale_ms': 5000, 'unknown_rest_ms': 3000},
     'skill': {},
+    'upper_escape': {},                           # 위층 목표 맴돌이 벗어나기. 기본값은 agent.runtime.mission_upper가 갖는다
 }
 """mission 절에서 적지 않은 값. 절이 카드에 있을 때만 채운다."""
 
@@ -1500,6 +1501,15 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                         pos('weapon.reload', rl, k, False)
                     if 'mag_max' in rl and (not _int(rl['mag_max']) or rl['mag_max'] < 0):
                         out.append(f'{w}.weapon.reload.mag_max: 0 이상 정수여야 함')
+        elif name == 'upper_escape':
+            offsets = sec.get('offsets_deg')
+            if 'offsets_deg' in sec and (not isinstance(offsets, list) or not offsets
+                                         or not all(_num(o) and -180 <= o <= 180 for o in offsets)):
+                out.append(f'{w}.upper_escape.offsets_deg: -180..180 숫자의 비어 있지 않은 목록이어야 함')
+            for k in ('top_y', 'hold_ms', 'stall_ms', 'progress_m', 'fresh_ms', 'escape_ms', 'segment_ms', 'min_sep_deg'):
+                pos(name, sec, k, False)
+            if _num(sec.get('top_y')) and sec['top_y'] >= 1:
+                out.append(f'{w}.upper_escape.top_y: 1 미만이어야 함')
         elif name == 'loop_heading':
             offsets = sec.get('offsets_deg')
             if 'offsets_deg' in sec and (not isinstance(offsets, list) or not offsets
@@ -1550,6 +1560,8 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
         if isinstance(spec['weapon'], dict) and spec['weapon'].get('switch') is not None and (
                 not isinstance(perception, dict) or perception.get('combat') is None):
             out.append(f'{w}.weapon.switch: perception.combat이 필요함')
+    if spec.get('upper_escape') is not None and (not isinstance(perception, dict) or perception.get('quest_marker') is None):
+        out.append(f'{w}.upper_escape: perception.quest_marker가 필요함')
     if spec.get('loop_heading') is not None:
         for k in ('marker_dist', 'quest_marker'):
             if not isinstance(perception, dict) or perception.get(k) is None:
