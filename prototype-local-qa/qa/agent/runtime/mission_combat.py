@@ -584,8 +584,21 @@ def enemy_engageable(ctx) -> bool:
 
 
 def pitch_restore_pending(ctx) -> bool:
-    """교전이 못 되돌린 세로 회전이 남았고, 지금 되돌려도 된다(설정이 다 있고, 게임 화면, forbidden 아님, 프레임 신선, 입력 거절 쉼 아님)."""
-    return _config(ctx) is not None and _pending(ctx) != 0 and _can_steer(ctx) and not _input_rest(ctx)
+    """교전이 못 되돌린 세로 회전이 남았고, 지금 되돌려도 된다(설정이 다 있고, 게임 화면, forbidden 아님, 프레임 신선, 입력 거절 쉼 아님,
+    이동 잎이 도는 중이 아님: 늦게 온 거절로 생긴 몫이 돌파·물러나기·자리 옮기기를 끊지 않게 이동 뒤에 되돌린다)."""
+    return (_config(ctx) is not None and _pending(ctx) != 0 and _can_steer(ctx) and not _input_rest(ctx)
+            and not _move_running(ctx))
+
+
+def _move_running(ctx) -> bool:
+    """이 전투의 자리 옮기기·물러나기·빠져나가기 잎이 도는 중이다."""
+    bb = getattr(ctx, 'bb', None)
+    since = bb.get('combat_since_ns') if bb is not None else None
+    if not _finite(since):
+        return False
+    states = (bb.get(name) for name in ('combat_relocate', 'combat_retreat', 'combat_breakaway'))
+    return any(isinstance(state, dict) and state.get('running') is True and state.get('episode') == int(since)
+               for state in states)
 
 
 def restore_pitch(ctx) -> Status:

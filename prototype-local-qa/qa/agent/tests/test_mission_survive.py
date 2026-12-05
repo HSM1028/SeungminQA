@@ -3,7 +3,7 @@
 시험: python -m unittest agent.tests.test_mission_survive"""
 import unittest
 
-from agent.runtime.mission_combat import EngageChevron, chevron_engageable, enemy_engageable
+from agent.runtime.mission_combat import EngageChevron, chevron_engageable, enemy_engageable, pitch_restore_pending
 from agent.runtime.mission_relocate import relocate_ready
 from agent.runtime.mission_retreat import combat_hold_ready, combat_on, retreat_ready
 from agent.tests.test_combat_card import combat_card
@@ -274,6 +274,20 @@ class BreakthroughTest(unittest.TestCase):
         rig.observe()
         breakthrough(rig)
         self.assertTrue(enemy_engageable(rig.make_ctx()))
+
+
+class PitchRestoreTest(unittest.TestCase):
+    def test_restore_waits_while_a_move_leaf_of_this_combat_runs(self):
+        for name in ('combat_relocate', 'combat_retreat', 'combat_breakaway'):
+            for state, ready in (({'episode': 0, 'running': True}, False), ({'episode': 0, 'running': False}, True),
+                                 ({'episode': 1, 'running': True}, True)):
+                with self.subTest(name=name, state=state):
+                    rig = Rig(FakeCard())
+                    rig.observe()
+                    rig.bb.set('combat_since_ns', 0)
+                    rig.bb.set('combat_engage', {'pitch_pending_units': 40})
+                    rig.bb.set(name, state)
+                    self.assertIs(pitch_restore_pending(rig.make_ctx()), ready)
 
 
 class CardTest(unittest.TestCase):
