@@ -189,6 +189,30 @@ class TrackTest(unittest.TestCase):
         cmd = core.step(make(100, (marker(20.0),), reticle='red', red_streak=2, hold_ok=True))
         self.assertEqual((cmd.dyaw_deg, cmd.trigger), (0.0, 'hold'))
 
+    def test_a_flickering_red_keeps_the_aim_for_a_moment(self):
+        core = ThreatCore(Params())
+        core.step(make(0, reticle='red', red_streak=1))
+        for t in (100, 200):                                           # 빨강이 한두 관측 사라져도 20도 옆으로 돌지 않는다
+            self.assertEqual(core.step(make(t, (marker(20.0),))).dyaw_deg, 0.0)
+        self.assertGreater(core.step(make(300, (marker(20.0),))).dyaw_deg, 0.0)
+
+    def test_red_drops_a_seek_and_starts_none(self):
+        core = ThreatCore(Params())
+        core.step(make(0, hit_deg=150.0, hit_behind=True))
+        cmd = core.step(make(100, reticle='red'))
+        self.assertEqual((cmd.mode, cmd.dyaw_deg), ('idle', 0.0))
+        self.assertEqual(core.step(make(600)).dyaw_deg, 0.0)           # 낡은 방향으로 다시 돌지 않는다
+        cmd = ThreatCore(Params()).step(make(0, reticle='red', hit_deg=150.0, hit_behind=True))
+        self.assertEqual((cmd.mode, kinds(cmd)), ('idle', []))
+
+    def test_a_seek_against_the_last_turn_waits_for_the_window(self):
+        core = ThreatCore(Params())
+        self.assertGreater(core.step(make(0, (marker(20.0),))).dyaw_deg, 5.0)
+        first = core.step(make(500, hit_deg=-150.0, hit_behind=True)).dyaw_deg
+        self.assertLess(abs(first), 5.0)
+        self.assertLess(abs(core.step(make(600)).dyaw_deg), 5.0)
+        self.assertLess(core.step(make(1100)).dyaw_deg, -100.0)
+
     def test_unconfirmed_track_is_ignored_after_a_while(self):
         core = ThreatCore(Params())
         modes = {n * 100: core.step(make(n * 100, (det(0.0),))).mode for n in range(140)}
@@ -355,8 +379,15 @@ class FireTest(unittest.TestCase):
         self.assertEqual(self.one((marker(0.0),), hold_ok=True, tap_ok=True, reticle='red', red_streak=2).trigger, 'hold')
         self.assertEqual(self.one((marker(20.0),), hold_ok=True, reticle='red', red_streak=2).trigger, 'hold')   # 조준선 빨강이면 다른 표적으로 돌지 않고 누른다
 
+    def test_release_when_the_aim_turns_away_after_the_red_is_gone(self):
+        core = ThreatCore(Params())
+        core.step(make(0, hold_ok=True, reticle='red', red_streak=2))
+        cmd = core.step(make(300, (marker(20.0),)))
+        self.assertGreater(cmd.dyaw_deg, 2.0)
+        self.assertEqual(cmd.trigger, 'release')
+
     def test_release_after_a_hold(self):
-        for second in ({'seen': (marker(20.0),), 'reticle': 'red'}, {'reticle': 'cyan'}, {'rest': True}):
+        for second in ({'reticle': 'cyan'}, {'rest': True}):
             with self.subTest(second=sorted(second)):
                 core = ThreatCore(Params())
                 core.step(make(0, hold_ok=True, reticle='red', red_streak=2))

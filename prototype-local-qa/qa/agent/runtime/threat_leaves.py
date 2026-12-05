@@ -32,6 +32,7 @@ from typing import Any, Mapping, Optional
 from agent.contracts import MAX_MOVE, Intent, Status, resolve
 from agent.control import threat
 from agent.perception.depth import depth_cues
+from agent.perception.vocab import read as _read
 from agent.runtime.leaves import DEFAULT_LOOK, _key, _send_look, look_units
 from agent.runtime.mission_combat import (CYAN_HOLD_MS, GLITCH_CLASSES, _ammo_empty, _ammo_reloading, _can_fire, _can_steer,
                                           _chevron_target, _config, _cyan_blocked, _cyan_held, _cyan_locked, _finite, _frame_fresh,
@@ -43,14 +44,6 @@ from agent.runtime.mission_gate import fire_block
 from agent.runtime.mission_hitturn import DEFAULT_TARGET_MS, _gain as _hit_gain, _spec as _hit_spec, _turn_deg as _hit_turn_deg
 from agent.runtime.mission_retreat import _body_yaw_deg, _episode, _spec as _retreat_spec, combat_on
 from agent.runtime.trees import act, cond, guard, timeout
-
-try:
-    from agent.perception.vocab import read as _read              # layer 병합 뒤 except를 지운다
-except ImportError:
-    _LEGACY = {'target_occluded': 'enemy_cover', 'target_occluded_yaw': 'enemy_cover_yaw'}
-
-    def _read(signals, name):
-        return signals.get(name, signals.get(_LEGACY[name]))
 
 SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
 

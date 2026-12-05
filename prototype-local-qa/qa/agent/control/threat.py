@@ -38,6 +38,7 @@ BLOCKED_FLIP_MS = 300                  # 누른 지 이만큼 지나 막혔으�
 SIDE_MARGIN = 0.2                      # 좌우 트임 차이가 이 이상일 때만 깊이로 고른다
 HOLD_LIVE_MS = 500                     # hold를 낸 뒤 이 안이면 누르고 있을 수 있다고 보고 release를 낸다(감시기 누름 상한)
 ASPECT = 9.0 / 16.0                    # 박스 세로 각 환산에 쓰는 화면 비
+RED_KEEP_MS = 250                  # 조준선 빨강이 한두 관측 깜박여도 이 시간 동안은 빨강으로 보고 다른 곳으로 돌지 않는다
 SEEK_STEP_DEG = 180.0                  # 찾기(피격·기억·마름모) 회전의 한 번 상한(조준의 max_step_deg와 따로)
 MS = 1_000_000
 
@@ -287,6 +288,7 @@ class ThreatCore:
         self._last_side: Optional[str] = None
         self._stop_ns = 0
         self._flipped = False                      # 지금 막힘에서 이미 한 번 바꿨다
+        self._red_ns: Optional[int] = None         # 조준선 빨강을 마지막으로 본 새 관측
         self._hold_ns: Optional[int] = None        # 마지막으로 낸 hold(release를 내면 지운다)
         self._stats = {'tracks': 0, 'drops': 0, 'switches': 0, 'reacquires': 0, 'seeks': 0}
 
@@ -300,6 +302,8 @@ class ThreatCore:
         self._expire(now, events)
         if new:
             self._frame = inp.frame_id
+            if inp.reticle == 'red':
+                self._red_ns, self._seek = now, None   # 적 위에 있다: 하던 찾기도 그만둔다
             self._observe(inp, events)
             self._confirm_by_red(inp)
         self._limit_unconfirmed(inp, events)
@@ -312,10 +316,11 @@ class ThreatCore:
         else:
             mode, why, yaw, pitch = self._intent(inp, new, events)
             if new:
-                big = self._big
+                big, opposed = self._big, self._opposed
                 dyaw, dpitch = self._turn(inp, mode, why, yaw, pitch)
                 if self._on_red(inp) and math.hypot(dyaw, dpitch) > FIRE_TURN_DEG:
-                    dyaw, dpitch, self._big = 0.0, 0.0, big   # 조준선이 적 위(빨강)면 다른 표적으로 돌지 않는다
+                    dyaw = dpitch = 0.0                # 조준선이 적 위(빨강)면 다른 표적으로 돌지 않는다
+                    self._big, self._opposed = big, opposed
         strafe = self._strafe(inp)
         trigger, evidence = self._trigger(inp, new, math.hypot(dyaw, dpitch))
         track_id = self._cur if mode == 'track' or why == 'memory' else None
@@ -403,7 +408,7 @@ class ThreatCore:
         t.hostile_ns, t.aimed_ns, t.ignore_until_ns = now, 0, None
 
     def _on_red(self, inp: Inputs) -> bool:
-        return inp.reticle == 'red' and inp.red_streak >= self.params.red_streak
+        return inp.reticle == 'red' or (self._red_ns is not None and _since_ms(inp.now_ns, self._red_ns) <= RED_KEEP_MS)
 
     def _aligned(self, t: _Track, inp: Inputs) -> bool:
         """보상한 오차가 가로·세로 align_deg 안이다. pitch를 모르면 거짓."""
@@ -488,7 +493,7 @@ class ThreatCore:
 
     def _start_hit_seek(self, inp: Inputs, events: list) -> None:
         p, deg = self.params, inp.hit_deg
-        if not _finite(deg) or abs(deg) <= p.hit_min_deg or inp.target_recent:
+        if self._on_red(inp) or not _finite(deg) or abs(deg) <= p.hit_min_deg or inp.target_recent:
             return
         if self._hit_ns is not None and _since_ms(inp.now_ns, self._hit_ns) < p.hit_gap_ms:
             return
@@ -498,6 +503,8 @@ class ThreatCore:
 
     def _start_occluded_seek(self, inp: Inputs, events: list) -> None:
         """조준선에서 align_deg 넘게 벗어난 가장 가까운 마름모 쪽으로 찾기를 시작한다."""
+        if self._on_red(inp):
+            return
         yaws = [inp.yaw_at_frame + s.yaw for s in inp.seen if s.src == 'occluded' and _finite(s.yaw)]
         yaws = [y for y in yaws if abs(_wrap(y - inp.yaw_now)) > self.params.align_deg]
         if yaws:
@@ -512,7 +519,7 @@ class ThreatCore:
         visible = self._visible(t)
         if visible or abs(yaw) < self.params.hfov_deg / 2.0 - SCREEN_EDGE_DEG:
             return 'track', 'track' if visible else 'memory', yaw, _pitch_err(t, inp)
-        if t.hostile_ns is None:
+        if t.hostile_ns is None or self._on_red(inp):
             return 'idle', '', None, None
         self._start_seek('memory', t.yaw, inp, events)
         return self._seeking(inp)
@@ -549,7 +556,7 @@ class ThreatCore:
 
     def _reverse(self, now: int, turn: float, err: float, observed: bool) -> float:
         """반전 히스테리시스: window_ms 안에는 마지막 큰 회전의 반대쪽으로 크게 돌지 않는다. 예외는 confirm_deg 이상의
-        반대 오차를 표적을 본 새 관측에서 confirm_obs번 이어 본 때다."""
+        반대 오차를 표적을 본 새 관측에서 confirm_obs번 이어 본 때다. 찾기는 확인이 되지 않는다(window_ms가 지나야 크게 돈다)."""
         p = self.params
         opposite = self._big is not None and err * self._big[1] < 0
         self._opposed = self._opposed + 1 if opposite and observed and abs(err) >= p.confirm_deg else 0

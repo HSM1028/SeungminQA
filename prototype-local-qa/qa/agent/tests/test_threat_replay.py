@@ -13,13 +13,14 @@ from pathlib import Path
 from unittest import mock
 
 from agent.bt import TickContext
-from agent.contracts import Belief, Blackboard, Observation, null_emit
+from agent.contracts import MAX_MOVE, Belief, Blackboard, Intent, Observation, null_emit
 from agent.harness.recorder import frame_name
 from agent.runtime.mission_combat import _config
+from agent.spikes import threat_replay
 from agent.spikes.threat_replay import (CARD_PATH, ControllerReplay, Ev, acts_from, apply_cuts, branch_namer, card_reader,
                                         combat_windows, controller_markdown, controller_session, crouch_double_taps,
                                         engage_baseline, fire_latency, fire_violations, hostile_evidence, intent_metrics,
-                                        invariant_metrics, load_timeline, main, move_key_reversals, owners_per_second,
+                                        invariant_metrics, load_timeline, look_commands, main, move_key_reversals, owners_per_second,
                                         read_timeline, replay_segments, run_metrics, signal_agreement, yaw_reversals)
 from agent.world.gamecard import GameCard
 
@@ -334,6 +335,18 @@ class ControllerSessionTest(ReplayBase):
         self.assertEqual(control['m8_invariants']['violations'], 0)
         self.assertEqual(control['m1_yaw_reversals']['combat'], 0)
 
+    def test_hit_from_behind_is_one_look_command_even_when_split(self):
+        run = self.run_session({'hit_direction_deg': 170.0})
+        eight = run['controller']['m8_invariants']
+        self.assertEqual((eight['max_looks_per_frame'], eight['violations']), (1, 0))
+
+    def test_a_shot_behind_the_safety_gate_is_reported(self):
+        with mock.patch.object(threat_replay, 'fire_block', lambda ctx: 'closed'):
+            run = self.run_session(SKULL_RED)
+        gate = run['controller']['m6_gate']
+        self.assertGreater(gate['violations'], 0)
+        self.assertEqual(gate['reasons']['safety_gate'], gate['commands'])
+
     def test_skull_on_detector_box_counts_as_fused(self):
         run = self.run_session(SKULL_RED, targets=True)
         self.assertEqual(run['v2_fusion']['rate'], 1.0)
@@ -425,6 +438,14 @@ class ReplayHelperTest(unittest.TestCase):
     def test_invariants_count_double_looks_both_sides_and_long_presses(self):
         m = invariant_metrics(Counter({1: 1, 2: 2}), 1, [270.0, 281.0])
         self.assertEqual((m['violations'], m['frames_with_two_looks'], m['long_presses'], m['max_press_ms']), (3, 1, 1, 281.0))
+
+    def test_chunks_of_one_wide_turn_are_one_look_command(self):
+        def move(dx, dy=0):
+            return Intent('move', dx=dx, dy=dy, tag='look')
+        self.assertEqual(look_commands([move(MAX_MOVE), move(1411, 5)]), 1)
+        self.assertEqual(look_commands([move(-MAX_MOVE), move(-MAX_MOVE), move(-10)]), 1)
+        self.assertEqual(look_commands([move(100), move(100)]), 2)
+        self.assertEqual(look_commands([]), 0)
 
     def test_agreement_matches_by_id_then_by_nearby_time(self):
         ms = 1_000_000

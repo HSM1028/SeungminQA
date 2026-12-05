@@ -56,7 +56,7 @@ from statistics import median
 from typing import Callable, Iterable, NamedTuple, Optional
 
 from agent.bt import BehaviorTree, TickContext, default_registry, load_tree
-from agent.contracts import Belief, Blackboard, Intent, Observation, Status, null_emit
+from agent.contracts import MAX_MOVE, Belief, Blackboard, Intent, Observation, Status, null_emit
 from agent.control import threat
 from agent.harness.recorder import _parse, list_frames
 from agent.runtime.mission_combat import (_ammo_empty, _ammo_reloading, _can_fire, _config, _cyan_blocked, _cyan_locked,
@@ -66,7 +66,8 @@ from agent.runtime.mission_gate import fire_block
 from agent.runtime.mission_monitor import MissionMonitor
 from agent.runtime.mission_trees import mission_library
 from agent.runtime.monitors import TrackingActuator
-from agent.runtime.threat_leaves import ENV_ENABLE, _attach, _detections, register_threat_leaves, threat_clause
+from agent.runtime.threat_leaves import (ENV_ENABLE, _attach, _detections, _shift_box, register_threat_leaves,
+                                         threat_clause)
 from agent.runtime.trees import act, cond, guard, timeout
 from agent.world.gamecard import GameCard
 
@@ -105,6 +106,8 @@ REGAIN_DEG = 8.0
 EPS_DEG = 0.1                    # M6 각도 비교의 반올림 여유
 EPS_MS = 0.5                     # M6·M8 시간 비교의 반올림 여유
 EVIDENCE_FAULTS = ('no_red', 'no_marker')
+# 제어기가 대신하는 가지의 기록 이름. 'look(기타)'에는 대신하는 회전과 경로 회전이 섞여 있어 넣지 않는다.
+REPLACED_NAMES = ('engage', 'hit_turn', 'cover_turn', 'retreat', 'relocate', 'skill')
 
 
 class Ev(NamedTuple):
@@ -349,9 +352,12 @@ def run_metrics(events: list[Ev], cuts: Iterable[Span] = (), align_deg: float = 
     windows = combat_windows(events, cuts)
     acts = acts_from((e.t, e.data) for e in kept if e.kind == 'intent')
     observations = [(e.t, e.data.get('signals') or {}) for e in kept if e.kind == 'observation']
+    name = branch_namer(kept)
+    replaced = [a for a in acts if name(a) in REPLACED_NAMES]
     return {'cuts_s': [list(c) for c in cuts],
+            'm1_replaced_only': intent_metrics(replaced, windows)['m1_yaw_reversals'],
             'combat_windows_s': [[round(a, 3), round(b, 3)] for a, b in windows],
-            **intent_metrics(acts, windows, branch_namer(kept)),
+            **intent_metrics(acts, windows, name),
             'm5_engage': engage_baseline(events, windows, cuts),
             'm7_fire_latency': {
                 'red_or_skull': fire_latency(observations, acts, windows, EVIDENCE, align_deg),
@@ -700,13 +706,13 @@ class ControllerReplay:
             self._ctx = TickContext(bb, bb.snapshot(), now, self.sink, self._on_event, services)
             tree.tick(self._ctx)
             if not self._ended and self.sink.moves:           # halt의 세로 되돌리기는 관측에 대한 시점 명령이 아니다
-                self.looks_per_frame[fid] += len(self.sink.moves)
+                self.looks_per_frame[fid] += look_commands(self.sink.moves)
             state = bb.get('threat_ctrl') or {}
             running = state.get('running') is True
             self.ticks.append(_Tick(t, running, running and state.get('track_id') is not None,
                                     signals.get('enemy_seen') is True or signals.get('reticle_state') == 'red'))
             if signals.get('enemy_seen') is True and fid not in self.fusion:
-                _, dets = _detections(signals, obs, self.params.max_age_ms)
+                dets = self._frame_dets(signals, obs)
                 self.fusion[fid] = (t, _attach(signals, 'enemy_x', 'enemy_y', dets, set()) is not None)
         if self._ctx is not None:
             tree.halt(TickContext(bb, bb.snapshot(), self.now, self.sink, self._on_event, services))
@@ -744,6 +750,19 @@ class ControllerReplay:
         elif kind == 'ctrl_end':
             self._ended = True
 
+    def _frame_dets(self, signals: dict, obs) -> list:
+        """어댑터처럼 탐지의 각과 박스를 관측 프레임으로 옮긴다."""
+        t_det, dets = _detections(signals, obs, self.params.max_age_ms)
+        if not dets:
+            return []
+        lag_ns = int(self.params.lag_ms * 1_000_000)
+        per_pitch = self.upd * _config(self._ctx)['pitch_scale']     # 세로 1도의 마우스 단위
+        yaw_frame, dy_frame = self._pose_at(obs.t_ns - lag_ns)
+        yaw_det, dy_det = self._pose_at(t_det - lag_ns)
+        dyaw, dpitch = yaw_det - yaw_frame, (dy_det - dy_frame) / per_pitch
+        hfov = self.params.hfov_deg
+        return [(y + dyaw, p + dpitch, score, _shift_box(box, dyaw, dpitch, hfov)) for y, p, score, box in dets]
+
     def _before_fire(self, intent: Intent) -> None:
         ctx, now = self._ctx, self.now
         cfg, obs = _config(ctx), ctx.snap.get('obs')
@@ -751,11 +770,7 @@ class ControllerReplay:
         per_pitch = self.upd * cfg['pitch_scale']             # 세로 1도의 마우스 단위
         yaw_frame, dy_frame = self._pose_at(obs.t_ns - lag_ns)
         moved = (self.sink.look_dx_total / self.upd - yaw_frame, (self.sink.cum_dy - dy_frame) / per_pitch)
-        t_det, dets = _detections(_signals(ctx), obs, self.params.max_age_ms)
-        if dets:                                              # 어댑터처럼 탐지 각을 관측 프레임의 각으로 옮긴다
-            yaw_det, dy_det = self._pose_at(t_det - lag_ns)
-            dets = [(y + yaw_det - yaw_frame, p + (dy_det - dy_frame) / per_pitch, score, box)
-                    for y, p, score, box in dets]
+        dets = self._frame_dets(_signals(ctx), obs)
         turn = math.hypot(sum(m.dx for m in self.sink.moves) / self.upd, sum(m.dy for m in self.sink.moves) / per_pitch)
         pressed, end = self.sink.pressed(now)
         reasons = fire_violations(ctx, cfg, intent.kind, moved=moved, turn_deg=turn, pressed=pressed,
@@ -799,6 +814,12 @@ def gate_metrics(fires: list[dict]) -> dict:
             'violations': sum(bool(f['violations']) for f in fires),
             'outside_evidence': sum(any(r in EVIDENCE_FAULTS for r in f['violations']) for f in fires),
             'reasons': dict(reasons), 'bad': [f for f in fires if f['violations']]}
+
+
+def look_commands(moves: list) -> int:
+    """한 틱의 이동 의도를 시점 명령 수로 센다. _send_look이 MAX_MOVE를 넘는 가로를 나눈 조각(|dx| = MAX_MOVE, dy = 0)은
+    뒤 의도와 한 명령이다."""
+    return sum(not (i and abs(moves[i - 1].dx) == MAX_MOVE and moves[i - 1].dy == 0) for i in range(len(moves)))
 
 
 def invariant_metrics(looks_per_frame: Counter, both_sides: int, press_ms: list[float]) -> dict:
@@ -936,6 +957,7 @@ def controller_markdown(runs: list[dict]) -> str:
         ('탐지기', none, lambda r: '있음' if r['targets'] else '없음(HUD만)'),
         ('입력 의도 수(전투)', *combat('acts')),
         ('M1 좌우 반전(전투)', *combat('m1_yaw_reversals')),
+        ('M1 좌우 반전(전투, 대신하는 가지만)', lambda r: b(r)['m1_replaced_only']['combat'], none),
         ('M2 w<->s·a<->d 1초(전투)', *combat('m2_move_key_reversals')),
         ('M3 c 두 번 2초(전투)', *combat('m3_crouch_double')),
         ('M4 tag 2종 이상 1초 창(전투)', lambda r: _owner(b(r)['m4_owners']['tags']['combat']),
@@ -968,6 +990,7 @@ def controller_markdown(runs: list[dict]) -> str:
              '| 항목 | ' + ' | '.join(head) + ' |', '|---|' + '---|' * len(head)]
     lines += [f"| {name} | " + ' | '.join(str(f(r)) for r in runs for f in (base, ctrl)) + ' |'
               for name, base, ctrl in rows]
+    lines += ['', '제어기 열은 제어기 출력만 센다(돌파·곁가지 시점 이동 없음, 세로 자세는 제어기의 가상 누적): 반전 수는 하한이다.']
     lines += ['', '세션: ' + '; '.join(f"{r['label']} {r['session']} (지각 지연 {r['lag_ms']:g} ms)" for r in runs)]
     return '\n'.join(lines) + '\n'
 

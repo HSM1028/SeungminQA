@@ -3,9 +3,7 @@
 가장 중요한 시험: 발사 근거는 조준선 빨강 2연속과 정렬된 게임 적 표시(enemy_seen)뿐이고, §3.7의 문 하나라도 닫히면 코어가 달라고 해도 보내지 않는다.
 시험: python -m unittest agent.tests.test_threat_leaves"""
 import copy
-import importlib.util
 import os
-import sys
 import unittest
 from unittest import mock
 
@@ -797,18 +795,6 @@ class RealCoreTest(Base):
             rig.bb.set('obs', with_targets(rig, [detection(0.0, 0.0)]))
             tree.tick(rig.ctx())
         self.assertEqual(fire_intents(rig.all_sent), [])
-
-
-class VocabFallbackTest(Base):
-    def test_module_imports_without_vocab_and_reads_legacy_names(self):
-        spec = importlib.util.spec_from_file_location('threat_leaves_without_vocab', threat_leaves.__file__)
-        module = importlib.util.module_from_spec(spec)
-        with mock.patch.dict(sys.modules, {'agent.perception.vocab': None}):
-            spec.loader.exec_module(module)
-        self.assertIs(module._read({'enemy_cover': True}, 'target_occluded'), True)
-        self.assertEqual(module._read({'enemy_cover_yaw': -12.0}, 'target_occluded_yaw'), -12.0)
-        self.assertEqual(module._read({'target_occluded_yaw': 3.0, 'enemy_cover_yaw': -12.0}, 'target_occluded_yaw'), 3.0)
-        self.assertIsNone(module._read({}, 'target_occluded'))
 
 
 class BoxShiftTest(unittest.TestCase):
