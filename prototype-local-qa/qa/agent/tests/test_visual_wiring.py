@@ -226,6 +226,51 @@ class DepthWithoutMapTest(unittest.TestCase):
         self.assertEqual((dp._grid, dp._strips, dp._hfov_deg), ((16, 9), 16, 107.5))   # hfov는 카메라 기본값
         self.assertTrue(dp._model._fp16)
 
+    def test_yaw_provider_follows_the_card_look_units_and_held_move_keys(self):
+        rig = Rig(depth_only_card(), depth=None)
+        act = rig.agent.actuator
+        yaw = rig.agent.depth._yaw
+        self.assertEqual(yaw(), (0.0, act.last_look_ns, False))
+        act._held['w'] = rig.clock() + 10 ** 9                       # forward 키를 누르고 있다
+        act._look_dx_total = 200
+        got = yaw()
+        self.assertAlmostEqual(got[0], 200 / (200 / 45))              # 마우스 합 / 도당 단위
+        self.assertTrue(got[2])
+        act._held.clear()
+        act._held['e'] = rig.clock() + 10 ** 9                       # 이동 키가 아니다
+        self.assertFalse(yaw()[2])
+
+    def test_yaw_provider_retries_once_when_held_raises_runtime_error(self):
+        rig = Rig(depth_only_card(), depth=None)
+        act = rig.agent.actuator
+        yaw = rig.agent.depth._yaw
+        real_held = act.held
+        calls = []
+
+        def flaky(now_ns):                                           # 틱 스레드가 dict를 바꾼 순간을 흉내낸다
+            calls.append(now_ns)
+            if len(calls) == 1:
+                raise RuntimeError('dictionary changed size during iteration')
+            return real_held(now_ns)
+
+        act._held['w'] = rig.clock() + 10 ** 9
+        act.held = flaky
+        got = yaw()
+        self.assertIs(got[2], True)                                  # 한 번 실패해도 다시 읽어 bool을 준다
+        self.assertEqual(len(calls), 2)
+
+        def always_fails(now_ns):
+            raise RuntimeError('dictionary changed size during iteration')
+
+        act.held = always_fails
+        self.assertIs(yaw()[2], False)                               # 다시 읽어도 실패하면 안 움직인다고 본다
+
+    def test_no_look_units_means_no_yaw_provider(self):
+        card = sim_card()
+        card['perception'] = {'depth': {}}
+        card['controls']['look'] = {'units_per_degree': None}
+        self.assertIsNone(Rig(GameCard.from_dict(card), depth=None).agent.depth._yaw)
+
     def test_given_depth_is_used_and_started_on_run(self):
         rig = Rig(depth_only_card(), inline=False)
         self.assertIs(rig.agent.depth, rig.fake)
