@@ -371,5 +371,200 @@ class ScanHoldTest(unittest.TestCase):
         self.assertTrue(rig.ready())
 
 
+class TargetAheadTest(unittest.TestCase):
+    """12-05 Head U7 (3): 정면에 쏠 대상(bb.combat_target_ns)이 hit_turn.target_ms 안이고 조준선이 청록이 아니면 relocate를 시작하지 않는다."""
+
+    @staticmethod
+    def rig(hit=True) -> RelocateRig:
+        rig = RelocateRig(LCard(hit_turn={'target_ms': 1000}, reticle_red={}) if hit else LCard())
+        rig.bb.set('combat_target_ns', 2500 * MS)
+        return rig
+
+    def test_a_recent_target_defers_until_target_ms_has_passed(self):
+        rig = self.rig()
+        rig.at(3000, reticle_state='unknown')                 # 진척 없이 3000 ms, 대상 뒤 500 ms
+        self.assertFalse(rig.ready())
+        rig.at(3499, reticle_state='red')
+        self.assertFalse(rig.ready())
+        rig.at(3500, reticle_state='unknown')                 # 대상 뒤 1000 ms 정각: 원래대로
+        self.assertTrue(rig.ready())
+
+    def test_a_cyan_crosshair_does_not_defer(self):
+        # 청록이면 대상이 엄폐물 뒤라 쏠 수 없다: U5대로 옮긴다(42차, 갈매기표가 계속 보이면 대상 시각이 늘 새롭다)
+        rig = self.rig()
+        rig.at(3000, reticle_state='cyan')
+        self.assertTrue(rig.ready())
+
+    def test_empty_ammo_does_not_defer(self):
+        # 리뷰 P1-2: 탄약이 없으면 쏠 수 없다(진척에서도 빨강·발사를 뺀다): U5대로 옮긴다(43차)
+        rig = self.rig()
+        rig.bb.set('ammo_empty', True)
+        rig.at(3000, reticle_state='unknown')
+        self.assertTrue(rig.ready())
+
+    def test_a_target_that_keeps_coming_back_defers_at_most_2_s_past_stall(self):
+        # 리뷰 P1-1: 무장되지 않은 갈매기표가 계속 보여 대상 시각이 늘 새로워도 stall_ms + 2000 ms 뒤에는 옮긴다
+        rig = RelocateRig(LCard(hit_turn={'target_ms': 1000}, reticle_red={}))
+        for t in range(3000, 5000, 100):
+            rig.bb.set('combat_target_ns', t * MS)
+            rig.at(t, reticle_state='unknown')
+            self.assertFalse(rig.ready(), t)
+        rig.bb.set('combat_target_ns', 5000 * MS)
+        rig.at(5000, reticle_state='unknown')
+        self.assertTrue(rig.ready())
+
+    def test_without_the_hit_turn_clause_there_is_no_gate(self):
+        rig = self.rig(hit=False)
+        rig.at(3000, reticle_state='unknown')
+        self.assertTrue(rig.ready())
+
+    def test_no_target_record_does_not_defer(self):
+        rig = RelocateRig(LCard(hit_turn={'target_ms': 1000}, reticle_red={}))
+        rig.at(3000, reticle_state='unknown')
+        self.assertTrue(rig.ready())
+
+    def test_a_running_relocation_is_not_stopped(self):
+        rig = RelocateRig(LCard(hit_turn={'target_ms': 1000}, reticle_red={}))
+        rig.at(3000)
+        rig.begin()
+        rig.observe(100, **NO_MARK)
+        rig.tick()
+        rig.bb.set('combat_target_ns', int(rig.t_ms * MS))
+        self.assertTrue(rig.ready())
+
+
+def set_depth(rig, left=None, right=None, blocked=False, age_ms=0) -> None:
+    """깊이 지각이 bb에 쓰는 view와 R3 키 셋을 age_ms 전 프레임으로 올린다(없는 값은 None)."""
+    rig.bb.set('view', {'t_ns': int(rig.t_ms * MS) - int(age_ms * MS)})
+    rig.bb.set('front_blocked', blocked)
+    rig.bb.set('side_open_left', left)
+    rig.bb.set('side_open_right', right)
+
+
+ADVANCE_TURN = {'episode': 0, 'n': 1, 'strafes': 1, 'running': False, 'last_end_ns': None}   # 다음이 전진 차례
+
+
+class DepthCueTest(unittest.TestCase):
+    """12-05 Head U7: 깊이 신호(depth_cues)로 옆걸음 방향을 트인 쪽으로 고르고, 앞이 막혔으면 전진 차례를 옆걸음으로 대신한다.
+    신호가 없거나 낡았으면 지금과 똑같다(번갈아·전진)."""
+
+    @staticmethod
+    def first_start(left=None, right=None, blocked=False, age_ms=0, state=None, view=True) -> dict:
+        rig = RelocateRig()
+        if state is not None:
+            rig.bb.set('combat_relocate', dict(state))
+        rig.at(3000)
+        if view:
+            set_depth(rig, left, right, blocked, age_ms)
+        rig.run(3000)
+        return rig.kinds('relocate_start')[0]
+
+    def test_the_open_side_is_pressed_first_when_the_gap_is_at_least_the_margin(self):
+        for left, right, key in ((0.3, 0.9, 'd'), (0.9, 0.3, 'a'), (0.5, 0.7, 'd'), (0.7, 0.5, 'a')):   # 0.7 - 0.5는 경계(부동소수점 오차가 넘지 않는다)
+            with self.subTest(left=left, right=right):
+                start = self.first_start(left, right)
+                self.assertEqual((start['key'], start['kind'], start['src']), (key, 'strafe', 'depth'))
+                self.assertEqual((start['side_l'], start['side_r'], start['front_blocked']), (left, right, False))
+
+    def test_depth_wins_over_the_alternation(self):
+        # 번갈아 하면 d 차례(strafes 1)지만 왼쪽이 트였으면 a
+        start = self.first_start(0.9, 0.3, state={'episode': 0, 'n': 2, 'strafes': 1, 'running': False, 'last_end_ns': None})
+        self.assertEqual((start['key'], start['src']), ('a', 'depth'))
+
+    def test_a_small_gap_or_no_signal_alternates_as_before(self):
+        for name, kw in (('gap below the margin', dict(left=0.5, right=0.69)), ('gap zero', dict(left=0.8, right=0.8)),
+                         ('both None', dict(left=None, right=None)), ('left None', dict(left=None, right=0.9)),
+                         ('right None', dict(left=0.9, right=None)), ('no view', dict(view=False)),
+                         ('stale view', dict(left=0.0, right=1.0, age_ms=1001))):
+            with self.subTest(name):
+                start = self.first_start(**kw)
+                self.assertEqual((start['key'], start['kind'], start['src']), ('a', 'strafe', 'alt'))
+                start = self.first_start(state={'episode': 0, 'n': 2, 'strafes': 1, 'running': False, 'last_end_ns': None}, **kw)
+                self.assertEqual((start['key'], start['src']), ('d', 'alt'))             # 다음 번갈이도 그대로
+        start = self.first_start(left=0.0, right=1.0, age_ms=1001)
+        self.assertEqual((start['side_l'], start['side_r'], start['front_blocked']), (None, None, None))   # 낡은 view는 None으로 읽는다
+
+    def test_unchanged_sequence_with_explicit_none_signals(self):
+        # 동치: 깊이 신호가 None이면 기존 번갈이(옆걸음 a, 전진 w, 옆걸음 d, 전진 w)와 같다
+        rig = RelocateRig()
+        rig.at(3000)
+        moves = []
+        for n in range(4):
+            set_depth(rig, None, None, None)
+            moves.append(sorted(set(keys(rig.run(3000)))))
+        self.assertEqual(moves, [['a'], ['w'], ['d'], ['w']])
+        self.assertEqual([d['src'] for d in rig.kinds('relocate_start')], ['alt'] * 4)
+
+    def test_a_blocked_front_replaces_the_advance_turn_with_a_strafe(self):
+        rig = RelocateRig()
+        rig.bb.set('combat_relocate', dict(ADVANCE_TURN))
+        rig.at(3000)
+        set_depth(rig, 0.4, 0.5, True)
+        sent = rig.run(3000)
+        self.assertEqual(set(keys(sent)), {'d'})                                 # w는 없다. 번갈이로는 strafes 1이라 d 차례
+        start = rig.kinds('relocate_start')[0]
+        self.assertEqual((start['n'], start['kind'], start['key'], start['bearing'], start['src'], start['front_blocked']),
+                         (2, 'strafe', 'd', 0.0, 'depth', True))
+        self.assertEqual(rig.kinds('relocate_end')[0]['ms'] // 100, 8)           # strafe_ms 800(advance_ms 2000이 아니다)
+        state = rig.bb.get('combat_relocate')
+        self.assertEqual((state['n'], state['strafes']), (2, 2))                  # 그 차례를 썼다: 다음은 옆걸음 차례(짝수)
+        set_depth(rig, None, None, False)
+        rig.run(3000)
+        set_depth(rig, None, None, False)
+        rig.run(3000)
+        self.assertEqual([d['kind'] for d in rig.kinds('relocate_start')], ['strafe', 'strafe', 'advance'])
+
+    def test_a_blocked_substitute_strafe_still_takes_the_open_side(self):
+        start = self.first_start(0.9, 0.3, True, state=ADVANCE_TURN)
+        self.assertEqual((start['kind'], start['key'], start['src']), ('strafe', 'a', 'depth'))
+
+    def test_marker_and_route_turn_is_not_taken_for_a_substituted_strafe(self):
+        rig = RelocateRig()
+        rig.bb.set('combat_relocate', dict(ADVANCE_TURN))
+        rig.at(3000, marker_seen=True, marker_bearing=40.0)
+        set_depth(rig, None, None, True)
+        sent = rig.run(3000, marker_seen=True, marker_bearing=40.0)
+        self.assertEqual([i for i in sent if i.kind == 'move'], [])
+        self.assertEqual(rig.kinds('relocate_start')[0]['bearing'], 0.0)
+
+    def test_an_open_front_or_a_non_bool_flag_still_advances(self):
+        for blocked in (False, None, 1, 'yes'):
+            with self.subTest(blocked=blocked):
+                start = self.first_start(None, None, blocked, state=ADVANCE_TURN)
+                self.assertEqual((start['kind'], start['key'], start['src']), ('advance', 'w', 'alt'))
+        start = self.first_start(None, None, True, age_ms=1001, state=ADVANCE_TURN)      # 낡은 막힘은 없는 것이다
+        self.assertEqual((start['kind'], start['src'], start['front_blocked']), ('advance', 'alt', None))
+        start = self.first_start(state=ADVANCE_TURN, view=False)
+        self.assertEqual((start['kind'], start['src']), ('advance', 'alt'))
+
+    def test_an_advance_with_a_marker_turn_reports_the_depth_values_and_stays_alt(self):
+        rig = RelocateRig()
+        rig.bb.set('combat_relocate', dict(ADVANCE_TURN))
+        rig.at(3000, marker_seen=True, marker_bearing=40.0)
+        set_depth(rig, 0.2, 0.9, False)                                          # 옆 방향은 전진에 쓰지 않는다
+        rig.run(3000, marker_seen=True, marker_bearing=40.0)
+        start = rig.kinds('relocate_start')[0]
+        self.assertEqual((start['kind'], start['key'], start['bearing'], start['src']), ('advance', 'w', 40.0, 'alt'))
+        self.assertEqual((start['side_l'], start['side_r'], start['front_blocked']), (0.2, 0.9, False))
+
+    def test_the_blocked_flip_goes_to_the_other_side_from_the_depth_pick(self):
+        rig = RelocateRig()
+        rig.at(3000)
+        set_depth(rig, 0.3, 0.9)                                                 # 오른쪽이 트였다: d 먼저
+        rig.begin()
+        sent = []
+        for k in range(12):
+            rig.bb.set('blocked', k >= 2)
+            rig.observe(100, **NO_MARK)
+            status, out = rig.tick()
+            sent += out
+            if status != R:
+                break
+        held = keys(sent)
+        self.assertEqual(held[:2], ['d', 'd'])
+        self.assertEqual(set(held[2:]), {'a'})                                   # 막혀 한 번 반대쪽으로
+        self.assertTrue(rig.kinds('relocate_end')[0]['flipped'])
+
+
 if __name__ == '__main__':
     unittest.main()

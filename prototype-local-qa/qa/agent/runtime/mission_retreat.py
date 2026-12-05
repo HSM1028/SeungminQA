@@ -46,6 +46,10 @@
 한계(12-05 32차 20261205-103036): '180도 돌면 적을 등진다'는 가정이 1차 전투에서 틀렸다(적이 등 뒤에 있어 돌자마자 해골이 보여
 교전이 물러나기를 끊었다). HP 200→0이 2.5~5.7초라 물러나기·회복 모두 시간이 짧다.
 180도는 지금 바라보는 쪽 기준이다. 전투가 시작될 때 대개 경로 방향(적 쪽)을 보고 달리던 중이라 그 반대가 온 쪽이다.
+U7(12-05 Head, 깊이 신호 perception.depth.cover_cues): 물러나기 40번 중 37번이 halted였다(route-2 R8). 깊이로 뒤쪽 반원에서 가장 트인 방향
+retreat_open_deg(지금 시점 기준 시계 방향 +, 몸 yaw를 넘겨 프레임 뒤에 돈 만큼 고친다. yaw는 actuator.look_dx_total / 카드 units_per_degree)가 있고
+retreat_open이 RETREAT_OPEN_MIN(0.4)보다 크면 고정 180도 대신 그 각으로 돌고 달린다(돌아와 적 쪽을 볼 때는 반대로 -각). 값이 없거나 0.4 이하(눈 확인에서 벽·차)면
+지금과 같다(180도, 돌아올 때도 180도). 사건 retreat_start{n, deg, src}: deg는 처음 돈 각, src는 'depth'(깊이 방향)|'fixed'(고정 180도).
 
 전투 한 번은 MissionMonitor가 쓰는 bb['combat_since_ns'](전투 신호가 켜진 시각, 꺼지면 None)로 가른다.
 블랙보드(이 잎들만 쓴다): bb['combat_retreat'] {'episode': int, 'retreats': int, 'drawn': bool, 'running': bool, 'heals': int}. episode가
@@ -60,6 +64,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from agent.contracts import Intent, Status
+from agent.perception.depth import cover_cues
 from agent.runtime.leaves import _key, _send_look, look_units
 from agent.runtime.mission_combat import _can_fire, _config, _finite, _frame_fresh, _signals, enemy_engageable
 
@@ -67,6 +72,7 @@ SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
 
 LEASE_MS = 300
 TURN_DEG = 180.0
+RETREAT_OPEN_MIN = 0.4                             # 깊이 물러날 방향의 트임이 이 값보다 커야 쓴다(0.4 이하는 눈 확인에서 모두 벽이나 차였다)
 HEAL_TAP_MS = 150
 HEAL_MAX_TAPS = 2
 HEAL_AT_MS = (1500, 3000)
@@ -98,6 +104,26 @@ def _state(ctx, episode: int) -> dict:
         state = {'episode': episode, 'retreats': 0, 'drawn': False, 'running': False, 'heals': 0, 'heal_slot': 0,
                  'heal_last_ns': None, 'heal_last_hp': None, 'heal_armed': False}
     return dict(state)
+
+
+def _body_yaw_deg(ctx) -> Optional[float]:
+    """지금 몸 yaw(도): actuator.look_dx_total / 카드 controls.look.units_per_degree. 어느 쪽이든 없거나 정수·양수가 아니면 None(보정 없음)."""
+    total = getattr(ctx.actuator, 'look_dx_total', None)
+    card = ctx.services.get('card')
+    upd = ((card.control('look') if card is not None else None) or {}).get('units_per_degree')
+    if not isinstance(total, int) or isinstance(total, bool) or not _finite(upd) or upd <= 0:
+        return None
+    return total / upd
+
+
+def _retreat_deg(ctx) -> tuple[float, str]:
+    """(처음 돌 각, src). 깊이가 뒤쪽 트인 방향을 주고 트임이 RETREAT_OPEN_MIN보다 크면 (그 방위, 'depth'), 아니면 (TURN_DEG, 'fixed').
+    yaw 보정 뒤 방위가 |각| < 90(앞쪽 반원, 적 쪽)이 되면 믿지 않고 고정 각을 쓴다(리뷰 P2-1: 프레임 뒤 몸이 돈 만큼 옮기면 뒤쪽 칸이 앞으로 넘어올 수 있다)."""
+    cues = cover_cues(ctx.snap, ctx.now_ns, _body_yaw_deg(ctx))
+    deg, open_ = cues['retreat_open_deg'], cues['retreat_open']
+    if deg is not None and open_ is not None and open_ > RETREAT_OPEN_MIN and abs(deg) >= 90.0:
+        return float(deg), 'depth'
+    return TURN_DEG, 'fixed'
 
 
 def combat_on(ctx) -> bool:
@@ -249,7 +275,7 @@ def retreat_ready(ctx) -> bool:
 
 
 class CombatRetreat:
-    """180도 돌기 → run_ms 동안 앞으로 달리기(forward + sprint) → 180도 돌기 → settle_ms 서기. 지속형이다.
+    """180도(깊이가 트인 뒤쪽 방향을 주면 그 각, U7) 돌기 → run_ms 동안 앞으로 달리기(forward + sprint) → 돌아오기(180도, 깊이 각이면 -각) → settle_ms 서기. 지속형이다.
 
     시작할 때 이 전투의 물러나기 수를 하나 올리고 retreat_start{n}을 낸다. 전투 신호가 꺼지거나 게임 화면이 아니면 끝
     (combat_off, FAILURE), 다 하면 끝(done, SUCCESS), 입력이 거절되면 끝(refused, FAILURE). halt돼도(앞 가지에 해골이
@@ -275,11 +301,13 @@ class CombatRetreat:
         self._episode = episode
         self._spec = spec
         self._keys = [k for k in keys if k]
+        self._deg, src = _retreat_deg(ctx)
+        self._back_deg = TURN_DEG if src == 'fixed' else -self._deg      # 돌아와 적 쪽을 볼 때: 깊이 각이면 그 반대로(제자리 방향)
         self._t0 = ctx.now_ns
         self._phase = 'turn'
         self._phase_t0 = ctx.now_ns
         self._active = True
-        ctx.emit('bt', 'retreat_start', {'n': state['retreats']})
+        ctx.emit('bt', 'retreat_start', {'n': state['retreats'], 'deg': self._deg, 'src': src})
 
     def tick(self, ctx) -> Status:
         if not self._active:
@@ -289,7 +317,7 @@ class CombatRetreat:
         elapsed = (ctx.now_ns - self._phase_t0) / 1e6
         card = ctx.services.get('card')
         if self._phase == 'turn':
-            if not _send_look(ctx, look_units(card, TURN_DEG)):
+            if not _send_look(ctx, look_units(card, self._deg)):
                 return self._finish(ctx, 'refused', FAILURE)
             self._next(ctx, 'run')
         elif self._phase == 'run':
@@ -302,7 +330,7 @@ class CombatRetreat:
                     if not ctx.actuator.send(Intent('hold', key=key, ms=lease, tag='retreat')):
                         return self._finish(ctx, 'refused', FAILURE)
         elif self._phase == 'face':
-            if not _send_look(ctx, look_units(card, TURN_DEG)):
+            if not _send_look(ctx, look_units(card, self._back_deg)):
                 return self._finish(ctx, 'refused', FAILURE)
             self._next(ctx, 'settle')
         elif elapsed >= self._spec['settle_ms']:

@@ -592,7 +592,7 @@ class MarkerDistCardTest(unittest.TestCase):
     # ---------------------------------------------------------- retreat
 
     def test_retreat_events_and_keys_registered(self):
-        for kind, keys in (('weapon_draw', 'ms'), ('retreat_start', 'n'), ('retreat_end', 'reason, ms'), ('combat_hold_timeout', 'ms'),
+        for kind, keys in (('weapon_draw', 'ms'), ('retreat_start', 'n, deg, src'), ('retreat_end', 'reason, ms'), ('combat_hold_timeout', 'ms'),
                            ('heal_tap', 'n')):
             with self.subTest(kind=kind):
                 self.assertIn(kind, EVENT_KINDS)

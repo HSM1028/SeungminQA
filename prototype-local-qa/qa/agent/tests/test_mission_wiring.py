@@ -660,7 +660,8 @@ class ChevronAgentLoopTest(unittest.TestCase):
     전투 신호가 True, 체력 > 0일 때뿐이다."""
 
     def run_agent(self, combat=True, hp=lambda k: 200 if k < 10 else 150, chevron=lambda k: True, ticks=60,
-                  skull=lambda k: False, x=lambda k: 0.5, xh=None):
+                  skull=lambda k: False, x=lambda k: 0.5, xh=None, cues=None):
+        """cues가 있으면 매 틱 전에 bb에 깊이 view와 R3 키를 쓴다(그 틱 시각 프레임, {'front_blocked', 'side_open_left', 'side_open_right'})."""
         state = {'k': 0}
 
         def fake(image):
@@ -680,6 +681,10 @@ class ChevronAgentLoopTest(unittest.TestCase):
         self.per_tick = []
         for _ in range(ticks):
             n = len(game.intents)
+            if cues is not None:
+                agent.bb.set('view', {'t_ns': clock()})
+                for key, value in cues.items():
+                    agent.bb.set(key, value)
             agent.tick()
             clock.advance(100)
             game.step()
@@ -737,6 +742,26 @@ class ChevronAgentLoopTest(unittest.TestCase):
         self.assertEqual({i.key for i in sent if i.tag == 'relocate' and i.kind == 'hold'} - {'a', 'd', 'w'}, set())
         self.assertFalse(any(i.tag in ('route', 'detour', 'sprint', 'forward') for i in sent))   # 경로 걷기는 여전히 없다(U4a)
         self.assertFalse(any(k == 'retreat_start' for s, k, d in self.events))
+
+    def test_relocation_follows_the_depth_cues_in_the_loop(self):
+        # 12-05 Head U7: 같은 청록 정지 상황에서 깊이로 트인 쪽(오른쪽 d)으로 옆걸음하고, 앞이 막혔으면 w 전진 대신 옆걸음한다
+        agent, sent = self.run_agent(xh=lambda k: ('cyan', False), ticks=120,
+                                     cues={'front_blocked': False, 'side_open_left': 0.2, 'side_open_right': 0.9})
+        starts = [d for s, k, d in self.events if k == 'relocate_start']
+        self.assertGreaterEqual(len(starts), 2)
+        self.assertEqual([(d['kind'], d['key'], d['src']) for d in starts[:2]], [('strafe', 'd', 'depth'), ('advance', 'w', 'alt')])
+        self.assertEqual((starts[0]['side_l'], starts[0]['side_r'], starts[0]['front_blocked']), (0.2, 0.9, False))
+        agent, sent = self.run_agent(xh=lambda k: ('cyan', False), ticks=120,
+                                     cues={'front_blocked': True, 'side_open_left': 0.9, 'side_open_right': 0.2})
+        starts = [d for s, k, d in self.events if k == 'relocate_start']
+        self.assertGreaterEqual(len(starts), 2)
+        self.assertEqual([(d['kind'], d['key'], d['src'], d['front_blocked']) for d in starts[:2]],
+                         [('strafe', 'a', 'depth', True), ('strafe', 'a', 'depth', True)])
+        self.assertNotIn('w', {i.key for i in sent if i.tag == 'relocate'})
+        self.assertEqual(self.shots(sent), [])                                   # 쏘지 않는다
+        agent, sent = self.run_agent(xh=lambda k: ('cyan', False), ticks=120, cues={})
+        starts = [d for s, k, d in self.events if k == 'relocate_start']
+        self.assertEqual([(d['kind'], d['key'], d['src']) for d in starts[:2]], [('strafe', 'a', 'alt'), ('advance', 'w', 'alt')])   # 대조군: 신호 없음은 지금과 같다
 
     def test_red_crosshair_fires_and_does_not_relocate(self):
         agent, sent = self.run_agent(xh=lambda k: ('red', False), hp=lambda k: 200 if k % 20 else 150, ticks=120)

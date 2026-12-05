@@ -259,7 +259,8 @@ class CombatCardTest(unittest.TestCase):
                 self.assertProblem(d, f'retreat.relocate: controls.{c}.key')
 
     def test_relocate_events_registered(self):
-        for kind, keys in (('relocate_start', 'n, kind, key, bearing'), ('relocate_end', 'reason, ms, flipped')):
+        for kind, keys in (('relocate_start', 'n, kind, key, bearing, src, side_l, side_r, front_blocked'),
+                           ('relocate_end', 'reason, ms, flipped')):
             with self.subTest(kind=kind):
                 self.assertIn(kind, EVENT_KINDS)
                 self.assertEqual(EVENT_DATA[kind], keys)
