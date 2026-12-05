@@ -12,6 +12,12 @@
   한 전투에서 max_retreats번까지만 한다(끝없이 도망만 가지 않게).
   해골이 보이는데 교전 뒤 양보(yield_ms) 중이면 물러나지 않고 적을 본 채 선다(Head 12-05: 원거리 적에게 등을 보이면 피해는
   그대로이고 쏘는 시간만 준다, 상한은 27차처럼 안 보이는 적에게 맞을 때 쓴다).
+  이 전투에서 해골을 봤으면 마지막으로 본 뒤 RETREAT_SEEN_MS 안에는 물러나지 않고 선다(Head 12-05 U1). 38차 20261205-163408:
+  교전 8번이 모두 해골을 lost_ms 넘게 놓쳐(엄폐물 뒤) halted로 끝났고 0.0~0.1초 뒤 물러나기가 180도 돌아 달렸다. 적은 2~10 m
+  앞 엄폐물 뒤였고 등을 돌린 채 방벽에 막혀 회복하는 사이 근접해 왔다(목숨 2·3, HP 200→0 2.6초). 처음부터 해골을 못 본
+  전투(등 뒤·안 보이는 적)는 지금처럼 물러난다. 본 시각은 bb.combat_seen_ns(전투 시작 시각보다 뒤일 때만: 시작 때 그 값은
+  시작 시각이다)와 교전 잎의 combat_engage.last_seen_ns(전투 시작 이후) 중 늦은 것이다. 한계: 전투 첫 틱의 관측에만 해골이 있고
+  (그 틱은 무기 꺼내기 가지가 이겨 교전이 시작되지 않는다) 다음 틱에 새 프레임에서 사라지면 본 것으로 치지 않는다.
 - 전투 신호가 켜져 있는 동안 위 둘이 아니면 제자리에 선다(combat_on → noop). task_mission이 이기니 route의 follow_route·우회·
   달리기가 돌지 않는다. 해골을 못 본 채 hold_max_ms가 지나면(bb.combat_seen_ns, MissionMonitor가 쓴다) 서기를 풀어 경로·대화·
   마커 가지가 다시 돈다(전투 신호가 붙어 버리면 영영 서 있지 않게). 해골이 다시 보이면 서기로 돌아간다.
@@ -61,6 +67,7 @@ HEAL_MAX_TAPS = 2
 HEAL_AT_MS = (1500, 3000)
 HEAL_HP_FRAC = 0.6
 HEAL_GAP_MS = 2000
+RETREAT_SEEN_MS = 4000
 
 
 def _spec(ctx) -> Optional[dict]:
@@ -204,14 +211,29 @@ def tap_heal(ctx) -> Status:
     return FAILURE
 
 
+def _last_seen_ns(ctx, episode: int) -> Optional[float]:
+    """이 전투에서 해골을 마지막으로 본 시각. 본 적이 없으면 None."""
+    seen = ctx.bb.get('combat_seen_ns')
+    engage = ctx.bb.get('combat_engage')
+    times = [seen] if _finite(seen) and seen > episode else []
+    last = engage.get('last_seen_ns') if isinstance(engage, dict) else None
+    if _finite(last) and last >= episode:
+        times.append(last)
+    return max(times) if times else None
+
+
 def retreat_ready(ctx) -> bool:
-    """전투 유지 중이고(combat_on) 해골이 안 보이고(enemy_seen 거짓, enemy_engageable 거짓), 이 전투에서 빠져나가기(mission_breakaway)를
+    """전투 유지 중이고(combat_on) 해골이 안 보이고(enemy_seen 거짓, enemy_engageable 거짓), 이 전투에서 본 해골을 RETREAT_SEEN_MS 이상
+    못 봤거나 본 적이 없고, 이 전투에서 빠져나가기(mission_breakaway)를
     하지 않았고, 물러나기가 도는 중이거나 프레임이 신선하고 이 전투의 물러나기가 max_retreats번 남았다."""
     spec = _spec(ctx)
     episode = _episode(ctx)
     if spec is None or episode is None or not combat_on(ctx) or enemy_engageable(ctx):
         return False
     if _signals(ctx).get('enemy_seen') is True:                # 보이는 적에게는 등을 돌리지 않는다(양보 중이면 선다)
+        return False
+    last = _last_seen_ns(ctx, episode)                          # 방금 본 적은 엄폐물 뒤에 있다: 등을 돌리지 않고 선다(U1)
+    if last is not None and (ctx.now_ns - last) / 1e6 < RETREAT_SEEN_MS:
         return False
     ba = ctx.bb.get('combat_breakaway')                         # 빠져나간 전투에서는 돌아서 적 쪽으로 달리지 않는다(G)
     if isinstance(ba, dict) and ba.get('episode') == episode and ba.get('done'):

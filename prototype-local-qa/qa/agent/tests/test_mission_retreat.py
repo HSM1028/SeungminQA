@@ -110,6 +110,42 @@ class RetreatTest(unittest.TestCase):
         rig.bb.set('combat_seen_ns', now)                                        # 해골을 다시 보면 서기로 돌아간다
         self.assertTrue(combat_on(rig.make_ctx()))
 
+    def test_a_skull_seen_in_this_combat_holds_instead_of_retreating(self):
+        # Head 12-05 U1, 38차 20261205-163408: 엄폐물 뒤로 숨은 적을 0.6초 놓치자 180도 돌아 달렸다
+        rig = RetreatRig()
+        rig.observe(dt_ms=1000, enemy_seen=False)
+        rig.bb.set('combat_seen_ns', int(rig.t_ms * MS))                        # MissionMonitor: 지금 해골을 봤다
+        rig.observe(dt_ms=600, enemy_seen=False)
+        ctx = rig.make_ctx()
+        self.assertFalse(retreat_ready(ctx))
+        self.assertTrue(combat_on(ctx))                                          # 제자리 서기 가지가 맡는다
+        rig.observe(dt_ms=3300, enemy_seen=False)                                # 본 뒤 3.9초
+        self.assertFalse(retreat_ready(rig.make_ctx()))
+        rig.observe(dt_ms=100, enemy_seen=False)                                 # 본 뒤 4초: 물러난다
+        self.assertTrue(retreat_ready(rig.make_ctx()))
+
+    def test_never_seen_in_this_combat_still_retreats(self):
+        rig = RetreatRig()
+        rig.bb.set('combat_since_ns', 1000 * MS)
+        rig.observe(dt_ms=1000, enemy_seen=False)
+        rig.bb.set('combat_seen_ns', 1000 * MS)                                  # 전투 시작 때 MissionMonitor가 쓰는 값(시작 시각)
+        rig.observe(dt_ms=100, enemy_seen=False)
+        self.assertTrue(retreat_ready(rig.make_ctx()))
+        rig.bb.set('combat_engage', {'last_seen_ns': 300 * MS, 'yield_until_ns': None, 'shots': 0, 'reason': 'lost'})
+        self.assertTrue(retreat_ready(rig.make_ctx()))                           # 앞 전투에서 본 해골은 치지 않는다
+
+    def test_the_engage_leafs_sighting_counts_too(self):
+        # 전투 첫 틱에 해골이 보이면 combat_seen_ns가 시작 시각과 같다: 교전 잎의 last_seen_ns로 본 것을 안다
+        rig = RetreatRig()
+        rig.bb.set('combat_since_ns', 1000 * MS)
+        rig.observe(dt_ms=1000, enemy_seen=False)
+        rig.bb.set('combat_seen_ns', 1000 * MS)
+        rig.bb.set('combat_engage', {'last_seen_ns': 1000 * MS, 'yield_until_ns': None, 'shots': 1, 'reason': 'lost'})
+        rig.observe(dt_ms=1000, enemy_seen=False)                                # lost_ms(500)를 넉넉히 넘겨 이 조건만 본다
+        self.assertFalse(retreat_ready(rig.make_ctx()))
+        rig.observe(dt_ms=3000, enemy_seen=False)
+        self.assertTrue(retreat_ready(rig.make_ctx()))
+
     def test_turn_run_turn_settle(self):
         rig = RetreatRig()
         rig.observe(enemy_seen=False)

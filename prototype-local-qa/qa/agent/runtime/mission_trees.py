@@ -5,7 +5,8 @@ task_mission: 과제 가지(bb.goal.type == 'mission')의 본문. 할 일이 없
   - 전투 신호가 켜져 있고 적 해골 표시가 보이면(enemy_engageable) 잠깐 서서 겨누고 쏜다(engage_enemy, 최대 engage_ms).
     끝나면 yield_ms 동안 조건이 거짓이라 이동(prompt·마커·route)이 돈다. 발사는 이 가지에서만 나온다.
   - 카드 mission.retreat이 있으면(mission.combat과 함께) 전투 가지 앞에 무기 꺼내기(weapon_draw_pending → draw_weapon: 전투마다
-    fire_key 한 번)와 회복(heal이 있으면 heal_ready → tap_heal: 체력 숫자가 문턱 아래일 때, 못 읽으면 전투 시작 뒤 at_ms 시각에), 뒤에 물러나기(retreat_ready → combat_retreat: 겨눌 적이 없으면 180도 돌아 run_ms 달리고 다시 돌아 선다,
+    fire_key 한 번)와 회복(heal이 있으면 heal_ready → tap_heal: 체력 숫자가 문턱 아래일 때, 못 읽으면 전투 시작 뒤 at_ms 시각에), 뒤에 물러나기(retreat_ready → combat_retreat: 겨눌 적이 없으면 180도 돌아 run_ms 달리고 다시 돌아 선다, 이 전투에서 본 해골을 놓친 지
+    RETREAT_SEEN_MS 안이면 물러나지 않고 선다,
     전투마다 max_retreats번)와 전투 중 제자리 서기(combat_on → noop)를 넣는다. retreat.breakaway가 있으면 회복 뒤·교전 앞에
     빠져나가기(breakaway_ready → combat_breakaway: 같은 목표에서 전투 뒤 사망이 deaths번 이어진 뒤의 전투마다 180도 돌아 run_ms 달린다,
     mission_breakaway)를 넣는다. 전투 신호가 켜진 동안 task_mission이 이겨
