@@ -600,7 +600,7 @@ def fire_violations(ctx, cfg: dict, kind: str, *, moved: tuple = (0.0, 0.0), tur
             if not isinstance(hit, (int, float)) or not 0 <= (ctx.now_ns - hit) / 1e6 <= CHEVRON_HIT_MS:
                 out.append('hit_old')
         aims = [(signals.get(prefix + '_yaw'), signals.get(prefix + '_pitch'))]
-        i = _attach(signals, prefix + '_x', prefix + '_y', list(dets), set())
+        i = _attach(signals, prefix + '_x', prefix + '_y', list(dets), set()) if skull else None
         if i is not None:                             # 박스에 붙은 해골은 박스의 조준점을 겨눈다(§3.3)
             aims.append(dets[i][:2])
         limit = (cfg['align_deg'] if skull else min(cfg['align_deg'], CHEVRON_ALIGN_DEG)) + EPS_DEG

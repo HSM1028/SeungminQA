@@ -235,7 +235,10 @@ def _gather(ctx, dets: list) -> tuple:
         i = _attach(signals, x_name, y_name, dets, used)
         if i is not None:
             used.add(i)
+            own = (yaw, pitch)
             yaw, pitch, score, box = dets[i]
+            if src == 'weak' and _chevron_armed(ctx):
+                yaw, pitch = own                       # 쏠 수 있는 갈매기표는 기존 U3처럼 표시의 조준점을 겨눈다
         hostile = src == 'marker' or _chevron_armed(ctx)   # 갈매기표는 기존 U3 문(체력·피격·해골 없음·연속 2)을 채울 때만
         mark = threat.Seen(yaw=yaw, pitch=pitch, src=src, hostile=hostile, score=score, box=box)
         skull = mark if src == 'marker' else skull

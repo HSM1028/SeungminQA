@@ -541,6 +541,14 @@ class FireGateTest(StubBase):
         mark = self.core.inputs[-1].seen[0]
         self.assertEqual((mark.src, mark.hostile), ('weak', True))
 
+    def test_a_firing_chevron_keeps_its_own_aim_point_on_a_box(self):
+        def boxed(rig):
+            rig.bb.set('obs', with_targets(rig, [detection(1.0, 6.0)]))
+        self.chevron_shot(setup=boxed)
+        mark = self.core.inputs[-1].seen[0]
+        self.assertEqual((mark.src, mark.yaw, mark.pitch), ('weak', 0.0, 0.0))
+        self.assertIsNotNone(mark.box)
+
     def test_each_closed_gate_blocks_the_chevron_tap(self):
         cases = {
             'combat off': dict(sig={'combat': False}), 'hp unread': dict(sig={'hp': MISSING}), 'hp 0': dict(sig={'hp': 0}),
@@ -549,6 +557,7 @@ class FireGateTest(StubBase):
             'menu': dict(setup=_menu), 'stale': dict(setup=_stale), 'empty': dict(setup=_empty),
             'interval': dict(setup=_just_fired), 'pressing': dict(setup=_pressing),
             'off aim': dict(sig={'enemy_chevron_yaw': 3.0}), 'low': dict(sig={'enemy_chevron_pitch': 3.0}),
+            'skull seen': dict(sig={'enemy_seen': True, 'enemy_yaw': 20.0, 'enemy_pitch': 0.0}),
         }
         for name, case in cases.items():
             with self.subTest(gate=name):

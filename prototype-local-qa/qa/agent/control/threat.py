@@ -43,6 +43,7 @@ ASPECT = 9.0 / 16.0                    # 박스 세로 각 환산에 쓰는 화�
 RED_KEEP_MS = 250                  # 조준선 빨강이 한두 관측 깜박여도 이 시간 동안은 빨강으로 보고 다른 곳으로 돌지 않는다
 SEEK_STEP_DEG = 180.0                  # 찾기(피격·기억·마름모) 회전의 한 번 상한(조준의 max_step_deg와 따로)
 CHEVRON_ALIGN_DEG = 2.0               # 갈매기표 탭은 표시가 이 안(align_deg가 더 좁으면 그쪽)일 때만
+CHEVRON_KEEP_MS = 1000                # 갈매기표만의 적대 근거는 마지막으로 문을 채운 관측 뒤 이만큼(카드 lost_ms 언저리)
 MS = 1_000_000
 
 # 카드 mission.threat의 하위 절: 이름 -> (하한, 상한, Params 필드)
@@ -181,6 +182,7 @@ class _Track:
     box: Optional[tuple] = None        # 마지막 관측의 박스(세계 각)
     marker_frame: Optional[int] = None # 해골이 마지막으로 붙은 관측
     chevron_frame: Optional[int] = None  # 발사 문을 채운 갈매기표가 마지막으로 붙은 관측
+    by_chevron: bool = False           # 적대 근거가 갈매기표뿐이다: 곧 풀리고, 화면 밖 찾기·옆걸음의 근거가 아니다
     aimed_ns: int = 0                  # 적대 확인 없이 겨눈 누적 시간
     ignore_until_ns: Optional[int] = None
 
@@ -359,6 +361,8 @@ class ThreatCore:
     def _expire(self, now: int, events: list) -> None:
         """memory_ms 넘게 못 본 트랙을 지운다. 무시 중인 트랙은 무시가 끝날 때까지 둔다."""
         for t in list(self._tracks.values()):
+            if t.by_chevron and _since_ms(now, t.hostile_ns) > CHEVRON_KEEP_MS:
+                t.hostile_ns, t.by_chevron = None, False
             if _since_ms(now, t.last_seen_ns) <= self.params.memory_ms or self._ignored(t, now):
                 continue
             if t.id == self._cur:
@@ -407,7 +411,9 @@ class ThreatCore:
                 if pitch is not None:
                     t.marker_frame = inp.frame_id
             elif s.src == 'weak' and s.hostile is True:
-                self._mark_hostile(t, now)
+                if t.hostile_ns is None or t.by_chevron:     # 해골·빨강의 적대는 갈매기표가 늘리지 않는다
+                    self._mark_hostile(t, now)
+                    t.by_chevron = True
                 if pitch is not None:
                     t.chevron_frame = inp.frame_id
             if t.id == self._cur and gap > UNSEEN_MS:
@@ -416,7 +422,7 @@ class ThreatCore:
 
     @staticmethod
     def _mark_hostile(t: _Track, now: int) -> None:
-        t.hostile_ns, t.aimed_ns, t.ignore_until_ns = now, 0, None
+        t.hostile_ns, t.aimed_ns, t.ignore_until_ns, t.by_chevron = now, 0, None, False
 
     def _on_red(self, inp: Inputs) -> bool:
         return inp.reticle == 'red' or (self._red_ns is not None and _since_ms(inp.now_ns, self._red_ns) <= RED_KEEP_MS)
@@ -530,7 +536,7 @@ class ThreatCore:
         visible = self._visible(t)
         if visible or abs(yaw) < self.params.hfov_deg / 2.0 - SCREEN_EDGE_DEG:
             return 'track', 'track' if visible else 'memory', yaw, _pitch_err(t, inp)
-        if t.hostile_ns is None or self._on_red(inp):
+        if t.hostile_ns is None or t.by_chevron or self._on_red(inp):
             return 'idle', '', None, None
         self._start_seek('memory', t.yaw, inp, events)
         return self._seeking(inp)
@@ -605,7 +611,8 @@ class ThreatCore:
         """적대 표적을 STRAFE_SEEN_MS 안에 본 동안 한 방향을 strafe_min_ms~strafe_max_ms 유지한다."""
         p, now = self.params, inp.now_ns
         wanted = p.strafe and not inp.rest and any(
-            t.hostile_ns is not None and _since_ms(now, t.hostile_ns) <= STRAFE_SEEN_MS for t in self._tracks.values())
+            t.hostile_ns is not None and not t.by_chevron and _since_ms(now, t.hostile_ns) <= STRAFE_SEEN_MS
+            for t in self._tracks.values())
         if not inp.blocked:
             self._flipped = False
         if not wanted:
