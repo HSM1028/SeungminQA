@@ -260,11 +260,11 @@ class DepthWithoutMapTest(unittest.TestCase):
             self.assertNotIn(name, signals)
         self.assertEqual(rig.agent.bb.get('view')['frame_id'], 20)   # 깊이는 bb.view까지 온다
 
-    def test_cyberpunk_card_turns_depth_on(self):
+    def test_cyberpunk_card_keeps_depth_off(self):
+        # 12-05 GPU 스모크: 게임과 함께 추론 p95 47.1 ms > 기준 40 ms라 절을 뺐다(44차는 깊이 없이). 다시 켤 때 이 시험을 바꾼다
         card = GameCard.load(str(Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json'))
-        cfg = card.depth()
         self.assertIsNone(card.map_config())
-        self.assertEqual((cfg['hz'], cfg['fp16'], cfg['short_side'], cfg['grid'], cfg['hfov_deg']), (5, True, 308, [16, 9], 80))
+        self.assertNotIn('depth', card.data.get('perception') or {})
         self.assertEqual(validate_card(card.data), [])
 
 
