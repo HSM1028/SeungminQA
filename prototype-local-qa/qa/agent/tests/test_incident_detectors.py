@@ -847,6 +847,13 @@ class PositionStuckTest(unittest.TestCase):
         for cut, t0 in (([belief(50, 'dead'), belief(51, 'gameplay')], 51), ([], 75)):
             ev = self.start() + walk(1, 50, lambda k: 0) + cut + walk(t0, t0 + 54, lambda k: 0)
             self.assertEqual(feed_all(self.det(), ev), [], cut)
+        ev = self.start() + walk(1, 50, lambda k: 0) + walk(50, 104, lambda k: 0)   # 끊지 않은 대조군
+        self.assertEqual(len(feed_all(self.det(), ev)), 1)
+
+    def test_input_released_stops_movement(self):
+        for keys in (['w'], 'w'):
+            ev = self.start() + [E(0.5, 'input_released', {'keys': keys, 'reason': 'release'})]
+            self.assertEqual(feed_all(self.det(), ev + walk(1, 200, lambda k: 0)), [], keys)
 
     def test_objective_reread_keeps_window(self):
         # 목표 글 OCR이 흔들려 같은 목표가 새 id로 바뀌어도 창은 이어지고, 후보는 마지막 목표를 적는다
@@ -874,7 +881,8 @@ class PositionStuckTest(unittest.TestCase):
             return out
         for ok in (None, False, {}, {'window_s': 300, 'new_scene_frac': 0.04, 'scene_bits': 10, 'move_frac': 0.2}):
             self.assertEqual(errors(ok), [], ok)
-        for bad in (True, [], {'window': 1}, {'window_s': 0}, {'scene_bits': 1.5}, {'move_frac': 2}):
+        for bad in (True, [], {'window': 1}, {'window_s': 0}, {'scene_bits': 1.5}, {'move_frac': 2},
+                    {'rearm_frac': 0.02}, {'new_scene_frac': 0.2}):
             self.assertEqual(len(errors(bad)), 1, bad)
         card = gamecard.GameCard.load(Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json')
         self.assertEqual(card.position_stuck()['window_s'], 300)

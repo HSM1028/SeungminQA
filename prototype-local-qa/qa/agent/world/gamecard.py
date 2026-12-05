@@ -142,6 +142,9 @@ def _check_transitions(trs: Any, states: Any, out: list[str]) -> None:
                 _check_step(f'{w}.macro[{j}]', step, out)
 
 
+POSITION_STUCK_KEYS = ('window_s', 'new_scene_frac', 'scene_bits', 'move_frac', 'rearm_frac', 'min_hz')
+
+
 def _check_position_stuck(spec: Any, out: list[str]) -> None:
     """rules.position_stuck(자리 끼임 사건의 문턱). 없거나 False거나 아는 키만 담은 객체."""
     if spec is None or spec is False:
@@ -161,6 +164,9 @@ def _check_position_stuck(spec: Any, out: list[str]) -> None:
                 out.append(f'{w}.{k}: 양수여야 함')
         elif not _num(v) or not 0 <= v <= 1:
             out.append(f'{w}.{k}: 0..1이어야 함')
+    new, rearm = spec.get('new_scene_frac', 0.04), spec.get('rearm_frac', 0.12)   # 탐지기 기본값과 같다
+    if _num(new) and _num(rearm) and rearm < new:
+        out.append(f'{w}.rearm_frac: new_scene_frac보다 작으면 같은 끼임을 관측마다 다시 낸다')
 
 
 def _check_rules(rules: Any, states: Any, out: list[str]) -> None:
@@ -263,7 +269,6 @@ EXPLORERS = ('sectors', 'visual')
 DEFAULT_EXPLORER = 'sectors'
 
 DEFAULT_CAMERA = {'hfov_deg': 107.5, 'vfov_deg': 75, 'eye_m': 1.6}
-POSITION_STUCK_KEYS = ('window_s', 'new_scene_frac', 'scene_bits', 'move_frac', 'rearm_frac', 'min_hz')
 """map.camera가 없을 때의 값(아레나 기준). 화각은 도, eye_m은 눈높이(미터)."""
 
 DEFAULT_NEAR_WALL = {'stop': 0.7, 'frames': 2}
