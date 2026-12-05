@@ -1147,8 +1147,8 @@ def dead_by_hp(rig, dead=True):
 
 class DeathScreenTest(unittest.TestCase):
     """38차 20261205-163408 145.2~145.8초: HP 0 확정 뒤 죽는 화면의 빨간 글리치를 해골로 읽고 2발 쐈다. 12-05 Head: 죽음 가드는
-    카드 상태 dying·death(게임 화면 아님)가 1차, 체력은 bb.hp_dead(떨어진 뒤 1초 넘게 이어진 0 읽기)만 친다(39차 291~300초 살아서
-    0·1·3·5 오독)."""
+    카드 상태 dying·death(게임 화면 아님)가 1차, 2차는 확정 체력 0 이하(hp_number 180b741 뒤 살아서 확정 0 없음)와 확정이 끊긴 때의
+    bb.hp_dead(떨어진 뒤 1초 넘게 이어진 0 읽기)."""
 
     def test_dying_state_is_never_engageable(self):
         rig = Rig()
@@ -1163,13 +1163,17 @@ class DeathScreenTest(unittest.TestCase):
         rig.observe(enemy_seen=False, enemy_cover=True, enemy_cover_yaw=20.0, hp=0)
         self.assertFalse(cover_turn_ready(rig.make_ctx()))
 
-    def test_hp_zero_alone_does_not_block(self):
-        for name, dead in (('no flag', MISSING), ('flag False', False), ('flag not True itself', 1)):
+    def test_confirmed_hp_zero_blocks(self):
+        # 12-05 Head: hp_number 180b741 뒤 살아서 확정 0은 없다(32~39차 확정 0 구간 51개 모두 사망 앞) -> hp == 0이면 닫는다
+        for hp in (0, -5, 0.0):
+            rig = Rig()
+            rig.observe(enemy_seen=True, hp=hp)
+            self.assertFalse(enemy_engageable(rig.make_ctx()), hp)
+        for name, dead in (('flag False', False), ('flag not True itself', 1)):
             with self.subTest(name):
                 rig = Rig()
-                rig.observe(enemy_seen=True, hp=0)
-                if dead is not MISSING:
-                    dead_by_hp(rig, dead)
+                rig.observe(enemy_seen=True, hp=150)
+                dead_by_hp(rig, dead)
                 self.assertTrue(enemy_engageable(rig.make_ctx()))
         for hp in (1, 200, MISSING, None):
             rig = Rig()
@@ -1223,7 +1227,8 @@ class ChevronEngageTest(unittest.TestCase):
     ZERO = {'no recent hit': {'hit_age_ms': None}, 'hit 3.1 s ago': {'hit_age_ms': CHEVRON_HIT_MS + 100},
             'hit in the future': {'hit_age_ms': -100},
             'combat off': {'combat': False}, 'combat missing': {'combat': MISSING}, 'combat not True itself': {'combat': 1},
-            'dying state': {'state': 'dying'}, 'hp missing': {'hp': MISSING}, 'hp None': {'hp': None},
+            'dying state': {'state': 'dying'}, 'hp 0': {'hp': 0}, 'hp negative': {'hp': -5},
+            'hp missing': {'hp': MISSING}, 'hp None': {'hp': None},
             'hp nan': {'hp': float('nan')}, 'one observation only': {'n': 1}, 'skull visible': {'enemy_seen': True},
             'not isolated (perception rejected)': {'enemy_chevron': False}, 'chevron missing': {'enemy_chevron': MISSING},
             'chevron not True itself': {'enemy_chevron': 1}, 'yaw nan': {'enemy_chevron_yaw': float('nan')},
@@ -1252,7 +1257,7 @@ class ChevronEngageTest(unittest.TestCase):
         self.see(rig, dt_ms=0)
         self.assertFalse(chevron_engageable(rig.make_ctx()))                     # mission.combat 절이 없으면 꺼짐
 
-    def test_dead_by_hp_never_fires_but_a_misread_zero_does(self):
+    def test_dead_by_hp_never_fires(self):
         rig = self.rig()
         self.see(rig, dt_ms=0, hp=0)
         dead_by_hp(rig)
@@ -1263,9 +1268,10 @@ class ChevronEngageTest(unittest.TestCase):
             status, sent = rig.tick()
             self.assertEqual([i for i in sent if i.kind == 'tap'], [])
         rig = self.rig()
-        self.see(rig, dt_ms=0, hp=0)                                             # 39차: 살아서 밝은 하늘 앞 0 오독(죽음 아님)
-        dead_by_hp(rig, False)
+        self.see(rig, dt_ms=0, hp=150)                                           # 확정 hp가 양수여도 bb.hp_dead 깃발만으로 닫힌다
         self.assertTrue(chevron_engageable(rig.make_ctx()))
+        dead_by_hp(rig)
+        self.assertFalse(chevron_engageable(rig.make_ctx()))
 
     def test_real_detector_output_for_non_isolated_chevrons_never_fires(self):
         # 해골 아래 갈매기표·빨간 물체 옆 갈매기표: 카드 enemy_marker로 실제 make_signals를 돌린 신호를 그대로 먹인다

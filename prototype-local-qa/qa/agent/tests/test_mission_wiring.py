@@ -417,22 +417,13 @@ class ChevronAgentLoopTest(unittest.TestCase):
             agent, sent = self.run_agent(combat=combat)
             self.assertEqual([i for i in sent if i.key in MOUSE_KEYS], [], combat)
 
-    def test_zero_lasting_over_a_second_after_a_hit_never_fires(self):
-        # 맞은 뒤 0 읽기가 1초 넘게 이어지면(죽음) 갈매기표가 보여도 쏘지 않는다. 처음 약 1초는 열려 있고 죽는 화면은 카드 상태 dying이 막는다
-        agent, sent = self.run_agent(hp=lambda k: 200 if k < 10 else (150 if k == 10 else 0), chevron=lambda k: k > 10, ticks=80)
-        fire_ticks = [k for k, tick in enumerate(self.per_tick) if self.shots(tick)]
-        self.assertTrue(fire_ticks)                                         # 열린 1초 안에는 쏜다(이 시험이 빈 발사로 통과하지 않게)
-        self.assertLessEqual(max(fire_ticks), 11 + 11)
+    def test_hp_zero_after_a_hit_never_fires(self):
+        # 맞은 바로 뒤 확정 체력 0(죽는 화면)에 갈매기표가 보여도 쏘지 않는다(12-05 Head: hp == 0이면 닫기)
+        agent, sent = self.run_agent(hp=lambda k: 200 if k < 10 else (150 if k == 10 else 0), chevron=lambda k: k > 10, ticks=60)
+        self.assertEqual(self.shots(sent), [])
         self.assertIs(agent.bb.get('hp_dead'), True)
-
-    def test_misread_zero_blips_still_fire(self):
-        # 39차 291~300초: 살아서 싸우는 중 밝은 하늘 앞에서 확정 HP가 0·1·3·5·8로 읽혔다. 짧은 0 구간(0.8초)으로는 막지 않는다:
-        # 체력 0인 관측에서도 쏜다(옛 "hp 0이면 막기"라면 0인 관측에서는 못 쏜다)
-        blips = (0, 0, 0, 0, 0, 0, 0, 0, 5)
-        hp = lambda k: 200 if k < 10 else (150 if k == 10 else blips[k % len(blips)])
-        agent, sent = self.run_agent(hp=hp, ticks=60)
-        self.assertTrue([k for k, tick in enumerate(self.per_tick) if self.shots(tick) and hp(k) == 0])
-        self.assertIsNot(agent.bb.get('hp_dead'), True)
+        agent, sent = self.run_agent(hp=lambda k: 200 if k < 10 else 150, chevron=lambda k: k > 10, ticks=60)
+        self.assertTrue(self.shots(sent))                                   # 대조: 체력만 150이면 같은 시점에 쏜다
 
     def test_hp_jitter_within_tol_is_not_a_hit(self):
         # 150 -> 148(읽기 흔들림 tol 3 안)은 피격이 아니다(리뷰 P2-2)
@@ -935,17 +926,18 @@ class CombatAgentLoopTest(unittest.TestCase):
             self.assertTrue(any(i.key == 'w' for i in sent), combat)          # 쏘지 않고 걷는다
 
     def test_hp_zero_after_a_hit_stops_firing_at_a_centred_skull(self):
-        # 38차 20261205-163408 145초: HP 0 확정 뒤 죽는 화면의 빨간 글리치를 해골로 읽고 2발 쐈다. 12-05 Head: 피격 뒤 1초 넘게
-        # 이어진 0이면 쏘지 않는다(죽는 화면 자체는 카드 상태 dying이 1차로 막는다)
+        # 38차 20261205-163408 145초: HP 0 확정 뒤 죽는 화면의 빨간 글리치를 해골로 읽고 2발 쐈다. 12-05 Head: 확정 체력 0이면
+        # 쏘지 않는다(1차는 카드 상태 dying). 확정이 끊기고 0 읽기만 이어지면 bb.hp_dead로 1초 뒤 닫힌다
+        def taps(per_tick):
+            return [k for k, tick in enumerate(per_tick) if any(i.kind == 'tap' and i.tag == 'fire' for i in tick)]
         hp = lambda k: 200 if k < 10 else (150 if k < 12 else 0)
-        per_tick = self.run_agent(True, hp=hp, hp_read=hp)
-        fire_ticks = [k for k, tick in enumerate(per_tick) if any(i.tag == 'fire' for i in tick)]
-        self.assertTrue(fire_ticks)
-        self.assertLessEqual(max(fire_ticks), 12 + 11)                      # 0 읽기 1초 넘은 뒤로는 쏘지 않는다
-        blips = (0, 0, 0, 0, 0, 0, 0, 0, 5)              # 39차 밝은 하늘 앞 오독(짧은 0): 살아 있으면 0인 관측에서도 쏜다
-        hp = lambda k: 200 if k < 10 else (150 if k < 12 else blips[k % 9])
-        per_tick = self.run_agent(True, hp=hp, hp_read=hp)
-        self.assertTrue([k for k, tick in enumerate(per_tick) if k > 40 and hp(k) == 0 and any(i.tag == 'fire' for i in tick)])
+        fired = taps(self.run_agent(True, hp=hp, hp_read=hp))
+        self.assertTrue(fired)                                              # 살아 있는 동안은 쏜다
+        self.assertLessEqual(max(fired), 11)                                # 확정 0 관측(12)부터 발사 탭 없음(떼기는 허용)
+        hp = lambda k: 200 if k < 10 else (150 if k < 12 else None)
+        fired = taps(self.run_agent(True, hp=hp, hp_read=lambda k: 200 if k < 10 else (150 if k < 12 else 0)))
+        self.assertTrue([k for k in fired if k >= 12])                      # 확정 None은 0이 아니다: 계속 쏜다
+        self.assertLessEqual(max(fired), 12 + 11)                           # 0 읽기 1초 넘은 뒤로는 쏘지 않는다
 
     def test_engagements_yield_by_standing_facing_the_enemy(self):
         # Head 12-05: 해골이 보이는 양보(yield_ms 800) 동안 물러나거나 걷지 않고 적을 본 채 선다(mission_combat_hold)
