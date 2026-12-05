@@ -1,10 +1,11 @@
 """은신(bb.stealth.active) 중 막힘·부딪힘 감시. 웅크린 걸음은 느려 화면 변화(self_motion)가 low 아래로 떨어진다
-(37차 20261205-160311 부두에서 앞으로 걷는 관측의 81%). 은신 중에는 화면 변화로 blocked·stuck을 세우지 않고,
-StuckMonitor의 place 뒷받침(카드 perception.place_stuck)만 남는다. 은신이 아니면 예전 그대로다."""
+(37차 20261205-160311 부두에서 앞으로 걷는 관측의 81%). 전투 밖 은신 중에는 화면 변화로 stuck을 세우지 않고(StuckMonitor의
+place 뒷받침, 카드 perception.place_stuck만 남는다) blocked는 낮은 문턱 STEALTH_LOW로만 세운다(벽에 붙으면 0.0008~0.0015).
+은신이 아니면 예전 그대로다."""
 import unittest
 
 from agent.contracts import Belief, Observation
-from agent.runtime.monitors import BumpMonitor, StuckMonitor, _stealth
+from agent.runtime.monitors import STEALTH_LOW, BumpMonitor, StuckMonitor, _stealth
 from agent.tests.simgame import sim_card
 from agent.world.gamecard import GameCard
 
@@ -68,12 +69,28 @@ class BumpStealthTest(unittest.TestCase):
         self.mon = BumpMonitor(card())
         self.tr = Tracker()
 
-    def run_ms(self, stealth, n=9, start=0):
-        return [self.mon.update(snap(stealth), self.tr, (start + i) * 100 * MS) for i in range(n)]
+    def run_ms(self, stealth, n=9, start=0, motion=0.0):
+        return [self.mon.update(snap(stealth, motion=motion), self.tr, (start + i) * 100 * MS) for i in range(n)]
 
     def test_slow_crouch_walk_is_not_blocked(self):
-        self.assertEqual(self.run_ms(ON), [False] * 9)
+        self.assertEqual(self.run_ms(ON, motion=0.004), [False] * 9)          # 웅크린 걸음(대개 0.003 위)
         self.assertEqual(self.mon.count, 0)
+        self.mon = BumpMonitor(card())
+        self.assertEqual(self.run_ms(None, motion=0.004), [False] * 7 + [True, True])   # 은신이 아니면 막힘으로 본다
+
+    def test_hard_contact_in_stealth_is_blocked_after_after_ms(self):
+        # 38차 20261205-163408 80 m 방벽·수레에 붙었을 때 0.0008~0.0015. 예전(0c)에는 미니맵 막힘 약 3초까지 섰다
+        for motion in (0.0, 0.001, STEALTH_LOW - 0.0001):
+            with self.subTest(motion=motion):
+                self.mon = BumpMonitor(card())
+                self.assertEqual(self.run_ms(ON, motion=motion), [False] * 7 + [True, True])
+        self.mon = BumpMonitor(card())
+        self.assertEqual(self.run_ms(ON, motion=STEALTH_LOW), [False] * 9)
+
+    def test_a_lower_card_low_wins_in_stealth(self):
+        self.mon = BumpMonitor(card(), motion_low=0.001)
+        self.assertEqual(self.run_ms(ON, motion=0.0015), [False] * 9)
+        self.assertEqual(self.run_ms(ON, motion=0.0005, start=9), [False] * 7 + [True, True])
 
     def test_without_stealth_it_is_blocked_as_before(self):
         for stealth in (None, OFF):
@@ -86,10 +103,10 @@ class BumpStealthTest(unittest.TestCase):
         self.assertEqual([self.mon.update(snap(ON, combat=True), self.tr, i * 100 * MS) for i in range(9)], [False] * 7 + [True, True])
 
     def test_stealth_turning_on_clears_it_and_off_counts_again(self):
-        self.run_ms(None)
+        self.run_ms(None, motion=0.004)
         self.assertTrue(self.mon.blocked)
-        self.assertEqual(self.run_ms(ON, n=1, start=9), [False])
-        self.assertEqual(self.run_ms(None, n=9, start=10), [False] * 7 + [True, True])
+        self.assertEqual(self.run_ms(ON, n=1, start=9, motion=0.004), [False])
+        self.assertEqual(self.run_ms(None, n=9, start=10, motion=0.004), [False] * 7 + [True, True])
         self.assertEqual(self.mon.count, 2)
 
 
