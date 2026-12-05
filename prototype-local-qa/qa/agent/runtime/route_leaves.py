@@ -35,6 +35,11 @@ WATCH_MAX_TURN_DEG = 60.0
 """지켜보기에서 한 틱에 돌리는 최대 각도(WATCH_TURN_GAIN 참고)."""
 WATCH_GONE_MS = 1500.0
 """지켜보는 중 대상(베이지 아이콘·빨간 경보)이 처음 안 보인 때부터 이보다 오래 안 보이면 사라진 것으로 보고 끝낸다(reason gone)."""
+WATCH_STALL_MAX = 3
+"""지켜보는 중 막힘(썸네일 StallWatch)이 이 횟수째가 되면 지켜보기를 끝내고(reason stall) 평소 돌아가기로 넘긴다. 그 전에는 옆걸음으로 이어간다(R7c).
+55차(20261205-220303)에서 지켜보기 4번이 모두 막힘으로 14.0/13.6/4.8/3.8초 만에 끝났다. 경로와 위협이 둘 다 정면이라 부서진 차·콘크리트 벽에 w를 누른 채 섰다."""
+WATCH_SIDESTEP_MS = 1500.0
+"""지켜보는 중 막혔을 때 옆걸음(왼쪽·오른쪽 키 하나만 hold)을 하는 시간(관측 시각. WATCH_STALL_MAX 참고)."""
 BEHIND_DEG = 150.0
 """이보다 크면 경로가 등 뒤다. +/-180 근처에서 부호가 틀마다 바뀌어 좌우로 흔들리지 않게 직전 회전 방향을 지킨다."""
 JUMP_DEG = 35.0
@@ -572,7 +577,10 @@ class FollowMinimapRoute:
     (카드 controls forward·back·left·right. 합쳐질 수 있다. 달리기는 하지 않는다). 원하는 키는 HOLD_LEASE_MS로 hold, 눌렀다가 더는 원하지 않는 키는 release한다
     (tag forward·back·left·right). 경로가 안 보이는 관측은 이 잎 맨 앞의 검사가 FAILURE로 거르므로(halt와 같게 끝: halted) 거기까지 오지 않는다.
     지켜보는 중 막힘: 깊이 빠른 막힘·깊이 거르기는 끄고, 썸네일 StallWatch만 걷는 키가 하나라도 눌려 있을 때 돈다. 막힘이 나면 reason stall로 끝내고 평소 돌아가기를 시작한다.
-    같은 관측의 틱은 눌린 키를 hold만 갱신한다. 끝(사건 bt/route_watch_end(reason, ms, turns). reason: combat|gone|far|max|stall|halted): 키를 모두 떼고,
+    (R7c) 단 지켜보기 한 번에 막힘이 WATCH_STALL_MAX(3)번째가 되기 전까지는 끝내지 않고 WATCH_SIDESTEP_MS(1500 ms) 동안 옆걸음을 한다(사건 bt/route_watch_sidestep(n, side, src)):
+    왼쪽·오른쪽 키 하나만 hold하고(앞·뒤는 뗀다. 대상을 보려고 도는 것은 그대로다) 깊이 side_open이 신선하게 갈리면 트인 쪽(src depth), 아니면 눌려 있던 옆키의 반대쪽, 그것도 없으면
+    직전 옆걸음의 반대쪽(src flip), 처음이면 오른쪽(src default). 끝나면(관측 시각. 시각이 거꾸로 가면 취소) 평소 키로 돌아가고(대상이 없는 관측이면 그 관측만 경로 키를 돌지 않은 채 hold, 그 뒤는 누른 키 유지) StallWatch는 옆걸음 중에도 계속 센다. 카드 controls에 left·right가 없으면 옆걸음은 제자리에 서는 것이다(사이버펑크 카드에는 a·d가 있다).
+    같은 관측의 틱은 눌린 키를 hold만 갱신한다. 끝(사건 bt/route_watch_end(reason, ms, turns, stalls). reason: combat|gone|far|max|stall|halted): 키를 모두 떼고,
     R7 쿨다운을 끝난 시각부터 다시 세고, RouteSteer 기억을 놓는다. halt·_stop·입력 거절은 halted. 지켜보는 동안에는 SUCCESS로 끝내지 않는다(RUNNING).
     벽 훑기(R9. 카드 perception.minimap_route.scan {near_m, marker_deg, offsets_deg, walk_ms, max_ms}가 있고 detour도 있을 때만. 없으면 동작·사건·bb 쓰기가 그대로다):
     목표 근처에서 마커가 정면인데 벽에 막히면(돌아가기를 시작할 자리) 돌아가기 걸음 대신 입구를 찾는다(54차 20261205-215246 256–298초: 목표 10 m, 마커 정면 벽 뒤,
@@ -624,7 +632,7 @@ class FollowMinimapRoute:
         self._th_hold: Optional[dict] = None          # 진행 중인 위협 아이콘 멈춤(t0_ns: 시작한 관측 시각)
         self._th_cool_ns: Optional[int] = None        # 마지막 멈춤이 끝난 시각(start·halt를 거쳐도 남긴다)
         self._th_watch: Optional[dict] = None         # 카드 threat.watch(없으면 None: 지켜보기를 하지 않는다)
-        self._wt: Optional[dict] = None               # 진행 중인 지켜보기(t0_ns, turns, missing_ns)
+        self._wt: Optional[dict] = None               # 진행 중인 지켜보기(t0_ns, turns, missing_ns, 막힘 stalls와 옆걸음 side_*·last_side)
         self._wt_keys: dict[str, str] = {}            # 지켜보기가 눌러 둔 키(tag -> key)
         self._wk: dict[str, Optional[str]] = {}       # 지켜보기가 쓰는 카드 조작 키(forward·back·left·right. start가 채운다)
         self._sc_cfg: Optional[dict] = None           # 카드 scan(없거나 detour가 없으면 None: 벽 훑기를 하지 않는다)
@@ -1085,7 +1093,8 @@ class FollowMinimapRoute:
 
     def _watch_start(self, ctx, t_ns: int, signals) -> None:
         """지켜보기를 시작한다(달리기는 뗀다). 지금 대상을 사건 bt/route_watch_start에 싣는다."""
-        self._wt = {'t0_ns': t_ns, 'turns': 0, 'missing_ns': None}
+        self._wt = {'t0_ns': t_ns, 'turns': 0, 'missing_ns': None, 'stalls': 0, 'side_t0_ns': None, 'side_until_ns': None,
+                    'side_tag': None, 'last_side': None}
         if self._sprint is not None:
             ctx.actuator.send(Intent('release', key=self._sprint, tag='sprint'))
         target = self._watch_target(signals)
@@ -1101,6 +1110,9 @@ class FollowMinimapRoute:
             self._watch_end(ctx, 'combat', t)
             return RUNNING
         target = self._watch_target(signals)
+        was_side = wt['side_tag'] is not None
+        side = self._watch_side(wt, t)                               # 옆걸음 중이면 그 키(아니면 None)
+        side_over = was_side and side is None                        # 이 관측에서 옆걸음이 끝났다(만료·시각 역행)
         over = not 0 <= (t - wt['t0_ns']) / 1e6 <= wc['max_ms']     # 관측 시각이 거꾸로 가면 끝낸다(R7 멈춤의 hold_ms와 같다)
         if target is None:
             if wt['missing_ns'] is None or wt['missing_ns'] > t:       # 거꾸로 간 시각이면 지금부터 다시 센다
@@ -1111,7 +1123,13 @@ class FollowMinimapRoute:
             if over:
                 self._watch_end(ctx, 'max', t)
                 return None
-            ok = self._watch_hold(ctx, tuple(self._wt_keys))     # 대상을 놓친 동안은 누른 키를 그대로 두고 돌지 않는다
+            if side is not None:                                 # 대상을 놓친 동안은 누른 키(옆걸음이면 옆키)를 그대로 두고 돌지 않는다
+                keys = (side,)
+            elif side_over:                                      # 옆걸음이 끝난 관측은 옆키를 버리고 경로 키(돌지 않았으니 보정 없음)로
+                keys = self._watch_wanted(_wrap(route_bearing))
+            else:
+                keys = tuple(self._wt_keys)
+            ok = self._watch_hold(ctx, keys)
         else:
             wt['missing_ns'] = None
             bearing, dist, _ = target
@@ -1129,18 +1147,59 @@ class FollowMinimapRoute:
                 ok = ctx.actuator.send(Intent('move', dx=dx, tag='watch'))
                 wt['turns'] += 1
             if ok:
-                ok = self._watch_hold(ctx, self._watch_wanted(_wrap(route_bearing - turn)))
+                ok = self._watch_hold(ctx, self._watch_wanted(_wrap(route_bearing - turn)) if side is None else (side,))
         if not ok:
-            self._watch_end(ctx, 'halted', t)
-            self._release(ctx)
-            return FAILURE
+            return self._watch_fail(ctx, t)
         if self._sw_on:
             hit = self._sw.update(t, signals.get('route_thumb'), bool(self._wt_keys))
             if hit is not None:
                 ctx.emit('bt', 'route_stall', {'ms': hit['ms'], 'diff': hit['diff'], 'src': 'thumb'})
-                self._watch_end(ctx, 'stall', t)
-                self._stall = True
-                return None
+                wt['stalls'] += 1
+                if wt['stalls'] >= WATCH_STALL_MAX:
+                    self._watch_end(ctx, 'stall', t)
+                    self._stall = True
+                    return None
+                return self._watch_sidestep(ctx, wt, t)
+        return RUNNING
+
+    def _watch_fail(self, ctx, t_ns: int) -> Status:
+        """입력이 거절됐다: halted로 끝내고 키를 모두 뗀다."""
+        self._watch_end(ctx, 'halted', t_ns)
+        self._release(ctx)
+        return FAILURE
+
+    @staticmethod
+    def _watch_side(wt: dict, t_ns: int) -> Optional[str]:
+        """진행 중인 옆걸음의 키 이름('left'·'right'). 없거나 끝났거나(t >= side_until_ns) 시각이 거꾸로 갔으면(t < side_t0_ns) 기억을 놓고 None."""
+        tag = wt['side_tag']
+        if tag is None:
+            return None
+        if wt['side_t0_ns'] <= t_ns < wt['side_until_ns']:
+            return tag
+        wt['side_tag'] = wt['side_t0_ns'] = wt['side_until_ns'] = None
+        return None
+
+    def _watch_sidestep(self, ctx, wt: dict, t_ns: int) -> Status:
+        """막힌 지켜보기를 끝내지 않고 WATCH_SIDESTEP_MS 동안 옆키 하나만 hold한다(R7c). 쪽: 깊이 side_open(src depth) > 눌려 있던 옆키의 반대(flip)
+        > 직전 옆걸음의 반대(flip) > 오른쪽(default). 키는 이 틱에 바로 바꾼다(거절되면 halted)."""
+        side, src = self._depth_side(ctx), 'depth'
+        if side is None:
+            if 'right' in self._wt_keys:
+                side, src = -1, 'flip'
+            elif 'left' in self._wt_keys:
+                side, src = 1, 'flip'
+            elif wt['last_side'] is not None:
+                side, src = -wt['last_side'], 'flip'
+            else:
+                side, src = 1, 'default'
+        ctx.emit('bt', 'route_watch_sidestep', {'n': wt['stalls'], 'side': side, 'src': src})
+        wt['side_tag'] = tag = 'right' if side > 0 else 'left'
+        wt['side_t0_ns'] = t_ns
+        wt['side_until_ns'] = t_ns + WATCH_SIDESTEP_MS * 1e6
+        wt['last_side'] = side
+        self._sw.reset()
+        if not self._watch_hold(ctx, (tag,)):
+            return self._watch_fail(ctx, t_ns)
         return RUNNING
 
     @staticmethod
@@ -1186,7 +1245,8 @@ class FollowMinimapRoute:
         steer._set = ()
         steer._cand = []
         steer._end_episode()
-        ctx.emit('bt', 'route_watch_end', {'reason': reason, 'ms': round((t_ns - wt['t0_ns']) / 1e6), 'turns': wt['turns']})
+        ctx.emit('bt', 'route_watch_end', {'reason': reason, 'ms': round((t_ns - wt['t0_ns']) / 1e6), 'turns': wt['turns'],
+                                           'stalls': wt['stalls']})
 
     def _watch_release(self, ctx) -> None:
         """지켜보며 누른 키를 모두 뗀다."""
