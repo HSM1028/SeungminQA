@@ -533,7 +533,24 @@
       ],
       "on_frames": 3,
       "off_frames": 10,
-      "note": "미니맵 아래 띠: 평상시 초록 AREA: SAFE, 전투 중 빨강 COMBAT. 12-05 실측: 수집 20261204-000857에서 빨강 비율 0.3 초과 구간이 122~178, 314~353, 836~843초(라벨 메모의 전투와 일치), 6차 실행 20261204-154749(전투 없음) 565장 중 0장. 띠가 없는 곳(지하 일부)에서는 거짓"
+      "banner": {
+        "ref_size": [
+          1280,
+          720
+        ],
+        "search_px": [
+          1090,
+          164,
+          1234,
+          200
+        ],
+        "hostile_template": "templates/minimap_area_hostile.png",
+        "combat_template": "templates/minimap_combat.png",
+        "match_min": 0.55,
+        "margin": 0.1,
+        "hostile_max_frac": 0.62
+      },
+      "note": "미니맵 아래 띠: 평상시 초록 AREA: SAFE, 전투 중 빨강 COMBAT. 12-05 실측: 수집 20261204-000857에서 빨강 비율 0.3 초과 구간이 122~178, 314~353, 836~843초(라벨 메모의 전투와 일치), 6차 실행 20261204-154749(전투 없음) 565장 중 0장. 띠가 없는 곳(지하 일부)에서는 거짓. 12-06: 전투가 아닌 적대 구역의 빨강 AREA: HOSTILE도 비율이 0.54~0.57이라 banner가 띠 글자를 템플릿으로 읽어 hostile이면 combat을 바로 끈다(영역은 agent.spikes.esc_once와 같고 문턱은 따로 정했다. 54~65차 저장 프레임 31615장: 빨강 비율은 HOSTILE 0.54~0.57, COMBAT 중앙 0.74. 일치 0.55·차 0.1에서 hostile로 읽은 1778장은 모두 비율 0.57 이하이고 COMBAT 띠를 hostile로 읽은 것은 없다. hostile_max_frac 0.62 이상이면 hostile 글자로 인정하지 않는다)"
     },
     "enemy_marker": {
       "ranges": [

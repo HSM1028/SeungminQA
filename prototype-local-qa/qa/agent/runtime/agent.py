@@ -288,7 +288,7 @@ class Agent:
             extra_signals = [quest_marker.make_signals(marker_spec), *(extra_signals or [])]
         if combat_spec is not None:
             from agent.perception import combat_hud
-            extra_signals = [combat_hud.make_signals(combat_spec), *(extra_signals or [])]
+            extra_signals = [combat_hud.make_signals(combat_spec, base_dir=card.base_dir), *(extra_signals or [])]
         if enemy_spec is not None:
             from agent.perception import enemy_marker
             extra_signals = [enemy_marker.make_signals(enemy_spec), *(extra_signals or [])]
