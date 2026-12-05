@@ -27,6 +27,8 @@ MARKER_ALIGN_DEG이면 그쪽으로 먼저 돈다(리뷰 P2: 마커도 경로도
 (카드 dying·death는 게임 화면이 아니다) 체력으로 죽지 않았을 때(_hp_dead)만 누르고, 아니면 끝내며 누른 키를 뗀다.
 블랙보드(이 잎만 쓴다): bb['combat_relocate'] {'episode': int, 'n': int(끝난 옮기기 수), 'strafes': int, 'running': bool, 'last_end_ns': int|None}.
 episode가 지금 전투와 다르면 0부터 센다. running인 동안 relocate_ready는 진척·프레임 신선도를 다시 보지 않는다.
+U8c(12-06 Head): 우리가 웅크린 지 mission.crouch.hold_move_ms 안이면 새로 시작하지 않는다(mission_crouch.holds_move: 63차에 웅크리고 2초 뒤
+옮기기가 일으켜 세우기를 되풀이했다). 돌파(bb['breakthrough'], mission_combat.breaking_through, R17) 중에는 시작하지도 잇지도 않는다.
 R9(12-05 Head, 54차): route 벽 훑기 중(bb.route_scan_active True, bb.route_scan_until_ns가 정수면 now 이하)이고 마지막 hit_turn 돌기(bb.combat_hit_turn.t_ns) 뒤 카드 hit_turn.hold_ms 안이면
 relocate_ready는 시작하지 않는다(거짓, mission_hitturn.scan_hold. 훑기 중 판정은 until도 본다(_route_scanning). 절이 없으면 이 문은 없다). 이미 running이면 그대로다.
 U7(12-05 Head, 깊이 신호: perception.depth.depth_cues. 낡았거나 없으면 값이 None이고 아래는 하나도 일어나지 않아 동작이 그대로다):
@@ -50,8 +52,9 @@ from typing import Any, Optional
 from agent.contracts import Intent, Status
 from agent.perception.depth import depth_cues
 from agent.runtime.leaves import _key, _send_look, look_units
-from agent.runtime.mission_combat import _ammo_empty, _can_fire, _config, _finite, _frame_fresh, _hp_dead, _signals
-from agent.runtime.mission_crouch import stand_before_move
+from agent.runtime.mission_combat import (_ammo_empty, _can_fire, _config, _finite, _frame_fresh, _hp_dead, _signals,
+                                          breaking_through)
+from agent.runtime.mission_crouch import holds_move, stand_before_move
 from agent.runtime.mission_hitturn import _spec as _hit_spec, scan_hold
 from agent.runtime.mission_retreat import LEASE_MS, _episode, _spec, combat_on
 
@@ -123,14 +126,15 @@ def _target_ahead(ctx, idle_ms: float, stall_ms: float) -> bool:
 
 
 def relocate_ready(ctx) -> bool:
-    """전투 유지 중이고(combat_on) 체력으로 죽지 않았고, 옮기는 중이거나 프레임이 신선하고 진척이 stall_ms 동안 없었다."""
+    """전투 유지 중이고(combat_on) 체력으로 죽지 않았고 돌파 중이 아니고, 옮기는 중이거나 프레임이 신선하고 진척이 stall_ms 동안 없었고
+    방금 웅크린 것(holds_move)이 아니다."""
     relocate, episode = _relocate_spec(ctx), _episode(ctx)
-    if relocate is None or episode is None or not combat_on(ctx) or _hp_dead(ctx):
+    if relocate is None or episode is None or not combat_on(ctx) or _hp_dead(ctx) or breaking_through(ctx):
         return False
     state = _state(ctx, episode)
     if state.get('running'):
         return True
-    if scan_hold(ctx):                                    # route 훑기 중 마지막 hit_turn 돌기 뒤 hold_ms 안(R9)
+    if scan_hold(ctx) or holds_move(ctx):                 # route 훑기 중 마지막 hit_turn 돌기 뒤 hold_ms 안(R9), 방금 웅크림(U8c)
         return False
     if not _frame_fresh(ctx):
         return False

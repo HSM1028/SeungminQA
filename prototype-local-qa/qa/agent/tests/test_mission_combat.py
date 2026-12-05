@@ -989,7 +989,7 @@ class HaltTest(unittest.TestCase):
         self.assertEqual(rig.state()['reason'], 'halted')
         end = rig.kinds('engage_end')
         self.assertEqual(len(end), 1)
-        self.assertEqual(end[0][2], {'ms': 150, 'shots': 1, 'reason': 'halted'})
+        self.assertEqual(end[0][2], {'ms': 150, 'shots': 1, 'reason': 'halted', 'by': 'preempted'})   # 가드는 열려 있었다
         rig.observe()
         self.assertFalse(rig.cond())                              # halt도 양보를 둔다
 

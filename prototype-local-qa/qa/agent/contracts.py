@@ -142,7 +142,7 @@ EVENT_DATA = {
     'combat_start': 'frac',                                # MissionMonitor(src mission). frac는 첫 check의 비율
     'combat_end': 'ms',                                    # 전투가 이어진 시간
     'engage_start': 'yaw, pitch, count',                   # engage_enemy가 교전을 시작했다(src bt). yaw·pitch는 도, count는 보인 적 수
-    'engage_end': 'ms, shots, reason',                     # reason: budget|lost|combat_off|refused|halted (src bt)
+    'engage_end': 'ms, shots, reason, by',                 # reason: budget|lost|combat_off|refused|halted|cyan (src bt). by는 halted일 때만: 닫힌 가드 절 이름 또는 preempted(mission_combat)
     'route_bias_set': 'id, src, deg, reason, m, ref_m',    # DistBias(src mission)가 bb.route_bias를 냈다. reason: closer(deg 0, 계속)|farther(deg 180, 돌아서기). m은 확정 거리, ref_m은 직전 기준
     'loop_heading_set': 'id, deg, offset, marker_bearing, m, start_m',  # LoopHeading(src mission)이 heading 편향을 보냈다(ack 전). deg는 마커 방위+offset, m은 확정 거리, start_m은 고리의 첫 끝 거리
     'loop_heading_result': 'id, ok, reason, m',            # ok True면 reason closer(에피소드 최저보다 step_m 작아짐). False면 end|farther|timeout|unacked(max_resend번 보내도 route 잎이 받아들이지 않음)|interrupted(max_interrupts번 넘게 중단)
