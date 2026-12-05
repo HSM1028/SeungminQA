@@ -28,6 +28,13 @@ TURN_DEADZONE_DEG = 4.0
 TURN_GAIN = 0.5
 """남은 각도의 몇 할을 한 틱에 돌리는가. 캡처 지연 동안 같은 보정을 겹쳐 보내 지나치는 것을 줄인다."""
 MAX_TURN_DEG = 30.0
+WATCH_TURN_GAIN = 1.0
+"""지켜보기(R7b)에서 남은 방위의 몇 할을 한 틱에 돌리는가. 경로 조향의 TURN_GAIN 0.5·MAX_TURN_DEG 30은 느려 위협을 정면에 못 둔 채 전투가 났다
+(39–51차 재생, 전투로 끝난 지켜보기 28번 가운데 전투 때 위협이 정면인 것: 0.5/30도 17번, 1.0/60도 26번. 정면 ±30도 안에 있던 시간 75.6% → 79.9%)."""
+WATCH_MAX_TURN_DEG = 60.0
+"""지켜보기에서 한 틱에 돌리는 최대 각도(WATCH_TURN_GAIN 참고)."""
+WATCH_GONE_MS = 1500.0
+"""지켜보는 중 대상(베이지 아이콘·빨간 경보)이 처음 안 보인 때부터 이보다 오래 안 보이면 사라진 것으로 보고 끝낸다(reason gone)."""
 BEHIND_DEG = 150.0
 """이보다 크면 경로가 등 뒤다. +/-180 근처에서 부호가 틀마다 바뀌어 좌우로 흔들리지 않게 직전 회전 방향을 지킨다."""
 JUMP_DEG = 35.0
@@ -538,6 +545,18 @@ class FollowMinimapRoute:
     끝내고 그 틱은 아무것도 보내지 않는다, halt·경로를 잃음·gameplay가 아닌 관측·입력 거절이면 reason halted(사건 bt/route_threat_hold_end(reason, ms), 한 번만).
     쿨다운: 멈춤이 끝난 뒤(어떤 reason이든) cooldown_ms(관측 시각) 동안은 새로 멈추지 않는다(아이콘 한 무리를 한 목숨에 한 번만 멈추려는 것). start·halt를 거쳐도 남긴다.
     멈춰 있는 동안에는 SUCCESS로 끝내지 않는다(RUNNING).
+    지켜보기(R7b. 카드 threat.watch {face_deg, exit_px, max_ms}가 있을 때만. 없으면 위 R7의 동작이 그대로고 사건·bb 쓰기도 늘지 않는다): 멈춤이 reason timeout으로 끝나면
+    (combat·halted로 끝났으면 아니다) 같은 관측부터 지켜보기가 시작된다(사건 bt/route_watch_start(bearing, dist, alert). 대상은 베이지 아이콘 threat_icon_*과
+    빨간 경보 threat_alert_*(카드에 threat.alert가 있을 때만 신호가 온다) 중 가까운 것이고 alert는 빨간 쪽이 가까울 때 True. 둘 다 없으면 bearing·dist None).
+    새 관측마다 RouteSteer·돌아가기·깊이 빠른 막힘·깊이 거르기보다 먼저 이것을 본다: combat True면 끝(reason combat)내고 키를 떼고 그 틱은 아무것도 보내지 않는다.
+    대상이 없으면 처음 없어진 때부터 1500 ms가 넘어야 끝(gone), 그 전에는 눌린 키를 유지하고 돌지 않는다. 대상 거리 > exit_px면 far, 시작 뒤 max_ms 초과면 max.
+    |방위| > face_deg면 마우스를 clamp(방위 * WATCH_TURN_GAIN, +/-WATCH_MAX_TURN_DEG)도 돌려(tag 'watch') 대상을 정면으로 당긴다(아니면 돌지 않는다).
+    걷기: r = wrap(route_bearing - 이번에 돌린 각)로 |r| < 67.5면 앞, |r| > 112.5면 뒤, 22.5 < r < 157.5면 오른쪽, -157.5 < r < -22.5면 왼쪽
+    (카드 controls forward·back·left·right. 합쳐질 수 있다. 달리기는 하지 않는다). 원하는 키는 HOLD_LEASE_MS로 hold, 눌렀다가 더는 원하지 않는 키는 release한다
+    (tag forward·back·left·right). 경로가 안 보이는 관측은 이 잎 맨 앞의 검사가 FAILURE로 거르므로(halt와 같게 끝: halted) 거기까지 오지 않는다.
+    지켜보는 중 막힘: 깊이 빠른 막힘·깊이 거르기는 끄고, 썸네일 StallWatch만 걷는 키가 하나라도 눌려 있을 때 돈다. 막힘이 나면 reason stall로 끝내고 평소 돌아가기를 시작한다.
+    같은 관측의 틱은 눌린 키를 hold만 갱신한다. 끝(사건 bt/route_watch_end(reason, ms, turns). reason: combat|gone|far|max|stall|halted): 키를 모두 떼고,
+    R7 쿨다운을 끝난 시각부터 다시 세고, RouteSteer 기억을 놓는다. halt·_stop·입력 거절은 halted. 지켜보는 동안에는 SUCCESS로 끝내지 않는다(RUNNING).
     """
 
     def __init__(self, ms: float = 20_000) -> None:
@@ -571,6 +590,10 @@ class FollowMinimapRoute:
         self._th: Optional[dict] = None               # 카드 perception.minimap_route.threat(없으면 None: 멈춰 서기를 하지 않는다)
         self._th_hold: Optional[dict] = None          # 진행 중인 위협 아이콘 멈춤(t0_ns: 시작한 관측 시각)
         self._th_cool_ns: Optional[int] = None        # 마지막 멈춤이 끝난 시각(start·halt를 거쳐도 남긴다)
+        self._th_watch: Optional[dict] = None         # 카드 threat.watch(없으면 None: 지켜보기를 하지 않는다)
+        self._wt: Optional[dict] = None               # 진행 중인 지켜보기(t0_ns, turns, missing_ns)
+        self._wt_keys: dict[str, str] = {}            # 지켜보기가 눌러 둔 키(tag -> key)
+        self._wk: dict[str, Optional[str]] = {}       # 지켜보기가 쓰는 카드 조작 키(forward·back·left·right. start가 채운다)
         self._yaw_ref: Optional[int] = None           # 잎 자신의 회전을 흡수한 look_dx_total(남이 보낸 look만 그 뒤에 남는다)
         self._resumed = False                         # start·halt 뒤 첫 gameplay 관측을 기다린다
         self._yaw_ext = False                         # 이번 틱에서 남의 look(ext)을 재서 썼다
@@ -603,6 +626,9 @@ class FollowMinimapRoute:
             self._sw.configure(*(stall[k] for k in ('lag_ms', 'still_max', 'stall_ms')))
         threat = spec.get('threat')
         self._th = {k: float(threat[k]) for k in ('hold_px', 'front_deg', 'hold_ms', 'face_deadzone_deg', 'cooldown_ms')} if threat else None
+        watch = threat.get('watch') if threat else None
+        self._th_watch = {k: float(watch[k]) for k in ('face_deg', 'exit_px', 'max_ms')} if watch else None
+        self._wk = {tag: _key(ctx, tag) for tag in ('forward', 'back', 'left', 'right')} if self._th_watch else {}
         look = ctx.services['card'].control('look') or {}
         self._upd = look.get('units_per_degree') or DEFAULT_LOOK / 45
         self._resumed = True
@@ -652,12 +678,16 @@ class FollowMinimapRoute:
             self._hist.append((obs.t_ns, float(bearing), branches, yaw_total))
             while (obs.t_ns - self._hist[0][0]) / 1e6 > HISTORY_MS:
                 self._hist.popleft()
-            if self._th is not None and self._threat_gate(ctx, obs, signals):     # 위협 아이콘 앞에서 멈춰 서 있다(다른 것은 하지 않는다)
+            if self._th is not None and self._wt is None and self._threat_gate(ctx, obs, signals):     # 위협 아이콘 앞에서 멈춰 서 있다(다른 것은 하지 않는다)
                 if not self._threat_step(ctx, signals):
                     self._threat_end(ctx, 'halted', obs.t_ns)
                     self._release(ctx)
                     return FAILURE
                 return self._running(ctx)
+            if self._wt is not None:                             # 지켜보는 중(끝나지 않은 틱은 여기서 마친다. 끝난 관측은 평소대로 이어간다)
+                status = self._watch_tick(ctx, obs, signals, float(bearing))
+                if status is not None:
+                    return status
             if self._sw_on:
                 walking = self._walk is not None and self._walk[0] and self._dt_phase is None
                 hit = self._sw.update(obs.t_ns, signals.get('route_thumb'), walking)
@@ -702,6 +732,12 @@ class FollowMinimapRoute:
                                                         'held_ms': round(self._steer.last_end_held_ms)})
         elif self._th_hold is not None:                              # 같은 관측: 멈춰 선 채 기다린다(보낼 것이 없다)
             return self._running(ctx)
+        elif self._wt is not None:                                   # 같은 관측: 지켜보며 누른 키의 hold만 갱신한다
+            if not self._watch_hold(ctx, tuple(self._wt_keys)):
+                self._watch_end(ctx, 'halted', ctx.now_ns)
+                self._release(ctx)
+                return FAILURE
+            return RUNNING
         ok = self._detour_tick(ctx, new_frame) if self._dt_on else None     # 조향은 버리고 돌아가는 걸음을 한다
         if ok is None and steer is not None:
             _bump(stats, 'accepted')
@@ -724,6 +760,7 @@ class FollowMinimapRoute:
         self._detour_end(ctx, 'halted')
         self._heading_end(ctx, 'halted')
         self._threat_end(ctx, 'halted', ctx.now_ns)
+        self._watch_end(ctx, 'halted', ctx.now_ns)
         self._release(ctx)
         self._resumed = True
 
@@ -907,7 +944,7 @@ class FollowMinimapRoute:
         return pick if pick is not None and _diff(pick, expected) <= JUMP_DEG else None
 
     def _running(self, ctx) -> Status:
-        if self._dt_phase is not None or self._th_hold is not None:
+        if self._dt_phase is not None or self._th_hold is not None or self._wt is not None:
             return RUNNING
         return SUCCESS if (ctx.now_ns - self._t0) / 1e6 >= self.ms else RUNNING
 
@@ -932,6 +969,8 @@ class FollowMinimapRoute:
                 return True
             if not 0 <= (t - hold['t0_ns']) / 1e6 < th['hold_ms']:
                 self._threat_end(ctx, 'timeout', t)
+                if self._th_watch is not None:                 # 시간이 다 차서 끝났으면 위협 쪽을 보며 경로를 따라 걷는다(R7b)
+                    self._watch_start(ctx, t, signals)
                 return False
             return True
         icon = self._threat_icon(signals)
@@ -976,6 +1015,137 @@ class FollowMinimapRoute:
         steer._cand = []
         steer._end_episode()
         ctx.emit('bt', 'route_threat_hold_end', {'reason': reason, 'ms': round((t_ns - hold['t0_ns']) / 1e6)})
+
+    @staticmethod
+    def _alert_icon(signals) -> Optional[tuple[float, float]]:
+        """신호 threat_alert_bearing_deg·threat_alert_dist를 (방위, 거리)로. _threat_icon과 같은 검증(둘 다 bool이 아닌 유한한 수), 아니면 None."""
+        bearing, dist = signals.get('threat_alert_bearing_deg'), signals.get('threat_alert_dist')
+        for v in (bearing, dist):
+            if isinstance(v, bool) or not isinstance(v, Real) or not math.isfinite(v):
+                return None
+        return float(bearing), float(dist)
+
+    def _watch_target(self, signals) -> Optional[tuple[float, float, bool]]:
+        """베이지 아이콘과 빨간 경보 중 가까운 것의 (방위, 거리, 경보인가). 거리가 같으면 아이콘. 둘 다 없으면 None."""
+        icon, red = self._threat_icon(signals), self._alert_icon(signals)
+        if red is not None and (icon is None or red[1] < icon[1]):
+            return red[0], red[1], True
+        return None if icon is None else (icon[0], icon[1], False)
+
+    def _watch_start(self, ctx, t_ns: int, signals) -> None:
+        """지켜보기를 시작한다(달리기는 뗀다). 지금 대상을 사건 bt/route_watch_start에 싣는다."""
+        self._wt = {'t0_ns': t_ns, 'turns': 0, 'missing_ns': None}
+        if self._sprint is not None:
+            ctx.actuator.send(Intent('release', key=self._sprint, tag='sprint'))
+        target = self._watch_target(signals)
+        ctx.emit('bt', 'route_watch_start', {
+            'bearing': None if target is None else round(target[0], 1),
+            'dist': None if target is None else round(target[1], 1), 'alert': target is not None and target[2]})
+
+    def _watch_tick(self, ctx, obs, signals, route_bearing: float) -> Optional[Status]:
+        """지켜보는 중인 새 관측 한 장. 끝나지 않은 틱은 Status를 돌려주고, 끝난 틱(combat 말고)은 None이라 평소 흐름이 이 관측을 이어 받는다.
+        combat이면 끝내고 키를 떼며 이 틱은 아무것도 더 보내지 않는다. 막힘은 썸네일 StallWatch만 본다(깊이는 쓰지 않는다)."""
+        wt, wc, t = self._wt, self._th_watch, obs.t_ns
+        if signals.get('combat') is True:
+            self._watch_end(ctx, 'combat', t)
+            return RUNNING
+        target = self._watch_target(signals)
+        over = not 0 <= (t - wt['t0_ns']) / 1e6 <= wc['max_ms']     # 관측 시각이 거꾸로 가면 끝낸다(R7 멈춤의 hold_ms와 같다)
+        if target is None:
+            if wt['missing_ns'] is None or wt['missing_ns'] > t:       # 거꾸로 간 시각이면 지금부터 다시 센다
+                wt['missing_ns'] = t
+            if (t - wt['missing_ns']) / 1e6 > WATCH_GONE_MS:
+                self._watch_end(ctx, 'gone', t)
+                return None
+            if over:
+                self._watch_end(ctx, 'max', t)
+                return None
+            ok = self._watch_hold(ctx, tuple(self._wt_keys))     # 대상을 놓친 동안은 누른 키를 그대로 두고 돌지 않는다
+        else:
+            wt['missing_ns'] = None
+            bearing, dist, _ = target
+            if dist > wc['exit_px']:
+                self._watch_end(ctx, 'far', t)
+                return None
+            if over:
+                self._watch_end(ctx, 'max', t)
+                return None
+            turn = 0.0
+            ok = True
+            if abs(bearing) > wc['face_deg']:
+                turn = max(-WATCH_MAX_TURN_DEG, min(WATCH_MAX_TURN_DEG, bearing * WATCH_TURN_GAIN))
+                dx = max(-MAX_MOVE, min(MAX_MOVE, look_units(ctx.services['card'], turn)))
+                ok = ctx.actuator.send(Intent('move', dx=dx, tag='watch'))
+                wt['turns'] += 1
+            if ok:
+                ok = self._watch_hold(ctx, self._watch_wanted(_wrap(route_bearing - turn)))
+        if not ok:
+            self._watch_end(ctx, 'halted', t)
+            self._release(ctx)
+            return FAILURE
+        if self._sw_on:
+            hit = self._sw.update(t, signals.get('route_thumb'), bool(self._wt_keys))
+            if hit is not None:
+                ctx.emit('bt', 'route_stall', {'ms': hit['ms'], 'diff': hit['diff'], 'src': 'thumb'})
+                self._watch_end(ctx, 'stall', t)
+                self._stall = True
+                return None
+        return RUNNING
+
+    @staticmethod
+    def _watch_wanted(r: float) -> tuple[str, ...]:
+        """경로 방위 r(도. 오른쪽 +, 이번에 돌린 각을 뺀 것)로 누를 방향 키 이름들. 네 검사는 서로 독립이라 앞·뒤와 좌·우가 합쳐질 수 있다."""
+        out = []
+        if abs(r) < 67.5:
+            out.append('forward')
+        if abs(r) > 112.5:
+            out.append('back')
+        if 22.5 < r < 157.5:
+            out.append('right')
+        if -157.5 < r < -22.5:
+            out.append('left')
+        return tuple(out)
+
+    def _watch_hold(self, ctx, tags: tuple[str, ...]) -> bool:
+        """tags의 키만 hold하고(HOLD_LEASE_MS), 눌러 뒀지만 tags에 없는 키는 release한다. 카드에 키가 없는 조작은 건너뛴다. hold가 거절되면 False."""
+        for tag in [name for name in self._wt_keys if name not in tags]:
+            ctx.actuator.send(Intent('release', key=self._wt_keys.pop(tag), tag=tag))
+        for tag in tags:
+            key = self._wk.get(tag)
+            if key is None:
+                continue
+            self._wt_keys[tag] = key
+            self._pressed = True
+            if not ctx.actuator.send(Intent('hold', key=key, ms=HOLD_LEASE_MS, tag=tag)):
+                return False
+        return True
+
+    def _watch_end(self, ctx, reason: str, t_ns: int) -> None:
+        """지켜보기가 있으면 끝낸다: 지켜보며 누른 키를 모두 떼고, R7 쿨다운을 지금부터 다시 세고, 센 막힘 기억과 RouteSteer 기억을 놓는다(_threat_end와 같다)."""
+        wt = self._wt
+        if wt is None:
+            return
+        self._wt = None
+        self._watch_release(ctx)
+        self._th_cool_ns = t_ns
+        self._sw.reset()
+        self._fs_reset()
+        steer = self._steer
+        steer._track = steer._prev = None
+        steer._set = ()
+        steer._cand = []
+        steer._end_episode()
+        ctx.emit('bt', 'route_watch_end', {'reason': reason, 'ms': round((t_ns - wt['t0_ns']) / 1e6), 'turns': wt['turns']})
+
+    def _watch_release(self, ctx) -> None:
+        """지켜보며 누른 키를 모두 뗀다."""
+        if not self._wt_keys:
+            return
+        for tag, key in self._wt_keys.items():
+            ctx.actuator.send(Intent('release', key=key, tag=tag))
+        self._wt_keys.clear()
+        self._pressed = False
+        self._walk = None
 
     def _detour_tick(self, ctx, new_frame: bool) -> Optional[bool]:
         """돌아가는 걸음이 이번 틱을 맡으면 보내기 성공 여부를, 아니면(막히지 않았고 걸음도 없다) None을 돌려준다."""
@@ -1207,6 +1377,7 @@ class FollowMinimapRoute:
         self._fs_reset()
         self._detour_end(ctx, 'aborted')
         self._threat_end(ctx, 'halted', ctx.now_ns)
+        self._watch_end(ctx, 'halted', ctx.now_ns)
         if self._pressed:
             self._release(ctx)
         self._walk = None
@@ -1215,6 +1386,10 @@ class FollowMinimapRoute:
         for key, tag in ((self._forward, 'forward'), (self._sprint, 'sprint')):
             if key is not None:
                 ctx.actuator.send(Intent('release', key=key, tag=tag))
+        for tag, key in self._wt_keys.items():             # 지켜보기가 누른 뒤·좌·우(앞은 위에서 뗐다)
+            if tag != 'forward':
+                ctx.actuator.send(Intent('release', key=key, tag=tag))
+        self._wt_keys.clear()
         self._pressed = False
         self._walk = None
 

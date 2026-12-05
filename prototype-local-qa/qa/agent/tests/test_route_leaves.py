@@ -9,6 +9,7 @@ from agent.runtime.leaves import look_units
 from agent.runtime.route_leaves import (END_HOLD_MS, FAST_MAX, FAST_WINDOW_MS, LOOK_SETTLE_MS, MARKER_WALK_MS, MATCH_DEG,
                                         MAX_SHIFT_DEG, REANCHOR_DEG, RESYNC_MS, SWITCH_N, YAW_MEMORY_MS, FollowMinimapRoute, RouteDetour, RouteSteer, StallWatch,
                                         _diff, register_route_leaves, thumb_diff)
+from agent.runtime.route_leaves import WATCH_GONE_MS, WATCH_MAX_TURN_DEG, WATCH_TURN_GAIN
 from agent.tests.simgame import sim_card
 from agent.world.gamecard import GameCard
 
@@ -3378,6 +3379,492 @@ class ThreatHoldTest(unittest.TestCase):
 
     def test_event_kinds_and_fields_are_documented(self):
         for kind, keys in (('route_threat_hold', {'bearing', 'dist'}), ('route_threat_hold_end', {'reason', 'ms'})):
+            self.assertIn(kind, EVENT_KINDS)
+            self.assertEqual({k.strip() for k in EVENT_DATA[kind].split(',')}, keys)
+
+
+WATCH_CFG = {'face_deg': 30, 'exit_px': 70, 'max_ms': 30000}
+SAME = object()                                              # enter()의 마지막 관측에서 "아이콘을 그대로"라는 표지
+
+
+def wlook(rig, icon=None, red=None, combat=False, route=0.0, front=None, grid=None, **kw):
+    """관측 한 장을 올리고 베이지 아이콘 신호(icon)와 빨간 경보 신호(red. None이면 키 자체가 없다. 없는 것은 (None, None))를 달아 한 틱 돈다."""
+    rig.observe(route, **kw)
+    signals = rig.snap['obs'].signals
+    signals['threat_icon_bearing_deg'], signals['threat_icon_dist'] = icon if icon else (None, None)
+    if red is not None:
+        signals['threat_alert_bearing_deg'], signals['threat_alert_dist'] = red
+    if combat:
+        signals['combat'] = True
+    if front is not None:
+        set_depth(rig, 0.5, 0.5, front=front)
+    if grid is not None:
+        set_depth_grid(rig, grid)
+    return rig.tick()
+
+
+def held(sent) -> set:
+    return {s[1] for s in sent if s[0] == 'hold'}
+
+
+class WatchModeTest(unittest.TestCase):
+    """카드 threat.watch가 있으면 R7 멈춤이 timeout으로 끝난 뒤 위협을 보며 w·a·s·d로 경로를 따라 걷는다(R7b)."""
+
+    @staticmethod
+    def rig(**kw):
+        rig = detour_rig(threat_card(watch=dict(WATCH_CFG), **kw))
+        rig.step(0.0)                                        # 100 ms: 걷기 시작
+        return rig
+
+    @staticmethod
+    def enter(rig, icon=(0.0, 40.0), red=None, route=0.0, final=SAME, **kw):
+        """멈춤을 200 ms에 열고 8200 ms에 timeout으로 끝낸다. 그 8200 ms 틱(지켜보기가 시작되는 틱)의 (status, sent)를 돌려준다."""
+        wlook(rig, icon, red=red, route=route, **kw)
+        while rig.t_ms < 8100:
+            wlook(rig, icon, red=red, route=route, **kw)
+        return wlook(rig, icon if final is SAME else final, red=red, route=route, **kw)
+
+    def watching(self, **kw):
+        rig = self.rig(**kw)
+        self.enter(rig)
+        self.assertIsNotNone(rig.leaf._wt)
+        return rig
+
+    # ---- 시작
+
+    def test_starts_after_a_timeout_hold_with_the_current_target(self):
+        rig = self.rig()
+        status, sent = self.enter(rig)
+        self.assertEqual(status, R)
+        self.assertEqual(kinds(rig, 'route_threat_hold_end'), [{'reason': 'timeout', 'ms': 8000}])
+        self.assertEqual(kinds(rig, 'route_watch_start'), [{'bearing': 0.0, 'dist': 40.0, 'alert': False}])
+        self.assertEqual(sent, [('release', 'shift'), ('hold', 'w')])            # 달리기는 떼고 경로(정면)로 걷는다
+        self.assertEqual(rig.leaf._wt, {'t0_ns': 8200 * MS, 'turns': 0, 'missing_ns': None})
+        self.assertEqual(len(kinds(rig, 'route_threat_hold')), 1)
+
+    def test_not_after_a_combat_or_halted_hold_or_without_a_hold(self):
+        rig = self.rig()
+        wlook(rig, (0.0, 40.0))
+        wlook(rig, (0.0, 40.0), combat=True)
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_threat_hold_end')], ['combat'])
+        self.assertIsNone(rig.leaf._wt)
+        self.assertEqual(kinds(rig, 'route_watch_start'), [])
+        rig = self.rig()
+        wlook(rig, (0.0, 40.0))
+        rig.halt()
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_threat_hold_end')], ['halted'])
+        self.assertIsNone(rig.leaf._wt)
+        rig = self.rig()
+        wlook(rig, (0.0, 40.0))
+        wlook(rig, (0.0, 40.0), state='paused')
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_threat_hold_end')], ['halted'])
+        rig = self.rig()
+        for _ in range(20):
+            wlook(rig, None)
+        self.assertEqual(kinds(rig, 'route_watch_start'), [])
+        self.assertEqual(kinds(rig, 'route_watch_end'), [])
+
+    def test_a_card_without_watch_never_starts_one(self):
+        rig = detour_rig(threat_card())
+        rig.step(0.0)
+        self.enter(rig)
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_threat_hold_end')], ['timeout'])
+        self.assertIsNone(rig.leaf._wt)
+        self.assertEqual(kinds(rig, 'route_watch_start'), [])
+
+    def test_start_without_a_target_reports_none_and_ends_gone(self):
+        rig = self.rig()
+        self.enter(rig, final=None)
+        self.assertEqual(kinds(rig, 'route_watch_start'), [{'bearing': None, 'dist': None, 'alert': False}])
+        for _ in range(20):
+            wlook(rig, None)
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_watch_end')], ['gone'])
+
+    def test_running_while_watching_even_past_ms_and_same_observation_renews(self):
+        rig = self.rig()
+        self.enter(rig)
+        rig.leaf.ms = 1000.0                                  # 시작한 지 8초가 넘었다
+        status, sent = rig.tick()                             # 같은 관측: 눌린 키의 hold만 갱신한다
+        self.assertEqual((status, sent), (R, [('hold', 'w')]))
+        status, _ = wlook(rig, (0.0, 40.0))
+        self.assertEqual(status, R)
+
+    # ---- 대상
+
+    def test_target_is_the_nearer_of_the_beige_icon_and_the_red_alert(self):
+        for icon, red, want in (((0.0, 40.0), (50.0, 30.0), (50.0, 30.0, True)),
+                                ((0.0, 30.0), (50.0, 40.0), (0.0, 30.0, False)),
+                                ((0.0, 30.0), (50.0, 30.0), (0.0, 30.0, False)),         # 같으면 아이콘
+                                ((0.0, 40.0), None, (0.0, 40.0, False)),
+                                ((0.0, 40.0), (None, None), (0.0, 40.0, False)),
+                                ((0.0, 40.0), (float('nan'), 10.0), (0.0, 40.0, False)),   # 낡거나 틀린 경보는 건너뛴다
+                                ((0.0, 40.0), (True, 10.0), (0.0, 40.0, False)),
+                                (None, (-20.0, 60.0), (-20.0, 60.0, True))):
+            with self.subTest(icon=icon, red=red):
+                rig = self.rig()
+                self.enter(rig, icon=(0.0, 40.0), red=red, final=icon)
+                self.assertEqual(kinds(rig, 'route_watch_start'),
+                                 [{'bearing': want[0], 'dist': want[1], 'alert': want[2]}])
+
+    def test_the_red_alert_alone_never_starts_the_hold(self):
+        rig = self.rig()
+        for _ in range(5):
+            wlook(rig, None, red=(0.0, 20.0))
+        self.assertEqual(kinds(rig, 'route_threat_hold'), [])
+
+    def test_while_watching_the_nearer_target_drives_far_and_the_turn(self):
+        rig = self.watching()
+        _, sent = wlook(rig, (0.0, 60.0), red=(-45.0, 50.0))     # 빨간 쪽이 가깝다: 왼쪽으로 45도
+        self.assertEqual([s for s in sent if s[0] == 'move'], [('move', None, look_units(rig.ctx.services['card'], -45.0))])
+        wlook(rig, (0.0, 60.0), red=(-45.0, 90.0))                # 아이콘이 가깝고 70 안: 계속
+        self.assertIsNotNone(rig.leaf._wt)
+        wlook(rig, (0.0, 90.0), red=(-45.0, 80.0))                # 둘 다 70 밖: far
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_watch_end')], ['far'])
+
+    # ---- 돌기
+
+    def test_turn_only_beyond_face_deg_with_gain_and_cap(self):
+        rig = self.watching()
+        card = rig.ctx.services['card']
+        for bearing in (30.0, -30.0, 0.0, 29.9, -12.0):
+            with self.subTest(still=bearing):
+                _, sent = wlook(rig, (bearing, 40.0))
+                self.assertEqual([s for s in sent if s[0] == 'move'], [])
+        self.assertEqual(WATCH_TURN_GAIN, 1.0)
+        self.assertEqual(WATCH_MAX_TURN_DEG, 60.0)
+        n = 0
+        for bearing in (30.1, -30.1, 45.0, -45.0, 59.0, 100.0, -170.0, 60.0):
+            with self.subTest(turn=bearing):
+                _, sent = wlook(rig, (bearing, 40.0))
+                n += 1
+                deg = max(-WATCH_MAX_TURN_DEG, min(WATCH_MAX_TURN_DEG, bearing * WATCH_TURN_GAIN))
+                self.assertEqual([s for s in sent if s[0] == 'move'], [('move', None, look_units(card, deg))])
+                self.assertIn(('move', 'watch'), tags(rig))
+                self.assertEqual(sent[0][0], 'move')                  # 돈 뒤에 키를 정한다
+        self.assertEqual(rig.leaf._wt['turns'], n)
+        self.assertEqual(len(kinds(rig, 'route_threat_hold')), 1)    # 지켜보는 동안 새 멈춤은 없다
+
+    def test_turn_is_clamped_to_60_degrees_not_30(self):
+        rig = self.watching()
+        _, sent = wlook(rig, (100.0, 40.0))
+        self.assertEqual(sent[0], ('move', None, look_units(rig.ctx.services['card'], 60.0)))
+        _, sent = wlook(rig, (-100.0, 40.0))
+        self.assertEqual(sent[0], ('move', None, look_units(rig.ctx.services['card'], -60.0)))
+
+    def test_the_turn_count_is_reported_at_the_end(self):
+        rig = self.watching()
+        wlook(rig, (45.0, 40.0))
+        wlook(rig, (10.0, 40.0))
+        wlook(rig, (-45.0, 40.0))
+        wlook(rig, (0.0, 80.0))
+        self.assertEqual([(e['reason'], e['turns']) for e in kinds(rig, 'route_watch_end')], [('far', 2)])
+
+    # ---- 걷기
+
+    def test_key_choice_for_each_route_angle(self):
+        rig = self.watching()
+        table = ((0.0, {'w'}), (45.0, {'w', 'd'}), (90.0, {'d'}), (135.0, {'s', 'd'}), (180.0, {'s'}),
+                 (-45.0, {'w', 'a'}), (-90.0, {'a'}), (-135.0, {'s', 'a'}), (-180.0, {'s'}),
+                 (22.5, {'w'}), (22.6, {'w', 'd'}), (67.4, {'w', 'd'}), (67.5, {'d'}), (112.5, {'d'}), (112.6, {'s', 'd'}),
+                 (157.4, {'s', 'd'}), (157.5, {'s'}), (-22.5, {'w'}), (-22.6, {'w', 'a'}), (-67.5, {'a'}),
+                 (-112.6, {'s', 'a'}), (-157.5, {'s'}))
+        for route, keys in table:
+            with self.subTest(route=route):
+                _, sent = wlook(rig, (0.0, 40.0), route=route)
+                self.assertEqual(held(sent), keys)
+                self.assertEqual([s for s in sent if s[0] == 'move'], [])
+                names = {'w': 'forward', 's': 'back', 'a': 'left', 'd': 'right'}
+                self.assertEqual(sorted(t for k, t in tags(rig) if k == 'hold'), sorted(names[k] for k in keys))
+                self.assertEqual(set(rig.leaf._wt_keys), {names[k] for k in keys})
+        for i in rig.sent:
+            if i.kind == 'hold':
+                self.assertEqual(i.ms, 500)                      # HOLD_LEASE_MS
+
+    def test_the_route_angle_is_corrected_by_the_turn_sent_this_tick(self):
+        rig = self.watching()
+        _, sent = wlook(rig, (45.0, 40.0), route=45.0)           # 45도 돌면 경로는 정면: r = 0
+        self.assertEqual(held(sent), {'w'})
+        _, sent = wlook(rig, (-100.0, 40.0), route=0.0)          # -60도 돌면 경로는 +60: 앞과 오른쪽
+        self.assertEqual(held(sent), {'w', 'd'})
+        _, sent = wlook(rig, (100.0, 40.0), route=0.0)           # +60도 돌면 경로는 -60: 앞과 왼쪽
+        self.assertEqual(held(sent), {'w', 'a'})
+        _, sent = wlook(rig, (31.0, 40.0), route=90.0)           # 31도 돌면 r = 59: 앞과 오른쪽(돌지 않으면 오른쪽만)
+        self.assertEqual(held(sent), {'w', 'd'})
+        _, sent = wlook(rig, (20.0, 40.0), route=90.0)           # 돌지 않으면 보정도 없다: 오른쪽만
+        self.assertEqual(held(sent), {'d'})
+        _, sent = wlook(rig, (60.0, 40.0), route=-150.0)         # 60도 돌면 r = -210 -> 150: 뒤와 오른쪽
+        self.assertEqual(held(sent), {'s', 'd'})
+
+    def test_keys_no_longer_wanted_are_released_and_kept_ones_are_renewed(self):
+        rig = self.watching()
+        self.assertEqual(rig.leaf._wt_keys, {'forward': 'w'})
+        _, sent = wlook(rig, (0.0, 40.0), route=90.0)
+        self.assertEqual(sent, [('release', 'w'), ('hold', 'd')])
+        _, sent = wlook(rig, (0.0, 40.0), route=0.0)
+        self.assertEqual(sent, [('release', 'd'), ('hold', 'w')])
+        _, sent = wlook(rig, (0.0, 40.0), route=45.0)
+        self.assertEqual(sent, [('hold', 'w'), ('hold', 'd')])
+        _, sent = wlook(rig, (0.0, 40.0), route=45.0)              # 그대로면 hold만 갱신한다
+        self.assertEqual(sent, [('hold', 'w'), ('hold', 'd')])
+        self.assertEqual(rig.tick()[1], [('hold', 'w'), ('hold', 'd')])        # 같은 관측도 눌린 키만 갱신한다
+        _, sent = wlook(rig, (0.0, 40.0), route=180.0)
+        self.assertEqual(sent, [('release', 'w'), ('release', 'd'), ('hold', 's')])
+        self.assertEqual(rig.leaf._wt_keys, {'back': 's'})
+
+    def test_no_sprint_during_the_watch(self):
+        rig = self.watching()
+        for k in range(40):
+            _, sent = wlook(rig, (0.0, 40.0), route=(0.0, 10.0, -15.0)[k % 3])
+            self.assertNotIn('shift', held(sent))
+            self.assertNotIn(('hold', 'shift'), sent)
+        rig = self.rig()
+        _, sent = self.enter(rig, route=0.0)
+        self.assertEqual(sent[0], ('release', 'shift'))
+
+    def test_a_missing_target_keeps_the_keys_and_does_not_turn(self):
+        rig = self.watching()
+        wlook(rig, (0.0, 40.0), route=90.0)
+        _, sent = wlook(rig, None, route=0.0)                    # 키를 새로 고르지 않는다(경로가 정면이어도 d를 유지)
+        self.assertEqual(sent, [('hold', 'd')])
+        _, sent = wlook(rig, None, route=-90.0)
+        self.assertEqual(sent, [('hold', 'd')])
+        self.assertEqual(rig.leaf._wt['missing_ns'], rig.t_ms * MS - 100 * MS)
+
+    # ---- 끝
+
+    def test_ends_far_when_the_target_is_beyond_exit_px_and_walking_resumes(self):
+        rig = self.watching()
+        wlook(rig, (0.0, 70.0))
+        self.assertEqual(kinds(rig, 'route_watch_end'), [])
+        _, sent = wlook(rig, (0.0, 70.1))
+        self.assertEqual(kinds(rig, 'route_watch_end'), [{'reason': 'far', 'ms': 200, 'turns': 0}])
+        self.assertIsNone(rig.leaf._wt)
+        self.assertEqual(rig.leaf._wt_keys, {})
+        self.assertEqual(sent[0], ('release', 'w'))
+        self.assertIn(('hold', 'w'), sent)                       # 이 관측부터 평소 걷기
+        self.assertIn(('hold', 'shift'), sent)
+
+    def test_ends_gone_only_after_1500_ms_without_a_target(self):
+        rig = self.watching()                                    # 8200
+        self.assertEqual(WATCH_GONE_MS, 1500.0)
+        while rig.t_ms < 9800:                                   # 8300에 처음 사라졌고 9800이면 1500 ms: 아직
+            wlook(rig, None)
+        self.assertEqual(kinds(rig, 'route_watch_end'), [])
+        self.assertIsNotNone(rig.leaf._wt)
+        _, sent = wlook(rig, None)                               # 9900: 1600 ms
+        self.assertEqual(kinds(rig, 'route_watch_end'), [{'reason': 'gone', 'ms': 1700, 'turns': 0}])
+        self.assertEqual(sent[0], ('release', 'w'))
+        self.assertIn(('hold', 'w'), sent)
+
+    def test_the_gone_clock_restarts_when_the_target_reappears(self):
+        rig = self.watching()
+        while rig.t_ms < 9100:                                   # 8300부터 800 ms 안 보임
+            wlook(rig, None)
+        wlook(rig, (0.0, 40.0))                                  # 9200: 다시 보인다
+        self.assertIsNone(rig.leaf._wt['missing_ns'])
+        while rig.t_ms < 10600:                                  # 다시 9300부터 1300 ms 안 보임
+            wlook(rig, None)
+        self.assertEqual(kinds(rig, 'route_watch_end'), [])
+        while rig.t_ms < 10900:
+            wlook(rig, None)
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_watch_end')], ['gone'])
+
+    def test_ends_max_after_max_ms(self):
+        rig = self.watching()                                    # 시작 8200
+        while rig.t_ms < 38200:                                  # 경과 30000 ms는 아직
+            wlook(rig, (0.0, 40.0))
+        self.assertEqual(kinds(rig, 'route_watch_end'), [])
+        wlook(rig, (0.0, 40.0))                                  # 38300: 30100 ms
+        self.assertEqual(kinds(rig, 'route_watch_end'), [{'reason': 'max', 'ms': 30100, 'turns': 0}])
+
+    def test_time_going_backwards_ends_the_watch_with_max(self):
+        for icon in ((0.0, 40.0), None):                         # 대상이 보이든 안 보이든
+            with self.subTest(icon=icon):
+                rig = self.watching()                            # 시작 8200
+                wlook(rig, (0.0, 40.0))
+                _, sent = wlook(rig, icon, dt_ms=-500)           # 7900: 시작보다 앞선 관측
+                self.assertEqual([e['reason'] for e in kinds(rig, 'route_watch_end')], ['max'])
+                self.assertIsNone(rig.leaf._wt)
+                self.assertEqual(rig.leaf._wt_keys, {})
+                self.assertEqual(sent[0], ('release', 'w'))
+
+    def test_time_going_backwards_reanchors_the_gone_clock(self):
+        rig = self.watching()                                    # 시작 8200
+        wlook(rig, (0.0, 40.0))                                  # 8300
+        wlook(rig, None)                                         # 8400: 처음 사라졌다
+        wlook(rig, None)                                         # 8500
+        self.assertEqual(rig.leaf._wt['missing_ns'], 8400 * MS)
+        wlook(rig, None, dt_ms=-250)                             # 8250: 시작 뒤지만 사라진 시각보다 앞선다 -> 지금부터 다시 센다
+        self.assertEqual(rig.leaf._wt['missing_ns'], 8250 * MS)
+        self.assertEqual(kinds(rig, 'route_watch_end'), [])
+        while rig.t_ms < 9750:                                   # 8250부터 1500 ms는 아직
+            wlook(rig, None)
+        self.assertEqual(kinds(rig, 'route_watch_end'), [])
+        wlook(rig, None)                                         # 9850: 1600 ms
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_watch_end')], ['gone'])
+
+    def test_max_also_ends_a_flickering_target(self):
+        rig = self.watching()
+        k = 0
+        while rig.t_ms < 38300 and not kinds(rig, 'route_watch_end'):
+            k += 1
+            wlook(rig, None if k % 10 == 0 else (0.0, 40.0))        # 1초에 한 번만 안 보인다(gone이 서지 않는다)
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_watch_end')], ['max'])
+
+    def test_combat_ends_it_releases_the_keys_and_sends_nothing_else(self):
+        rig = self.watching()
+        wlook(rig, (0.0, 40.0), route=135.0)                     # s·d를 누른 채
+        status, sent = wlook(rig, (90.0, 40.0), route=0.0, combat=True)
+        self.assertEqual(status, R)
+        self.assertEqual(sorted(sent), [('release', 'd'), ('release', 's')])        # 떼기만 하고 돌지도 걷지도 않는다
+        self.assertEqual(kinds(rig, 'route_watch_end'), [{'reason': 'combat', 'ms': 200, 'turns': 0}])
+        self.assertIsNone(rig.leaf._wt)
+        self.assertEqual(rig.leaf._wt_keys, {})
+        rig.halt()                                               # 이미 끝났으니 사건이 또 나지 않는다
+        self.assertEqual(len(kinds(rig, 'route_watch_end')), 1)
+
+    def test_halt_ends_with_halted_and_releases_every_key_pressed_by_the_watch(self):
+        rig = self.watching()
+        wlook(rig, (0.0, 40.0), route=135.0)
+        sent = rig.halt()
+        self.assertEqual(kinds(rig, 'route_watch_end'), [{'reason': 'halted', 'ms': 100, 'turns': 0}])
+        self.assertTrue({('release', 's'), ('release', 'd'), ('release', 'w'), ('release', 'shift')} <= set(sent), sent)
+        self.assertIsNone(rig.leaf._wt)
+        self.assertEqual(rig.leaf._wt_keys, {})
+        rig.halt()
+        self.assertEqual(len(kinds(rig, 'route_watch_end')), 1)
+
+    def test_leaving_gameplay_or_losing_the_route_ends_with_halted(self):
+        rig = self.watching()
+        wlook(rig, (0.0, 40.0), route=-135.0)
+        _, sent = wlook(rig, (0.0, 40.0), state='paused')
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_watch_end')], ['halted'])
+        self.assertTrue({('release', 's'), ('release', 'a')} <= set(sent), sent)
+        rig = self.watching()
+        wlook(rig, (0.0, 40.0), route=135.0)
+        status, sent = wlook(rig, (0.0, 40.0), visible=False)
+        self.assertEqual(status, F)
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_watch_end')], ['halted'])
+        self.assertTrue({('release', 's'), ('release', 'd')} <= set(sent), sent)
+
+    def test_a_refused_hold_or_move_ends_with_halted_and_fails(self):
+        rig = self.watching()
+        rig.refuse = {'hold'}
+        status, _ = wlook(rig, (0.0, 40.0))
+        self.assertEqual(status, F)
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_watch_end')], ['halted'])
+        self.assertIsNone(rig.leaf._wt)
+        rig = self.watching()
+        rig.refuse = {'move'}
+        status, _ = wlook(rig, (60.0, 40.0))
+        self.assertEqual(status, F)
+        self.assertEqual([(e['reason'], e['turns']) for e in kinds(rig, 'route_watch_end')], [('halted', 1)])
+
+    def test_the_cooldown_restarts_when_the_watch_ends(self):
+        rig = self.watching()                                    # 쿨다운은 8200(멈춤 끝)부터 45000이면 53200
+        wlook(rig, (0.0, 80.0))                                  # 8300: far로 끝 -> 쿨다운은 8300부터 53300
+        end_ms = rig.t_ms
+        self.assertEqual(len(kinds(rig, 'route_watch_end')), 1)
+        for dt, again in ((44900, False), (99, False), (1, True)):
+            wlook(rig, (0.0, 40.0), dt_ms=dt)
+            self.assertEqual(len(kinds(rig, 'route_threat_hold')), 2 if again else 1, rig.t_ms - end_ms)
+        self.assertEqual(rig.t_ms - end_ms, 45000)
+
+    def test_a_second_hold_can_lead_to_a_second_watch(self):
+        rig = self.watching()
+        wlook(rig, (0.0, 80.0))                                  # far로 끝
+        wlook(rig, (0.0, 40.0), dt_ms=45000)                     # 쿨다운이 지나 다시 멈춘다
+        self.assertEqual(len(kinds(rig, 'route_threat_hold')), 2)
+        start = rig.t_ms
+        while rig.t_ms < start + 7900:
+            wlook(rig, (0.0, 40.0))
+        self.assertEqual(len(kinds(rig, 'route_watch_start')), 1)
+        wlook(rig, (0.0, 40.0))
+        self.assertEqual(len(kinds(rig, 'route_watch_start')), 2)
+        self.assertIsNotNone(rig.leaf._wt)
+
+    # ---- 막힘
+
+    def test_thumb_stall_while_watching_ends_it_and_starts_the_detour(self):
+        rig = self.rig(stall=STALL)
+        self.enter(rig, thumb=THUMB)                             # 8200: 지켜보기 시작(걷는 키를 누른다)
+        while rig.t_ms < 10100:
+            wlook(rig, (0.0, 40.0), thumb=THUMB, grid=0.1)       # 깊이는 앞이 트였다고 하지만 지켜보는 동안은 거르지 않는다
+        self.assertEqual(kinds(rig, 'route_stall'), [])
+        self.assertIsNotNone(rig.leaf._wt)
+        wlook(rig, (0.0, 40.0), thumb=THUMB, grid=0.1)           # 10200: 2000 ms
+        self.assertEqual(kinds(rig, 'route_stall'), [{'ms': 2000, 'diff': 0.0, 'src': 'thumb'}])
+        self.assertEqual(kinds(rig, 'route_stall_veto'), [])
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_watch_end')], ['stall'])
+        self.assertEqual([e['kind'] for e in kinds(rig, 'route_detour')], ['turn'])
+        self.assertIsNotNone(rig.leaf._dt_phase)
+        self.assertIsNone(rig.leaf._wt)
+        self.assertEqual(rig.leaf._wt_keys, {})
+
+    def test_changing_thumbs_do_not_stall_the_watch(self):
+        rig = self.rig(stall=STALL)
+        self.enter(rig, thumb=THUMB)
+        for k in range(60):
+            wlook(rig, (0.0, 40.0), thumb='0123456789abcdef'[k % 16] * 256)
+        self.assertEqual(kinds(rig, 'route_stall'), [])
+        self.assertIsNotNone(rig.leaf._wt)
+
+    def test_the_depth_fast_block_is_off_while_watching(self):
+        rig = self.watching()
+        for _ in range(30):                                      # 앞이 막혔다는 신선한 view가 3초 이어진다
+            wlook(rig, (0.0, 40.0), front=True)
+        self.assertEqual(kinds(rig, 'route_stall'), [])
+        self.assertEqual(kinds(rig, 'route_detour'), [])
+        self.assertIsNotNone(rig.leaf._wt)
+
+    # ---- 동치
+
+    @staticmethod
+    def scripted(card, end):
+        """멈춤을 열었다가 combat·halt로 끝내고 걷는 대본의 틱별 입력과 사건."""
+        rig = detour_rig(card)
+        rig.step(0.0)
+        out = []
+        wlook(rig, (30.0, 40.0))
+        out.append(sig(rig.sent))
+        while rig.t_ms < 1000:
+            wlook(rig, (25.0, 40.0))
+            out.append(sig(rig.sent))
+        if end == 'combat':
+            wlook(rig, (25.0, 40.0), combat=True)
+            out.append(sig(rig.sent))
+        else:
+            out.append(rig.halt())
+        for k in range(40):
+            wlook(rig, (25.0, 40.0), route=(0.0, 12.0, -25.0)[k % 3])
+            out.append(sig(rig.sent))
+        return out, rig.events
+
+    def test_a_card_with_watch_behaves_like_before_unless_a_hold_times_out(self):
+        for end in ('combat', 'halt'):
+            with self.subTest(end=end):
+                base = self.scripted(threat_card(), end)
+                self.assertEqual(self.scripted(threat_card(watch=dict(WATCH_CFG)), end), base)
+                self.assertNotIn('route_watch_start', [k for k, _ in base[1]])
+        for icon in (None, (None, None), (10.0, 80.0), (120.0, 20.0)):
+            with self.subTest(icon=icon):
+                base = ThreatHoldTest.scenario(threat_card(), icon)
+                self.assertEqual(ThreatHoldTest.scenario(threat_card(watch=dict(WATCH_CFG)), icon), base)
+
+    def test_a_card_without_watch_after_a_timeout_hold_walks_like_r7(self):
+        rig = detour_rig(threat_card())
+        rig.step(0.0)
+        wlook(rig, (0.0, 40.0))
+        while rig.t_ms < 8100:
+            wlook(rig, (0.0, 40.0))
+        _, sent = wlook(rig, (0.0, 40.0), route=90.0)
+        self.assertTrue(any(s[0] == 'move' for s in sent))           # R7처럼 경로 쪽으로 돈다(90°면 제자리에서 돌고 w는 뗀다)
+        self.assertEqual(held(sent) & {'s', 'a', 'd'}, set())
+        self.assertEqual([k for k, _ in rig.events if k.startswith('route_watch')], [])
+
+    def test_event_kinds_and_fields_are_documented(self):
+        for kind, keys in (('route_watch_start', {'bearing', 'dist', 'alert'}),
+                           ('route_watch_end', {'reason', 'ms', 'turns'})):
             self.assertIn(kind, EVENT_KINDS)
             self.assertEqual({k.strip() for k in EVENT_DATA[kind].split(',')}, keys)
 

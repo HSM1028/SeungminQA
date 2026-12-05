@@ -48,6 +48,8 @@ LOOK_SETTLE_MS = 150
 """프레임 시각 앞 이 안에 시점 회전이 있었으면 그 화면은 아직 안 돌았을 수 있어 DepthRing에 넣지 않는다."""
 
 _WINDOW = 200  # 추론 시간은 최근 이만큼만 남긴다
+_EVENT_CUE_KEYS = ('front_blocked', 'side_open_left', 'side_open_right', 'cover_bearing_deg', 'cover_dist_rel',
+                   'retreat_open_deg', 'retreat_open', 'depth_yaw_deg')  # view 이벤트에 같이 싣는 깊이 신호(bb에 쓴 값 그대로)
 _EPS = 1e-6
 _MULTIPLE = 14  # 모델 입력 변은 14의 배수여야 한다(ViT 패치 크기)
 
@@ -611,13 +613,16 @@ class DepthPerception:
             self._times.append(ms)
             view = {'t_ns': int(frame.t_ns), 'frame_id': int(frame.frame_id),
                     'strips': values, 'grid': cells, 'hfov_deg': self._hfov_deg}
-            self._bb.update({'view': view, **cues_from_grid(cells), **self._cover(frame, cells, yaw)})
+            written = {'view': view, **cues_from_grid(cells), **self._cover(frame, cells, yaw)}
+            self._bb.update(written)
             self._processed += 1
             if self._last_event_ns is None or now - self._last_event_ns >= self._event_period_ns:
                 self._last_event_ns = now
                 try:
-                    self._emit('perception', 'view',
-                               {'frame_id': view['frame_id'], 'strips': list(values), 'ms': ms})
+                    data = {'frame_id': view['frame_id'], 'strips': list(values), 'ms': ms}
+                    for key in _EVENT_CUE_KEYS:                  # 같은 걸음에 bb에 쓴 깊이 신호를 그대로 싣는다(None 포함)
+                        data[key] = written[key]
+                    self._emit('perception', 'view', data)
                 except Exception as ex:
                     self._fail(ex)
             return view

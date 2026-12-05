@@ -311,5 +311,34 @@ class CyberpunkCardTest(unittest.TestCase):
         self.assertEqual(validate_tree(spec, registry, library), [])
 
 
+class FollowRouteTimeoutTest(unittest.TestCase):
+    """follow_route의 Timeout: 잎이 위협 멈춤·지켜보기 동안 RUNNING이라(51차: R7 멈춤이 서브트리 진입 25.0초에 잘렸다) 카드에 threat가 있으면 그만큼 늘린다."""
+
+    def ms(self, mutate=None) -> float:
+        data = json.loads((CYBERPUNK / 'gamecard.json').read_text(encoding='utf-8'))
+        if mutate is not None:
+            mutate(data['perception']['minimap_route'])
+        follow = trees._follow_route(GameCard.from_dict(data, CYBERPUNK))
+        self.assertEqual(follow['type'], 'Timeout')
+        return follow['ms']
+
+    def test_threat_with_watch_adds_hold_ms_and_watch_max_ms(self):
+        spec = json.loads((CYBERPUNK / 'gamecard.json').read_text(encoding='utf-8'))['perception']['minimap_route']
+        self.assertIn('watch', spec['threat'])
+        self.assertEqual(self.ms(), 25_000 + spec['threat']['hold_ms'] + spec['threat']['watch']['max_ms'])
+
+    def test_threat_without_watch_adds_only_hold_ms(self):
+        self.assertEqual(self.ms(lambda s: s['threat'].pop('watch')), 25_000 + 8000)
+
+    def test_no_threat_keeps_25_seconds(self):
+        self.assertEqual(self.ms(lambda s: s.pop('threat')), 25_000)
+
+    def test_both_follow_route_shapes_get_the_same_value(self):
+        with_detour = self.ms()
+        without_detour = self.ms(lambda s: s.pop('detour'))
+        self.assertEqual(with_detour, without_detour)
+        self.assertEqual(self.ms(lambda s: (s.pop('detour'), s.pop('threat'))), 25_000)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -739,7 +739,8 @@ class VisualExplorationConfigTest(unittest.TestCase):
     def test_event_kinds_and_data(self):
         from agent.contracts import EVENT_DATA, EVENT_KINDS
         want = {
-            'view': ['frame_id', 'strips', 'ms'],
+            'view': ['frame_id', 'strips', 'ms', 'front_blocked', 'side_open_left', 'side_open_right', 'cover_bearing_deg',
+                     'cover_dist_rel', 'retreat_open_deg', 'retreat_open', 'depth_yaw_deg'],
             'scan': ['node', 'step', 'steps', 'yaw'],
             'explore_stop': ['node', 'reason'],
             'door_seen': ['node', 'bearing', 'width'],

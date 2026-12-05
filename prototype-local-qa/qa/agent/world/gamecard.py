@@ -258,7 +258,7 @@ def _check_camera(cam: Any, out: list[str]) -> None:
             out.append(f'map.camera.{k}: 양수여야 함')
 
 
-def _check_perception(spec: Any, out: list[str], screen: Any = None, states: Any = None) -> None:
+def _check_perception(spec: Any, out: list[str], screen: Any = None, states: Any = None, controls: Any = None) -> None:
     """perception 섹션(선택). 있는 항목만 검사하고, 모르는 키는 무시한다. screen은 카드의 screen 섹션(minimap_route의 roi 대체값 검사용),
     states는 카드의 states 섹션(knn.rules_only의 상태 이름 검사용)."""
     if not isinstance(spec, dict):
@@ -317,7 +317,7 @@ def _check_perception(spec: Any, out: list[str], screen: Any = None, states: Any
     if spec.get('knn') is not None:
         _check_knn(spec['knn'], out, states)
     if spec.get('minimap_route') is not None:
-        _check_minimap_route(spec['minimap_route'], out, screen)
+        _check_minimap_route(spec['minimap_route'], out, screen, controls)
     if spec.get('quest_marker') is not None:
         _check_quest_marker(spec['quest_marker'], out)
     if spec.get('marker_dist') is not None:
@@ -442,7 +442,7 @@ def _check_knn(spec: Any, out: list[str], states: Any = None) -> None:
                     out.append(f'{w}.rules_only: {s!r}은 states에 없음')
 
 
-def _check_minimap_route(spec: Any, out: list[str], screen: Any = None) -> None:
+def _check_minimap_route(spec: Any, out: list[str], screen: Any = None, controls: Any = None) -> None:
     """perception.minimap_route: 미니맵 화살표·경로의 색과 ROI 픽셀 문턱. 코어 기본값이 없어 필수 키를 모두 본다."""
     w = 'perception.minimap_route'
     if not isinstance(spec, dict):
@@ -546,6 +546,46 @@ def _check_minimap_route(spec: Any, out: list[str], screen: Any = None) -> None:
             floor = hold if _num(hold) and hold > 0 else 0
             if not _num(th.get('cooldown_ms')) or th['cooldown_ms'] < floor:
                 out.append(f'{wh}.cooldown_ms: hold_ms 이상 숫자여야 함(필수. 이보다 작으면 같은 아이콘 앞에서 끝없이 멈춤)')
+            if th.get('alert') is not None:
+                wa = f'{wh}.alert'
+                al = th['alert']
+                if not isinstance(al, dict):
+                    out.append(f'{wa}: 객체여야 함')
+                else:
+                    rs = al.get('hsv_ranges')
+                    if not (isinstance(rs, (list, tuple)) and rs):
+                        out.append(f'{wa}.hsv_ranges: 비어 있지 않은 [lo, hi] 목록이어야 함(필수)')
+                    else:
+                        for i, r in enumerate(rs):
+                            pair_ok = isinstance(r, (list, tuple)) and len(r) == 2
+                            bound_ok = pair_ok and all(
+                                isinstance(v, (list, tuple)) and len(v) == 3 and all(_int(c) for c in v)
+                                and all(0 <= c <= m for c, m in zip(v, (180, 255, 255))) for v in r)
+                            if not bound_ok:
+                                out.append(f'{wa}.hsv_ranges[{i}]: [lo, hi] 두 개, 각각 [H 0..180, S 0..255, V 0..255] 정수 세 개여야 함')
+                            elif any(lo > hi for lo, hi in zip(r[0], r[1])):
+                                out.append(f'{wa}.hsv_ranges[{i}]: lo가 hi보다 큰 채널이 있음')
+                    a = al.get('area_px')
+                    if not (isinstance(a, (list, tuple)) and len(a) == 2 and all(_int(c) and c > 0 for c in a) and a[0] <= a[1]):
+                        out.append(f'{wa}.area_px: 0 < 최소 <= 최대인 정수 두 개여야 함(필수)')
+                    if not _int(al.get('max_side_px')) or al['max_side_px'] <= 0:
+                        out.append(f'{wa}.max_side_px: 양의 정수여야 함(필수)')
+            if th.get('watch') is not None:
+                ww = f'{wh}.watch'
+                wc = th['watch']
+                if not isinstance(wc, dict):
+                    out.append(f'{ww}: 객체여야 함')
+                else:
+                    if not _num(wc.get('face_deg')) or not 0 < wc['face_deg'] <= 180:
+                        out.append(f'{ww}.face_deg: 0 초과 180 이하 숫자여야 함(필수)')
+                    if not _num(wc.get('exit_px')) or wc['exit_px'] <= 0:
+                        out.append(f'{ww}.exit_px: 0보다 큰 숫자여야 함(필수)')
+                    if not _num(wc.get('max_ms')) or wc['max_ms'] < 1000:
+                        out.append(f'{ww}.max_ms: 1000 이상 숫자여야 함(필수)')
+                    ctl = controls if isinstance(controls, dict) else {}
+                    for c in ('forward', 'back', 'left', 'right'):
+                        if not isinstance(ctl.get(c), dict) or 'key' not in ctl[c]:
+                            out.append(f'{ww}: controls.{c}.key가 있어야 함(w·a·s·d로 걷는다)')
     arrow = spec.get('arrow')
     if isinstance(arrow, dict):
         a = arrow.get('area_px')
@@ -1349,7 +1389,7 @@ def validate_card(data: Any) -> list[str]:
     if 'map' in data:
         _check_map(data['map'], data.get('controls'), out)
     if 'perception' in data:
-        _check_perception(data['perception'], out, data.get('screen'), data.get('states'))
+        _check_perception(data['perception'], out, data.get('screen'), data.get('states'), data.get('controls'))
     if data.get('mission') is not None:
         _check_mission(data['mission'], data.get('controls'), data.get('screen'), data.get('perception'), out)
     if 'states' in data:

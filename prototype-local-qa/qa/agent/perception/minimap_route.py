@@ -31,6 +31,7 @@ params는 detect_route의 필수 키워드 인자다. 호출자가 functools.par
 카드에 threat가 있으면 위협 아이콘 신호(threat_icons)도 낸다. 아직 경계 전인 NPC 적은 미니맵에 작은 흐린 베이지 아이콘으로
 보이고(경보가 켜지면 붉은 원), 지금까지 적을 알아챈 것은 늘 경로가 그 아이콘 무리 바로 옆을 지난 뒤였다. 가장 가까운 아이콘의
 방향과 거리를 내면 잎이 멈추고 그쪽을 볼 수 있다.
+threat.alert가 있으면 경보가 켜진 빨간 표시(threat_alerts)도 같은 꼴의 신호(threat_alert_bearing_deg·threat_alert_dist)로 낸다.
 
 시험: python -m unittest agent.tests.test_minimap_route
 """
@@ -337,6 +338,47 @@ def threat_icons(rgb: np.ndarray, roi: Sequence[float], arrow: Optional[tuple[fl
     return float(np.degrees(np.arctan2(best[1], -best[2]))), best[0]
 
 
+def threat_alerts(rgb: np.ndarray, roi: Sequence[float], arrow: Optional[tuple[float, float]], *,
+                  hsv_ranges: Sequence[Sequence[Sequence[int]]], area_px: Sequence[int], max_side_px: int,
+                  min_dist_px: float, top_band: float, bottom_band: float) -> Optional[tuple[float, float]]:
+    """미니맵에서 가장 가까운 경보(빨간 표시)의 (방향 도, 거리 ROI 픽셀). 없으면 None. threat_icons와 같은 꼴이다.
+    마스크는 hsv_ranges([[lo, hi], ...]. 빨강은 H가 0과 180 양쪽 끝에 걸쳐 두 범위)의 합집합이고 top_band·bottom_band 행을 뺀다.
+    넓이가 area_px 안이고 가로·세로 중 긴 쪽이 max_side_px 이하인 연결 성분만 본다(전투 중 미니맵 테두리의 빨간 띠는 5x115 px쯤이라 긴 쪽 상한이 거른다).
+    중심이 화살표에서 min_dist_px 이상 떨어진 것 중 가장 가까운 것을 낸다. 방향은 threat_icons와 같다."""
+    if arrow is None:
+        return None
+    h, w = rgb.shape[:2]
+    x0, y0, x1, y1 = int(roi[0] * w), int(roi[1] * h), int(roi[2] * w), int(roi[3] * h)
+    crop = np.ascontiguousarray(rgb[y0:y1, x0:x1, :3])
+    if crop.size == 0:
+        return None
+    ch = crop.shape[0]
+    hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)
+    on = np.zeros(hsv.shape[:2], dtype=bool)
+    for lo, hi in hsv_ranges:
+        on |= _in_hsv(hsv, lo, hi)
+    mask = on.astype(np.uint8)
+    mask[:int(top_band * ch)] = 0
+    mask[int((1.0 - bottom_band) * ch):] = 0
+    n, _, stats, cent = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    ax, ay = arrow
+    best = None
+    for i in range(1, n):
+        if not area_px[0] <= stats[i, cv2.CC_STAT_AREA] <= area_px[1]:
+            continue
+        if max(stats[i, cv2.CC_STAT_WIDTH], stats[i, cv2.CC_STAT_HEIGHT]) > max_side_px:
+            continue
+        dx, dy = float(cent[i][0]) - ax, float(cent[i][1]) - ay
+        dist = float(np.hypot(dx, dy))
+        if dist < min_dist_px:
+            continue
+        if best is None or dist < best[0]:
+            best = (dist, dx, dy)
+    if best is None:
+        return None
+    return float(np.degrees(np.arctan2(best[1], -best[2]))), best[0]
+
+
 def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
     """카드 perception.minimap_route spec(GameCard.minimap_route())로 프레임 -> 신호 dict 함수를 만든다.
 
@@ -346,6 +388,7 @@ def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
     카드에 stall이 있을 때만 route_thumb(str 256자 16진. route_thumb 참고)을 더한다. 경로가 안 보이는 프레임에도 낸다.
     카드에 threat가 있을 때만 threat_icon_bearing_deg(float 도 또는 None)·threat_icon_dist(float ROI 픽셀 또는 None)를 더한다
     (threat_icons 참고. 화살표를 못 찾았거나 아이콘이 없으면 둘 다 None. 화살표는 detect_route가 찾은 것을 그대로 쓴다).
+    카드에 threat.alert가 있을 때만 threat_alert_bearing_deg·threat_alert_dist(가장 가까운 빨간 경보 표시. threat_alerts 참고. 없으면 둘 다 None)를 더한다.
     """
     roi = tuple(float(v) for v in spec['roi'])
     params = RouteParams.from_spec(spec)
@@ -370,6 +413,13 @@ def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
                                top_band=float(threat['top_band']), bottom_band=params.bottom_band)
             out['threat_icon_bearing_deg'] = None if hit is None else float(hit[0])
             out['threat_icon_dist'] = None if hit is None else float(hit[1])
+            alert = threat.get('alert')
+            if alert:
+                red = threat_alerts(image, roi, obs.arrow, hsv_ranges=alert['hsv_ranges'], area_px=alert['area_px'],
+                                    max_side_px=int(alert['max_side_px']), min_dist_px=float(threat['min_dist_px']),
+                                    top_band=float(threat['top_band']), bottom_band=params.bottom_band)
+                out['threat_alert_bearing_deg'] = None if red is None else float(red[0])
+                out['threat_alert_dist'] = None if red is None else float(red[1])
         return out
 
     return signals
