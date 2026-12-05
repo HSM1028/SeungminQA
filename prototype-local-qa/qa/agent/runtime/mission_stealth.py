@@ -42,8 +42,9 @@ StealthMode 규칙(읽는 것: snap['belief'].state_class, bb.breakaway.deaths(D
 
 한계: 사망·리스폰 뒤 자세가 초기화되는지는 재지 않았다(36·37차 은신 목숨은 죽지 않았다). 자세를 읽으면 웅크림 그대로일 때
 첫 탭을 건너뛰고, 못 읽으면 서기로 돌아온다고 가정하고 누른다. 사망 화면(dead) 없이 다시 불러오면 새 목숨으로 보지 않는다.
-점프(route 우회 첫 걸음, 막힘 사다리)는 막지 않는다(36·37차: 점프 뒤에도 웅크림이 돌아온다). 웅크린 걸음이 느려 막힘 감시가
-거짓으로 켜질 수 있다(main-route 몫).
+점프(route 우회 첫 걸음, 막힘 사다리)는 막지 않는다(36·37차: 점프 뒤에도 웅크림이 돌아온다). 웅크린 걸음은 느려
+self_motion이 막힘 문턱 아래로 자주 내려가지만, 은신 중 전투 밖에서는 막힘 감시(BumpMonitor blocked, StuckMonitor 화면 변화)가
+서지 않고 place 12초 뒷받침만 쓴다(main-route 0c, 60e6e80). 진짜 벽은 미니맵 막힘(route_stall)이나 place로만 잡힌다.
 """
 from __future__ import annotations
 

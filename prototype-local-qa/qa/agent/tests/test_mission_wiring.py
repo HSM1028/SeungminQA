@@ -355,6 +355,8 @@ class StealthAgentLoopTest(unittest.TestCase):
 
     def test_baseline_sprints_along_the_route(self):
         agent, sent = self.run_agent(False)
+        self.assertIsNone(agent.bb.get('route_hidden_since_ns'))           # 경로가 보이는 동안 감시자가 비워 둔다(12-05 B)
+        self.assertIsNotNone(agent.route_hidden)
         self.assertTrue(any(i.kind == 'hold' and i.key == 'shift' for i in sent))
         self.assertEqual([i for i in sent if i.kind == 'tap'], [])
 
@@ -390,6 +392,7 @@ class OtherCardsTest(unittest.TestCase):
         self.assertIsNone(agent.report()['talk_hold'])
         self.assertIsNone(agent.damage_reflex)
         self.assertIsNone(agent.report()['damage_reflex'])
+        self.assertIsNone(agent.route_hidden)                               # mission.marker가 없으면 경로 숨김 감시도 없다
         self.assertEqual(mission_library(card), {})
 
     def test_arena(self):
@@ -511,6 +514,7 @@ class MissionLibraryTest(unittest.TestCase):
         plain = self.library(marker=self.MARKER)
         self.assertFalse(has_near(plain))
         self.assertEqual(len(plain['task_mission']['children'][0]['children'][0]['children']), 2)    # 예전 트리 그대로
+        self.assertEqual(plain['task_mission']['children'][0]['children'][0]['children'][0], trees.cond('route_hidden'))   # 12-05 Head B: 1초 넘게 안 보일 때만
         gated = self.library(marker=dict(self.MARKER, near_m=50))
         self.assertTrue(has_near(gated))
         self.assertEqual(gated['task_mission']['children'][0]['children'][0]['children'][2], trees.cond('marker_near'))
