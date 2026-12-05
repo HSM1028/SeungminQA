@@ -498,6 +498,11 @@ def _check_minimap_route(spec: Any, out: list[str], screen: Any = None, controls
                 out.append(f'{wd}.flip_deg: 30 이상, max_deg 이상, 1080 이하 숫자여야 함(필수)')
             if not _int(walk) or not 100 <= walk <= 10000:
                 out.append(f'{wd}.walk_ms: 100..10000 정수여야 함(필수)')
+            jmax, jcut = dt.get('jump_max'), dt.get('jump_cut_ms')
+            if jmax is not None and (not _int(jmax) or jmax < 1):
+                out.append(f'{wd}.jump_max: 1 이상 정수여야 함')
+            if jcut is not None and (not _num(jcut) or not 0 <= jcut <= 10000):
+                out.append(f'{wd}.jump_cut_ms: 0..10000 숫자여야 함')
     if spec.get('stall') is not None:
         wt = f'{w}.stall'
         st = spec['stall']

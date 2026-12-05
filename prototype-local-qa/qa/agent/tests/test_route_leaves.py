@@ -1203,6 +1203,190 @@ def set_depth(rig, left, right, front=False, age_ms=0) -> None:
                      'side_open_left': left, 'side_open_right': right})
 
 
+CARD_JUMP = dict(bout_ms=6000, step_deg=60, max_deg=150, flip_deg=330, walk_ms=1500,   # cyberpunk2077 카드의 detour 값
+                 jump_max=3, jump_cut_ms=1000)
+
+
+class RouteDetourJumpTest(unittest.TestCase):
+    """R18 점프 규칙(jump_max). 66차 20261206-011102: 점프 걸음이 390 ms 만에 halt로 끊겼는데 쓴 것으로 세어 5.9초 뒤 막힘이 돌기가 됐다."""
+
+    def test_a_jump_cut_at_390_ms_is_jumped_again_5900_ms_later(self):
+        det = RouteDetour(**CARD_JUMP)
+        self.assertEqual(det.begin(0, 3.0, jump=True), (1, 0.0))
+        self.assertIsNone(det.jump_why)
+        det.end(390 * MS, 'halted')
+        self.assertEqual(det.begin(6290 * MS, 3.0, jump=True), (1, 0.0))        # 끊긴 때에서 5900 ms
+        self.assertEqual((det.jump_why, det.bouts, det.bout_counted, det.k, det.steps), ('retry', 1, 0, 0, 0))
+        det.end(7790 * MS, 'walked')
+        self.assertEqual(det.begin(7890 * MS, 3.0, jump=True), (1, 60.0))
+        self.assertIsNone(det.jump_why)
+        self.assertEqual(det.bout_counted, 1)
+
+    def test_only_halted_or_aborted_before_jump_cut_ms_is_a_cut(self):
+        for ms, reason, cut in ((999, 'halted', True), (1000, 'halted', False), (999, 'aborted', True),
+                                (1000, 'aborted', False), (390, 'walked', False), (390, 'blocked', False)):
+            with self.subTest(ms=ms, reason=reason):
+                det = RouteDetour(**CARD_JUMP)
+                det.begin(0, 3.0, jump=True)
+                det.end(ms * MS, reason)
+                turn = det.begin((ms + 100) * MS, 3.0, jump=True)[1]
+                self.assertEqual((turn, det.jump_why), (0.0, 'retry') if cut else (60.0, None))
+
+    def test_a_cut_jump_followed_by_a_block_after_the_bout_is_a_plain_first_jump(self):
+        det = RouteDetour(**CARD_JUMP)
+        det.begin(0, 3.0, jump=True)
+        det.end(390 * MS, 'halted')
+        self.assertEqual(det.begin(6391 * MS, 3.0, jump=True), (1, 0.0))
+        self.assertEqual((det.jump_why, det.bouts, det.bout_retries, det.bout_counted), (None, 2, 0, 0))
+
+    def flip_bout(self):
+        """jump, 40, 80까지 걷고 다음 돌기(100)가 flip_deg 150을 넘는 자리까지 간 RouteDetour."""
+        det = RouteDetour(bout_ms=1000, step_deg=40, max_deg=100, flip_deg=150, walk_ms=1000, jump_max=3, jump_cut_ms=1000)
+        got = []
+        for t in (0, 100, 200):
+            got.append(det.begin(t * MS, 3.0, jump=True))
+            det.end(t * MS, 'walked')
+        self.assertEqual(got, [(1, 0.0), (1, 40.0), (1, 80.0)])
+        return det
+
+    def test_a_flip_jumps_first_then_turns_the_new_side_over_the_depth_side(self):
+        det = self.flip_bout()
+        self.assertEqual(det.begin(300 * MS, 3.0, jump=True, prefer_side=1), (-1, 0.0))
+        self.assertEqual((det.jump_why, det.k, det.cum, det.flips, det.side_src), ('flip', 0, 0.0, 1, 'track'))
+        det.end(1300 * MS, 'walked')
+        self.assertEqual(det.begin(1400 * MS, 3.0, jump=True, prefer_side=1), (-1, 40.0))
+        self.assertEqual((det.jump_why, det.side_src, det.last_flip, det.flips, det.k), (None, 'track', False, 1, 1))
+        det.end(1400 * MS, 'walked')
+        self.assertEqual(det.begin(1500 * MS, 3.0, jump=True, prefer_side=1), (-1, 80.0))
+
+    def test_a_cut_flip_jump_is_jumped_again_and_still_turns_the_new_side(self):
+        det = self.flip_bout()
+        det.begin(300 * MS, 3.0, jump=True)
+        det.end(690 * MS, 'halted')
+        self.assertEqual(det.begin(790 * MS, 3.0, jump=True, prefer_side=1), (-1, 0.0))
+        self.assertEqual((det.jump_why, det.flips), ('retry', 1))
+        det.end(1790 * MS, 'walked')
+        self.assertEqual(det.begin(1890 * MS, 3.0, jump=True, prefer_side=1), (-1, 40.0))
+
+    def long_bout(self, jump_ms, jump_reason, n=60):
+        """카드 값으로 계속 막히는 한 묶음 n걸음. (걸음마다 부호 있는 돌 각도(점프는 0), RouteDetour)."""
+        det, got = RouteDetour(**CARD_JUMP), []
+        for i in range(n):
+            t = i * 2000
+            side, turn = det.begin(t * MS, 3.0, jump=True)
+            got.append(side * turn)
+            if turn:
+                det.end((t + 1500) * MS, 'walked')
+            else:
+                det.end((t + jump_ms) * MS, jump_reason)
+        return got, det
+
+    def test_counted_jumps_stop_at_jump_max_in_a_long_bout(self):
+        got, det = self.long_bout(1500, 'walked')
+        self.assertEqual(got[:16], [0, 60, 120, 150, 0, -60, -120, -150, 0, 60, 120, 150, -60, -120, -150, 60])
+        self.assertEqual((det.bouts, det.jumps, det.bout_counted, got.count(0)), (1, 3, 3, 3))
+
+    def test_when_every_jump_is_cut_the_taps_in_a_bout_stop_at_twice_jump_max(self):
+        got, det = self.long_bout(390, 'halted')
+        self.assertEqual(got[:15], [0, 0, 0, 0, 60, 120, 150, 0, -60, -120, -150, 0, 60, 120, 150])
+        self.assertEqual((det.bouts, det.jumps, det.bout_retries, det.bout_counted, got.count(0)), (1, 6, 3, 3, 6))
+        self.assertEqual(det.begin(200_000 * MS, 3.0, jump=True), (1, 0.0))      # 새 묶음: 수를 다시 센다
+        self.assertEqual((det.bouts, det.bout_retries, det.bout_counted), (2, 0, 0))
+
+    def test_without_a_valid_jump_max_the_old_rules_hold(self):
+        for jump_max in (None, 0, -1, True, 2.5, '3'):
+            with self.subTest(jump_max=jump_max):
+                det = RouteDetour(bout_ms=1000, step_deg=40, max_deg=100, flip_deg=150, walk_ms=1000, jump_max=jump_max)
+                self.assertIsNone(det.jump_max)
+                got = [det.begin(0, 3.0, jump=True)]
+                det.end(390 * MS, 'halted')
+                for t in (500, 600, 700):
+                    got.append(det.begin(t * MS, 3.0, jump=True))
+                    self.assertIsNone(det.jump_why)
+                    det.end(t * MS, 'walked')
+                self.assertEqual(got, [(1, 0.0), (1, 40.0), (1, 80.0), (-1, 40.0)])
+                self.assertTrue(det.last_flip)
+
+    def test_a_missing_or_wrong_jump_cut_ms_is_1000(self):
+        for bad in (None, True, '500', -1, float('nan')):
+            with self.subTest(jump_cut_ms=bad):
+                self.assertEqual(RouteDetour(jump_max=3, jump_cut_ms=bad).jump_cut_ms, 1000.0)
+        self.assertEqual(RouteDetour(jump_max=3, jump_cut_ms=500).jump_cut_ms, 500.0)
+
+
+class DetourJumpLeafTest(unittest.TestCase):
+    def cut_then_block(self, cut_ms, **over):
+        """66차 순서: 막힘 → 점프 → cut_ms 뒤 halt(프레임 지연 release_all) → 다시 시작해 걷다가 5.9초 뒤 다시 막힘."""
+        rig = detour_rig(detour_card(jump=True, bout_ms=6000, **over))
+        rig.step(30.0)
+        rig.snap['blocked'] = True
+        rig.step(30.0)
+        rig.snap['blocked'] = False
+        rig.observe(30.0, dt_ms=cut_ms)
+        rig.halt()
+        rig.leaf.start(rig.ctx)
+        rig.step(30.0)
+        rig.snap['blocked'] = True
+        rig.step(30.0, dt_ms=5800)
+        rig.snap['blocked'] = False
+        return rig
+
+    def test_run66_a_jump_cut_by_a_halt_is_jumped_again(self):
+        rig = self.cut_then_block(390, jump_max=3, jump_cut_ms=1000)
+        self.assertEqual(kinds(rig, 'route_detour'), [{'kind': 'jump', 'bout': 1, 'step': 0},
+                                                      {'kind': 'jump', 'bout': 1, 'step': 0, 'why': 'retry'}])
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_detour_end')], ['halted'])
+        self.assertIn(('tap', 'jump'), tags(rig))
+        for _ in range(15):                                    # 다시 한 점프는 끝까지 간다
+            rig.step(30.0)
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_detour_end')], ['halted', 'walked'])
+        rig.snap['blocked'] = True
+        rig.step(30.0)
+        last = kinds(rig, 'route_detour')[-1]
+        self.assertEqual((last['kind'], last['step'], last['bout']), ('turn', 1, 1))
+
+    def test_a_jump_halted_at_jump_cut_ms_counts_and_the_next_block_turns(self):
+        rig = self.cut_then_block(1000, jump_max=3, jump_cut_ms=1000)
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_detour_end')], ['halted'])
+        self.assertEqual([e['kind'] for e in kinds(rig, 'route_detour')], ['jump', 'turn'])
+
+    def test_a_card_without_jump_max_turns_after_a_cut_jump(self):
+        rig = self.cut_then_block(390)
+        self.assertEqual([e['kind'] for e in kinds(rig, 'route_detour')], ['jump', 'turn'])
+        self.assertNotIn(('tap', 'jump'), tags(rig))
+
+    def test_a_refused_jump_tap_counts_and_the_next_block_turns(self):
+        rig = detour_rig(detour_card(jump=True, jump_max=3, jump_cut_ms=1000))
+        rig.step(30.0)
+        rig.refuse.add('tap')
+        rig.snap['blocked'] = True
+        status, _ = rig.step(30.0)
+        self.assertEqual(status, F)
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_detour_end')], ['aborted'])
+        rig.refuse.clear()
+        rig.step(30.0)                                         # 묶음 안의 다음 막힘
+        self.assertEqual([(e['kind'], e['bout']) for e in kinds(rig, 'route_detour')], [('jump', 1), ('turn', 1)])
+
+    def test_a_flip_in_the_leaf_jumps_with_why_flip_then_turns_the_new_side(self):
+        rig = detour_rig(detour_card(jump=True, flip_deg=120, jump_max=3, jump_cut_ms=1000))
+        rig.step(30.0)
+        rig.snap['blocked'] = True                             # 계속 막힘: 걸음마다 walk_ms를 다 걷고 다음 걸음
+        for _ in range(200):
+            rig.step(30.0)
+            if len(kinds(rig, 'route_detour')) == 4:
+                break
+        self.assertEqual(kinds(rig, 'route_detour')[3], {'kind': 'jump', 'bout': 1, 'step': 0, 'why': 'flip'})
+        self.assertIn(('tap', 'jump'), tags(rig))
+        for _ in range(40):
+            set_depth(rig, 0.2, 0.8)                           # 깊이는 바꾸기 전 쪽(오른쪽)이 트였다고 한다
+            rig.step(30.0)
+            if len(kinds(rig, 'route_detour')) == 5:
+                break
+        got = kinds(rig, 'route_detour')[4]
+        self.assertEqual((got['kind'], got['side'], got['turn_deg'], got['step'], got['flip'], got['side_src']),
+                         ('turn', -1, 40.0, 1, False, 'track'))
+
+
 class DepthDetourTest(unittest.TestCase):
     def first_turn(self, track, left, right, age_ms=0):
         """경로 쪽 track으로 걷다가 막혀(깊이 신호를 놓고) 돌아가기를 시작한 틱의 (보낸 의도, route_detour 사건들)."""
