@@ -1377,7 +1377,7 @@
       "near_m": 50
     },
     "dist_bias": {},
-    "upper_escape": {"top_y": 0.15, "stall_ms": 60000, "escape_ms": 90000, "segment_ms": 30000, "unstick": true},
+    "upper_escape": {"top_y": 0.15, "stall_ms": 60000, "escape_ms": 90000, "segment_ms": 30000, "unstick": true, "require_close": false},
     "loop_heading": {"stall_ms": 75000, "stall_near_m": 100},
     "talk_hold": {"idle_ms": 20000, "max_ms": 180000, "confirm_ms": 10000, "block_ms": [60000, 120000, 300000]},
     "damage": {"back_ms": 1500, "forward_ms": 2500, "refractory_ms": 6000},
