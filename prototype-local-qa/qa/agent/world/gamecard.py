@@ -678,6 +678,7 @@ DEFAULT_MISSION = {
                 'max_taps': 5},
     'weapon': {},
     'crouch': {},
+    'safety_gate': {'after_combat_ms': 10000, 'threat_ms': 2000, 'confirm': 2, 'stale_ms': 5000, 'unknown_rest_ms': 3000},
 }
 """mission 절에서 적지 않은 값. 절이 카드에 있을 때만 채운다."""
 
@@ -1188,6 +1189,10 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
             names = block if isinstance(block, list) else DEFAULT_MISSION['stealth']['block']
             if _text(key) and any(isinstance(ctl.get(b), dict) and ctl[b].get('key') == key for b in names if _text(b)):
                 out.append(f'{w}.stealth.key: block 조작의 키와 같으면 안 됨(막기가 웅크리기 탭을 버린다)')
+        elif name == 'safety_gate':                             # 입력 안전 문(U12): 절이 있으면 켠다
+            for k in ('after_combat_ms', 'threat_ms', 'stale_ms', 'unknown_rest_ms'):
+                pos(name, sec, k, False)
+            pos(name, sec, 'confirm', True)
         elif name == 'weapon':                                  # 하위 절 switch·reload는 각각 있으면 켠다(U6)
             sw = sec.get('switch')
             if sw is not None:
@@ -1244,6 +1249,10 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
             out.append(f'{w}.damage: perception.combat이 필요함')
         if not isinstance(perception, dict) or (perception.get('hp_bar') is None and perception.get('burn_cue') is None):
             out.append(f'{w}.damage: perception.hp_bar·burn_cue 중 하나 이상이 필요함')
+    if spec.get('safety_gate') is not None:
+        # 전투 신호가 없으면 전투·전투 직후를 알 수 없다(MissionMonitor가 전투 지각이 있는 카드에서 돈다)
+        if not isinstance(perception, dict) or perception.get('combat') is None:
+            out.append(f'{w}.safety_gate: perception.combat이 필요함')
     if spec.get('stealth') is not None:
         # 전투 신호가 없으면 진 전투(DeathStreak)를 셀 수 없고 전투 밖 달리기 막기를 풀 때를 모른다
         if not isinstance(perception, dict) or perception.get('combat') is None:
@@ -1533,7 +1542,7 @@ class GameCard:
         return out
 
     def mission(self) -> Optional[dict]:
-        """미션 행동 설정. 카드의 mission 깊은 사본에서 있는 절(prompt·quest·choice·marker·combat·dist_bias·loop_heading·talk_hold·damage·retreat·stealth)만 남기고
+        """미션 행동 설정. 카드의 mission 깊은 사본에서 있는 절(prompt·quest·choice·marker·combat·dist_bias·loop_heading·talk_hold·damage·retreat·stealth·safety_gate 등 DEFAULT_MISSION의 절)만 남기고
         적지 않은 값을 DEFAULT_MISSION으로 채운다(prompt의 deny·allow는 기본값이 없어 적었을 때만 있다: allow가 없으면 제한 없음).
         없거나 null이면 None(미션 행동을 끈다)."""
         spec = self.data.get('mission')
