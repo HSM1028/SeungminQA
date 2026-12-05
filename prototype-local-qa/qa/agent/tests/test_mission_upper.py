@@ -7,7 +7,8 @@ from pathlib import Path
 from agent.bt import TickContext
 from agent.contracts import Belief, Blackboard, Observation, Status, null_emit
 from agent.runtime.mission_trees import mission_library
-from agent.runtime.mission_upper import UpperEscape, UpperTurn, upper_escape_active, upper_escape_enabled
+from agent.runtime.mission_upper import (UpperEscape, UpperTurn, upper_escape_active, upper_escape_enabled, upper_unstick_done,
+                                         upper_unstick_pending)
 from agent.world.gamecard import GameCard
 
 MS = 1_000_000
@@ -184,6 +185,40 @@ class UpperTurnTest(unittest.TestCase):
         ctx = self.ctx(bb, Actuator())
         self.assertFalse(upper_escape_active(ctx))
         self.assertEqual(UpperTurn().tick(ctx), Status.FAILURE)
+
+
+class UnstickTest(unittest.TestCase):
+    def ctx(self, bb, events):
+        return TickContext(bb, bb.snapshot(), NOW, Actuator(), lambda src, kind, data: events.append((kind, data)),
+                           {'card': UCard()})
+
+    def test_pending_once_per_segment(self):
+        bb, events = Blackboard(), []
+        bb.set('upper_escape', {'active': True, 'seg': 3, 'target': 0})
+        self.assertTrue(upper_unstick_pending(self.ctx(bb, events)))
+        self.assertEqual(upper_unstick_done(self.ctx(bb, events)), Status.SUCCESS)
+        self.assertFalse(upper_unstick_pending(self.ctx(bb, events)))
+        self.assertEqual(events, [('upper_unstick', {'seg': 3})])
+        bb.set('upper_escape', {'active': True, 'seg': 4, 'target': 0})
+        self.assertTrue(upper_unstick_pending(self.ctx(bb, events)))
+        bb.set('obs', Observation(NOW, 1, 'gameplay', 1.0, {'combat': True}))
+        self.assertFalse(upper_unstick_pending(self.ctx(bb, events)))
+
+    def test_card_branch_before_turning_and_off_without_flag(self):
+        data = json.loads((CARD_DIR / 'gamecard.json').read_text(encoding='utf-8'))
+        names = [c['name'] for c in mission_library(GameCard.from_dict(data, CARD_DIR))['task_mission']['children']]
+        self.assertLess(names.index('mission_upper_unstick'), names.index('mission_upper'))
+        data['mission']['upper_escape']['unstick'] = False
+        names = [c['name'] for c in mission_library(GameCard.from_dict(data, CARD_DIR))['task_mission']['children']]
+        self.assertNotIn('mission_upper_unstick', names)
+        data['mission']['upper_escape'] = {'unstick': True}
+        del data['controls']['left']
+        with self.assertRaises(ValueError):
+            GameCard.from_dict(data, CARD_DIR)
+        data = json.loads((CARD_DIR / 'gamecard.json').read_text(encoding='utf-8'))
+        data['mission']['upper_escape']['unstick'] = 1
+        with self.assertRaises(ValueError):
+            GameCard.from_dict(data, CARD_DIR)
 
 
 class CardTest(unittest.TestCase):
