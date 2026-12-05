@@ -406,6 +406,123 @@ class HpHealTest(unittest.TestCase):
         self.assertEqual([d['by'] for d in rig.kinds('heal_tap')], ['time'])
 
 
+class ConfirmHealTest(unittest.TestCase):
+    """12-06 U15: heal.confirm_reads가 있으면 시각 탭 없이 새 관측의 원시 읽기 hp_read가 150(200의 75%) 이하인 읽기 2번에 누른다."""
+    HEAL = {'key': 'x', 'max_taps': 2, 'at_ms': [1500, 3000], 'tap_ms': 150, 'hp_frac': 0.75, 'min_gap_ms': 8000,
+            'confirm_reads': 2, 'read_gap_ms': 5000}
+    HPN = {'max_hp': 200}
+
+    def make(self, hp_number=HPN, **over) -> RetreatRig:
+        return RetreatRig(RCard(heal={**self.HEAL, **over}, hp_number=hp_number))
+
+    @staticmethod
+    def step(rig, t_ms) -> None:
+        """관측을 올리지 않고 t_ms에 회복 가지를 한 번 돈다."""
+        rig.t_ms = t_ms
+        ctx = rig.make_ctx()
+        if heal_ready(ctx):
+            tap_heal(ctx)
+
+    def feed(self, rig, t_ms, read, hp=None, **sig) -> None:
+        rig.t_ms = t_ms
+        rig.observe(dt_ms=0, hp=hp, hp_read=read, **sig)
+        self.step(rig, t_ms)
+
+    def run_reads(self, seq, **over) -> list:
+        """seq: [(t_ms, hp_read) 또는 (t_ms, hp_read, 확정 hp)]. 낸 탭의 (ms, by, hp)."""
+        rig = self.make(**over)
+        for row in seq:
+            self.feed(rig, *row)
+        self.assertEqual(len([i for i in rig.all_sent if i.tag == 'heal']), len(rig.kinds('heal_tap')))
+        return [(d['ms'], d['by'], d['hp']) for d in rig.kinds('heal_tap')]
+
+    def test_no_time_tap_after_a_death_screen_zero_and_unreadable_frames(self):
+        # 20261206-025539 77.6·79.2초: 앞 읽기 0(죽음 화면) 뒤 못 읽는 채 전투 +1.5·+3.0초
+        self.assertEqual(self.run_reads([(100, 0), (1500, None), (1600, None), (3000, None), (6000, None)]), [])
+
+    def test_a_single_low_read_does_not_tap(self):
+        self.assertEqual(self.run_reads([(1000, None), (1500, 143), (1600, None), (3000, None)]), [])
+
+    def test_a_dropped_digit_held_over_several_frames_does_not_tap(self):
+        # 20261206-003127 77999초부터: 170·171·165 뒤 16이 2.5초, 15, 다시 170
+        seq = [(1000, 170), (1500, 171), (2000, 165)] + [(2500 + 500 * i, 16) for i in range(6)]
+        self.assertEqual(self.run_reads(seq + [(5500, 15), (6000, 170)]), [])
+        # 같은 판 78006초: 16, 못 읽음, 15
+        self.assertEqual(self.run_reads([(1000, 170), (1500, 16), (2000, None), (2500, 15)]), [])
+
+    def test_a_drop_with_the_same_digits_or_within_the_ratio_still_taps(self):
+        for low in (100, 40):
+            with self.subTest(low=low):
+                self.assertEqual(self.run_reads([(1000, 170), (1500, low), (2000, low)]), [(2000, 'read', low)])
+
+    def test_a_short_read_counts_after_the_gap_or_a_zero(self):
+        self.assertEqual(self.run_reads([(1000, 170), (6100, 16), (6600, 16)]), [(6600, 'read', 16)])
+        self.assertEqual(self.run_reads([(1000, 170), (1500, 0), (2000, 16), (2500, 16)]), [(2500, 'read', 16)])
+
+    def test_two_low_reads_tap_once_even_with_unreadable_frames_between(self):
+        self.assertEqual(self.run_reads([(1000, 150), (1500, None), (2000, 120), (2100, 120), (2200, 120)]),
+                         [(2000, 'read', 120)])
+
+    def test_a_high_or_zero_read_between_restarts_the_count(self):
+        for between in (151, 200, 0):
+            with self.subTest(between=between):
+                self.assertEqual(self.run_reads([(1000, 100), (1500, between), (2000, 100)]), [])
+
+    def test_reads_further_apart_than_read_gap_do_not_add_up(self):
+        self.assertEqual(self.run_reads([(1000, 100), (6001, 100)]), [])
+        self.assertEqual(self.run_reads([(1000, 100), (6000, 100)]), [(6000, 'read', 100)])
+        self.assertEqual(self.run_reads([(1000, 100), (6001, 100), (7000, 100)]), [(7000, 'read', 100)])
+
+    def test_the_second_tap_waits_min_gap(self):
+        seq = [(1000, 100), (2000, 100), (3000, 60), (4000, 50), (9000, 50), (9900, 50)]
+        self.assertEqual(self.run_reads(seq), [(2000, 'read', 100)])
+        self.assertEqual(self.run_reads(seq + [(10000, 50)]), [(2000, 'read', 100), (10000, 'read', 50)])
+
+    def test_the_second_tap_needs_a_high_read_since_or_a_lower_read(self):
+        same = [(1000, 100), (2000, 100), (10000, 100), (11000, 100)]
+        self.assertEqual(self.run_reads(same), [(2000, 'read', 100)])
+        self.assertEqual(self.run_reads(same + [(12000, 90)]), [(2000, 'read', 100), (12000, 'read', 90)])
+        armed = [(1000, 100), (2000, 100), (3000, 200), (10000, 140), (11000, 140)]
+        self.assertEqual(self.run_reads(armed), [(2000, 'read', 100), (11000, 'read', 140)])
+
+    def test_old_low_reads_do_not_tap_after_read_gap(self):
+        seq = [(1000, 100), (2000, 100), (8000, 50), (9000, 50), (14001, None)]
+        self.assertEqual(self.run_reads(seq), [(2000, 'read', 100)])
+
+    def test_the_same_frame_counts_once(self):
+        rig = self.make()
+        self.feed(rig, 1000, 100)
+        for t in (1100, 1200, 1500, 3000):
+            self.step(rig, t)
+        self.assertEqual(rig.kinds('heal_tap'), [])
+        self.feed(rig, 3100, 100)
+        self.assertEqual([d['ms'] for d in rig.kinds('heal_tap')], [3100])
+
+    def test_a_confirmed_zero_hp_does_not_tap(self):
+        self.assertEqual(self.run_reads([(1000, 100, 0), (1500, 100, 0), (2000, 100, 0)]), [])
+
+    def test_confirm_reads_one_taps_on_the_first_low_read(self):
+        self.assertEqual(self.run_reads([(1000, 100)], confirm_reads=1), [(1000, 'read', 100)])
+
+    def test_nothing_outside_combat_and_a_new_combat_counts_from_zero(self):
+        rig = self.make()
+        for t in (1000, 1500):
+            self.feed(rig, t, 100, combat=False)
+        self.assertEqual(rig.kinds('heal_tap'), [])
+        self.feed(rig, 2000, 100)
+        rig.bb.set('combat_since_ns', 2500 * MS)
+        self.feed(rig, 3000, 100)
+        self.assertEqual(rig.kinds('heal_tap'), [])
+        self.feed(rig, 3500, 100)
+        self.assertEqual([d['ms'] for d in rig.kinds('heal_tap')], [1000])
+
+    def test_without_the_hp_number_section_nothing_is_tapped(self):
+        rig = self.make(hp_number=None)
+        for t in (1000, 1500, 3000, 3500):
+            self.feed(rig, t, 100)
+        self.assertEqual(rig.kinds('heal_tap'), [])
+
+
 class DepthRetreatTest(unittest.TestCase):
     """12-05 Head U7: cover_cues의 retreat_open_deg(retreat_open이 0.4보다 클 때)로 돌고, 없거나 0.4 이하면 고정 180도다."""
 

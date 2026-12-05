@@ -107,7 +107,7 @@ class CyberpunkWiringTest(unittest.TestCase):
 
     def test_task_mission_starts_with_pitch_restore_then_combat(self):
         # 27차(20261205-091606): 무기를 꺼내고(mission_draw), 겨눌 적이 없으면 물러나고(mission_retreat), 그 밖의 전투 중에는 선다
-        # 12-05: 회복(mission_heal)은 전투 시작 뒤 at_ms에 탭하고 늘 FAILURE라 뒤 가지를 끊지 않는다
+        # 12-05: 회복(mission_heal)은 늘 FAILURE라 뒤 가지를 끊지 않는다(12-06 U15: 사이버펑크 카드는 낮은 체력 읽기 2번에 탭한다)
         # 12-05 Head(G): 빠져나가기(mission_breakaway)는 교전 앞이다(달리는 동안 해골이 보여도 서지 않는다)
         # R15: 카드 breakaway는 미니맵 경로 쪽 돌파다. deaths 키가 없어 감시자(mission.retreat으로 만든다)는 combat_death만 낸다
         # 12-05 Head(H): 웅크리기(mission_crouch)는 맨 앞 곁가지다(늘 FAILURE). mission.stealth도 DeathStreak를 쓴다
@@ -361,10 +361,8 @@ class RetreatAgentLoopTest(unittest.TestCase):
     def test_draws_once_retreats_three_times_then_stands(self):
         agent, per_tick = self.run_agent(True, 200)
         sent = [i for tick in per_tick for i in tick]
-        self.assertEqual([(i.key, i.tag) for i in sent if i.kind == 'tap'],
-                         [('mouse_left', 'draw'), ('x', 'heal'), ('x', 'heal')])                       # 회복은 전투 시작 뒤 +1.5·+3.0초
-        self.assertEqual([(d['n'], d['ms'] // 100) for s, k, d in self.events if k == 'heal_tap'], [(1, 15), (2, 30)])
-        self.assertEqual({i.ms for i in sent if i.kind == 'tap' and i.tag == 'heal'}, {150})
+        self.assertEqual([(i.key, i.tag) for i in sent if i.kind == 'tap'], [('mouse_left', 'draw')])  # 12-06 U15: 체력을 못 읽으면 회복하지 않는다
+        self.assertEqual([d for s, k, d in self.events if k == 'heal_tap'], [])
         self.assertEqual({i.tag for i in sent if i.kind == 'hold' and i.key == 'w'}, {'retreat', 'relocate'})   # 경로 달리기 없음
         relocated = {i.key for i in sent if i.kind == 'hold' and i.tag == 'relocate'}
         self.assertTrue({'a', 'w'} <= relocated <= {'a', 'd', 'w'}, relocated)   # U5: 물러나기 3번 뒤 옆걸음(번갈아)·전진

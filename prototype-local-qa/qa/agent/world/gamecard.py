@@ -1325,6 +1325,10 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                     pos('retreat.heal', heal, 'tap_ms', False)
                 if isinstance(heal, dict) and 'min_gap_ms' in heal:
                     pos('retreat.heal', heal, 'min_gap_ms', False)
+                if isinstance(heal, dict) and 'confirm_reads' in heal:
+                    pos('retreat.heal', heal, 'confirm_reads', True)
+                if isinstance(heal, dict) and 'read_gap_ms' in heal:
+                    pos('retreat.heal', heal, 'read_gap_ms', False)
                 if isinstance(heal, dict) and 'hp_frac' in heal and (not _num(heal['hp_frac'])
                                                                     or not 0 < heal['hp_frac'] < 1):
                     out.append(f'{w}.retreat.heal.hp_frac: 0 초과 1 미만이어야 함(체력 숫자 기준 회복 문턱)')
