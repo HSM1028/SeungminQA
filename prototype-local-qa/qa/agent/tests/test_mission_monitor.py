@@ -2,7 +2,8 @@
 import unittest
 
 from agent.contracts import Belief, Blackboard, Observation
-from agent.runtime.mission_monitor import FAMILY_KEEP, HOLD_CHEVRON_STREAK, MissionMonitor, edit_ratio, partial_ratio
+from agent.runtime.mission_monitor import (AMMO_CONFIRM_READS, AMMO_RELOAD_WAIT_MS, FAMILY_KEEP, HOLD_CHEVRON_STREAK,
+                                           MissionMonitor, edit_ratio, partial_ratio)
 
 MS = 1_000_000
 A = 'Find the terminal in the lab'
@@ -800,6 +801,181 @@ class HitAndChevronTest(unittest.TestCase):
         self.feed(enemy_seen=False)                                      # enemy_chevron 키가 빠진 관측
         self.assertEqual(self.r.bb.get('chevron_track')['n'], 0)
         self.assertEqual(self.chev(0.5, 0.4), 1)
+
+
+class AmmoTest(unittest.TestCase):
+    """12-05 Head U5 탄약(43차: 탄약이 빈 뒤에도 발사를 163발 눌렀다): 지각의 ammo_mag·ammo_reserve가 gameplay에서 같은 값으로
+    AMMO_CONFIRM_READS 관측 잇따르면 bb.ammo_confirmed·ammo_empty·ammo_reload_until_ns로 확정한다."""
+
+    def setUp(self):
+        self.r = Rig(FakeCard(combat={'checks': []}))
+        self.frame = 0
+
+    def feed(self, mag, reserve, belief='gameplay', same_frame=False, state='s', **sig):
+        """탄약 읽기 관측 하나. belief(부류)가 None이면 믿음이 없는 snap. state는 믿음의 상태 이름."""
+        self.r.t += 100 * MS
+        if not same_frame:
+            self.frame += 1
+        obs = Observation(self.r.t, self.frame, 's', 1.0, {'combat': False, 'ammo_mag': mag, 'ammo_reserve': reserve, **sig})
+        snap = {'obs': obs} if belief is None else {'obs': obs, 'belief': Belief(state, belief, 0, 1, 1.0)}
+        self.r.mon.update(snap, self.r.t, self.r.bb)
+
+    def get(self, name):
+        return self.r.bb.get(name)
+
+    def test_constants(self):
+        self.assertEqual((AMMO_CONFIRM_READS, AMMO_RELOAD_WAIT_MS), (2, 1500))
+
+    def test_two_equal_reads_in_a_row_confirm(self):
+        self.feed(30, 90)
+        self.assertIsNone(self.get('ammo_confirmed'))
+        self.assertIsNone(self.get('ammo_empty'))
+        self.feed(30, 90)
+        self.assertEqual(self.get('ammo_confirmed'), {'mag': 30, 'reserve': 90, 't_ns': self.r.t})
+        self.assertIs(self.get('ammo_empty'), False)
+        self.assertIsNone(self.get('ammo_reload_until_ns'))
+        t = self.r.t
+        self.feed(30, 90)                                                   # 같은 값이 이어져도 확정 시각은 그대로
+        self.assertEqual(self.get('ammo_confirmed')['t_ns'], t)
+        for reads in ((30, 90), (29, 90), (30, 90), (29, 90), (30, 91)):    # 번갈아 달라지는 읽기는 확정하지 않는다
+            self.feed(*reads)
+        self.assertEqual(self.get('ammo_confirmed')['t_ns'], t)
+
+    def test_unequal_reads_do_not_confirm(self):
+        for reads in ((3, 10), (3, 9), (3, 10), (2, 10)):
+            self.feed(*reads)
+        self.assertIsNone(self.get('ammo_confirmed'))
+        self.assertIsNone(self.get('ammo_empty'))
+
+    def test_empty_only_when_both_are_zero(self):
+        self.feed(0, 0)
+        self.feed(0, 0)
+        self.assertIs(self.get('ammo_empty'), True)
+        self.assertEqual(self.get('ammo_confirmed')['mag'], 0)
+        self.assertIsNone(self.get('ammo_reload_until_ns'))                 # 예비도 0이면 재장전을 기다리지 않는다
+        self.feed(0, 40)
+        self.assertIs(self.get('ammo_empty'), True)                         # 한 관측으로는 풀리지 않는다
+        self.feed(0, 40)
+        self.assertIs(self.get('ammo_empty'), False)
+        self.assertIsNotNone(self.get('ammo_reload_until_ns'))
+
+    def test_none_reads_neither_count_nor_clear(self):
+        self.feed(5, 10)
+        self.feed(None, None)
+        self.feed(5, None)                                                  # 한쪽만 읽은 것도 못 읽은 것이다
+        self.feed(5, 10)
+        self.assertEqual(self.get('ammo_confirmed')['mag'], 5)              # 사이의 None은 잇따름을 끊지 않는다
+        for _ in range(3):
+            self.feed(0, 0)
+            self.feed(None, None)
+        self.assertIs(self.get('ammo_empty'), True)
+        for _ in range(5):
+            self.feed(None, None)
+        self.assertIs(self.get('ammo_empty'), True)                         # 못 읽어도 확정을 지우지 않는다
+        self.assertEqual(self.get('ammo_confirmed')['mag'], 0)
+
+    def test_reads_outside_gameplay_are_ignored(self):
+        for belief in ('menu', 'dying', 'dialog', None):
+            with self.subTest(belief=belief):
+                self.setUp()
+                for _ in range(4):
+                    self.feed(0, 0, belief=belief)
+                for name in ('ammo_confirmed', 'ammo_empty', 'ammo_reload_until_ns'):
+                    self.assertIsNone(self.get(name), name)
+        self.setUp()
+        self.feed(0, 0)
+        self.feed(0, 0, belief='menu')                                      # gameplay 밖 읽기는 세지 않는다
+        self.assertIsNone(self.get('ammo_empty'))
+        self.feed(0, 0)
+        self.assertIs(self.get('ammo_empty'), True)
+
+    def test_a_frame_is_counted_once(self):
+        self.feed(7, 7)
+        self.feed(7, 7, same_frame=True)
+        self.feed(7, 7, same_frame=True)
+        self.assertIsNone(self.get('ammo_confirmed'))
+        self.feed(7, 7)
+        self.assertEqual(self.get('ammo_confirmed')['mag'], 7)
+
+    def test_zero_mag_with_reserve_waits_for_the_auto_reload(self):
+        self.feed(1, 60)
+        self.feed(1, 60)
+        self.assertIsNone(self.get('ammo_reload_until_ns'))
+        self.feed(0, 60)
+        self.assertIsNone(self.get('ammo_reload_until_ns'))                 # 한 관측은 확정이 아니다
+        self.feed(0, 60)
+        self.assertEqual(self.get('ammo_reload_until_ns'), self.r.t + AMMO_RELOAD_WAIT_MS * MS)
+        self.assertIs(self.get('ammo_empty'), False)
+        until = self.get('ammo_reload_until_ns')
+        for _ in range(3):
+            self.feed(0, 60)                                                # 같은 확정이 이어져도 대기를 늘리지 않는다
+        self.assertEqual(self.get('ammo_reload_until_ns'), until)
+        self.feed(30, 30)
+        self.feed(30, 30)                                                   # 탄창이 차면 대기는 없다
+        self.assertIsNone(self.get('ammo_reload_until_ns'))
+        self.assertIs(self.get('ammo_empty'), False)
+
+    def test_death_beliefs_clear_the_confirmation_and_the_count(self):
+        # 리뷰 P2: 앞 생의 빈 탄약이 리스폰 뒤에 남지 않는다. 카드의 dying·death 상태는 부류가 dead다
+        for state, cls in (('s', 'dead'), ('dying', 'gameplay'), ('death', 'gameplay'), ('dying', 'dead')):
+            with self.subTest(state=state, cls=cls):
+                self.setUp()
+                self.feed(0, 60)
+                self.feed(0, 60)
+                self.assertIsNotNone(self.get('ammo_reload_until_ns'))
+                self.feed(None, None, belief=cls, state=state)
+                for name in ('ammo_confirmed', 'ammo_empty', 'ammo_reload_until_ns'):
+                    self.assertIsNone(self.get(name), name)
+                self.feed(0, 0, belief=cls, state=state)                            # 죽어 있는 동안 읽기는 받지 않는다
+                self.feed(0, 0, belief=cls, state=state)
+                self.assertIsNone(self.get('ammo_empty'))
+                self.feed(0, 0)                                                     # 센 읽기도 지웠다: 한 관측은 확정이 아니다
+                self.assertIsNone(self.get('ammo_empty'))
+                self.feed(0, 0)
+                self.assertIs(self.get('ammo_empty'), True)
+
+    def test_hp_death_clears_the_confirmation_and_blocks_reads(self):
+        self.feed(0, 0, hp=150, hp_read=150)
+        self.feed(0, 0, hp=150, hp_read=150)
+        self.assertIs(self.get('ammo_empty'), True)
+        for _ in range(12):                                                         # 0 읽기가 1초 넘게 이어진다: bb.hp_dead
+            self.feed(None, None, hp=None, hp_read=0)
+        self.assertIs(self.get('hp_dead'), True)
+        for name in ('ammo_confirmed', 'ammo_empty', 'ammo_reload_until_ns'):
+            self.assertIsNone(self.get(name), name)
+        for _ in range(3):
+            self.feed(0, 0, hp=None, hp_read=0)                                     # 죽어 있는 동안(gameplay 믿음이어도) 읽기는 받지 않는다
+        self.assertIsNone(self.get('ammo_empty'))
+        self.feed(30, 90, hp=150, hp_read=150)                                      # 리스폰: 새로 센다
+        self.assertIs(self.get('hp_dead'), False)
+        self.assertIsNone(self.get('ammo_confirmed'))
+        self.feed(30, 90, hp=150, hp_read=150)
+        self.assertEqual(self.get('ammo_confirmed')['mag'], 30)
+        self.assertIs(self.get('ammo_empty'), False)
+
+    def test_death_does_not_touch_the_keys_without_a_confirmation(self):
+        for _ in range(3):
+            self.feed(None, None, belief='dead')
+        for name in ('ammo_confirmed', 'ammo_empty', 'ammo_reload_until_ns'):
+            self.assertNotIn(name, self.r.bb.snapshot(), name)
+
+    def test_without_ammo_signals_the_keys_are_untouched(self):
+        # 카드에 perception.ammo가 없으면 지각이 신호를 내지 않는다
+        for _ in range(5):
+            self.r.t += 100 * MS
+            self.frame += 1
+            obs = Observation(self.r.t, self.frame, 's', 1.0, {'combat': True, 'enemy_seen': False})
+            self.r.mon.update({'obs': obs, 'belief': Belief('s', 'gameplay', 0, 1, 1.0)}, self.r.t, self.r.bb)
+        for name in ('ammo_confirmed', 'ammo_empty', 'ammo_reload_until_ns'):
+            self.assertIsNone(self.get(name), name)
+
+    def test_bool_and_non_int_reads_are_not_reads(self):
+        for mag, reserve in ((True, 0), (0, False), (1.0, 3), ('0', 0)):
+            with self.subTest(mag=mag, reserve=reserve):
+                self.setUp()
+                for _ in range(3):
+                    self.feed(mag, reserve)
+                self.assertIsNone(self.get('ammo_confirmed'))
 
 
 class DisabledTest(unittest.TestCase):

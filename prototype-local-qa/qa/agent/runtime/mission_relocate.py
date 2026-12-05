@@ -8,18 +8,24 @@
 서기(combat_on → noop)뿐이었다. U5의 청록 문(mission_combat._cyan_blocked)이 엄폐물 발사를 막으면 더 오래 서게 된다. 그래서
 - 전투 유지 중(combat_on) 진척이 stall_ms 동안 없으면 자리를 옮긴다. 진척 시각은 이 전투 시작(bb.combat_since_ns), 조준선 빨강·명중
   표시(bb.aim_good_ns, MissionMonitor), 발사(bb.combat_fire_ns, 교전 잎), 앞 자리 옮기기가 끝난 시각 중 늦은 것이다.
+  발사가 진척인 까닭: 발사는 조준선이 청록이 아닐 때만 나온다(청록이면 교전이 쏘지 않고 끝낸다) - 곧 정당한 교전이다.
+  탄약이 없으면(bb.ammo_empty가 True, U5 탄약: 43차는 탄약이 빈 뒤에도 163발을 눌렀다) 빨강·발사는 진척이 아니다(맞힐 수도 쏠 수도 없다).
 - 옮기기는 옆걸음과 전진을 번갈아 한다(한 전투 안에서 n번째가 짝수면 옆걸음, 홀수면 전진). 옆걸음은 카드 controls의 left·right를
   strafe_ms 누르고 방향을 옆걸음마다 바꾼다(번갈아). 누르는 중 막히면(bb.blocked, BLOCKED_FLIP_MS 뒤) 한 번 반대쪽으로 바꾸고 반대쪽을
   다시 strafe_ms 누른다(BumpMonitor는 이동 키를 약 0.7초 누른 뒤에야 막힘을 낸다). 전진은
   화면에 퀘스트 마커가 보이면(marker_seen, |marker_bearing| > MARKER_ALIGN_DEG) 먼저 그쪽으로 한 번 돌고(bearing x 전투 turn_gain)
-  forward를 advance_ms 누른다. 안 보이면 지금 보는 쪽(겨누던 표시 쪽)으로 누른다. 옆걸음 뒤 stall_ms가 다시 지나도 진척이 없으면
+  forward를 advance_ms 누른다. 마커가 없으면 경로(minimap_route의 신호 route_visible·route_bearing)가 보일 때 |route_bearing| >
+MARKER_ALIGN_DEG이면 그쪽으로 먼저 돈다(리뷰 P2: 마커도 경로도 없을 때만 지금 보는 쪽, 곧 엄폐물 쪽으로 걷는다). 아무것도 없으면
+지금 보는 쪽(겨누던 표시 쪽)으로 누른다. 옆걸음 뒤 stall_ms가 다시 지나도 진척이 없으면
   전진이 온다(옆걸음 시작부터 strafe_ms + stall_ms, 카드 값으로 약 4초).
 - 트리에서 교전·갈매기표·마름모 돌기·물러나기 뒤, 제자리 서기 앞이다: 겨눌 표적이 있고 엄폐물이 아니면 교전이 이기고(조준선이
   빨강이 되면 옮기는 중에도 교전이 끊고 쏜다), 표시가 안 보이면 물러나기가 먼저다. 옮기는 중 조준선이 청록이면 교전·마름모 돌기가
   끊지 않는다(mission_combat._relocating). 다른 가지가 끊으면(halted) 끝난 시각을 진척으로 치지 않는다(끊긴 옮기기는 바로 다시 온다).
+끊긴 옮기기는 수·옆걸음 수도 올리지 않는다: 다음 시작이 같은 종류·같은 방향으로 다시 한다(독립 리뷰 P2. 올리면 다른 가지가 끊을 때마다
+종류·방향이 바뀌었다). 수는 끝날 때(halted가 아닌 끝) 올리고, relocate_start의 n은 시작할 때 '몇 번째'(지금 수 + 1)로 낸다.
 새 키는 없다(controls의 left·right·forward, 마우스 시점). 발사하지 않는다. 안전: 전투 신호 combat이 True 그 자체이고 게임 화면이고
 (카드 dying·death는 게임 화면이 아니다) 체력으로 죽지 않았을 때(_hp_dead)만 누르고, 아니면 끝내며 누른 키를 뗀다.
-블랙보드(이 잎만 쓴다): bb['combat_relocate'] {'episode': int, 'n': int, 'strafes': int, 'running': bool, 'last_end_ns': int|None}.
+블랙보드(이 잎만 쓴다): bb['combat_relocate'] {'episode': int, 'n': int(끝난 옮기기 수), 'strafes': int, 'running': bool, 'last_end_ns': int|None}.
 episode가 지금 전투와 다르면 0부터 센다. running인 동안 relocate_ready는 진척·프레임 신선도를 다시 보지 않는다.
 사건: relocate_start{n, kind, key, bearing}(kind strafe|advance, bearing은 돈 각, 안 돌았으면 0.0), relocate_end{reason, ms, flipped}
 (reason done|combat_off|refused|halted). last_end_ns는 halted가 아닐 때만 쓴다.
@@ -30,7 +36,7 @@ from typing import Any, Optional
 
 from agent.contracts import Intent, Status
 from agent.runtime.leaves import _key, _send_look, look_units
-from agent.runtime.mission_combat import _can_fire, _config, _finite, _frame_fresh, _hp_dead, _signals
+from agent.runtime.mission_combat import _ammo_empty, _can_fire, _config, _finite, _frame_fresh, _hp_dead, _signals
 from agent.runtime.mission_retreat import LEASE_MS, _episode, _spec, combat_on
 
 SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
@@ -55,9 +61,11 @@ def _state(ctx, episode: int) -> dict:
 
 
 def _progress_ns(ctx, episode: int, state: dict) -> float:
-    """진척 시각: 전투 시작, 조준선 빨강·명중, 발사, 앞 자리 옮기기 끝 가운데 늦은 것(이 전투 안의 것만)."""
+    """진척 시각: 전투 시작, 조준선 빨강·명중, 발사, 앞 자리 옮기기 끝 가운데 늦은 것(이 전투 안의 것만).
+    탄약이 없으면(_ammo_empty) 빨강·명중·발사는 진척이 아니다."""
     times = [episode]
-    for t in (ctx.bb.get('aim_good_ns'), ctx.bb.get('combat_fire_ns'), state.get('last_end_ns')):
+    shooting = () if _ammo_empty(ctx) else (ctx.bb.get('aim_good_ns'), ctx.bb.get('combat_fire_ns'))
+    for t in (*shooting, state.get('last_end_ns')):
         if _finite(t) and t >= episode:
             times.append(t)
     return max(times)
@@ -79,7 +87,7 @@ def relocate_ready(ctx) -> bool:
 class CombatRelocate:
     """옆걸음(strafe_ms) 또는 전진(advance_ms, 마커가 보이면 먼저 그쪽으로 돈다). 지속형이다.
 
-    시작할 때 이 전투의 옮기기 수를 하나 올리고 relocate_start를 낸다. 전투 신호가 꺼지거나 게임 화면이 아니거나 체력으로 죽으면
+    시작할 때 relocate_start를 낸다(n은 이 전투의 몇 번째인지). 옮기기 수는 halted가 아니게 끝날 때 올린다. 전투 신호가 꺼지거나 게임 화면이 아니거나 체력으로 죽으면
     끝(combat_off, FAILURE), 다 하면 끝(done, SUCCESS), 입력이 거절되면 끝(refused, FAILURE). halt돼도 relocate_end{halted}를 낸다.
     끝·halt 때 누른 이동 키를 떼고 끝난 시각을 last_end_ns에 쓴다.
     """
@@ -111,21 +119,22 @@ class CombatRelocate:
         if kind == 'advance':
             signals = _signals(ctx)
             bearing = signals.get('marker_bearing')
-            if signals.get('marker_seen') is True and _finite(bearing) and abs(bearing) > MARKER_ALIGN_DEG:
+            if not (signals.get('marker_seen') is True and _finite(bearing)):   # 마커가 없으면 경로 방향을 본다
+                bearing = signals.get('route_bearing') if signals.get('route_visible') is True else None
+            if _finite(bearing) and abs(bearing) > MARKER_ALIGN_DEG:
                 self._bearing = float(bearing)
-        state['n'] += 1
-        state['strafes'] += kind == 'strafe'
         state['running'] = True
         ctx.bb.set('combat_relocate', state)
         self._episode = episode
         self._kind = kind
+        self._n = state['n'] + 1
         self._key = key
         self._flipped = False
         self._t0 = ctx.now_ns
         self._phase = 'turn' if self._bearing else 'move'
         self._move_t0 = ctx.now_ns
         self._active = True
-        ctx.emit('bt', 'relocate_start', {'n': state['n'], 'kind': kind, 'key': key, 'bearing': self._bearing})
+        ctx.emit('bt', 'relocate_start', {'n': self._n, 'kind': kind, 'key': key, 'bearing': self._bearing})
 
     def tick(self, ctx) -> Status:
         if not self._active:
@@ -166,8 +175,10 @@ class CombatRelocate:
             ctx.actuator.send(Intent('release', key=self._key, tag='relocate'))
         state = _state(ctx, self._episode)
         state['running'] = False
-        if reason != 'halted':                        # 다른 가지가 끊은 옮기기는 진척이 아니다
+        if reason != 'halted':                        # 다른 가지가 끊은 옮기기는 진척이 아니고, 수도 올리지 않는다(다시 같은 것을 한다)
             state['last_end_ns'] = ctx.now_ns
+            state['n'] += 1
+            state['strafes'] += self._kind == 'strafe'
         ctx.bb.set('combat_relocate', state)
         ctx.emit('bt', 'relocate_end', {'reason': reason, 'ms': int((ctx.now_ns - self._t0) / 1e6),
                                         'flipped': self._flipped})

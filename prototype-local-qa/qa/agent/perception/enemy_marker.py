@@ -354,7 +354,7 @@ def find_crosshair(image_rgb: np.ndarray, params: EnemyParams) -> Optional[tuple
         return None
     s = w_img / params.ref_width
     cx, cy = w_img // 2, h_img // 2
-    reach = int(round(max(xh.tick_dx_px[1], xh.mark_d_px[1] + 1) * s)) + 1
+    reach = int(round(max(xh.tick_dx_px[1], xh.mark_d_px[1] + 1 + MARK_SIDE_PX) * s)) + 1   # X 화소의 양옆 표본(±MARK_SIDE_PX)도 영역 안이어야 한다
     half = int(round(xh.tick_half_px * s))
     guard = half + max(2, int(round(2 * s)))
     if cx - reach < 0 or cy - max(guard, reach) < 0 or cx + reach >= w_img or cy + max(guard, reach) >= h_img:

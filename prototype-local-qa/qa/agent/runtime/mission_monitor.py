@@ -62,6 +62,14 @@ enemy_chevron 신호가 없으면 0으로 쓴다(끊긴 관측을 건너 이어 
 끊는다. 0 읽기 사이가 HP_GAP_MS보다 벌어지면 구간을 새로 시작한다. 같은 프레임(frame_id)은 한 번만 세고 시각은 프레임 시각
 (obs.t_ns)이다. 구간의 첫 0 읽기와 마지막 0 읽기가 HP_DEAD_MS 넘게 벌어지면 죽음으로 보고, tol보다 큰 읽기(리스폰 등)가 올 때까지 유지한다
 (죽는 화면의 작은 오독 하나로 풀리지 않게). 39차 291~300초 살아서 0·1·3·5·8 오독은 0 읽기가 이어지지 않아 죽음이 아니다.
+탄약(12-05 Head U5 탄약, 카드에 perception.ammo가 있을 때만 신호 ammo_mag·ammo_reserve가 온다. 43차는 탄약이 빈 뒤에도 발사를 163발 눌렀다):
+믿음 부류가 gameplay이고 두 값이 모두 int인 관측만 센다(못 읽은 None, gameplay 밖 읽기는 세지도 지우지도 않는다). 같은 (mag, reserve)가
+AMMO_CONFIRM_READS 관측 잇따르면(같은 frame_id는 한 번만) bb.ammo_confirmed {'mag','reserve','t_ns'}로 확정한다(t_ns는 그 값으로 확정된 시각).
+확정이 (0, 0)이면 bb.ammo_empty=True, 아니면 False. 확정이 mag 0·reserve > 0으로 새로 바뀌면 bb.ammo_reload_until_ns = 지금 +
+AMMO_RELOAD_WAIT_MS(게임 자동 재장전을 기다린다), 확정 mag > 0이면 None. mission_combat이 ammo_empty·재장전 대기 동안 발사를 막고,
+mission_relocate가 ammo_empty이면 조준선 빨강·발사를 진척으로 치지 않는다.
+죽으면(믿음 부류가 dead[카드 상태 dying·death]이거나 체력 죽음 bb.hp_dead) 확정과 센 읽기를 모두 비우고(ammo_confirmed·ammo_empty·
+ammo_reload_until_ns는 None) 죽어 있는 동안 읽기를 받지 않는다: 리스폰 뒤 앞 생의 빈 탄약이 남지 않는다(리뷰 P2).
 """
 from __future__ import annotations
 
@@ -79,6 +87,8 @@ CHEVRON_TRACK_PX = 20                               # 연속 관측의 고립 �
 HOLD_CHEVRON_STREAK = 2                             # 전투 유지 시각을 늘리는 고립 갈매기표 연속 관측 수(mission_combat.CHEVRON_STREAK와 같다)
 HP_DEAD_MS = 1000                                   # 0 읽기가 이보다 길게 이어지면(첫·마지막 0 읽기 사이) 체력으로 죽은 것으로 본다
 HP_FALL_MS = 3000                                   # 0 구간은 이 안에 tol보다 큰 체력이 있었을 때만 시작한다(떨어지는 흐름)
+AMMO_CONFIRM_READS = 2                              # 같은 (탄창, 예비) 읽기가 이만큼 잇따라야 탄약으로 확정한다(U5 탄약)
+AMMO_RELOAD_WAIT_MS = 1500                          # 탄창 0·예비 > 0이 확정되면 게임이 자동 재장전할 이만큼은 쏘지 않는다
 HP_GAP_MS = 300                                     # 0 읽기 사이가 이보다 벌어지면(못 읽은 프레임만 있어도) 구간을 새로 시작한다
 STABLE_JITTER = 0.1
 """연달은 두 읽기를 같은 글자로 보는 편집거리 비율 상한. 같은 문구를 다시 읽은 OCR 흔들림은 이 안이다."""
@@ -164,6 +174,10 @@ class MissionMonitor:
         self._above_ns: Optional[int] = None        # tol보다 큰 체력을 마지막으로 본 시각
         self._dead = False                          # 체력으로 죽었다(tol보다 큰 읽기가 올 때까지)
         self._dead_frame: Any = None                # 체력 죽음을 마지막으로 센 frame_id
+        self._ammo_frame: Any = None                # 탄약을 마지막으로 센 frame_id
+        self._ammo_cand: Optional[tuple] = None     # 후보 (탄창, 예비)와 잇따른 관측 수
+        self._ammo_run = 0
+        self._ammo_conf: Optional[tuple] = None     # 확정 (탄창, 예비)
         hp_spec = self._section(card, 'hp_number')
         self._hit_tol = _num(hp_spec.get('tol'), 3.0, 0.0) if isinstance(hp_spec, Mapping) else 3.0
         self._track: Optional[dict] = None          # 고립 갈매기표 연속 관측
@@ -290,6 +304,7 @@ class MissionMonitor:
         if not isinstance(signals, Mapping):
             return
         self._update_hit_and_chevron(obs, signals, now_ns, bb)
+        self._update_ammo(snap, obs, signals, now_ns, bb)
         if not isinstance(signals.get('combat'), bool):
             return
         on = signals['combat']
@@ -369,6 +384,41 @@ class MissionMonitor:
             self._track = {'frame_id': frame_id, 'n': 0, 'x': -1.0, 'y': -1.0}
         if bb is not None:
             bb.set('chevron_track', dict(self._track))
+
+    def _update_ammo(self, snap: Mapping[str, Any], obs, signals: Mapping, now_ns: int, bb) -> None:
+        """탄약 읽기 확정(모듈 설명). 카드에 perception.ammo가 없으면 신호가 없어 bb 키를 건드리지 않는다."""
+        def num(v):
+            return isinstance(v, int) and not isinstance(v, bool)
+        belief = snap.get('belief')
+        if (self._dead or getattr(belief, 'state_class', None) == 'dead'
+                or getattr(belief, 'state', None) in ('dying', 'death')):   # 죽음: 앞 생의 탄약을 비운다
+            had = self._ammo_conf is not None
+            self._ammo_cand, self._ammo_run, self._ammo_conf = None, 0, None
+            if had and bb is not None:
+                for name in ('ammo_confirmed', 'ammo_empty', 'ammo_reload_until_ns'):
+                    bb.set(name, None)
+            return
+        mag, reserve = signals.get('ammo_mag'), signals.get('ammo_reserve')
+        if bb is None or not num(mag) or not num(reserve):
+            return
+        if getattr(belief, 'state_class', None) != 'gameplay':
+            return
+        frame_id = getattr(obs, 'frame_id', None)
+        if frame_id is not None and frame_id == self._ammo_frame:     # 같은 프레임을 틱마다 다시 세지 않는다
+            return
+        self._ammo_frame = frame_id
+        read = (mag, reserve)
+        self._ammo_run = self._ammo_run + 1 if read == self._ammo_cand else 1
+        self._ammo_cand = read
+        if self._ammo_run < AMMO_CONFIRM_READS or read == self._ammo_conf:
+            return
+        prior, self._ammo_conf = self._ammo_conf, read
+        bb.set('ammo_confirmed', {'mag': mag, 'reserve': reserve, 't_ns': now_ns})
+        bb.set('ammo_empty', mag == 0 and reserve == 0)
+        if mag > 0:
+            bb.set('ammo_reload_until_ns', None)
+        elif reserve > 0 and not (prior is not None and prior[0] == 0 and prior[1] > 0):
+            bb.set('ammo_reload_until_ns', now_ns + AMMO_RELOAD_WAIT_MS * 1_000_000)
 
     def _update_dead(self, hp, read, now_ns: int, bb) -> None:
         def fin(v):

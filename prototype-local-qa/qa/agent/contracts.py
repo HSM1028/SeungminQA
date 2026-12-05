@@ -449,6 +449,11 @@ CARD_KEYS = {
         '"conc"?: 0..1 기본 0.8, "min_bins"?: 정수 기본 4, "min_px"?: 기본 60} 조준선 둘레 피격 방향 호(사이버펑크: 화면 중심 둘레 빨간 호)를 bin_deg도 칸마다 세어 '
         '안쪽 가장자리(edge_r)가 밝고 빨강이 ring_r에 몰린 칸이 min_bins 이상 이어진 가장 큰 덩어리의 방향으로 신호 hit_direction_deg(정면 0, 시계 방향 +, -180..180, '
         '없으면 None)를 낸다(hit_direction()). 반지름·개수는 ref_width 폭 기준',
+    'perception.ammo':
+        '{"template": 숫자 템플릿 띠(0..9, 12x19 px씩), "rect"?: 비율 사각형 기본 screen.hud_rois.ammo, "ref_width"?: 기본 1280, "cyan"?: [G 하한, B 하한, G-R 하한] 기본 [110, 110, 40], '
+        '"glyph_h"?: [최소, 최대] 기본 [14, 26], "glyph_w"?: [최소, 최대] 기본 [3, 18], "match_min"?: 0..1 기본 0.7, "margin"?: 0..1 기본 0.02, "low_total"?: 정수 기본 10} '
+        '탄약 HUD(사이버펑크 오른쪽 아래 청록 탄창 | 예비 세 자리 두 묶음)를 숫자 템플릿으로 읽어 신호 ammo_mag·ammo_reserve·ammo_empty(둘 다 0)·ammo_low(합 <= low_total)를 낸다 '
+        '(ammo()). 못 읽으면 넷 다 None. mission.combat이 빈 총이면 쏘지 않는 근거로 쓴다',
     'perception.burn_cue':
         'perception.prompt_cue와 같은 꼴. 화상 상태 아이콘(사이버펑크: 체력 막대 오른쪽 청록 불꽃)을 찾아 신호 burn_cue·burn_cue_score·'
         'burn_cue_deny를 낸다 (burn_cue()). mission.damage가 피해 근거로 쓴다',
@@ -509,6 +514,7 @@ class Observation:
                hp_read(int|None, 이번 프레임 읽기)·hp(int|None, 확정 체력)·hp_frac(hp/max_hp|None)  카드에 perception.hp_number가 있을 때만,
                stance_read·stance('stand'|'crouch'|None, 자세 아이콘)  카드에 perception.stance가 있을 때만,
                hit_direction_deg(float|None, 피격 방향 호. 정면 0, 시계 방향 +, -180..180)  카드에 perception.hit_direction이 있을 때만,
+               ammo_mag·ammo_reserve(int|None, 탄창·예비)·ammo_empty(bool|None, 둘 다 0)·ammo_low(bool|None, 합 <= low_total. 못 읽으면 넷 다 None)  카드에 perception.ammo가 있을 때만,
                self_motion(0..1, 카드에 perception.motion_roi가 있을 때만. 미니맵·HUD 같은 가림 영역을 뺀
                화면 변화다. 막힘·부딪힘·진행 판정은 이 값이 있으면 motion보다 먼저 쓴다).
     landmarks  {kind: {'u','v','area','width'}}. 화면에서 찾은 색 단서. u는 오른쪽이 +, v는 아래가 +(-1..1),

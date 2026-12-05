@@ -295,6 +295,10 @@ class Agent:
         if hit_spec is not None:
             from agent.perception import hit_direction
             extra_signals = [hit_direction.make_signals(hit_spec), *(extra_signals or [])]
+        ammo_spec = card.ammo() if hasattr(card, 'ammo') else None
+        if ammo_spec is not None:
+            from agent.perception import ammo_hud
+            extra_signals = [ammo_hud.make_signals(ammo_spec, card.base_dir), *(extra_signals or [])]
         self.perception = FastPerception(
             source, classifier or build_classifier(card), self._on_observation,
             clock=clock, emit=emit, hz=hz, extra_signals=extra_signals,

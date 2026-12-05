@@ -429,6 +429,12 @@ class CrosshairTest(unittest.TestCase):
         self.assertIsNone(find_crosshair(blank(1280, 20), self.p()))          # 눈금 자리가 프레임 밖(낮은 프레임)
         self.assertIsNone(find_crosshair(ticks(blank(), CYAN_TICK), params()))   # crosshair 절 없음
 
+    def test_reach_includes_the_hit_marker_side_samples(self):
+        # P3: X 대각선 끝 화소의 가로 양옆 표본(±MARK_SIDE_PX)이 검사 영역 반경에 안 들어가 가장자리 프레임에서 인덱스가 밖을 보았다
+        small = lambda w: params(ref_width=w, crosshair={**XH, 'tick_dx_px': [6, 10]})   # 프레임 폭 = ref_width라 배율 1
+        self.assertIsNone(find_crosshair(blank(40, 40), small(40)))           # 반경 19로는 통과해 IndexError였다
+        self.assertEqual(find_crosshair(blank(50, 50), small(50)), ('unknown', False))   # 양옆 표본까지 들어가는 크기는 읽는다
+
     def test_signals_only_with_the_spec(self):
         sig = make_signals({**SPEC, 'crosshair': XH})
         out = sig(xmark(ticks(blank(), RED_TICK)))

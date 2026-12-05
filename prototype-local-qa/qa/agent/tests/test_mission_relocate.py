@@ -88,6 +88,24 @@ class ReadyTest(unittest.TestCase):
                     setup(rig)
                 self.assertFalse(rig.ready())
 
+    def test_empty_ammo_makes_red_and_shots_no_progress(self):
+        # U5 탄약: 탄약이 없으면 맞힐 수도 쏠 수도 없으니 빨강·발사 시각으로 진척을 치지 않는다
+        for key in ('aim_good_ns', 'combat_fire_ns'):
+            for empty, want in ((True, True), (False, False), (None, False), (1, False)):
+                with self.subTest(key=key, empty=empty):
+                    rig = RelocateRig()
+                    rig.bb.set(key, 1000 * MS)
+                    rig.bb.set('ammo_empty', empty)
+                    rig.at(3000)
+                    self.assertEqual(rig.ready(), want)
+        rig = RelocateRig()                                       # 앞 자리 옮기기가 끝난 시각은 탄약과 상관없이 진척이다
+        rig.bb.set('ammo_empty', True)
+        rig.bb.set('combat_relocate', {'episode': 0, 'n': 1, 'strafes': 1, 'running': False, 'last_end_ns': 2000 * MS})
+        rig.at(4900)
+        self.assertFalse(rig.ready())
+        rig.at(5000)
+        self.assertTrue(rig.ready())
+
     def test_needs_the_relocate_section(self):
         rig = RelocateRig(LCard(relocate=False))
         rig.at(10_000)
@@ -151,6 +169,35 @@ class RelocateTest(unittest.TestCase):
                 sent = rig.run(3000, marker_seen=seen, marker_bearing=bearing)
                 self.assertEqual([i for i in sent if i.kind == 'move'], [])       # 지금 보는 쪽으로 걷는다
                 self.assertEqual(set(keys(sent)), {'w'})
+
+    def test_advance_without_a_marker_turns_toward_the_route(self):
+        # 리뷰 P2: 마커가 없으면 지금 보는 쪽(엄폐물 쪽)이 아니라 minimap_route의 경로 방향으로 먼저 돈다
+        def advance(**sig):
+            rig = RelocateRig()
+            rig.bb.set('combat_relocate', {'episode': 0, 'n': 1, 'strafes': 1, 'running': False, 'last_end_ns': None})
+            rig.at(3000, **sig)
+            sent = rig.run(3000, **sig)
+            self.assertEqual(set(keys(sent)), {'w'})
+            return rig, [i for i in sent if i.kind == 'move']
+
+        rig, looks = advance(route_visible=True, route_bearing=-30.0)
+        self.assertEqual([i.dx for i in looks], [look_units(rig.card, -30.0 * 0.7)])
+        self.assertEqual(rig.kinds('relocate_start')[0]['bearing'], -30.0)
+        for name, sig in (('route within the align band', {'route_visible': True, 'route_bearing': MARKER_ALIGN_DEG}),
+                          ('route not visible', {'route_visible': False, 'route_bearing': 40.0}),
+                          ('route_visible not True itself', {'route_visible': 1, 'route_bearing': 40.0}),
+                          ('route bearing nan', {'route_visible': True, 'route_bearing': float('nan')}),
+                          ('route bearing bool', {'route_visible': True, 'route_bearing': True}),
+                          ('marker seen and aligned wins', {'marker_seen': True, 'marker_bearing': 0.0,
+                                                           'route_visible': True, 'route_bearing': 40.0})):
+            with self.subTest(name):
+                rig, looks = advance(**sig)
+                self.assertEqual(looks, [])
+                self.assertEqual(rig.kinds('relocate_start')[0]['bearing'], 0.0)
+        rig, looks = advance(marker_seen=True, marker_bearing=40.0, route_visible=True, route_bearing=-50.0)
+        self.assertEqual(rig.kinds('relocate_start')[0]['bearing'], 40.0)      # 마커가 보이면 마커가 먼저
+        rig, looks = advance(marker_seen=True, marker_bearing=float('nan'), route_visible=True, route_bearing=-50.0)
+        self.assertEqual(rig.kinds('relocate_start')[0]['bearing'], -50.0)     # 못 쓰는 마커는 없는 것이다
 
     def test_blocked_strafe_flips_once(self):
         rig = RelocateRig()
@@ -227,6 +274,35 @@ class RelocateTest(unittest.TestCase):
         status, sent = rig.tick()
         self.assertIs(status, F)
         self.assertEqual(rig.kinds('relocate_end')[0]['reason'], 'refused')
+
+    def test_halted_relocation_restarts_the_same_kind_and_side(self):
+        # 독립 리뷰 P2: 다른 가지가 끊은 옮기기가 수·옆걸음 수를 올리면 끊을 때마다 종류·방향이 바뀌었다
+        rig = RelocateRig()
+        rig.at(3000)
+        rig.begin()
+        rig.observe(100, **NO_MARK)
+        rig.tick()
+        rig.halt()
+        self.assertEqual(rig.bb.get('combat_relocate')['n'], 0)
+        rig.begin()
+        rig.observe(100, **NO_MARK)
+        rig.tick()
+        rig.halt()
+        starts = rig.kinds('relocate_start')
+        self.assertEqual([(d['n'], d['kind'], d['key']) for d in starts], [(1, 'strafe', 'a')] * 2)   # 같은 종류·같은 방향·같은 몇 번째
+        rig.run(3000)                                                       # 이번에는 끝까지(done)
+        self.assertEqual(rig.kinds('relocate_end')[-1]['reason'], 'done')
+        self.assertEqual((rig.bb.get('combat_relocate')['n'], rig.bb.get('combat_relocate')['strafes']), (1, 1))
+        rig.begin()                                                         # 끝난 뒤에는 바뀐다: 전진
+        rig.halt()
+        rig.begin()
+        rig.halt()
+        starts = rig.kinds('relocate_start')[-2:]
+        self.assertEqual([(d['n'], d['kind'], d['key']) for d in starts], [(2, 'advance', 'w')] * 2)
+        rig.run(3000)
+        rig.run(3000)
+        self.assertEqual([(d['n'], d['kind'], d['key']) for d in rig.kinds('relocate_start')[-2:]],
+                         [(2, 'advance', 'w'), (3, 'strafe', 'd')])        # done 뒤에는 다음 방향(d)
 
     def test_running_keeps_the_guard_true_and_a_new_combat_counts_from_zero(self):
         rig = RelocateRig()
