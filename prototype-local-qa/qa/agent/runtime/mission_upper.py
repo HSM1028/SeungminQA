@@ -1,0 +1,204 @@
+"""위층 목표 맴돌이 벗어나기(Head D60 12-06, 사용자 관찰: 미니맵은 위로 가라는데 아랫공간만 맴돈다).
+
+  UpperEscape (틱 스레드 생산자), 조건 upper_escape_active, 행동 upper_turn
+
+위층 증거는 가까울 때만 뜨는 목표 아이콘(objective_close)이 화면 위 끝에 붙은 것이다(marker_edge 'none'이고 marker_y < top_y).
+d60run30_2(20261206-060029) 사람 입력 전 307초: 화면 안 마커 관측 272개 가운데 266개가 y < 0.1이었고 마커 걷기가 그 아래를 맴돌았다.
+
+판정: 전투가 아닌 gameplay 시간만 센다. 위층 증거를 본 지 hold_ms 안인 동안 정체 시간을 쌓고, 확정 거리(stable_m, fresh_ms 안)가
+최저보다 progress_m 이상 줄면 0으로 돌린다. 증거가 hold_ms 넘게 없어도 0이다. stall_ms에 닿으면 escape_ms 동안 벗어나기를 켠다.
+죽음·로딩을 보면 모두 버린다. 목표 문구 바뀜은 보지 않는다(문구가 깨져 읽혀 가짜 바뀜이 많다).
+
+벗어나기: segment_ms마다 새 방향 하나를 고른다. offsets_deg(지금 시점 기준)의 후보 가운데 이미 가 본 방향(시점 이동 누적값으로 잰
+몸 방위, 최근 MEMORY개)과 min_sep_deg 넘게 떨어진 첫 것, 없으면 가장 멀리 떨어진 것. BT 가지(mission_upper)는 벗어나기가 켜져 있고
+미니맵 경로가 안 보일 때만 그 방향으로 한 번 돌고 explore_roam으로 걷는다. 경로가 보이면 route 가지가 맡는다(경로선 우선).
+마커 걷기 가지보다 앞이라 벗어나는 동안에는 위층 아이콘을 따라가지 않는다. 계단·경사 지각은 없다(방향을 바꿔 가며 찾을 뿐이다).
+
+bb['upper_escape'] {'active': bool, 'seg': 늘기만 하는 구간 번호, 'target': 몸 방위 목표(시점 이동 누적 단위, 한 바퀴로 접음)}
+사건(src mission): upper_escape_start, upper_escape_seg, upper_escape_end. 키는 contracts.EVENT_DATA 참고.
+카드 mission.upper_escape(있으면 켠다, 값은 모두 선택). perception.quest_marker의 ring.near(objective_close 신호)가 있어야 뜻이 있다.
+시험: python -m unittest agent.tests.test_mission_upper
+"""
+from __future__ import annotations
+
+from typing import Any, Mapping, Optional
+
+from agent.bt.registry import Registry
+from agent.contracts import Emit, Status, resolve
+from agent.runtime.leaves import _send_look, look_units
+from agent.runtime.mission_dist import _card_section, _finite, _in_gameplay, _is_int
+
+SRC = 'mission'
+UPPER_DEFAULTS = {'top_y': 0.15, 'hold_ms': 10000, 'stall_ms': 60000, 'progress_m': 10, 'fresh_ms': 5000,
+                  'escape_ms': 90000, 'segment_ms': 30000, 'min_sep_deg': 60, 'offsets_deg': [180, 90, -90, 135, -135]}
+RESET_CLASSES = ('death', 'dead', 'loading')
+"""이 상태 부류를 보면 벗어나기·정체 시계·방향 기억을 버린다."""
+MEMORY = 8
+"""기억하는 지난 방향 수."""
+MAX_STEP_MS = 1000
+"""한 틱에 더하는 시간 상한(끊긴 동안은 세지 않는다)."""
+
+
+def upper_escape_enabled(card) -> bool:
+    mission = _card_section(card, 'mission')
+    return (isinstance(mission, dict) and mission.get('upper_escape') is not None
+            and _card_section(card, 'quest_marker') is not None)
+
+
+def _circle(a: int, b: int, full: int) -> int:
+    d = abs(a - b) % full
+    return min(d, full - d)
+
+
+class UpperEscape:
+    """위층 목표 아래 맴돌이를 재고 벗어나기 구간을 낸다. 틱 스레드에서만 부른다."""
+
+    def __init__(self, card, emit: Emit) -> None:
+        self._card = card
+        self._emit = emit
+        section = _card_section(card, 'mission')
+        section = section.get('upper_escape') if isinstance(section, dict) else None
+        section = section if isinstance(section, dict) else {}
+        self._p = {k: float(section[k]) if _finite(section.get(k)) and section[k] > 0 else float(d)
+                   for k, d in UPPER_DEFAULTS.items() if k != 'offsets_deg'}
+        offsets = section.get('offsets_deg')
+        if not (isinstance(offsets, list) and offsets and all(_finite(o) for o in offsets)):
+            offsets = UPPER_DEFAULTS['offsets_deg']
+        self._offsets = [float(o) for o in offsets]
+        self._full = look_units(card, 360)
+        self._last_ns: Optional[int] = None
+        self._over_ns: Optional[int] = None            # 위층 증거를 마지막으로 본 시각
+        self._stall_ms = 0.0
+        self._min_m: Optional[int] = None
+        self._left_ms = 0.0                            # 벗어나기 남은 시간(0 이하면 꺼짐)
+        self._seg_left_ms = 0.0
+        self._seg = 0
+        self._tried: list[int] = []
+        self._n = 0
+
+    def update(self, snap: Mapping[str, Any], now_ns: int, bb, look_total: Optional[int] = None) -> None:
+        obs = snap.get('obs')
+        signals = getattr(obs, 'signals', None)
+        if resolve(snap, 'belief.state_class') in RESET_CLASSES:      # 죽음·로딩 뒤에는 자리도 시점 기준도 달라진다
+            if self._left_ms > 0:
+                self._end(bb, 'reset')
+            self._stall_ms, self._min_m, self._over_ns, self._tried = 0.0, None, None, []
+        if (not isinstance(signals, Mapping) or not _in_gameplay(snap, bb, self._card, obs)
+                or signals.get('combat') is True or not _is_int(look_total)):
+            self._last_ns = None                       # 이 시간은 어느 시계에도 넣지 않는다
+            return
+        dt = 0.0 if self._last_ns is None else min(max((now_ns - self._last_ns) / 1e6, 0.0), MAX_STEP_MS)
+        self._last_ns = now_ns
+        if self._overhead(signals):
+            self._over_ns = now_ns
+        if self._left_ms > 0:
+            self._left_ms -= dt
+            self._seg_left_ms -= dt
+            if self._left_ms <= 0:
+                self._end(bb, 'timeout')
+            elif self._seg_left_ms <= 0:
+                self._segment(bb, look_total)
+            return
+        if self._over_ns is None or (now_ns - self._over_ns) / 1e6 > self._p['hold_ms']:
+            self._stall_ms, self._min_m = 0.0, None
+            return
+        self._stall_ms += dt
+        m = self._stable_m(snap, now_ns)
+        if m is not None:
+            if self._min_m is None:
+                self._min_m = m
+            elif m <= self._min_m - self._p['progress_m']:
+                self._min_m, self._stall_ms = m, 0.0
+        if self._stall_ms >= self._p['stall_ms']:
+            self._n += 1
+            self._left_ms = self._p['escape_ms']
+            self._emit(SRC, 'upper_escape_start', {'n': self._n, 'stalled_ms': int(self._stall_ms), 'm': self._min_m})
+            self._segment(bb, look_total)
+
+    def _overhead(self, signals: Mapping[str, Any]) -> bool:
+        y = signals.get('marker_y')
+        return (signals.get('objective_close') is True and signals.get('marker_seen') is True
+                and signals.get('marker_edge') == 'none' and _finite(y) and 0 <= y < self._p['top_y'])
+
+    def _stable_m(self, snap: Mapping[str, Any], now_ns: int) -> Optional[int]:
+        dist = snap.get('objective_dist')
+        if not isinstance(dist, dict):
+            return None
+        m, t = dist.get('stable_m'), dist.get('stable_t_ns')
+        if not _is_int(m) or not _is_int(t) or (now_ns - t) / 1e6 > self._p['fresh_ms']:
+            return None
+        return m
+
+    def _segment(self, bb, look_total: int) -> None:
+        full = self._full
+        sep = look_units(self._card, self._p['min_sep_deg'])
+        options = [(o, (look_total + look_units(self._card, o)) % full) for o in self._offsets]
+
+        def room(item) -> int:
+            return min((_circle(item[1], t, full) for t in self._tried), default=full)
+
+        offset, target = next((c for c in options if room(c) >= sep), None) or max(options, key=room)
+        # 지금 서 있던 방향(맴돌던 쪽)도 가 본 것으로 친다(이미 기억한 방향 가까이면 칸을 쓰지 않는다)
+        here = look_total % full
+        if all(_circle(here, t, full) >= sep for t in self._tried):
+            self._tried.append(here)
+        self._tried = (self._tried + [target])[-MEMORY:]
+        self._seg += 1
+        self._seg_left_ms = self._p['segment_ms']
+        bb.set('upper_escape', {'active': True, 'seg': self._seg, 'target': target})
+        self._emit(SRC, 'upper_escape_seg', {'n': self._n, 'seg': self._seg, 'offset': offset})
+
+    def _end(self, bb, reason: str) -> None:
+        self._left_ms = 0.0
+        self._stall_ms, self._min_m, self._over_ns = 0.0, None, None
+        bb.set('upper_escape', {'active': False, 'seg': self._seg, 'target': None})
+        self._emit(SRC, 'upper_escape_end', {'n': self._n, 'reason': reason})
+
+    def stats(self) -> dict:
+        return {'escapes': self._n, 'segments': self._seg, 'active': self._left_ms > 0}
+
+
+def upper_escape_active(ctx) -> bool:
+    """벗어나기가 켜져 있고 지금 전투 신호가 켜져 있지 않다(전투 중에 아래로 넘어온 틱은 예전 가지 그대로)."""
+    state = ctx.snap.get('upper_escape')
+    signals = getattr(ctx.snap.get('obs'), 'signals', None)
+    if isinstance(signals, Mapping) and signals.get('combat') is True:
+        return False
+    return isinstance(state, dict) and state.get('active') is True
+
+
+class UpperTurn:
+    """벗어나기 구간마다 한 번 목표 몸 방위로 돈다. 돌았으면(또는 이미 돈 구간이면) SUCCESS."""
+
+    def __init__(self) -> None:
+        self._done = 0
+
+    def start(self, ctx) -> None:
+        pass
+
+    def tick(self, ctx) -> Status:
+        state = ctx.snap.get('upper_escape')
+        if not isinstance(state, dict) or state.get('active') is not True:
+            return Status.FAILURE
+        seg, target = state.get('seg'), state.get('target')
+        if seg == self._done:
+            return Status.SUCCESS
+        total = getattr(ctx.actuator, 'look_dx_total', None)
+        full = look_units(ctx.services.get('card'), 360)
+        if not _is_int(total) or not _is_int(target) or full <= 0:
+            return Status.FAILURE
+        delta = (target - total) % full
+        if delta > full // 2:
+            delta -= full
+        if not _send_look(ctx, delta):
+            return Status.FAILURE
+        self._done = seg
+        return Status.SUCCESS
+
+    def halt(self, ctx) -> None:
+        pass
+
+
+def register_upper_leaves(registry: Registry) -> None:
+    registry.register_condition('upper_escape_active', upper_escape_active)
+    registry.register_action('upper_turn', UpperTurn)
