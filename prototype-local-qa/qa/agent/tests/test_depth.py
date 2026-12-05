@@ -26,7 +26,8 @@ from agent.perception.depth import (AT_COVER_MAX, AT_COVER_PERSIST_MS, AT_COVER_
                                     RING_MAX_AGE_MS, RING_MOVE_MAX_MS, THREAT_HOLD_MS, DepthPerception, DepthRing,
                                     DepthUnavailable, ViewPost, at_cover_from, column_cues, cover_blobs, cover_cues,
                                     cues_from_grid, depth_cues, front_score, grid_from_disparity, input_size,
-                                    strips_from_disparity, threat_bearing)
+                                    motion_cues, strips_from_disparity, threat_bearing)
+from agent.perception.motion import MotionTracker
 
 H, W = 100, 200
 
@@ -332,7 +333,8 @@ class TestStep(unittest.TestCase):
         self.assertEqual(set(view), {'t_ns', 'frame_id', 'strips', 'grid', 'hfov_deg'})   # view 모양은 그대로
         self.assertEqual(set(r.events[0][2]) - set(want), {'frame_id', 'strips', 'ms', 'cover_bearing_deg', 'cover_dist_rel',
                                                             'retreat_open_deg', 'retreat_open', 'depth_yaw_deg',
-                                                            'at_cover'})   # 사건 data는 깊이 신호를 함께 싣는다
+                                                            'at_cover', 'motion_stalled', 'stalled_ms',
+                                                            'came_from_bearing_deg'})   # 사건 data는 깊이 신호를 함께 싣는다
         for key, value in want.items():
             self.assertEqual(r.events[0][2][key], value)
 
@@ -464,7 +466,7 @@ class TestEvents(unittest.TestCase):
         self.assertEqual((src, kind), ('perception', 'view'))
         self.assertEqual(set(data), {'frame_id', 'strips', 'ms', 'front_blocked', 'side_open_left', 'side_open_right',
                                      'cover_bearing_deg', 'cover_dist_rel', 'retreat_open_deg', 'retreat_open',
-                                     'depth_yaw_deg', 'at_cover'})
+                                     'depth_yaw_deg', 'at_cover', 'motion_stalled', 'stalled_ms', 'came_from_bearing_deg'})
         self.assertEqual(data['frame_id'], 3)
         self.assertEqual(len(data['strips']), 16)
 
@@ -1652,6 +1654,171 @@ class TestStepAtCover(unittest.TestCase):
         self.assertEqual(st['errors'], 1)
         self.assertIn('RuntimeError', st['last_error'])
         self.assertEqual(r.bb.get('view')['t_ns'], self.T)
+
+
+class FakeMotion:
+    """MotionTracker 대역. 받은 인자와 clear 수를 기록하고 정해 둔 값을 낸다."""
+
+    VALUES = {'motion_stalled': True, 'stalled_ms': 1200, 'came_from_bearing_deg': -135.0}
+
+    def __init__(self):
+        self.calls = []
+        self.cleared = 0
+        self.fail = None
+        self.clear_fail = None
+
+    def clear(self):
+        self.cleared += 1
+        if self.clear_fail is not None:
+            raise self.clear_fail
+
+    def update(self, t_ns, rgb, yaw_deg, last_look_ns, move):
+        if self.fail is not None:
+            raise self.fail
+        self.calls.append((t_ns, rgb.shape, yaw_deg, last_look_ns, move))
+        return dict(self.VALUES)
+
+
+NO_MOTION = {'motion_stalled': None, 'stalled_ms': None, 'came_from_bearing_deg': None}
+
+
+class TestStepMotion(unittest.TestCase):
+    T = ms_ns(10_000)
+    YAW = (30.0, 7, True, (90.0, False))
+
+    def rig(self, yaw, tracker):
+        return Rig(model=FakeViewModel([0.0] * 16, col_grid({})), hfov_deg=80.0, yaw=yaw, motion=tracker)
+
+    def step(self, r, frame_id, t_ns, state='gameplay'):
+        if state is not None:
+            r.bb.set('obs', Observation(t_ns, frame_id, state, 1.0, {}))
+        r.source.put(frame_id, t_ns=t_ns)
+        self.assertIsNotNone(r.dp.step())
+        snap = r.bb.snapshot()
+        return {k: snap[k] for k in NO_MOTION}
+
+    def test_step_writes_the_motion_keys_with_the_view_and_the_event(self):
+        tracker = FakeMotion()
+        r = self.rig(FakeYaw(self.YAW), tracker)
+        self.assertEqual(self.step(r, 1, self.T), FakeMotion.VALUES)
+        self.assertEqual(tracker.calls, [(self.T, (H, W, 3), 30.0, 7, (90.0, False))])
+        self.assertEqual(tracker.cleared, 0)
+        for key, value in FakeMotion.VALUES.items():
+            self.assertEqual(r.events[0][2][key], value)
+
+    def test_without_a_tracker_the_keys_are_none(self):
+        r = self.rig(FakeYaw(self.YAW), None)
+        self.assertEqual(self.step(r, 1, self.T), NO_MOTION)
+        self.assertEqual(r.dp.stats()['errors'], 0)
+
+    def test_outside_gameplay_the_tracker_is_cleared_and_the_keys_are_none(self):
+        for state in (None, 'menu', 'unknown'):
+            with self.subTest(state=state):
+                tracker = FakeMotion()
+                r = self.rig(FakeYaw(self.YAW), tracker)
+                self.assertEqual(self.step(r, 1, self.T, state=state), NO_MOTION)
+                self.assertEqual((tracker.calls, tracker.cleared), ([], 1))
+
+    def test_without_a_yaw_or_a_good_move_the_tracker_is_cleared(self):
+        for val in (None, (30.0, 7), (30.0, 7, True), (30.0, 7, True, None), (30.0, 7, True, (0.0,)),
+                    (30.0, 7, True, ('0', False)), (30.0, 7, True, (float('nan'), False)), (30.0, 7, True, (0.0, 1)),
+                    (30.0, 7, True, (0.0, False), 5)):
+            with self.subTest(val=val):
+                tracker = FakeMotion()
+                r = self.rig(FakeYaw(val), tracker)
+                self.assertEqual(self.step(r, 1, self.T), NO_MOTION)
+                self.assertEqual((tracker.calls, tracker.cleared), ([], 1))
+                self.assertEqual(r.dp.stats()['errors'], 0)
+
+    def test_a_move_of_an_earlier_step_is_not_reused(self):
+        tracker = FakeMotion()
+        yaw = FakeYaw(self.YAW)
+        r = self.rig(yaw, tracker)
+        self.step(r, 1, self.T)
+        yaw.val = (30.0, 7, True)
+        self.assertEqual(self.step(r, 2, self.T + ms_ns(300)), NO_MOTION)
+        self.assertEqual((len(tracker.calls), tracker.cleared), (1, 1))
+
+    def test_a_four_tuple_keeps_the_yaw_and_the_odometer(self):
+        yaw = FakeYaw((30.0, 0, True, 'bad'))
+        r = self.rig(yaw, FakeMotion())
+        self.step(r, 1, self.T)
+        self.step(r, 2, self.T + ms_ns(500))
+        self.assertEqual(r.bb.get('depth_yaw_deg'), 30.0)
+        self.assertEqual(r.dp._move_ms, 500.0)
+
+    def test_a_failing_tracker_writes_none_and_counts_an_error(self):
+        tracker = FakeMotion()
+        tracker.fail = RuntimeError('boom')
+        r = self.rig(FakeYaw(self.YAW), tracker)
+        self.assertEqual(self.step(r, 1, self.T), NO_MOTION)
+        st = r.dp.stats()
+        self.assertEqual(st['errors'], 1)
+        self.assertIn('RuntimeError', st['last_error'])
+        self.assertEqual(r.bb.get('view')['t_ns'], self.T)
+
+    def test_a_failing_tracker_is_cleared_even_if_clear_raises_too(self):
+        for clear_fail, errors in ((None, 1), (ValueError('clear 고장'), 2)):
+            with self.subTest(clear_fail=clear_fail):
+                tracker = FakeMotion()
+                tracker.fail = RuntimeError('boom')
+                tracker.clear_fail = clear_fail
+                r = self.rig(FakeYaw(self.YAW), tracker)
+                self.assertEqual(self.step(r, 1, self.T), NO_MOTION)
+                self.assertEqual(tracker.cleared, 1)
+                st = r.dp.stats()
+                self.assertEqual(st['errors'], errors)
+                self.assertIn('RuntimeError', st['last_error'])
+                self.assertEqual(r.bb.get('view')['t_ns'], self.T)
+
+    def test_a_real_tracker_reports_the_way_walked(self):
+        r = self.rig(FakeYaw((0.0, -10 ** 18, True, (0.0, False))), MotionTracker((0.0, 0.0, 1.0, 1.0)))
+        got = [self.step(r, i, self.T + ms_ns(500 * i)) for i in (1, 2, 3)]
+        self.assertEqual(got[-1], {**NO_MOTION, 'came_from_bearing_deg': 180.0})    # 검은 프레임이라 정체는 모른다
+        self.assertEqual(r.dp.stats()['errors'], 0)
+
+
+class TestMotionCues(unittest.TestCase):
+    NOW = 5_000 * 1_000_000
+
+    def snap(self, age_ms=100, **over):
+        s = {'view': {'t_ns': self.NOW - ms_ns(age_ms)}, 'motion_stalled': True, 'stalled_ms': 1500,
+             'came_from_bearing_deg': 170.0, 'depth_yaw_deg': 0.0}
+        s.update(over)
+        return s
+
+    def test_fresh_values_are_passed_through(self):
+        want = {'motion_stalled': True, 'stalled_ms': 1500, 'came_from_bearing_deg': 170.0}
+        self.assertEqual(motion_cues(self.snap(), self.NOW), want)
+        self.assertEqual(motion_cues(self.snap(age_ms=CUE_MAX_AGE_MS), self.NOW), want)
+        got = motion_cues(self.snap(motion_stalled=False, stalled_ms=0), self.NOW)
+        self.assertEqual((got['motion_stalled'], got['stalled_ms']), (False, 0))
+
+    def test_stale_future_or_missing_view_is_all_none(self):
+        self.assertEqual(motion_cues({}, self.NOW), NO_MOTION)
+        self.assertEqual(motion_cues(self.snap(age_ms=CUE_MAX_AGE_MS + 1), self.NOW), NO_MOTION)
+        self.assertEqual(motion_cues(self.snap(age_ms=-CUE_FUTURE_TOL_MS - 1), self.NOW), NO_MOTION)
+        self.assertEqual(motion_cues(self.snap(age_ms=1500), self.NOW, max_age_ms=2000)['stalled_ms'], 1500)
+
+    def test_bad_types_are_none(self):
+        for bad in (None, 'x', float('nan')):
+            with self.subTest(bad=bad):
+                got = motion_cues(self.snap(motion_stalled=bad, stalled_ms=bad, came_from_bearing_deg=bad), self.NOW,
+                                  yaw_deg=10.0)
+                self.assertEqual(got, NO_MOTION)
+        got = motion_cues(self.snap(motion_stalled=1, stalled_ms=True, came_from_bearing_deg=True), self.NOW)
+        self.assertEqual(got, NO_MOTION)
+        self.assertIsNone(motion_cues(self.snap(stalled_ms=1500.0), self.NOW)['stalled_ms'])
+
+    def test_the_bearing_is_shifted_by_the_turn_since_the_frame(self):
+        got = motion_cues(self.snap(), self.NOW, yaw_deg=-30.0)
+        self.assertEqual(got['came_from_bearing_deg'], -160.0)          # 170 + 30 = 200 -> -160
+        self.assertEqual(got['stalled_ms'], 1500)
+        self.assertEqual(motion_cues(self.snap(), self.NOW, yaw_deg=20.0)['came_from_bearing_deg'], 150.0)
+        for bad in (None, True, float('nan')):
+            with self.subTest(bad=bad):
+                self.assertEqual(motion_cues(self.snap(depth_yaw_deg=bad), self.NOW, yaw_deg=40.0)['came_from_bearing_deg'], 170.0)
+                self.assertEqual(motion_cues(self.snap(), self.NOW, yaw_deg=bad)['came_from_bearing_deg'], 170.0)
 
 
 if __name__ == '__main__':
