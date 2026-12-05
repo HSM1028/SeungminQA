@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from agent.contracts import MAX_HOLD_MS, MAX_MOVE, MOUSE_KEYS, STATE_CLASSES, UNKNOWN_STATE
+from agent.perception.registry import flatten
 
 REQUIRED_FIELDS = ('game', 'build', 'controls', 'states', 'transitions', 'default_actions', 'rules')
 """없으면 카드가 아니다. title, capabilities, objective_types는 없어도 된다."""
@@ -684,6 +685,7 @@ DEFAULT_PROMPT_CUE = {'gt': 0.7, 'ref_width': 1280, 'deny_gt': 0.1}
 """perception.prompt_cue에서 적지 않은 값."""
 
 DEFAULT_MISSION = {
+    'threat': {},                                 # 위협 대응 제어기(D60). 값과 검사는 agent.control.threat가 갖는다
     'prompt': {'min_chars': 3, 'fresh_ms': 1500, 'retry_ms': 1500, 'tries': 2, 'block_ms': 60000},
     'quest': {'stable_reads': 2, 'min_change': 0.25, 'min_chars': 6},
     'choice': {'cooldown_ms': 1200, 'repeat_max': 4},
@@ -1228,6 +1230,22 @@ def _check_enemy_marker(spec: Any, out: list[str]) -> None:
                 out.append(f'{wc}.loose_ranges: [[H, S, V], [H, S, V]] 두 점(lo <= hi)의 목록이어야 함(필수)')
 
 
+def _check_threat(sec: dict, out: list[str]) -> None:
+    """mission.threat: 검사는 제어기 모듈의 check(spec)에 맡긴다. 그 모듈이 아직 없으면 enabled의 꼴만 보고,
+    모듈 없이 켠 카드는 거부한다."""
+    if 'enabled' in sec and not isinstance(sec['enabled'], bool):
+        out.append('mission.threat.enabled: true 또는 false여야 함')
+    try:
+        from agent.control.threat import check
+        out.extend(f'mission.threat: {p}' for p in check(sec))
+    except Exception as e:                  # 카드 검증은 어떤 입력에도 예외를 내지 않는다
+        if isinstance(e, ModuleNotFoundError) and e.name in ('agent.control', 'agent.control.threat'):
+            if sec.get('enabled') is True:
+                out.append('mission.threat.enabled: 위협 대응 제어기(agent.control.threat)가 없음')
+        else:
+            out.append(f'mission.threat: 검사할 수 없음({type(e).__name__}: {e})')
+
+
 def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: list[str]) -> None:
     """mission 섹션(선택). prompt·quest·choice·marker·combat·dist_bias·loop_heading·talk_hold·damage·retreat·stealth 중 하나 이상. roi는 screen.text_rois에, control은 controls의 null 아닌 조작에 있어야 한다."""
     w = 'mission'
@@ -1426,6 +1444,8 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
             if spec.get('combat') is None:
                 out.append(f'{w}.skill: mission.combat이 필요함')
             _check_mission_skill(sec, ctl, perception, out)
+        elif name == 'threat':
+            _check_threat(sec, out)
         elif name == 'safety_gate':                             # 입력 안전 문(U12): 절이 있으면 켠다
             for k in ('after_combat_ms', 'threat_ms', 'stale_ms', 'unknown_rest_ms'):
                 pos(name, sec, k, False)
@@ -1638,7 +1658,7 @@ def validate_card(data: Any) -> list[str]:
     """카드의 문제 목록. 비어 있으면 올바른 카드다. 어떤 입력에도 예외를 던지지 않는다."""
     if not isinstance(data, dict):
         return ['카드가 객체(dict)가 아님']
-    out: list[str] = []
+    data, out = flatten(data)           # perception.concepts의 내장 탐지기 절은 평평한 자리에서 검사한다
     for f in REQUIRED_FIELDS:
         if f not in data:
             out.append(f'필수 필드 없음: {f}')
@@ -1713,7 +1733,7 @@ class GameCard:
         problems = validate_card(d)
         if problems:
             raise CardError(problems)
-        return cls(copy.deepcopy(d), Path(base_dir) if base_dir is not None else None)
+        return cls(copy.deepcopy(flatten(d)[0]), Path(base_dir) if base_dir is not None else None)
 
     @classmethod
     def load(cls, path: Any) -> 'GameCard':

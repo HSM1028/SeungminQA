@@ -187,7 +187,8 @@ def paths(game: str) -> dict:
 
 
 def load_card_data(game: str) -> dict:
-    return json.loads(paths(game)['card'].read_text(encoding='utf-8'))
+    from agent.perception.registry import flatten      # 아래 코드는 평평한 perception 자리를 읽는다
+    return flatten(json.loads(paths(game)['card'].read_text(encoding='utf-8')))[0]
 
 
 def session_frames(session: Path) -> tuple[dict, list[tuple[int, Path]]]:

@@ -8,6 +8,7 @@ from unittest import mock
 
 from agent.bt.registry import Registry
 from agent.contracts import CARD_KEYS, EVENT_DATA, EVENT_KINDS
+from agent.perception.registry import flatten
 from agent.runtime.mission_skill import combat_skill, combat_skill_enabled, register_combat_skill_leaves, skill_clause
 from agent.runtime.mission_trees import mission_library
 from agent.spikes.input_watchdog import SKILL_COOLDOWN_NS, Watch
@@ -576,7 +577,7 @@ class TreeTest(unittest.TestCase):
     def test_the_cyberpunk_card(self):
         card = GameCard.load(CARD)
         self.assertEqual(skill_clause(card.mission()), SKILL)
-        data = json.loads(CARD.read_text(encoding='utf-8'))
+        data = flatten(json.loads(CARD.read_text(encoding='utf-8')))[0]
         self.assertEqual(validate_card(data), [])
         for note in (data['mission']['skill']['note'], data['perception']['skill']['note']):
             self.assertIn('이 절을 지우면', note)
