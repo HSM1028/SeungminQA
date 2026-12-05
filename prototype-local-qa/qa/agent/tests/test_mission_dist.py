@@ -36,6 +36,24 @@ def run(card, objective_dist=None, now_ns=NOW) -> bool:
 NEAR50 = FakeCard({'marker': {'near_m': 50}})
 
 
+class CloseIconTest(unittest.TestCase):
+    def run_obs(self, signals, objective_dist=None):
+        bb = Blackboard()
+        bb.set('obs', Observation(1, NOW, 'gameplay', 1.0, signals))
+        if objective_dist is not None:
+            bb.set('objective_dist', objective_dist)
+        return marker_near(TickContext(bb, bb.snapshot(), NOW, None, null_emit, {'card': NEAR50}))
+
+    def test_close_icon_is_near_without_a_distance(self):
+        self.assertTrue(self.run_obs({'objective_close': True}))
+        self.assertTrue(self.run_obs({'objective_close': True}, dist(stable_m=200)))
+
+    def test_without_the_icon_the_distance_still_decides(self):
+        self.assertFalse(self.run_obs({'objective_close': False}))
+        self.assertFalse(self.run_obs({}, dist(stable_m=200)))
+        self.assertTrue(self.run_obs({'objective_close': False}, dist(stable_m=40)))
+
+
 class MarkerNearTest(unittest.TestCase):
     def test_no_near_m_means_no_gate(self):
         self.assertTrue(run(FakeCard({'marker': {}})))

@@ -67,6 +67,7 @@ SIGNALS: dict[str, Signal] = {
     'objective_edge': _s('objective', '목표 표시가 화면 가장자리', 'marker_edge'),
     'objective_x': _s('objective', '목표 표시 x', 'marker_x'),
     'objective_y': _s('objective', '목표 표시 y', 'marker_y'),
+    'objective_close': _s('objective', '가까울 때만 뜨는 목표 아이콘이 보인다'),
     'route_visible': _s('route', '경로선이 보인다'),
     'route_bearing': _s('route', '경로 방위'),
     'route_branches': _s('route', '경로 갈래'),
