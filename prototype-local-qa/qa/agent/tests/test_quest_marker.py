@@ -1,10 +1,15 @@
 """화면 안 퀘스트 마커 탐지(detect_marker, make_signals) 시험. 합성 프레임(검은 바탕에 노란 원 + 가운데 어두운 막대)."""
+import tempfile
 import unittest
+from pathlib import Path
 
 import cv2
 import numpy as np
+from PIL import Image
 
 from agent.perception.quest_marker import MarkerParams, detect_marker, make_signals
+from agent.tests.test_mission_card import MARKER, card
+from agent.world.gamecard import GameCard, validate_card
 
 YELLOW = (255, 220, 0)      # RGB. HSV(OpenCV)는 H 26, S 255, V 255
 DARK = (30, 30, 30)
@@ -136,6 +141,79 @@ class DetectMarkerTest(unittest.TestCase):
         img = blank()
         cv2.circle(img, (640, 360), 8, (255, 0, 0), -1)         # 빨강
         self.assertFalse(detect_marker(img, params()).seen)
+
+
+DIM = (150, 120, 20)        # RGB. 고리 아이콘의 어두운 노랑(V 150: SPEC의 V>=170 밖)
+
+
+def ring_icon(img, cx, cy):
+    """얇은 고리 + 가운데 막대 + 아래 삼각형. 채운 원 조건에는 걸리지 않는다."""
+    cv2.circle(img, (cx, cy - 2), 7, DIM, 2)
+    cv2.line(img, (cx, cy - 6), (cx, cy + 1), DIM, 2)
+    cv2.fillPoly(img, [np.array([(cx, cy + 5), (cx - 5, cy + 9), (cx + 5, cy + 9)])], DIM)
+    return img
+
+
+class RingTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.TemporaryDirectory()
+        gray = cv2.cvtColor(ring_icon(blank(40, 40), 20, 20)[11:30, 11:30], cv2.COLOR_RGB2GRAY)
+        cls.path = Path(cls.dir.name) / '고리.png'
+        Image.fromarray(gray).save(cls.path)
+        cls.ring = {'template': str(cls.path), 'hsv_lo': [15, 90, 80], 'hsv_hi': [35, 255, 255], 'gt': 0.7}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.dir.cleanup()
+
+    def test_ring_icon_is_found_only_with_ring_section(self):
+        img = ring_icon(blank(), 320, 200)
+        self.assertFalse(detect_marker(img, params()).seen)
+        obs = detect_marker(img, params(ring=self.ring))
+        self.assertTrue(obs.seen)
+        self.assertAlmostEqual(obs.x, 320 / 1280, delta=0.003)
+        self.assertAlmostEqual(obs.y, 200 / 720, delta=0.005)
+        self.assertLess(obs.bearing_deg, 0)
+
+    def test_filled_marker_wins_over_ring(self):
+        img = disc(ring_icon(blank(), 320, 200), 960, 360)
+        self.assertAlmostEqual(detect_marker(img, params(ring=self.ring)).x, 0.75, delta=0.01)
+
+    def test_ring_at_edge_and_excluded(self):
+        img = ring_icon(blank(), 31, 300)
+        self.assertEqual(detect_marker(img, params(ring=self.ring)).edge, 'left')
+        self.assertFalse(detect_marker(img, params(ring=self.ring, exclude=[[0.0, 0.0, 0.2, 1.0]])).seen)
+
+    def test_other_yellow_shapes_are_not_rings(self):
+        img = blank()
+        cv2.line(img, (600, 300), (603, 322), DIM, 3)            # 배관 같은 막대
+        cv2.rectangle(img, (800, 300), (815, 318), DIM, -1)      # 꽉 찬 상자
+        self.assertFalse(detect_marker(img, params(ring=self.ring)).seen)
+
+    def test_ring_scales_with_frame_width(self):
+        big = cv2.resize(ring_icon(blank(), 640, 360), (1920, 1080), interpolation=cv2.INTER_LINEAR)
+        obs = detect_marker(big, params(ring=self.ring))
+        self.assertTrue(obs.seen)
+        self.assertAlmostEqual(obs.x, 0.5, delta=0.005)
+
+    def test_card_resolves_template_and_rejects_bad_section(self):
+        data = card(None, quest_marker={**MARKER, 'ring': {**self.ring, 'template': '고리.png'}})
+        q = GameCard.from_dict(data, Path(self.dir.name)).quest_marker()
+        self.assertEqual(Path(q['ring']['template']), self.path)
+        self.assertTrue(detect_marker(ring_icon(blank(), 320, 200), MarkerParams.from_spec(q)).seen)
+        bad = card(None, quest_marker={**MARKER, 'ring': {'template': '', 'hsv_lo': [1, 2, 3], 'gt': 2}})
+        problems = '\n'.join(validate_card(bad))
+        for key in ('ring.template', 'ring.hsv_hi', 'ring.gt'):
+            self.assertIn(key, problems)
+
+    def test_unreadable_template_fails_loudly(self):
+        with self.assertRaisesRegex(ValueError, '없는.png'):
+            make_signals({**SPEC, 'ring': {**self.ring, 'template': str(Path(self.dir.name) / '없는.png')}})
+
+    def test_cyberpunk_card_loads_its_ring_template(self):
+        spec = GameCard.load(Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json').quest_marker()
+        self.assertEqual(MarkerParams.from_spec(spec).ring.template.shape, (19, 19))
 
 
 class MakeSignalsTest(unittest.TestCase):

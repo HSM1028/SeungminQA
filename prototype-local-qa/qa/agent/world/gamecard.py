@@ -333,6 +333,10 @@ def _check_perception(spec: Any, out: list[str], screen: Any = None, states: Any
         _check_combat(spec['hp_bar'], out, 'perception.hp_bar')
     if spec.get('enemy_marker') is not None:
         _check_enemy_marker(spec['enemy_marker'], out)
+    else:       # rtdetr의 link는 적 표시와 잇는다. 없으면 Agent를 만들 때에야 ValueError가 난다
+        for concept, section in (spec.get('concepts') or {}).items():
+            if any(e.get('detector') == 'rtdetr' and e.get('link') is True for e in section['detectors']):
+                out.append(f'perception.concepts.{concept}: rtdetr의 link는 enemy_marker가 필요함')
     if spec.get('prompt_cue') is not None:
         _check_prompt_cue(spec['prompt_cue'], out)
     if spec.get('talk_cue') is not None:
@@ -759,6 +763,27 @@ def _check_quest_marker(spec: Any, out: list[str]) -> None:
         out.append(f'{w}.edge_margin: 0 이상 0.5 미만이어야 함')
     if 'behind_y' in spec and (not _num(spec['behind_y']) or not 0 < spec['behind_y'] <= 1):
         out.append(f'{w}.behind_y: 0 초과 1 이하여야 함')
+    if spec.get('ring') is not None:
+        _check_marker_ring(spec['ring'], out)
+
+
+def _check_marker_ring(spec: Any, out: list[str]) -> None:
+    """perception.quest_marker.ring: 고리 아이콘 템플릿·색·문턱. 넷 모두 필수."""
+    w = 'perception.quest_marker.ring'
+    if not isinstance(spec, dict):
+        out.append(f'{w}: 객체가 아님')
+        return
+    if not _text(spec.get('template')):
+        out.append(f'{w}.template: 비어 있지 않은 경로 문자열이어야 함')
+    ok = True
+    for k in ('hsv_lo', 'hsv_hi'):
+        if not _hsv(spec.get(k)):
+            ok = False
+            out.append(f'{w}.{k}: [H 0..179, S 0..255, V 0..255] 숫자 세 개여야 함')
+    if ok and any(lo > hi for lo, hi in zip(spec['hsv_lo'], spec['hsv_hi'])):
+        out.append(f'{w}: hsv_lo가 hsv_hi보다 큰 채널이 있음(색상은 돌아 넘지 않는다)')
+    if not _num(spec.get('gt')) or not 0 < spec['gt'] < 1:
+        out.append(f'{w}.gt: 0 초과 1 미만이어야 함(필수)')
 
 
 def _check_marker_dist(spec: Any, out: list[str]) -> None:
@@ -1815,12 +1840,14 @@ class GameCard:
 
     def quest_marker(self) -> Optional[dict]:
         """목표 마커 지각 설정. 카드의 perception.quest_marker 깊은 사본에 적지 않은 값을 DEFAULT_QUEST_MARKER로 채운다.
-        없거나 null이면 None(marker_* 신호를 내지 않는다)."""
+        ring.template은 카드 폴더 기준 경로로 푼다. 없거나 null이면 None(marker_* 신호를 내지 않는다)."""
         spec = (self.data.get('perception') or {}).get('quest_marker')
         if spec is None:
             return None
         out = copy.deepcopy(DEFAULT_QUEST_MARKER)
         out.update(copy.deepcopy(spec))
+        if out.get('ring') is not None:
+            out['ring']['template'] = str(self.resolve_path(out['ring']['template']))
         return out
 
     def marker_dist(self) -> Optional[dict]:
