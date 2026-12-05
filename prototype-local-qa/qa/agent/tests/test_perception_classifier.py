@@ -135,6 +135,11 @@ class RuleClassifierTest(unittest.TestCase):
         self.assertEqual(self.one({'route_visible': True}, {'dark': 0.1}), (UNKNOWN_STATE, 0.0))  # 신호 없음
         self.assertEqual(self.one({'route_visible': False}, {'route_visible': False}), ('x', 0.9))
 
+    def test_route_arrow(self):
+        self.assertEqual(self.one({'route_arrow': True}, {'route_arrow': True}), ('x', 0.9))
+        self.assertEqual(self.one({'route_arrow': True}, {'route_arrow': False}), (UNKNOWN_STATE, 0.0))
+        self.assertEqual(self.one({'route_arrow': True}, {'route_visible': True}), (UNKNOWN_STATE, 0.0))  # 신호 없음
+
     def test_roi_conditions(self):
         image = img(255)
         image[:90, :160] = 0  # 왼쪽 위 사분면이 검음
@@ -188,7 +193,7 @@ class RuleClassifierTest(unittest.TestCase):
 
     def test_malformed_conditions_rejected(self):
         for bad in ({'dark_gt': 'high'}, {'roi_dark_gt': {'rect': [0, 0, 1], 'value': 0.5}},
-                    {'roi_dark_gt': {'rect': [0, 0, 1, 1]}}, {'letterbox': 'yes'}, {'route_visible': 1},
+                    {'roi_dark_gt': {'rect': [0, 0, 1, 1]}}, {'letterbox': 'yes'}, {'route_visible': 1}, {'route_arrow': 'yes'},
                     'default'):
             with self.assertRaises(ValueError, msg=str(bad)):
                 RuleClassifier({'x': {'class': 'menu', 'detect': [bad]}})
@@ -269,6 +274,20 @@ class ChainClassifierTest(unittest.TestCase):
         self.assertEqual(chain.predict(img(), {}), ('intro_splash', 0.52))
         # 앞 상태의 규칙이 먼저 맞는다(상태 순서)
         self.assertEqual(chain.predict(img(), {'route_visible': True, 'letterbox': True}), ('cutscene', 0.9))
+
+    def test_minimap_arrow_rule_beats_low_confidence_knn_cutscene(self):
+        # 31차 20261205-101547 521·547초: HUD는 다 보이고 경로 선만 없는 게임 화면을 kNN이 cutscene 0.58·0.65로 읽었다
+        states = {'cutscene': {'class': 'cutscene', 'detect': [{'letterbox': True, 'route_visible': False}]},
+                  'gameplay': {'class': 'gameplay',
+                               'detect': [{'route_visible': True}, {'route_arrow': True}, {'default': True}]}}
+        for conf in (0.58, 0.65):
+            chain = ChainClassifier([RuleClassifier(states), Fixed('cutscene', conf)])
+            self.assertEqual(chain.predict(img(), {'route_visible': False, 'route_arrow': True}), ('gameplay', 0.9))
+            self.assertEqual(chain.predict(img(), {'route_visible': False, 'route_arrow': False}), ('cutscene', conf))
+        # 화살표가 보여도 letterbox 컷신 규칙이 앞 순서라 먼저 맞는다
+        chain = ChainClassifier([RuleClassifier(states), Fixed('cutscene', 0.65)])
+        self.assertEqual(chain.predict(img(), {'route_visible': False, 'route_arrow': True, 'letterbox': True}),
+                         ('cutscene', 0.9))
 
     def test_real_chain_rules_then_knn(self):
         knn = ThumbnailKnn()

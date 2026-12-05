@@ -771,6 +771,30 @@
           "route_visible": true
         },
         {
+          "route_arrow": true
+        },
+        {
+          "hsv_frac": {
+            "rect": [
+              0.855,
+              0.036,
+              0.965,
+              0.045
+            ],
+            "hsv_lo": [
+              80,
+              80,
+              90
+            ],
+            "hsv_hi": [
+              105,
+              255,
+              255
+            ],
+            "gt": 0.3
+          }
+        },
+        {
           "default": true
         }
       ],
@@ -781,7 +805,7 @@
           "note": "왼쪽 아래 체력 막대와 왼쪽 위 미니맵이 있으면 게임플레이(추정)"
         }
       ],
-      "note": "route_visible 규칙(12-05): 미니맵에 플레이어 화살표와 경로가 보이면 게임플레이(0.9)다. 상태 목록의 맨 끝이라 앞 상태의 규칙(템플릿·letterbox)이 먼저 맞고, 규칙이 기본값만 줄 때 kNN의 낮은 확신 답(intro_splash·cutscene)을 이긴다. 16차 20261205-054241 258~487초에 고가 밑 밝은 광고판 화면을 kNN이 intro_splash 0.50~0.52로 읽어(이웃은 000857의 PRESS SPACE 화면 3장, 유사도 0.57 이하) 메뉴 복귀가 escape를 14번 눌렀다"
+      "note": "route_visible 규칙(12-05): 미니맵에 플레이어 화살표와 경로가 보이면 게임플레이(0.9)다. 상태 목록의 맨 끝이라 앞 상태의 규칙(템플릿·letterbox)이 먼저 맞고, 규칙이 기본값만 줄 때 kNN의 낮은 확신 답(intro_splash·cutscene)을 이긴다. 16차 20261205-054241 258~487초에 고가 밑 밝은 광고판 화면을 kNN이 intro_splash 0.50~0.52로 읽어(이웃은 000857의 PRESS SPACE 화면 3장, 유사도 0.57 이하) 메뉴 복귀가 escape를 14번 눌렀다. route_arrow 규칙(12-05): 경로 선이 없어도 미니맵에 플레이어 화살표가 보이면 게임플레이(0.9)다. 31차 20261205-101547 521초(차 유리에 붙은 흐린 화면)와 547초(밝은 거리)에서 HUD가 다 보이는데 경로 선이 없어 route_visible이 거짓이었고, kNN이 cutscene 0.58·0.65로 읽어 건너뛰기(space)가 게임 화면에서 나갔다. 라벨에서 화살표는 cutscene 44장·dialogue 55장·loading 70장과 death·main_menu·pause_menu·intro_splash·load_list·press_continue·quit_confirm 모두 0장이고 hub_menu만 152장 중 5장이다(hub_menu는 템플릿 규칙이 앞 순서라 먼저 맞는다). 미니맵 테두리 hsv_frac 규칙(12-05): 547초 화면은 노란 퀘스트 아이콘이 화살표를 덮어 route_arrow도 거짓이었다. 미니맵 위 테두리의 청록 줄(1280x720에서 y 27~31, x 1088~1238)의 청록 비율이 0.3을 넘으면 게임플레이다. 라벨에서 게임플레이가 아닌 상태의 최댓값은 0.173(dialogue·hub_menu), 게임플레이는 1569장 중 653장이 0.3을 넘고, 31차 두 화면은 0.50이다"
     }
   },
   "transitions": [
