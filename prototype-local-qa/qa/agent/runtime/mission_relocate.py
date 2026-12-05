@@ -29,23 +29,37 @@ MARKER_ALIGN_DEG이면 그쪽으로 먼저 돈다(리뷰 P2: 마커도 경로도
 episode가 지금 전투와 다르면 0부터 센다. running인 동안 relocate_ready는 진척·프레임 신선도를 다시 보지 않는다.
 R9(12-05 Head, 54차): route 벽 훑기 중(bb.route_scan_active True, bb.route_scan_until_ns가 정수면 now 이하)이고 마지막 hit_turn 돌기(bb.combat_hit_turn.t_ns) 뒤 카드 hit_turn.hold_ms 안이면
 relocate_ready는 시작하지 않는다(거짓, mission_hitturn.scan_hold. 훑기 중 판정은 until도 본다(_route_scanning). 절이 없으면 이 문은 없다). 이미 running이면 그대로다.
-사건: relocate_start{n, kind, key, bearing}(kind strafe|advance, bearing은 돈 각, 안 돌았으면 0.0), relocate_end{reason, ms, flipped}
-(reason done|combat_off|refused|halted). last_end_ns는 halted가 아닐 때만 쓴다.
+U7(12-05 Head, 깊이 신호: perception.depth.depth_cues. 낡았거나 없으면 값이 None이고 아래는 하나도 일어나지 않아 동작이 그대로다):
+(1) 옆걸음 방향: side_open_right - side_open_left(둘 다 있을 때, round 3)가 SIDE_MARGIN(0.2) 이상이면 오른쪽, -SIDE_MARGIN 이하면 왼쪽(트인 쪽)을 먼저 누른다
+(반대쪽은 막혀 바꿀 때 쓴다). 차이가 작거나 신호가 없으면 지금처럼 번갈아(strafes 짝홀). 옆걸음 수(strafes)는 방향과 상관없이 센다.
+(2) 앞이 막혔으면(front_blocked가 True 그 자체) 전진 차례를 옆걸음으로 대신한다(막힌 벽에 w를 advance_ms 누르지 않는다). 그 차례도 한 번으로 세어 n이 올라가므로
+다음은 옆걸음 차례(짝수)다: 옆걸음이 연달아 두 번 나오고 그 다음 차례가 전진이다(가장 작은 변경: 차례 구조·카드 키를 건드리지 않는다).
+사건: relocate_start{n, kind, key, bearing, src, side_l, side_r, front_blocked}(kind strafe|advance, bearing은 돈 각, 안 돌았으면 0.0,
+src는 깊이가 결정(옆걸음 방향 또는 전진 대신 옆걸음)을 바꿨으면 'depth', 아니면 'alt'. side_l·side_r·front_blocked는 그때 읽은 깊이 신호(없으면 None)),
+relocate_end{reason, ms, flipped}(reason done|combat_off|refused|halted). last_end_ns는 halted가 아닐 때만 쓴다.
+(3) 정면에 쏠 대상이 있으면 시작을 미룬다(_target_ahead: bb.combat_target_ns가 hit_turn.target_ms 안이고 지금 조준선이 청록이 아니고 탄약이 있고,
+진척 없이 stall_ms + TARGET_DEFER_MAX_MS(2초) 안). 청록·탄약 없음이면 쏠 수 없어 U5대로 옮기고, 상한 뒤에도 옮긴다(쏘지 못하는 대상에 영영 서지 않게).
+이미 running이면 끊지 않는다. hit_turn 절이 없으면 문이 없다. 깊이와 상관없는 문이라 depth가 꺼진 실행에서도 돈다(동치는 (1)(2)에만 해당).
+앞이 계속 막혀 있으면 모든 차례가 옆걸음이 된다. 끊긴(halted) 옮기기를 다시 시작할 때 종류(전진 대신 옆걸음)·방향은 그때 깊이를 다시 읽어 정한다
+(의도: 막힘은 몸이 움직이면 바뀐다. 깊이 신호가 없으면 기존처럼 같은 종류·방향으로 다시 한다).
 """
 from __future__ import annotations
 
 from typing import Any, Optional
 
 from agent.contracts import Intent, Status
+from agent.perception.depth import depth_cues
 from agent.runtime.leaves import _key, _send_look, look_units
 from agent.runtime.mission_combat import _ammo_empty, _can_fire, _config, _finite, _frame_fresh, _hp_dead, _signals
-from agent.runtime.mission_hitturn import scan_hold
+from agent.runtime.mission_hitturn import _spec as _hit_spec, scan_hold
 from agent.runtime.mission_retreat import LEASE_MS, _episode, _spec, combat_on
 
 SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
 
 MARKER_ALIGN_DEG = 10.0                               # 마커가 이 안이면 돌지 않고 바로 전진
 BLOCKED_FLIP_MS = 300                                 # 옆걸음을 누른 뒤 이만큼 지나서도 막혔으면 반대쪽으로
+TARGET_DEFER_MAX_MS = 2000                            # 대상 문이 stall_ms 뒤로 relocate를 미룰 수 있는 최대 시간(U7 3, 리뷰 P1: 쏘지 못하는 대상에 영영 서지 않게)
+SIDE_MARGIN = 0.2                                     # 좌우 트임 차이가 이 이상일 때만 깊이로 방향을 고른다(route_leaves.SIDE_MARGIN과 같다)
 
 
 def _relocate_spec(ctx) -> Optional[dict]:
@@ -74,6 +88,39 @@ def _progress_ns(ctx, episode: int, state: dict) -> float:
     return max(times)
 
 
+def _depth_signals(ctx) -> tuple:
+    """(front_blocked, side_open_left, side_open_right). 깊이 신호가 없거나 낡았으면 (None, None, None)."""
+    cues = depth_cues(ctx.snap, ctx.now_ns)
+    return cues['front_blocked'], cues['side_open_left'], cues['side_open_right']
+
+
+def _open_side(left, right) -> Optional[str]:
+    """트인 쪽 'left'|'right'. 오른쪽 - 왼쪽이 SIDE_MARGIN 이상이면 오른쪽, 반대면 왼쪽, 그 밖(신호 없음·차이 작음)은 None."""
+    if left is None or right is None:
+        return None
+    diff = round(right - left, 3)                         # 0.7 - 0.5 같은 부동소수점 오차가 경계를 넘지 않게
+    if diff >= SIDE_MARGIN:
+        return 'right'
+    return 'left' if -diff >= SIDE_MARGIN else None
+
+
+def _target_ahead(ctx, idle_ms: float, stall_ms: float) -> bool:
+    """정면에 쏠 대상이 있다(U7 3): bb.combat_target_ns(MissionMonitor, 조준선 빨강·갈매기표·enemy_seen)가 카드 hit_turn.target_ms 안이고
+    지금 조준선이 청록이 아니고 탄약이 있고, 진척 없는 시간(idle_ms)이 stall_ms + TARGET_DEFER_MAX_MS 안이다.
+    - 청록이면 대상이 엄폐물 뒤라 쏠 수 없다: U5대로 옮긴다(42차, 시험 test_cyan_crosshair_blocks_fire_and_relocates_instead_of_standing).
+    - 탄약이 없으면(_ammo_empty) 쏠 수 없다: U5대로 옮긴다(리뷰 P1-2, 43차).
+    - 상한(리뷰 P1-1): 갈매기표가 계속 보이는데 무장되지 않았고 조준선이 unknown이면 대상 시각이 늘 새롭다. 미룸은 대상이 한두 관측 깜빡일
+      때 교전이 다시 서게 하려는 것이라, 진척 없이 stall_ms를 TARGET_DEFER_MAX_MS 넘기면 미루지 않는다.
+    hit_turn 절이 없으면(대상 시각을 안 쓴다) 늘 거짓이다. 깊이와 상관없는 문이라 depth가 꺼진 실행에서도 돈다."""
+    spec = _hit_spec(ctx)
+    target = ctx.bb.get('combat_target_ns')
+    if spec is None or not _finite(target) or _signals(ctx).get('reticle_state') == 'cyan' or _ammo_empty(ctx):
+        return False
+    if idle_ms >= stall_ms + TARGET_DEFER_MAX_MS:
+        return False
+    return ctx.now_ns - target < spec['target_ms'] * 1_000_000
+
+
 def relocate_ready(ctx) -> bool:
     """전투 유지 중이고(combat_on) 체력으로 죽지 않았고, 옮기는 중이거나 프레임이 신선하고 진척이 stall_ms 동안 없었다."""
     relocate, episode = _relocate_spec(ctx), _episode(ctx)
@@ -86,7 +133,10 @@ def relocate_ready(ctx) -> bool:
         return False
     if not _frame_fresh(ctx):
         return False
-    return (ctx.now_ns - _progress_ns(ctx, episode, state)) / 1e6 >= relocate['stall_ms']
+    idle_ms = (ctx.now_ns - _progress_ns(ctx, episode, state)) / 1e6
+    if _target_ahead(ctx, idle_ms, relocate['stall_ms']):  # 정면에 쏠 대상이 있으면 사격이 먼저(U7 3, U4c와 같은 원칙)
+        return False
+    return idle_ms >= relocate['stall_ms']
 
 
 class CombatRelocate:
@@ -111,8 +161,16 @@ class CombatRelocate:
             return
         state = _state(ctx, episode)
         kind = 'strafe' if state['n'] % 2 == 0 else 'advance'
+        blocked, side_l, side_r = _depth_signals(ctx)
+        src = 'alt'
+        if kind == 'advance' and blocked is True:         # 앞이 막혔으면 벽에 w를 누르지 않고 옆걸음으로 대신한다(U7)
+            kind, src = 'strafe', 'depth'
         if kind == 'strafe':
             self._names = ('left', 'right') if state['strafes'] % 2 == 0 else ('right', 'left')
+            side = _open_side(side_l, side_r)
+            if side is not None:                          # 트인 쪽 먼저(U7), 반대쪽은 막혀 바꿀 때
+                self._names = (side, 'left' if side == 'right' else 'right')
+                src = 'depth'
             key = _key(ctx, self._names[0])
             self._ms = relocate['strafe_ms']
         else:
@@ -139,7 +197,8 @@ class CombatRelocate:
         self._phase = 'turn' if self._bearing else 'move'
         self._move_t0 = ctx.now_ns
         self._active = True
-        ctx.emit('bt', 'relocate_start', {'n': self._n, 'kind': kind, 'key': key, 'bearing': self._bearing})
+        ctx.emit('bt', 'relocate_start', {'n': self._n, 'kind': kind, 'key': key, 'bearing': self._bearing, 'src': src,
+                                          'side_l': side_l, 'side_r': side_r, 'front_blocked': blocked})
 
     def tick(self, ctx) -> Status:
         if not self._active:

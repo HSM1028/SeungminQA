@@ -178,7 +178,7 @@ class RetreatTest(unittest.TestCase):
         rig = RetreatRig()
         rig.observe(enemy_seen=False)
         rig.begin()
-        self.assertEqual(rig.kinds('retreat_start'), [{'n': 1}])
+        self.assertEqual(rig.kinds('retreat_start'), [{'n': 1, 'deg': 180.0, 'src': 'fixed'}])
         half = look_units(rig.card, 180)
         ticks = []
         for _ in range(60):
@@ -227,7 +227,7 @@ class RetreatTest(unittest.TestCase):
             self.assertTrue(retreat_ready(rig.make_ctx()))
             leaf = CombatRetreat()
             leaf.start(rig.make_ctx())
-            self.assertEqual(rig.kinds('retreat_start')[-1], {'n': n})
+            self.assertEqual(rig.kinds('retreat_start')[-1], {'n': n, 'deg': 180.0, 'src': 'fixed'})
             self.assertTrue(retreat_ready(rig.make_ctx()))     # 도는 중에는 상한(3번째에 3/3)을 다시 보지 않는다
             rig.bb.set('frame_age_ms', 500)
             self.assertTrue(retreat_ready(rig.make_ctx()))     # 프레임 하나가 늦어도 끊지 않는다
@@ -404,6 +404,96 @@ class HpHealTest(unittest.TestCase):
             if heal_ready(ctx):
                 tap_heal(ctx)
         self.assertEqual([d['by'] for d in rig.kinds('heal_tap')], ['time'])
+
+
+class DepthRetreatTest(unittest.TestCase):
+    """12-05 Head U7: cover_cues의 retreat_open_deg(retreat_open이 0.4보다 클 때)로 돌고, 없거나 0.4 이하면 고정 180도다."""
+
+    @staticmethod
+    def rig(deg=None, open_=None, yaw=None, depth_yaw=None, age_ms=0, view=True) -> RetreatRig:
+        rig = RetreatRig()
+        rig.observe(enemy_seen=False)
+        if view:
+            rig.bb.set('view', {'t_ns': int(rig.t_ms * MS) - int(age_ms * MS)})
+            rig.bb.set('retreat_open_deg', deg)
+            rig.bb.set('retreat_open', open_)
+            rig.bb.set('depth_yaw_deg', depth_yaw)
+        if yaw is not None:
+            rig.look_dx_total = yaw                                               # actuator.look_dx_total(마우스 단위)
+        return rig
+
+    @staticmethod
+    def turns(rig) -> list:
+        """돌기 의도의 가로 합을 처음 돌기, 돌아오기로 가른다(틱마다 한 번씩 보낸다)."""
+        out = []
+        for _ in range(60):
+            rig.sent = []
+            status = rig.leaf.tick(rig.make_ctx())
+            moves = [i.dx for i in rig.sent if i.kind == 'move']
+            if moves:
+                out.append(sum(moves))
+            if status is not R:
+                break
+            rig.observe(enemy_seen=False)
+        return out
+
+    def test_a_clear_back_direction_replaces_the_fixed_180(self):
+        rig = self.rig(-120.0, 0.7)
+        rig.begin()
+        self.assertEqual(rig.kinds('retreat_start'), [{'n': 1, 'deg': -120.0, 'src': 'depth'}])
+        self.assertEqual(self.turns(rig), [look_units(rig.card, -120.0), look_units(rig.card, 120.0)])   # 처음 -120, 돌아올 때 +120
+        self.assertEqual(rig.kinds('retreat_end')[-1]['reason'], 'done')
+
+    def test_the_openness_must_be_above_0_4(self):
+        for name, kw, depth in (('0.4', dict(deg=-120.0, open_=0.4), False), ('0.39', dict(deg=-120.0, open_=0.39), False),
+                                ('0.41', dict(deg=-120.0, open_=0.41), True), ('open None', dict(deg=-120.0, open_=None), False),
+                                ('deg None', dict(deg=None, open_=0.9), False), ('no view', dict(view=False), False),
+                                ('stale view', dict(deg=-120.0, open_=0.9, age_ms=1001), False)):
+            with self.subTest(name):
+                rig = self.rig(**kw)
+                rig.begin()
+                start = rig.kinds('retreat_start')[0]
+                self.assertEqual((start['deg'], start['src']), (-120.0, 'depth') if depth else (180.0, 'fixed'))
+                if not depth:
+                    self.assertEqual(self.turns(rig), [look_units(rig.card, 180)] * 2)           # 기존 동작: 두 번 모두 +180
+
+    def test_the_body_yaw_is_passed_to_correct_the_bearing(self):
+        # 프레임 때 yaw 0, 지금 yaw 90도(마우스 900 / 도당 10): 방위 -170 -> wrap180(-170 + (0 - 90)) = 100
+        rig = self.rig(-170.0, 0.8, yaw=900, depth_yaw=0.0)
+        rig.begin()
+        self.assertEqual((rig.kinds('retreat_start')[0]['deg'], rig.kinds('retreat_start')[0]['src']), (100.0, 'depth'))
+        self.assertEqual(self.turns(rig), [look_units(rig.card, 100.0), look_units(rig.card, -100.0)])
+        for name, kw in (('no look_dx_total', dict(yaw=None, depth_yaw=0.0)), ('no depth_yaw_deg', dict(yaw=900, depth_yaw=None))):
+            with self.subTest(name):
+                rig = self.rig(-170.0, 0.8, **kw)
+                rig.begin()
+                self.assertEqual(rig.kinds('retreat_start')[0]['deg'], -170.0)                 # 보정 없음
+
+    def test_a_corrected_bearing_inside_90_falls_back_to_the_fixed_180(self):
+        # 리뷰 P2-1: 프레임 뒤 몸이 돌아 보정한 방위가 앞쪽 반원(|각| < 90)이 되면 적 쪽으로 달릴 수 있어 고정 각을 쓴다
+        # 프레임 때 yaw 0, 지금 yaw +15도(마우스 150 / 도당 10): -95 -> wrap180(-95 - 15) = -110(그대로 씀), +95 -> 80(고정 180)
+        rig = self.rig(-95.0, 0.8, yaw=150, depth_yaw=0.0)
+        rig.begin()
+        self.assertEqual((rig.kinds('retreat_start')[0]['deg'], rig.kinds('retreat_start')[0]['src']), (-110.0, 'depth'))
+        rig = self.rig(95.0, 0.8, yaw=150, depth_yaw=0.0)
+        rig.begin()
+        self.assertEqual((rig.kinds('retreat_start')[0]['deg'], rig.kinds('retreat_start')[0]['src']), (180.0, 'fixed'))
+        rig = self.rig(90.0, 0.8)                                                  # 정확히 90은 뒤쪽 반원 경계: 쓴다
+        rig.begin()
+        self.assertEqual(rig.kinds('retreat_start')[0]['src'], 'depth')
+        rig = self.rig(-170.0, 0.8, yaw=True, depth_yaw=0.0)                                   # bool은 정수로 치지 않는다
+        rig.begin()
+        self.assertEqual(rig.kinds('retreat_start')[0]['deg'], -170.0)
+
+    def test_the_yaw_uses_the_card_units_per_degree(self):
+        rig = RetreatRig(RCard(units_per_degree=20))
+        rig.observe(enemy_seen=False)
+        rig.bb.set('view', {'t_ns': int(rig.t_ms * MS)})
+        for k, v in (('retreat_open_deg', -170.0), ('retreat_open', 0.8), ('depth_yaw_deg', 0.0)):
+            rig.bb.set(k, v)
+        rig.look_dx_total = 900                                                              # 900 / 20 = 45도
+        rig.begin()
+        self.assertEqual(rig.kinds('retreat_start')[0]['deg'], -215.0 + 360.0)               # wrap180(-170 - 45) = 145
 
 
 if __name__ == '__main__':

@@ -156,7 +156,7 @@ EVENT_DATA = {
     'damage_reflex_start': 'cause',                        # DamageReflex(src mission)가 피해 반사를 시작했다. cause burn(화상 아이콘)|hp_bar(체력 막대가 새로 떴다)
     'damage_reflex_end': 'reason, ms',                     # 피해 반사를 풀었다. reason done(창 끝)|combat(전투 신호)|left(gameplay가 아님)
     'weapon_draw': 'ms',                                   # draw_weapon(src bt)이 이 전투에서 무기 꺼내기 탭을 보냈다. ms는 전투 시작부터
-    'retreat_start': 'n',                                  # combat_retreat(src bt)이 물러나기를 시작했다. n은 이 전투에서 몇 번째인지
+    'retreat_start': 'n, deg, src',                        # combat_retreat(src bt)이 물러나기를 시작했다. n은 이 전투에서 몇 번째인지, deg는 처음 돈 각(시계 방향 +), src depth(깊이 방향)|fixed(고정 180도)
     'combat_death': 'n, objective',                        # DeathStreak(src mission): 전투 중이나 끝난 지 death_ms 안에 죽었다. n은 같은 목표에서 잇따른 진 전투 수
     'breakaway_on': 'deaths, objective',                   # 진 전투가 deaths번 이어져 bb.breakaway.active를 켰다(다음 전투부터 빠져나가기)
     'breakaway_off': 'reason, deaths',                     # 빠져나가기를 풀었다. reason objective(목표 문구 바뀜)|quiet(전투 없이 reset_ms)
@@ -171,7 +171,7 @@ EVENT_DATA = {
     'reload': 'mag, reserve',                              # tap_reload(src bt)가 탄창 0·예비 > 0이고 게임 자동 재장전 대기가 지난 gameplay에서 mission.weapon.reload.key(r)를 탭했다. mag·reserve는 그때 확정 탄약
     'hit_turn': 'deg, units, behind, gain',                # turn_to_hit(src bt)가 피격 방향 호 쪽으로 가로로 돌았다(쏘지 않는다). deg는 호 각(정면 0, 시계 방향 +), units는 보낸 가로 마우스 단위 합, behind는 바로 뒤(최근 streak관측이 모두 |각| > behind_deg, 곧 behind_n >= streak) 큰 돌기였는지(bool), gain은 쓴 배율(behind면 behind_gain)
     'cover_turn': 'yaw',                                   # turn_to_cover(src bt)가 갈매기표 없는 마름모(엄폐물 뒤 적) 쪽으로 돌았다. 쏘지 않는다
-    'relocate_start': 'n, kind, key, bearing',             # combat_relocate(src bt)가 전투 중 진척 없이 stall_ms가 지나 자리를 옮기기 시작했다. kind strafe|advance, bearing은 마커 쪽으로 돈 각(안 돌았으면 0.0)
+    'relocate_start': 'n, kind, key, bearing, src, side_l, side_r, front_blocked',  # combat_relocate(src bt)가 전투 중 진척 없이 stall_ms가 지나 자리를 옮기기 시작했다. kind strafe|advance, bearing은 마커 쪽으로 돈 각(안 돌았으면 0.0), src depth|alt(깊이가 방향·전진을 바꿨나), side_l·side_r·front_blocked는 그때 읽은 깊이 신호(없으면 None)
     'relocate_end': 'reason, ms, flipped',                 # 자리 옮기기가 끝났다. reason done|combat_off|refused|halted, flipped는 옆걸음이 막혀 반대쪽으로 바꿨다
     'crouch_skip': 'life, stance',                         # tap_crouch가 목숨의 첫 탭을 건너뛰었다(확정 자세가 이미 crouch, 누르면 일어선다)
     'retreat_end': 'reason, ms',                           # 물러나기가 끝났다. reason done|combat_off|refused|halted(앞 가지가 이김)
