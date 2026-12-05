@@ -615,7 +615,7 @@ class SignalWiringTest(unittest.TestCase):
     def test_enemy_signal_sees_a_skull_with_a_chevron(self):
         agent = build_agent('cyberpunk2077')
         img = np.full((720, 1280, 3), 90, np.uint8)
-        img[294:306, 635:645] = (255, 20, 20)                 # 해골 10x12, 눈구멍 둘(채움 0.8, 카드 fill 0.7~0.92)
+        img[294:306, 635:645] = (255, 20, 20)                 # 해골 10x12, 눈구멍 둘(채움 0.8, 카드 fill 0.55~0.92)
         img[297:300, 636:640] = 0
         img[297:300, 640:644] = 0
         for i in range(4):                                     # 갈매기표 'v' 약 8x4, 해골 중심 20 px 아래
