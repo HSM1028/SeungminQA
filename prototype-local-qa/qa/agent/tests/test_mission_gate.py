@@ -7,7 +7,7 @@ import unittest
 
 from agent.contracts import CARD_KEYS, EVENT_DATA, EVENT_KINDS, Observation
 from agent.runtime.mission_combat import EngageChevron, reticle_red_ready
-from agent.runtime.mission_gate import BB_KEY, DEFAULTS, fire_block, gate_clause, prompt_block, trigger_block
+from agent.runtime.mission_gate import BB_KEY, DEFAULTS, fire_block, gate_clause, cue_block, prompt_block, trigger_block
 from agent.runtime.mission_monitor import MissionMonitor
 from agent.runtime.mission_retreat import draw_weapon, weapon_draw_pending
 from agent.tests.test_combat_card import ENEMY_XH, combat_card
@@ -302,12 +302,12 @@ class EventTest(unittest.TestCase):
         for _ in range(10):
             rig.see(in_vehicle=True)
         self.assertEqual(gate_events(rig), [
-            {'prompt': 'combat', 'fire': '', 'in_vehicle': None, 'weapon_drawn': None},
-            {'prompt': 'in_vehicle', 'fire': 'in_vehicle', 'in_vehicle': True, 'weapon_drawn': None}])
+            {'prompt': 'combat', 'fire': '', 'cue': 'combat', 'in_vehicle': None, 'weapon_drawn': None},
+            {'prompt': 'in_vehicle', 'fire': 'in_vehicle', 'cue': 'in_vehicle', 'in_vehicle': True, 'weapon_drawn': None}])
 
     def test_registered(self):
         self.assertIn('safety_gate', EVENT_KINDS)                     # 등록되지 않은 사건은 타임라인이 버린다
-        self.assertEqual(EVENT_DATA['safety_gate'], 'prompt, fire, in_vehicle, weapon_drawn')
+        self.assertEqual(EVENT_DATA['safety_gate'], 'prompt, fire, cue, in_vehicle, weapon_drawn')
         self.assertIn('mission.safety_gate', CARD_KEYS)
 
 
@@ -467,6 +467,48 @@ class PromptBlockTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------- 카드
+
+class HostileAreaTest(unittest.TestCase):
+    def run_leaf(self, name, hostile):
+        rig = PromptRig()
+        rig.look(900, area_hostile=hostile)
+        rig.look(1000, area_hostile=hostile)
+        leaf = rig.leaf(name, 1000)
+        rig.look(1100, area_hostile=hostile)
+        leaf.tick(rig.ctx(1100))
+        return rig
+
+    def test_hostile_area_blocks_only_the_textless_cue(self):
+        rig = self.run_leaf('press_prompt_cue', True)
+        self.assertEqual(rig.act.intents, [])
+        self.assertFalse(cond(rig, 'prompt_cue_near', 1100))
+        self.assertTrue(cond(rig, 'prompt_usable', 1100))
+        self.assertIsNone(prompt_block(rig.ctx(1100)))
+        self.assertEqual(cue_block(rig.ctx(1100)), 'area_hostile')
+        self.assertEqual(rig.events[-1][2]['cue'], 'area_hostile')
+        self.assertEqual(self.run_leaf('press_prompt', True).act.kinds(), [('tap', 'f')])
+
+    def test_unread_or_clear_area_keeps_the_old_behaviour(self):
+        for hostile in (None, False, 1):
+            for name in LEAVES:
+                with self.subTest(hostile=hostile, leaf=name):
+                    self.assertEqual(self.run_leaf(name, hostile).act.kinds(), [('tap', 'f')])
+
+    def test_hostile_stops_the_cue_retry(self):
+        rig = PromptRig()
+        leaf = rig.leaf('press_prompt_cue', 1000)
+        rig.look(1100)
+        self.assertEqual(leaf.tick(rig.ctx(1100)), R)
+        rig.look(2700, area_hostile=True)
+        self.assertEqual(leaf.tick(rig.ctx(2700)), F)
+        self.assertEqual(rig.act.kinds(), [('tap', 'f')])
+
+    def test_without_the_gate_clause_nothing_changes(self):
+        rig = PromptRig(None)
+        rig.look(1000, area_hostile=True)
+        self.assertTrue(cond(rig, 'prompt_cue_near', 1000))
+        self.assertIsNone(cue_block(rig.ctx(1000)))
+
 
 class CardTest(unittest.TestCase):
     def card(self, clause) -> dict:
