@@ -164,6 +164,8 @@ def mission_library(card) -> dict[str, dict]:
             act('steer_to_marker'),
         ]}
         branches.append(guard('mission_marker', no_route_marker, timeout(MARKER_MS, steer)))
+    from agent.runtime.threat_leaves import threat_branches   # 늦게 가져온다(mission_combat 가져오기 사슬)
+    branches = threat_branches(card, branches)                # 카드 mission.threat이 꺼져 있으면(기본) 같은 목록 그대로
     library = {
         'task_mission': {'type': 'ReactiveFallback', 'name': 'task_mission', 'children': branches or [_never()]},
     }

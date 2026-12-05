@@ -1301,6 +1301,15 @@
     "unknown": "recover_unknown"
   },
   "mission": {
+    "threat": {
+      "enabled": false,
+      "policy": "fight",
+      "aim": {"deadzone_deg": 1.5, "gain": 0.7, "max_step_deg": 25, "lag_ms": 60},
+      "reverse": {"window_ms": 1000, "min_deg": 5, "confirm_deg": 8, "confirm_obs": 2},
+      "track": {"memory_ms": 2500, "gate_deg": 8, "iou": 0.3, "dwell_ms": 700, "switch_deg": 10, "unconfirmed_ms": 3000, "ignore_ms": 10000, "max_age_ms": 250},
+      "strafe": {"min_ms": 1100, "max_ms": 1600, "lease_ms": 300},
+      "note": "D60 위협 대응 제어기(agent/control/threat.py). 기본 꺼짐: 꺼져 있으면 BT 전투 가지 그대로. 켜기는 enabled true 또는 환경 변수 QA_THREAT=1(12-06 Head 승인, G2 시험용). 발사는 조준선 빨강 2연속 또는 정렬된 게임 적 해골만"
+    },
     "prompt": {
       "roi": "prompt",
       "control": "advance",

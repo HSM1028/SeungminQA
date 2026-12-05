@@ -25,6 +25,7 @@ from agent.runtime.landmark_leaves import register_landmark_leaves
 from agent.runtime.route_leaves import register_route_leaves
 from agent.runtime.mission_combat import register_combat_leaves
 from agent.runtime.mission_skill import register_combat_skill_leaves
+from agent.runtime.threat_leaves import register_threat_leaves
 from agent.runtime.mission_dist import DistBias, dist_bias_enabled, register_dist_leaves
 from agent.runtime.mission_heading import LoopHeading, loop_heading_enabled
 from agent.runtime.mission_input import input_feed
@@ -137,6 +138,7 @@ class Agent:
         register_marker_leaves(registry)
         register_combat_leaves(registry)           # 카드에 mission.combat·perception.enemy_marker·perception.combat가 없으면 꺼진다
         register_combat_skill_leaves(registry)     # 카드에 mission.skill이 없으면 꺼진다
+        register_threat_leaves(registry)           # 카드에 mission.threat이 꺼져 있으면(기본) 조건이 거짓
         register_dist_leaves(registry)
         library = dict(trees.core_library(card))
         self.director = None
