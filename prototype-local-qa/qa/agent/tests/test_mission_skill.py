@@ -348,6 +348,36 @@ class DodgeMoveTest(unittest.TestCase):
         self.assertEqual(rig.step(band='mid', dist=9.0, gadget_ready=True), [GADGET_TAP])
 
 
+class DodgeCrouchTest(unittest.TestCase):
+    """웅크린 상태(자세 믿음 bb.crouched나 지금 신호 stance)에서는 회피 키(방향·ctrl)가 하나도 나가지 않고 대기 시간도 쓰지 않는다."""
+
+    def test_not_while_crouched_and_at_once_after_standing(self):
+        cases = (('belief', True, {}, {}),
+                 ('signal', None, {'stance': 'crouch'}, {'stance': 'stand'}),
+                 ('signal_over_belief', False, {'stance': 'crouch'}, {'stance': None}))
+        for name, crouched, low, up in cases:
+            with self.subTest(name):
+                rig = SkillRig(only('dodge'))
+                rig.bb.set('crouched', crouched)
+                rig.hit()
+                self.assertEqual(rig.twice(**low), [])
+                self.assertEqual(rig.step(**low), [])
+                self.assertEqual(intents(rig), [])
+                self.assertEqual(rig.bb.get('combat_skill')['last'], {})
+                rig.bb.set('crouched', False)
+                rig.hit()
+                self.assertEqual(rig.step(**up), DODGE_BACK)
+
+    def test_special_and_gadget_still_run_while_crouched(self):
+        rig = SkillRig()
+        rig.bb.set('crouched', True)
+        rig.hit()
+        low = {'gadget_ready': True, 'stance': 'crouch'}
+        self.assertEqual(rig.twice(**low), [SPECIAL_TAP])
+        self.assertEqual(rig.step(band='mid', dist=9.0, **low), [])
+        self.assertEqual(rig.step(band='mid', dist=9.0, **low), [GADGET_TAP])
+
+
 class SpecialGateTest(unittest.TestCase):
     def test_near_or_within_near_m(self):
         for band, dist, want in (('mid', 9.0, [SPECIAL_TAP]), ('mid', 10.0, [SPECIAL_TAP]), ('near', None, [SPECIAL_TAP]),

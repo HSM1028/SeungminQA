@@ -732,7 +732,8 @@ class MarkerDistCardTest(unittest.TestCase):
         breakaway = retreat.pop('breakaway')
         breakaway.pop('note')
         self.assertEqual(breakaway, {'near_m': 80, 'run_ms': 15000, 'max_per_combat': 2,
-                                     'close_m': 15, 'close_deg': 60, 'stall_max': 4})   # R15 경로 쪽 돌파, deaths 없음. R17
+                                     'close_m': 15, 'close_deg': 60, 'stall_max': 4,   # R15 경로 쪽 돌파, deaths 없음. R17
+                                     'close_max': 3, 'close_gap_ms': 3000, 'close_strafes_ms': [800, 1600, 2400]})   # R19
         self.assertEqual(retreat, {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000})
         self.assertEqual((heal['key'], heal['max_taps'], heal['at_ms'], heal['tap_ms']), ('x', 2, [1500, 3000], 150))
         self.assertEqual((heal['hp_frac'], heal['min_gap_ms']), (0.75, 8000))        # 12-05 Head WU-1 0.6→0.75: 확정이 늦다

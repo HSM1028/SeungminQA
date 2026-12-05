@@ -19,6 +19,7 @@
   한 번(move_ms)이고 이 잎은 release를 보내지 않는다. 이미 눌린 같은 키면 입력 프로세스는 다시 누르지 않고 기한을 더 늦은 쪽으로 둔다
   (harness/input_proc: 입력 프로세스 기준으로는 줄지 않는다. 런타임의 actuator.held(TrackingActuator)는 마지막 의도의 기한으로 덮어써 더
   일찍 놓인 것으로 볼 수 있다). 같은 틱에 ctrl을 탭한다. 방향 키가 거절되면 ctrl을 보내지 않는다.
+  웅크렸으면(bb.crouched가 True 그 자체이거나 지금 신호 stance가 'crouch') 회피하지 않는다. 이때도 대기 시간은 쓰지 않는다.
 - special(q): (near이거나 threat_dist_m <= near_m)가 두 번, 표적(해골, 해골이 없으면 갈매기표)의 yaw·pitch가 align_deg 안, 조준선
   reticle_state가 cyan이 아님.
 - gadget(mouse_middle): 신호 gadget_ready True, 대역 mid이고 threat_dist_m이 dist_m 안인 읽기 두 번, 표적·조준선 조건은 special과 같다.
@@ -139,6 +140,8 @@ def _dodge(ctx, spec: dict, reads: list) -> Optional[tuple]:
     """(먼저 누를 방향 키, 사건 data). 문이 닫혔거나 방향 조작이 카드에 없으면 None."""
     hit = ctx.bb.get('hit_ns')
     if not _finite(hit) or not 0 <= (ctx.now_ns - hit) / 1e6 <= spec['hit_ms'] or not _twice(reads, _near):
+        return None
+    if ctx.bb.get('crouched') is True or _signals(ctx).get('stance') == 'crouch':   # 웅크린 채로는 ctrl을 누르지 않는다
         return None
     if _moving(ctx):                                  # 자리 옮기기·물러나기·돌파의 이동과 섞지 않는다
         return None
