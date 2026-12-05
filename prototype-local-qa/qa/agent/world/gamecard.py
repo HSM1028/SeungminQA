@@ -1079,10 +1079,14 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                     out.append(f'{w}.combat.hit_turn: 객체여야 함')
                 else:
                     pos('combat.hit_turn', ht, 'streak', True)
-                    for k in ('gap_ms', 'hold_ms', 'gain'):
+                    for k in ('gap_ms', 'hold_ms', 'gain', 'target_ms', 'behind_gain', 'scan_gap_ms'):
                         pos('combat.hit_turn', ht, k, False)
                     if 'min_deg' in ht and (not _num(ht['min_deg']) or not 0 < ht['min_deg'] < 180):
                         out.append(f'{w}.combat.hit_turn.min_deg: 0 초과 180 미만 숫자여야 함')
+                    if 'behind_deg' in ht:                      # 바로 뒤 큰 돌기(U4c): min_deg보다 크고 180 미만(180이면 |각| > 180이 없어 큰 돌기가 꺼진다)
+                        lo = ht['min_deg'] if _num(ht.get('min_deg')) else 60
+                        if not _num(ht['behind_deg']) or not lo < ht['behind_deg'] < 180:
+                            out.append(f'{w}.combat.hit_turn.behind_deg: min_deg 초과 180 미만 숫자여야 함')
         elif name == 'dist_bias':
             for k in DEFAULT_MISSION['dist_bias']:
                 pos(name, sec, k, False)

@@ -9,8 +9,9 @@ from agent.contracts import MAX_MOVE, MOUSE_KEYS
 from agent.runtime.leaves import look_units, register_runtime_leaves
 from agent.runtime.mission_combat import register_combat_leaves
 from agent.runtime.mission_monitor import MissionMonitor
-from agent.runtime.mission_hitturn import (DEFAULT_GAP_MS, DEFAULT_HOLD_MS, DEFAULT_MIN_DEG, hit_turn_holding,
-                                           hit_turn_ready, turn_to_hit)
+from agent.runtime.mission_hitturn import (DEFAULT_BEHIND_GAIN, DEFAULT_GAP_MS, DEFAULT_HOLD_MS, DEFAULT_MIN_DEG,
+                                           DEFAULT_SCAN_GAP_MS, DEFAULT_TARGET_MS, hit_turn_holding, hit_turn_ready,
+                                           scan_hold, turn_to_hit)
 from agent.runtime.mission_trees import mission_library
 from agent.tests.test_mission_combat import CHEV, F, MS, S
 from agent.tests.test_mission_relocate import LCard
@@ -30,15 +31,16 @@ class HitRig(RetreatRig):
     def __init__(self, card=None) -> None:
         super().__init__(card or hcard())
 
-    def arc(self, deg=-118.0, n=2, t0_ms=None, dt_ms=100, **sig) -> None:
+    def arc(self, deg=-118.0, n=2, t0_ms=None, dt_ms=100, behind_n=None, **sig) -> None:
         """관측 하나를 올리고 MissionMonitor가 썼을 bb.hit_dir_streak를 흉내 낸다(연속 n, 시작 시각 t0_ms 기본은 n-1 관측 전,
-        recent_ns는 t0부터 지금까지 고르게 나눈 n개). 실제 monitor로 bb를 만드는 시험은 MonitorLeafTest."""
+        recent_ns는 t0부터 지금까지 고르게 나눈 n개, behind_n 기본은 |deg| > 145이면 n 아니면 0). 실제 monitor로 bb를 만드는 시험은 MonitorLeafTest."""
         self.observe(dt_ms, **{**NO_SKULL, 'hit_direction_deg': deg, **sig})
         t0 = self.t_ms - 100 * (n - 1) if t0_ms is None else t0_ms
         times = [t0] if n == 1 else [t0 + (self.t_ms - t0) * i / (n - 1) for i in range(n)]   # 연속의 관측 시각(첫 것이 t0, 마지막이 지금)
         self.bb.set('hit_dir_streak', {'n': n, 'sign': 1 if deg > 0 else -1, 'deg': deg, 'frame_id': self.frame,
                                        't0_ns': int(t0 * MS), 't_ns': int(self.t_ms * MS),
-                                       'recent_ns': [int(round(t * MS)) for t in times][-8:]})
+                                       'recent_ns': [int(round(t * MS)) for t in times][-8:],
+                                       'behind_n': (n if abs(deg) > 145 else 0) if behind_n is None else behind_n})
 
     def ready(self) -> bool:
         return hit_turn_ready(self.make_ctx())
@@ -72,7 +74,7 @@ class ReadyAndTurnTest(unittest.TestCase):
         self.assertEqual(dx_sum(sent), units)                          # 한 번, 가로만(세로·발사 없음)
         self.assertEqual({i.kind for i in sent}, {'move'})
         self.assertTrue(all(i.dy == 0 and abs(i.dx) <= MAX_MOVE for i in sent))
-        self.assertEqual(rig.kinds('hit_turn'), [{'deg': -118.0, 'units': units}])
+        self.assertEqual(rig.kinds('hit_turn'), [{'deg': -118.0, 'units': units, 'behind': False, 'gain': HIT['gain']}])
         self.assertEqual(rig.bb.get('combat_hit_turn'), {'t_ns': int(rig.t_ms * MS), 'deg': -118.0, 'frame_id': rig.frame})
         self.assertFalse(any(i.key in MOUSE_KEYS for i in sent))
 
@@ -91,7 +93,7 @@ class ReadyAndTurnTest(unittest.TestCase):
         status, sent = rig.turn()
         self.assertIs(status, S)
         self.assertEqual(dx_sum(sent), look_units(rig.card, 59.0))
-        self.assertEqual(rig.kinds('hit_turn')[0], {'deg': 118.0, 'units': look_units(rig.card, 59.0)})
+        self.assertEqual(rig.kinds('hit_turn')[0], {'deg': 118.0, 'units': look_units(rig.card, 59.0), 'behind': False, 'gain': 0.5})
 
     def test_streak_needs_the_card_value(self):
         rig = HitRig(hcard(dict(HIT, streak=3)))
@@ -203,6 +205,7 @@ class ReadyAndTurnTest(unittest.TestCase):
 
     def test_defaults_fill_missing_clause_values(self):
         self.assertEqual((DEFAULT_MIN_DEG, DEFAULT_GAP_MS, DEFAULT_HOLD_MS), (60.0, 2000.0, 1200.0))
+        self.assertEqual((DEFAULT_TARGET_MS, DEFAULT_BEHIND_GAIN), (1000.0, 1.0))                  # 12-05 Head U4c
         rig = HitRig(hcard({}))                                           # 빈 절도 켠다(기본값)
         rig.arc(n=2)
         self.assertTrue(rig.ready())
@@ -211,6 +214,125 @@ class ReadyAndTurnTest(unittest.TestCase):
         self.assertFalse(rig.ready())
         rig.arc(deg=-118.0, n=2)
         self.assertTrue(rig.ready())
+
+
+class TargetAheadTest(unittest.TestCase):
+    """12-05 Head U4c: 정면에 쏠 대상(조준선 빨강·갈매기표·enemy_seen)이 최근 target_ms(기본 1000) 안에 보였으면 돌지 않는다."""
+
+    def test_a_recent_target_blocks_the_turn_until_target_ms_has_passed(self):
+        for ago_ms, want in ((0, False), (500, False), (999, False), (1000, True), (2500, True)):
+            with self.subTest(ago_ms=ago_ms):
+                rig = HitRig()
+                rig.arc(n=2)
+                rig.bb.set('combat_target_ns', int((rig.t_ms - ago_ms) * MS))
+                self.assertEqual(rig.ready(), want)
+                status, sent = rig.turn()
+                self.assertIs(status, S if want else F)
+                self.assertEqual(bool(sent), want)
+                self.assertEqual(len(rig.kinds('hit_turn')), 1 if want else 0)
+
+    def test_the_card_target_ms_is_used(self):
+        rig = HitRig(hcard(dict(HIT, target_ms=300)))
+        rig.arc(n=2)
+        rig.bb.set('combat_target_ns', int((rig.t_ms - 299) * MS))
+        self.assertFalse(rig.ready())
+        rig.bb.set('combat_target_ns', int((rig.t_ms - 300) * MS))
+        self.assertTrue(rig.ready())
+
+    def test_no_or_bad_target_record_does_not_block(self):
+        for bad in (None, float('nan'), 'x', True):
+            with self.subTest(bad=bad):
+                rig = HitRig()
+                rig.arc(n=2)
+                rig.bb.set('combat_target_ns', bad)
+                self.assertTrue(rig.ready())
+        rig = HitRig()
+        rig.arc(n=2)
+        self.assertTrue(rig.ready())                                 # 키가 없다
+
+    def test_the_target_does_not_stop_the_hold(self):
+        rig = HitRig()
+        rig.arc(n=2, dt_ms=1000)
+        self.assertIs(rig.turn()[0], S)
+        rig.bb.set('combat_target_ns', int(rig.t_ms * MS))
+        self.assertTrue(rig.holding())
+
+
+class BehindTurnTest(unittest.TestCase):
+    """12-05 Head U4c: 연속 관측이 모두 |각| > behind_deg(바로 뒤)이면 gain 대신 behind_gain으로 한 번 크게 돈다. 4초 간격."""
+
+    CARD = dict(HIT, gain=0.5, gap_ms=4000, hold_ms=1500)
+
+    def test_behind_turns_with_behind_gain_and_others_with_gain(self):
+        for deg, behind, gain in ((-170.0, True, 1.0), (170.0, True, 1.0), (179.0, True, 1.0), (-146.0, True, 1.0),
+                                  (-145.0, False, 0.5), (-140.0, False, 0.5), (118.0, False, 0.5), (-70.0, False, 0.5)):
+            with self.subTest(deg=deg):
+                rig = HitRig(hcard(dict(self.CARD)))
+                rig.arc(deg=deg, n=2)
+                status, sent = rig.turn()
+                self.assertIs(status, S)
+                units = look_units(rig.card, deg * gain)
+                self.assertEqual(dx_sum(sent), units)
+                self.assertEqual(rig.kinds('hit_turn'), [{'deg': deg, 'units': units, 'behind': behind, 'gain': gain}])
+
+    def test_behind_needs_streak_consecutive_far_observations(self):
+        rig = HitRig(hcard(dict(self.CARD)))
+        rig.arc(deg=-170.0, n=2, behind_n=1)                       # 연속은 2관측이지만 바로 뒤로 센 것은 하나뿐
+        status, sent = rig.turn()
+        self.assertIs(status, S)
+        self.assertEqual(rig.kinds('hit_turn')[0]['behind'], False)
+        self.assertEqual(dx_sum(sent), look_units(rig.card, -85.0))
+        rig = HitRig(hcard(dict(self.CARD, streak=3)))
+        rig.arc(deg=-170.0, n=3, behind_n=2)
+        self.assertIs(rig.turn()[0], S)                            # streak 3은 연속 3으로 돈다(바로 뒤 수는 모자라 gain 0.5)
+        self.assertFalse(rig.kinds('hit_turn')[0]['behind'])
+        rig = HitRig(hcard(dict(self.CARD, streak=3)))
+        rig.arc(deg=-170.0, n=3, behind_n=3)
+        rig.turn()
+        self.assertTrue(rig.kinds('hit_turn')[0]['behind'])
+
+    def test_behind_gain_comes_from_the_card_and_a_missing_key_means_not_behind(self):
+        rig = HitRig(hcard(dict(self.CARD, behind_gain=0.8)))
+        rig.arc(deg=-170.0, n=2)
+        rig.turn()
+        self.assertEqual(rig.kinds('hit_turn')[0], {'deg': -170.0, 'units': look_units(rig.card, -136.0), 'behind': True, 'gain': 0.8})
+        rig = HitRig(hcard(dict(self.CARD)))
+        rig.arc(deg=-170.0, n=2)
+        streak = dict(rig.bb.get('hit_dir_streak'))
+        del streak['behind_n']                                     # 옛 모양의 연속 기록: 바로 뒤로 보지 않는다
+        rig.bb.set('hit_dir_streak', streak)
+        self.assertIs(rig.turn()[0], S)
+        self.assertEqual(rig.kinds('hit_turn')[0]['behind'], False)
+
+    def test_no_second_turn_inside_gap_ms_after_a_big_turn(self):
+        rig = HitRig(hcard(dict(self.CARD)))
+        rig.arc(deg=-170.0, n=2, dt_ms=1000)                       # 1000 ms에 크게 돈다
+        self.assertIs(rig.turn()[0], S)
+        rig.bb.set('hit_ns', 1500 * MS)                            # 돌기 뒤 새 피격(각이 같아도 다시 돌 수 있는 조건)
+        rig.arc(deg=-170.0, n=2, t0_ms=4800, dt_ms=3800)           # 4800 ms: 돈 지 3800 ms
+        self.assertFalse(rig.ready())
+        rig.arc(deg=-170.0, n=2, t0_ms=4900, dt_ms=199)            # 4999 ms: 3999 ms
+        self.assertFalse(rig.ready())
+        rig.arc(deg=-170.0, n=2, t0_ms=4950, dt_ms=1)              # 5000 ms: 4000 ms 정각
+        self.assertTrue(rig.ready())
+
+    def test_gap_ms_4000_in_a_normal_turn_too(self):
+        rig = HitRig(hcard(dict(self.CARD)))
+        rig.arc(deg=-118.0, n=2, dt_ms=1000)
+        self.assertIs(rig.turn()[0], S)
+        rig.arc(deg=118.0, n=2, t0_ms=3800, dt_ms=2900)            # 3900 ms: 2900 ms 뒤, 각이 180도 달라도 아직
+        self.assertFalse(rig.ready())
+        rig.arc(deg=118.0, n=2, t0_ms=4900, dt_ms=1100)            # 5000 ms
+        self.assertTrue(rig.ready())
+
+    def test_hold_ms_1500_stands_exactly_that_long(self):
+        rig = HitRig(hcard(dict(self.CARD)))
+        rig.arc(n=2, dt_ms=1000)
+        self.assertIs(rig.turn()[0], S)
+        rig.observe(1499, **NO_SKULL)
+        self.assertTrue(rig.holding())
+        rig.observe(1, **NO_SKULL)
+        self.assertFalse(rig.holding())
 
 
 class ReturnTurnTest(unittest.TestCase):
@@ -317,6 +439,50 @@ class MonitorLeafTest(unittest.TestCase):
             self.assertFalse(self.rig.ready(), ms)
 
 
+    def test_each_target_signal_blocks_the_turn_for_one_second_then_it_turns(self):
+        # 12-05 Head U4c: 조준선 빨강·갈매기표·enemy_seen 각각, 실제 monitor가 쓴 bb.combat_target_ns로
+        for sig in ({'reticle_state': 'red'}, {'enemy_chevron': True}, {'enemy_seen': True, 'enemy_count': 1}):
+            with self.subTest(sig=sig):
+                self.setUp()
+                self.feed(**sig)                                          # 100 ms: 대상이 보인다
+                self.feed()                                               # 200 ms: 연속 2관측
+                self.assertEqual(self.rig.bb.get('combat_target_ns'), 100 * MS)
+                self.assertEqual(self.rig.bb.get('hit_dir_streak')['n'], 2)
+                for ms in range(300, 1100, 100):                          # 900 ms 뒤까지 막힌다
+                    self.feed()
+                    self.assertFalse(self.rig.ready(), ms)
+                self.assertIs(self.rig.turn()[0], F)
+                self.feed()                                               # 1100 ms: 정확히 1000 ms 뒤
+                self.assertTrue(self.rig.ready())
+                self.assertIs(self.rig.turn()[0], S)
+
+    def test_a_target_seen_again_postpones_the_turn(self):
+        self.feed()
+        self.feed()
+        self.feed(enemy_seen=True, enemy_count=1)                         # 300 ms
+        for _ in range(9):
+            self.feed()
+            self.assertFalse(self.rig.ready())
+        self.feed()                                                       # 1300 ms
+        self.assertTrue(self.rig.ready())
+
+    def test_no_target_signal_outside_combat_does_not_block(self):
+        self.feed(combat=False, enemy_seen=True, enemy_count=1, reticle_state='red', enemy_chevron=True)
+        self.assertIsNone(self.rig.bb.get('combat_target_ns'))
+        self.feed()
+        self.feed()
+        self.assertTrue(self.rig.ready())
+
+    def test_behind_arc_turns_big_once_through_the_real_monitor(self):
+        self.setUp()
+        for _ in range(2):
+            self.feed(deg=-170.0)
+        self.assertEqual(self.rig.bb.get('hit_dir_streak')['behind_n'], 2)
+        self.assertTrue(self.rig.ready())
+        self.rig.turn()
+        self.assertEqual(self.rig.kinds('hit_turn')[0]['behind'], True)
+
+
 class HoldingTest(unittest.TestCase):
     def turned(self, **kw) -> HitRig:
         rig = HitRig(**kw)
@@ -355,6 +521,101 @@ class HoldingTest(unittest.TestCase):
         rig.observe(100, **NO_SKULL)
         rig.bb.set('frame_age_ms', 500)
         self.assertTrue(rig.holding())
+
+
+class ScanTest(unittest.TestCase):
+    """12-05 Head R9(54차 20261205-215246): route 벽 훑기 중(bb.route_scan_active True)에는 돌기 간격이 scan_gap_ms(6000)이고 돈 뒤 서지 않는다.
+    bb.route_scan_until_ns가 정수이면 now_ns <= until일 때만 훑기 중이다."""
+
+    CARD = dict(HIT, gap_ms=4000, hold_ms=1500)
+
+    def turned(self, scan=True, **kw) -> HitRig:
+        rig = HitRig(hcard(dict(self.CARD, **kw)))
+        rig.arc(deg=-118.0, n=2, dt_ms=1000)                       # 1000 ms에 돈다
+        self.assertIs(rig.turn()[0], S)
+        rig.bb.set('hit_ns', 1500 * MS)                            # 돌기 뒤 새 피격(각이 같아도 다시 돌 수 있는 조건)
+        if scan:
+            rig.bb.set('route_scan_active', True)
+        return rig
+
+    def test_default_scan_gap_is_6000(self):
+        self.assertEqual(DEFAULT_SCAN_GAP_MS, 6000.0)
+
+    def test_scan_gap_6000_instead_of_4000(self):
+        rig = self.turned()
+        rig.arc(deg=-118.0, n=2, t0_ms=5000, dt_ms=4000)           # 5000 ms: 돈 지 4000 ms - 훑기 중에는 아직
+        self.assertFalse(rig.ready())
+        self.assertIs(rig.turn()[0], F)
+        rig.arc(deg=-118.0, n=2, t0_ms=6999, dt_ms=1999)           # 6999 ms: 5999 ms
+        self.assertFalse(rig.ready())
+        rig.arc(deg=-118.0, n=2, t0_ms=7000, dt_ms=1)              # 7000 ms: 6000 ms 정각
+        self.assertTrue(rig.ready())
+        self.assertIs(rig.turn()[0], S)
+        self.assertEqual(len(rig.kinds('hit_turn')), 2)
+
+    def test_not_scanning_keeps_gap_ms_4000(self):
+        for value in (False, None, 1, 'yes'):                      # True 그 자체만 훑기다
+            with self.subTest(value=value):
+                rig = self.turned(scan=False)
+                rig.bb.set('route_scan_active', value)
+                rig.arc(deg=-118.0, n=2, t0_ms=5000, dt_ms=4000)   # 5000 ms: 4000 ms 정각
+                self.assertTrue(rig.ready())
+        rig = self.turned(scan=False)                              # 키가 없다
+        rig.arc(deg=-118.0, n=2, t0_ms=5000, dt_ms=4000)
+        self.assertTrue(rig.ready())
+
+    def test_scan_gap_ms_comes_from_the_card(self):
+        rig = self.turned(scan_gap_ms=5000)
+        rig.arc(deg=-118.0, n=2, t0_ms=5999, dt_ms=4999)
+        self.assertFalse(rig.ready())
+        rig.arc(deg=-118.0, n=2, t0_ms=6000, dt_ms=1)
+        self.assertTrue(rig.ready())
+
+    def test_no_hold_while_scanning_and_hold_when_not(self):
+        rig = self.turned(scan=False)
+        self.assertTrue(rig.holding())                             # 대조군: 훑기가 아니면 선다
+        rig.bb.set('route_scan_active', True)
+        self.assertFalse(rig.holding())
+        rig.bb.set('route_scan_active', False)
+        self.assertTrue(rig.holding())
+        rig.observe(1500, **NO_SKULL)
+        rig.bb.set('route_scan_active', True)
+        self.assertFalse(rig.holding())
+
+    def test_scan_hold_is_true_only_while_scanning_inside_hold_ms(self):
+        rig = self.turned(scan=False)
+        self.assertFalse(scan_hold(rig.make_ctx()))                # 훑기가 아니다
+        rig.bb.set('route_scan_active', True)
+        self.assertTrue(scan_hold(rig.make_ctx()))
+        rig.observe(1499, **NO_SKULL)
+        self.assertTrue(scan_hold(rig.make_ctx()))
+        rig.observe(1, **NO_SKULL)
+        self.assertFalse(scan_hold(rig.make_ctx()))                # hold_ms 1500 정각에 끝
+        self.assertFalse(scan_hold(HitRig(hcard(hit=False)).make_ctx()))   # 절이 없다
+        self.assertFalse(scan_hold(HitRig().make_ctx()))           # 돈 적 없다
+
+    def test_scan_until_ns_in_the_past_means_not_scanning(self):
+        # 훑기 기한(bb.route_scan_until_ns, 정수)이 지났으면 active여도 훑기가 아니다: 간격 4초, 서기 있음, relocate 문 없음
+        rig = self.turned()
+        rig.arc(deg=-118.0, n=2, t0_ms=5000, dt_ms=4000)           # 5000 ms
+        rig.bb.set('route_scan_until_ns', int(5000 * MS) - 1)      # 1 ns 지남
+        self.assertTrue(rig.ready())                               # gap_ms 4000
+        rig.bb.set('route_scan_until_ns', int(5000 * MS))          # 정각은 아직 훑기 중
+        self.assertFalse(rig.ready())
+        rig.bb.set('route_scan_until_ns', int(9000 * MS))
+        self.assertFalse(rig.ready())
+        rig = self.turned()
+        rig.bb.set('route_scan_until_ns', int(rig.t_ms * MS) - 1)
+        self.assertTrue(rig.holding())
+        self.assertFalse(scan_hold(rig.make_ctx()))
+        rig.bb.set('route_scan_until_ns', int(rig.t_ms * MS))
+        self.assertFalse(rig.holding())
+        self.assertTrue(scan_hold(rig.make_ctx()))
+        for until in (None, 'x', True, 1.5e18):                    # 정수가 아니면 active만 본다
+            with self.subTest(until=until):
+                rig.bb.set('route_scan_until_ns', until)
+                self.assertFalse(rig.holding())
+                self.assertTrue(scan_hold(rig.make_ctx()))
 
 
 class RegistrationTest(unittest.TestCase):

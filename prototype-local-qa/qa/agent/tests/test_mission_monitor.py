@@ -1263,10 +1263,10 @@ class HitDirStreakTest(unittest.TestCase):
         self.feed(-118.0)
         t0 = self.r.t
         self.assertEqual(self.streak(), {'n': 1, 'sign': -1, 'deg': -118.0, 'frame_id': 1, 't0_ns': t0, 't_ns': t0,
-                                         'recent_ns': [t0]})
+                                         'recent_ns': [t0], 'behind_n': 0})
         self.feed(-100.0)
         self.assertEqual(self.streak(), {'n': 2, 'sign': -1, 'deg': -100.0, 'frame_id': 2, 't0_ns': t0, 't_ns': self.r.t,
-                                         'recent_ns': [t0, self.r.t]})
+                                         'recent_ns': [t0, self.r.t], 'behind_n': 0})
         self.feed(-170.0)
         self.assertEqual((self.streak()['n'], self.streak()['deg'], self.streak()['t0_ns']), (3, -170.0, t0))
 
@@ -1276,7 +1276,7 @@ class HitDirStreakTest(unittest.TestCase):
         self.feed(100.0)
         t = self.r.t
         self.assertEqual(self.streak(), {'n': 1, 'sign': 1, 'deg': 100.0, 'frame_id': 3, 't0_ns': t, 't_ns': t,
-                                         'recent_ns': [t]})
+                                         'recent_ns': [t], 'behind_n': 0})
         self.feed(90.0)
         self.assertEqual((self.streak()['n'], self.streak()['t0_ns']), (2, t))
 
@@ -1286,7 +1286,7 @@ class HitDirStreakTest(unittest.TestCase):
         t0 = self.r.t
         self.feed(-179.0)
         self.assertEqual(self.streak(), {'n': 2, 'sign': -1, 'deg': -179.0, 'frame_id': 2, 't0_ns': t0, 't_ns': self.r.t,
-                                         'recent_ns': [t0, self.r.t]})
+                                         'recent_ns': [t0, self.r.t], 'behind_n': 2})
         self.feed(179.0)
         self.assertEqual((self.streak()['n'], self.streak()['sign'], self.streak()['deg'], self.streak()['t0_ns']), (3, 1, 179.0, t0))
         self.feed(-150.0)                                                   # 150 정각도 등 뒤다
@@ -1440,13 +1440,125 @@ class HitDirStreakTest(unittest.TestCase):
                 self.feed()
                 self.assertEqual(self.streak()['n'], 2)
 
+    def test_behind_n_counts_consecutive_observations_beyond_behind_deg(self):
+        # 12-05 Head U4c: 연속 관측이 모두 |각| > behind_deg(기본 145)여야 바로 뒤 큰 돌기를 한다
+        self.feed(-118.0)
+        self.assertEqual(self.streak()['behind_n'], 0)
+        self.feed(-150.0)                                                   # 연속은 이어지지만 앞 관측이 작아 센 수는 1부터
+        self.assertEqual((self.streak()['n'], self.streak()['behind_n']), (2, 1))
+        self.feed(-170.0)
+        self.assertEqual((self.streak()['n'], self.streak()['behind_n']), (3, 2))
+        self.feed(-145.0)                                                   # 정각 145는 넘지 않는다: 0으로 끊기고 연속은 이어진다
+        self.assertEqual((self.streak()['n'], self.streak()['behind_n']), (4, 0))
+        self.feed(-146.0)
+        self.assertEqual(self.streak()['behind_n'], 1)
+        self.feed(146.0)                                                    # 앞 -146은 150 미만이라 부호가 뒤집히면 새 연속: 146은 145를 넘으니 1부터
+        self.assertEqual((self.streak()['n'], self.streak()['behind_n']), (1, 1))
+        self.feed(-179.0)                                                   # 둘 다 |각| >= 150이면 부호가 뒤집혀도 이어 센다
+        self.assertEqual((self.streak()['n'], self.streak()['behind_n']), (1, 1))
+        self.feed(None)
+        self.assertEqual(self.streak()['behind_n'], 0)
+
+    def test_behind_n_follows_a_sign_flip_between_behind_angles(self):
+        self.feed(178.5)
+        self.feed(-179.0)
+        self.assertEqual((self.streak()['n'], self.streak()['behind_n']), (2, 2))
+        self.feed(179.0)
+        self.assertEqual(self.streak()['behind_n'], 3)
+
+    def test_behind_n_restarts_with_the_streak_after_a_turn(self):
+        self.feed(-170.0, obs_t=100 * MS)
+        self.feed(-170.0, obs_t=200 * MS)
+        self.assertEqual(self.streak()['behind_n'], 2)
+        self.turned_at(1000)
+        self.feed(-170.0, obs_t=900 * MS)                                   # 건너뛴 낡은 관측은 세지 않는다
+        self.assertEqual(self.streak()['behind_n'], 2)
+        self.feed(-170.0, obs_t=1101 * MS)                                  # 돌기 뒤 새로 시작
+        self.assertEqual(self.streak()['behind_n'], 1)
+        self.feed(-120.0, obs_t=1201 * MS)
+        self.assertEqual(self.streak()['behind_n'], 0)
+
+    def test_behind_deg_comes_from_the_card(self):
+        self.r = Rig(HitCard({'min_deg': 60, 'behind_deg': 100}))
+        self.feed(-110.0)
+        self.feed(-110.0)
+        self.assertEqual(self.streak()['behind_n'], 2)
+        self.feed(-100.0)
+        self.assertEqual(self.streak()['behind_n'], 0)
+
+    def target(self):
+        return self.r.bb.get('combat_target_ns')
+
+    def test_a_target_signal_in_combat_gameplay_stamps_the_observation_time(self):
+        # 12-05 Head U4c: 조준선 빨강·갈매기표·enemy_seen 가운데 하나라도 보이면 관측 시각(t_ns)을 쓴다
+        for sig in ({'reticle_state': 'red'}, {'enemy_chevron': True}, {'enemy_seen': True}):
+            with self.subTest(sig=sig):
+                self.setUp()
+                self.feed(-118.0)
+                self.assertIsNone(self.target())                            # 대상이 없으면 쓰지 않는다
+                self.feed(-118.0, obs_t=1234 * MS, **sig)
+                self.assertEqual(self.target(), 1234 * MS)                  # 지금 시각이 아니라 프레임을 찍은 시각
+                self.feed(-118.0, obs_t=1300 * MS)
+                self.assertEqual(self.target(), 1234 * MS)                  # 대상이 사라져도 마지막 시각을 둔다
+                self.feed(-118.0, obs_t=1400 * MS, **sig)
+                self.assertEqual(self.target(), 1400 * MS)
+
+    def test_no_target_for_cyan_reticle_or_falsy_signals(self):
+        for sig in ({'reticle_state': 'cyan'}, {'reticle_state': None}, {'enemy_chevron': False}, {'enemy_seen': False},
+                    {'enemy_seen': 1}, {'enemy_chevron': 'yes'}):
+            with self.subTest(sig=sig):
+                self.setUp()
+                self.feed(-118.0, **sig)
+                self.assertIsNone(self.target())
+
+    def test_target_is_not_stamped_outside_combat_gameplay_or_with_a_bad_frame_id(self):
+        for label, kw in (('menu', {'belief': 'menu'}), ('no belief', {'belief': None}), ('combat off', {'combat': False}),
+                          ('combat none', {'combat': None}), ('combat 1', {'combat': 1}), ('frame None', {'frame': None}),
+                          ('frame float', {'frame': 1.5})):
+            with self.subTest(label):
+                self.setUp()
+                self.feed(-118.0, enemy_seen=True, reticle_state='red', enemy_chevron=True, **kw)
+                self.assertIsNone(self.target())
+
+    def test_the_same_frame_stamps_the_target_once(self):
+        self.feed(-118.0, obs_t=500 * MS, enemy_seen=True)
+        self.assertEqual(self.target(), 500 * MS)
+        self.r.bb.set('combat_target_ns', 7)
+        self.feed(-118.0, frame=1, obs_t=900 * MS, enemy_seen=True)         # 같은 frame_id를 다시 먹여도 다시 쓰지 않는다
+        self.assertEqual(self.target(), 7)
+
+    def test_death_clears_the_target(self):
+        self.feed(-118.0, enemy_seen=True)
+        self.assertIsNotNone(self.target())
+        self.feed(-118.0, belief='dead', enemy_seen=True)                   # 믿음이 dead: 죽는 화면의 해골·빨강은 세지 않고 지운다
+        self.assertIsNone(self.target())
+        self.feed(-118.0, enemy_seen=True)                                  # 다시 살아나 보이면 새로 쓴다
+        self.assertEqual(self.target(), self.r.t)
+
+    def test_hp_death_clears_the_target(self):
+        self.feed(-118.0, enemy_seen=True, hp=200, hp_read=200)
+        self.assertIsNotNone(self.target())
+        for _ in range(12):                                                 # 체력 0 읽기가 1초 넘게 이어지면 체력으로 죽은 것(bb.hp_dead)
+            self.feed(-118.0, hp=0, hp_read=0)
+        self.assertTrue(self.r.bb.get('hp_dead'))
+        self.assertIsNone(self.target())
+
+    def test_dying_state_clears_the_target(self):
+        self.feed(-118.0, enemy_seen=True)
+        self.assertIsNotNone(self.target())
+        self.r.t += 100 * MS
+        obs = Observation(self.r.t, 99, 's', 1.0, {'combat': True, 'enemy_seen': True, 'hit_direction_deg': -118.0})
+        self.r.mon.update({'obs': obs, 'belief': Belief('dying', 'dying', 0, 1, 1.0)}, self.r.t, self.r.bb)
+        self.assertIsNone(self.target())
+
     def test_no_clause_writes_no_bb_key(self):
         for card in (HitCard(None), FakeCard(combat={'checks': []})):
             with self.subTest(card=type(card).__name__):
                 self.r = Rig(card)
                 for _ in range(3):
-                    self.feed()
+                    self.feed(enemy_seen=True, reticle_state='red', enemy_chevron=True)
                 self.assertIsNone(self.streak())
+                self.assertIsNone(self.target())                            # U4c: 절이 없으면 정면 대상 시각도 쓰지 않는다
 
     def test_without_a_blackboard_does_nothing(self):
         self.r.t += 100 * MS

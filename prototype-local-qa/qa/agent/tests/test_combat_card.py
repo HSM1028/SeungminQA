@@ -329,16 +329,19 @@ class CombatCardTest(unittest.TestCase):
     def test_hit_turn_event_and_card_key_registered(self):
         # 12-05 Head U4b: 맞은 쪽으로 돌기
         self.assertIn('hit_turn', EVENT_KINDS)
-        self.assertEqual(EVENT_DATA['hit_turn'], 'deg, units')
+        self.assertEqual(EVENT_DATA['hit_turn'], 'deg, units, behind, gain')      # 12-05 Head U4c: behind(bool)와 쓴 gain
         self.assertIsNone(validate_event({'t_ns': 1, 'src': 'bt', 'kind': 'hit_turn', 'session': 's',
-                                          'data': {'deg': -118.0, 'units': -1180}}))
+                                          'data': {'deg': -118.0, 'units': -1180, 'behind': False, 'gain': 0.5}}))
         self.assertIn('mission.combat.hit_turn', CARD_KEYS)
-        for key in ('min_deg', 'streak', 'gap_ms', 'hold_ms', 'gain', 'perception.hit_direction'):
+        for key in ('min_deg', 'streak', 'gap_ms', 'hold_ms', 'gain', 'target_ms', 'behind_deg', 'behind_gain',
+                    'scan_gap_ms', 'route_scan_active', 'perception.hit_direction'):
             self.assertIn(key, CARD_KEYS['mission.combat.hit_turn'])
 
     def test_hit_turn_accepted_and_rejections(self):
-        full = {'min_deg': 60, 'streak': 2, 'gap_ms': 2000, 'hold_ms': 1200, 'gain': 1.0, 'note': '근거'}
-        for clause in ({}, full, {'min_deg': 179.5}, {'min_deg': 0.5}, {'gain': 0.5}, {'streak': 3}, None):   # null은 절이 없는 것
+        full = {'min_deg': 60, 'streak': 2, 'gap_ms': 2000, 'hold_ms': 1200, 'gain': 1.0, 'target_ms': 1000, 'behind_deg': 145,
+                'behind_gain': 1.0, 'scan_gap_ms': 6000, 'note': '근거'}
+        for clause in ({}, full, {'min_deg': 179.5}, {'min_deg': 0.5}, {'gain': 0.5}, {'streak': 3}, None,   # null은 절이 없는 것
+                       {'behind_deg': 179.5}, {'behind_deg': 60.5}, {'min_deg': 100, 'behind_deg': 100.5}, {'scan_gap_ms': 0.5}):
             with self.subTest(clause=clause):
                 d = self.hit_card(clause)
                 self.assertEqual(validate_card(d), [])
@@ -347,10 +350,15 @@ class CombatCardTest(unittest.TestCase):
         self.assertNotIn('hit_turn', GameCard.from_dict(combat_card()).mission()['combat'])
         for key, bads in (('min_deg', (0, -1, 180, 200, 180.5, '60', True, None)), ('streak', (0, -1, 1.5, '2', True, None)),
                           ('gap_ms', (0, -1, '2000', True, None)), ('hold_ms', (0, -1, '1200', True, None)),
-                          ('gain', (0, -1, 0.0, '1', True, None))):
+                          ('gain', (0, -1, 0.0, '1', True, None)), ('target_ms', (0, -1, '1000', True, None)),
+                          ('behind_gain', (0, -1, 0.0, '1', True, None)), ('scan_gap_ms', (0, -1, 0.0, '6000', True, None)),
+                          ('behind_deg', (60, 50, 180, 180.5, 200, '145', True, None))):   # behind_deg는 min_deg(기본 60) 초과 180 미만(180이면 큰 돌기가 꺼진다)
             for bad in bads:
                 with self.subTest(key=key, bad=bad):
                     self.assertProblem(self.hit_card({key: bad}), f'combat.hit_turn.{key}')
+        for clause in ({'min_deg': 100, 'behind_deg': 100}, {'min_deg': 100, 'behind_deg': 90}):   # behind_deg <= min_deg는 거절
+            with self.subTest(clause=clause):
+                self.assertProblem(self.hit_card(clause), 'combat.hit_turn.behind_deg')
         for bad in (2, [2], 'min_deg', True):
             with self.subTest(clause=bad):
                 self.assertProblem(self.hit_card(bad), 'combat.hit_turn: 객체여야 함')
@@ -372,8 +380,11 @@ class CombatCardTest(unittest.TestCase):
         import json
         base = json.loads((GAMES / 'cyberpunk2077' / 'gamecard.json').read_text(encoding='utf-8'))
         clause = base['mission']['combat']['hit_turn']
-        self.assertEqual({k: clause[k] for k in ('min_deg', 'streak', 'gap_ms', 'hold_ms', 'gain')},
-                         {'min_deg': 60, 'streak': 2, 'gap_ms': 2000, 'hold_ms': 1200, 'gain': 0.5})
+        self.assertEqual({k: clause[k] for k in ('min_deg', 'streak', 'gap_ms', 'hold_ms', 'gain', 'target_ms', 'behind_deg', 'behind_gain', 'scan_gap_ms')},
+                         {'min_deg': 60, 'streak': 2, 'gap_ms': 4000, 'hold_ms': 1500, 'gain': 0.5, 'target_ms': 1000,
+                          'behind_deg': 145, 'behind_gain': 1.0, 'scan_gap_ms': 6000})   # 12-05 Head U4c, R9
+        self.assertIn('U4c', clause['note'])
+        self.assertIn('R9', clause['note'])
         self.assertIn('45차', clause['note'])
         self.assertIn('220', clause['note'])
         self.assertEqual(validate_card(base), [])

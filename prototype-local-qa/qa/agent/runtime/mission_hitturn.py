@@ -25,12 +25,31 @@
   자리 옮기기는 끊어도 된다(halted 뒤 같은 종류로 다시 시작한다, mission_relocate).
 새 키는 없다(마우스 시점만).
 
-카드 mission.combat.hit_turn {min_deg 기본 60, streak 기본 2, gap_ms 기본 2000, hold_ms 기본 1200, gain 기본 1.0}. 절이 없으면 조건은
+U4c(12-05 Head, 53차 20261205-214350: 38번 돌아 발사가 7발로 줄고 자리 옮기기 51번이 사격 시간을 먹었다):
+- 정면에 쏠 대상이 있으면 돌지 않는다: bb.combat_target_ns(MissionMonitor가 전투 신호 True인 gameplay 유효 프레임에서 조준선 빨강·갈매기표·enemy_seen 중
+  하나가 보인 관측 시각)가 target_ms(1000) 안이면 hit_turn_ready는 거짓이다(그 사이 교전·갈매기표·빨강 발사 가지가 쏜다).
+- 돌기 간격 gap_ms 4000, 돈 뒤 서기 hold_ms 1500(hit_hold 가지가 cover·retreat·relocate보다 앞이라 그 사이 그들도 못 돈다).
+- 바로 뒤: 연속 관측이 모두 |각| > behind_deg(145)(MissionMonitor가 bb.hit_dir_streak.behind_n으로 센다)이고 behind_n이 streak 이상이면 gain 대신
+  behind_gain(1.0)으로 한 번 크게 돈다(70~140도에서는 호 각 변화가 실제 회전의 약 2배라 gain 0.5지만 140도를 넘는 큰 각에서는 약 1.3배로 줄어
+  0.5로 돌면 최소 |각| 중앙값이 96도였다). 그 뒤 gap_ms 동안은 다시 돌지 않는다(gap이 덮는다).
+
+R9 2안의 mission 몫(12-05 Head, 54차 20261205-215246: 처음 마커 10 m까지 갔는데 마지막 41.6초 동안 hit_turn 13번이 경로 돌아가기를 깼고 사격은 0발):
+전투 유지 상한 뒤에는 task_mission이 실패해 route 가지가 도는데 hit_turn 가지는 combat_on에 걸려 있지 않아 route를 끊는다. route 벽 훑기 중에는
+bb.route_scan_active가 True 그 자체이다(다른 브랜치의 route가 쓴다, 여기서는 키 이름만 읽는다). bb.route_scan_until_ns가 정수이면
+now_ns <= until일 때만 훑기 중이다(지났으면 active여도 훑기가 아니다). until이 None·없으면 active만 본다(_route_scanning). 훑기 중에는
+- 돌기 최소 간격은 gap_ms 대신 scan_gap_ms(6000)다.
+- 돈 뒤 서기(hit_turn_holding)를 하지 않는다: 돌기를 마치면 트리가 원래 동작(route 훑기)으로 돌아간다.
+- 마지막 돌기 뒤 hold_ms 안에는 relocate가 시작하지 않는다(scan_hold, mission_relocate.relocate_ready가 쓴다).
+정면에 쏠 대상이 있으면 사격이 먼저인 것(target_ms)은 그대로다.
+
+카드 mission.combat.hit_turn {min_deg 기본 60, streak 기본 2, gap_ms 기본 2000, hold_ms 기본 1200, gain 기본 1.0, target_ms 기본 1000,
+behind_deg 기본 145(MissionMonitor가 읽는다), behind_gain 기본 1.0, scan_gap_ms 기본 6000}. 절이 없으면 조건은
 거짓이고 행동은 FAILURE다(트리에도 가지가 없다). 피격 방향 지각(perception.hit_direction)이 있어야 신호가 온다(카드 검증).
 
-블랙보드: MissionMonitor가 bb.hit_dir_streak {'n', 'sign', 'deg'(마지막 값), 'frame_id', 't0_ns'(연속을 시작한 관측 시각), 'recent_ns'(현재 연속의 최근 유효 관측 시각 최대 8개, 오래된 것부터), 't_ns'}를 쓴다.
+블랙보드: MissionMonitor가 bb.hit_dir_streak {'n', 'sign', 'deg'(마지막 값), 'frame_id', 't0_ns'(연속을 시작한 관측 시각), 'recent_ns'(현재 연속의 최근 유효 관측 시각 최대 8개, 오래된 것부터), 't_ns', 'behind_n'(바로 뒤 연속 수)}를 쓰고
+bb.combat_target_ns(정면 대상을 마지막으로 본 관측 시각, 죽으면 None)를 쓴다.
 이 잎이 bb.combat_hit_turn {'t_ns'(돈 시각), 'deg', 'frame_id'}를 쓴다(돈 뒤에만).
-사건: hit_turn{deg, units}(src bt, units는 보낸 가로 단위 합).
+사건: hit_turn{deg, units, behind, gain}(src bt, units는 보낸 가로 단위 합, behind는 바로 뒤 큰 돌기였는지, gain은 쓴 배율).
 """
 from __future__ import annotations
 
@@ -47,7 +66,10 @@ DEFAULT_STREAK = 2
 DEFAULT_GAP_MS = 2000.0
 DEFAULT_HOLD_MS = 1200.0
 DEFAULT_GAIN = 1.0
-RETURN_DEG = 30.0                                     # 새 피격 없이 다시 돌려면 마지막 돌기 각과 이만큼(원형 차이) 달라야 한다
+DEFAULT_TARGET_MS = 1000.0
+DEFAULT_BEHIND_GAIN = 1.0
+DEFAULT_SCAN_GAP_MS = 6000.0
+RETURN_DEG = 30.0                                    # 새 피격 없이 다시 돌려면 마지막 돌기 각과 이만큼(원형 차이) 달라야 한다
 
 
 def _spec(ctx) -> Optional[dict]:
@@ -66,7 +88,22 @@ def _spec(ctx) -> Optional[dict]:
         'gap_ms': _pos(clause, 'gap_ms', DEFAULT_GAP_MS),
         'hold_ms': _pos(clause, 'hold_ms', DEFAULT_HOLD_MS),
         'gain': _pos(clause, 'gain', DEFAULT_GAIN),
+        'target_ms': _pos(clause, 'target_ms', DEFAULT_TARGET_MS),
+        'behind_gain': _pos(clause, 'behind_gain', DEFAULT_BEHIND_GAIN),
+        'scan_gap_ms': _pos(clause, 'scan_gap_ms', DEFAULT_SCAN_GAP_MS),
     }
+
+
+def _route_scanning(ctx) -> bool:
+    """route 벽 훑기 중(R9): bb.route_scan_active가 True 그 자체이고, bb.route_scan_until_ns가 정수이면 now_ns <= until일 때만이다
+    (now가 지났으면 active여도 무시). until이 None·없음(정수가 아님)이면 active만 본다."""
+    bb = getattr(ctx, 'bb', None)
+    if bb is None or bb.get('route_scan_active') is not True:
+        return False
+    until = bb.get('route_scan_until_ns')
+    if isinstance(until, int) and not isinstance(until, bool):
+        return ctx.now_ns <= until
+    return True
 
 
 def _alive_in_combat(ctx) -> bool:
@@ -97,6 +134,9 @@ def _turn_deg(ctx, spec: Optional[dict]) -> Optional[float]:
         return None
     if _running(ctx, 'combat_retreat') or _running(ctx, 'combat_breakaway'):
         return None
+    target = ctx.bb.get('combat_target_ns')
+    if _finite(target) and ctx.now_ns - target < spec['target_ms'] * 1_000_000:
+        return None                                                  # 정면에 쏠 대상이 최근에 보였다: 돌지 않고 쏜다(U4c)
     obs = ctx.snap.get('obs')
     streak = ctx.bb.get('hit_dir_streak')
     if obs is None or not isinstance(streak, dict) or streak.get('frame_id') != obs.frame_id:
@@ -112,8 +152,8 @@ def _turn_deg(ctx, spec: Optional[dict]) -> Optional[float]:
     if edges and oldest <= max(edges) + LOOK_SETTLE_MS * 1_000_000:   # 최근 streak관측에 시점 이동 전(또는 직후 안정 전) 관측이 낀다
         return None
     if last is not None:
-        if (ctx.now_ns - last['t_ns']) / 1e6 < spec['gap_ms']:
-            return None
+        if (ctx.now_ns - last['t_ns']) / 1e6 < (spec['scan_gap_ms'] if _route_scanning(ctx) else spec['gap_ms']):
+            return None                                              # 훑기 중에는 간격이 더 길다(R9: 돌기가 훑기를 끊는다)
         hit = ctx.bb.get('hit_ns')
         if not (_finite(hit) and hit > last['t_ns'] + LOOK_SETTLE_MS * 1_000_000) and _angle_diff(deg, last.get('deg')) < RETURN_DEG:
             return None                                              # 새 피격도 없고 각도 그대로: 같은 호로 또 돌지 않는다
@@ -132,19 +172,31 @@ def turn_to_hit(ctx) -> Status:
     deg = _turn_deg(ctx, spec)
     if deg is None:
         return FAILURE
-    units = look_units(ctx.services.get('card'), deg * spec['gain'])
+    behind_n = ctx.bb.get('hit_dir_streak').get('behind_n')           # 바로 뒤 연속 수는 MissionMonitor가 센다(카드 behind_deg)
+    behind = _finite(behind_n) and behind_n >= spec['streak']
+    gain = spec['behind_gain'] if behind else spec['gain']
+    units = look_units(ctx.services.get('card'), deg * gain)
     if not _send_look(ctx, units):
         return FAILURE
     ctx.bb.set('combat_hit_turn', {'t_ns': ctx.now_ns, 'deg': deg, 'frame_id': ctx.snap.get('obs').frame_id})
-    ctx.emit('bt', 'hit_turn', {'deg': deg, 'units': units})
+    ctx.emit('bt', 'hit_turn', {'deg': deg, 'units': units, 'behind': behind, 'gain': gain})
     return SUCCESS
 
 
 def hit_turn_holding(ctx) -> bool:
-    """마지막 돌기 뒤 hold_ms 안이고 전투 신호가 True인 게임 화면이고 체력 0이 아니다(제자리에 서서 앞쪽 교전을 기다린다)."""
+    """마지막 돌기 뒤 hold_ms 안이고 전투 신호가 True인 게임 화면이고 체력 0이 아니고 route 훑기 중이 아니다(제자리에 서서 앞쪽 교전을 기다린다)."""
     spec = _spec(ctx)
     last = _last_turn(ctx)
-    if spec is None or last is None or not _alive_in_combat(ctx):
+    if spec is None or last is None or not _alive_in_combat(ctx) or _route_scanning(ctx):
+        return False
+    return 0 <= (ctx.now_ns - last['t_ns']) / 1e6 < spec['hold_ms']
+
+
+def scan_hold(ctx) -> bool:
+    """route 훑기 중이고 마지막 돌기 뒤 hold_ms 안이다(mission_relocate의 relocate_ready가 이때 시작하지 않는다). 절이 없으면 거짓."""
+    spec = _spec(ctx)
+    last = _last_turn(ctx)
+    if spec is None or last is None or not _route_scanning(ctx):
         return False
     return 0 <= (ctx.now_ns - last['t_ns']) / 1e6 < spec['hold_ms']
 

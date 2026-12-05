@@ -915,8 +915,9 @@ class HitTurnCardTest(unittest.TestCase):
         c = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
         combat = c.mission()['combat']
         clause = combat['hit_turn']
-        self.assertEqual({k: clause[k] for k in ('min_deg', 'streak', 'gap_ms', 'hold_ms', 'gain')},
-                         {'min_deg': 60, 'streak': 2, 'gap_ms': 2000, 'hold_ms': 1200, 'gain': 0.5})
+        self.assertEqual({k: clause[k] for k in ('min_deg', 'streak', 'gap_ms', 'hold_ms', 'gain', 'target_ms', 'behind_deg', 'behind_gain', 'scan_gap_ms')},
+                         {'min_deg': 60, 'streak': 2, 'gap_ms': 4000, 'hold_ms': 1500, 'gain': 0.5, 'target_ms': 1000,
+                          'behind_deg': 145, 'behind_gain': 1.0, 'scan_gap_ms': 6000})   # 12-05 Head U4c, R9
         self.assertIsInstance(clause['note'], str)
         self.assertIn('reticle_red', combat)                                  # 옆 절을 건드리지 않는다
         clause['min_deg'] = 99                                                # 조회는 깊은 사본이다
