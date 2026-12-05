@@ -1,6 +1,7 @@
 """증거 묶음: 후보 발생 전후의 사건, 입력, 프레임을 한 폴더에 모은다."""
 from __future__ import annotations
 
+import bisect
 import json
 import re
 import shutil
@@ -11,6 +12,7 @@ from agent.harness.recorder import list_frames
 
 _INPUT_KINDS = ('intent', 'input_sent', 'input_released')
 _MAX_TABLE_ROWS = 200
+_MARK_LOOKBACK_NS = 2_000_000_000   # 표시 시각마다 그 시각이나 그 앞 2초 안의 마지막 프레임
 
 
 def _unique_dir(base: Path) -> Path:
@@ -86,9 +88,28 @@ def _repro_md(cand: dict, w0: int, w1: int, events: list[dict], inputs: list[dic
     return '\n'.join(lines)
 
 
+def _mark_frames(candidate: dict, frames_dir) -> list[tuple[int, Path | None]]:
+    """detail.frame_marks_ns(창 밖일 수 있는 시각 목록, 예: 사망 반복의 사망마다 직전 관측)의 프레임."""
+    marks = (candidate.get('detail') or {}).get('frame_marks_ns')
+    marks = [m for m in marks if isinstance(m, int) and not isinstance(m, bool)] if isinstance(marks, list) else []
+    if not marks:
+        return []
+    found = list_frames(frames_dir, min(marks) - _MARK_LOOKBACK_NS, max(marks))   # 폴더는 한 번만 읽는다
+    times = [int(p.name.split('_')[0]) for p in found]
+    out = []
+    for mark in marks:
+        i = bisect.bisect_right(times, mark) - 1
+        out.append((mark, found[i] if i >= 0 and times[i] >= mark - _MARK_LOOKBACK_NS else None))
+    return out
+
+
 def write_bundle(candidate: dict, events: list[dict], frames_dir, out_dir,
                  before_s: float = 15.0, after_s: float = 5.0, emit: Emit = null_emit) -> Path:
-    """`out_dir/<id>_<kind>/`에 증거 묶음을 쓰고 그 경로를 준다."""
+    """`out_dir/<id>_<kind>/`에 증거 묶음을 쓰고 그 경로를 준다.
+
+    후보 detail에 frame_marks_ns가 있으면 그 시각마다 그 시각이나 그 앞 2초 안의 마지막 프레임도 frames/에 복사하고,
+    incident.json의 frame_marks에 [{'t_ns', 'frame': 'frames/<이름>' 또는 None}]으로 적는다.
+    """
     w0 = candidate['t0_ns'] - int(before_s * 1e9)
     w1 = candidate['t1_ns'] + int(after_s * 1e9)
     inc_id = str(candidate.get('id') or 'inc-0000')
@@ -98,15 +119,17 @@ def write_bundle(candidate: dict, events: list[dict], frames_dir, out_dir,
     window = sorted((e for e in events if w0 <= e.get('t_ns', w0 - 1) <= w1),
                     key=lambda e: e['t_ns'])
     inputs = [e for e in window if e.get('kind') in _INPUT_KINDS]
+    marks = _mark_frames(candidate, frames_dir)
+    extra = {'frame_marks': [{'t_ns': t, 'frame': f'frames/{p.name}' if p else None} for t, p in marks]} if marks else {}
 
     with open(root / 'incident.json', 'w', encoding='utf-8', newline='\n') as f:
-        json.dump({**candidate, 'window_t0_ns': w0, 'window_t1_ns': w1}, f,
+        json.dump({**candidate, 'window_t0_ns': w0, 'window_t1_ns': w1, **extra}, f,
                   ensure_ascii=False, indent=2, default=str)
     _write_jsonl(root / 'events.jsonl', window)
     _write_jsonl(root / 'inputs.jsonl', inputs)
     out_frames = root / 'frames'
     out_frames.mkdir()
-    for src in list_frames(frames_dir, w0, w1):
+    for src in list_frames(frames_dir, w0, w1) + [p for _, p in marks if p is not None]:
         try:
             shutil.copy2(src, out_frames / src.name)
         except FileNotFoundError:  # 기록기가 그 사이 지웠다

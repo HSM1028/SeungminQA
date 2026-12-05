@@ -47,6 +47,8 @@ DETECTORS = [
     ('ForbiddenDetector', '금지 상태', 'bug', ('belief_change',), ('forbidden_state',)),
     ('ObjectiveBlockedDetector', '목표 막힘', 'bug', ('objective_start', 'objective_blocked'),
      ('objective_blocked',)),
+    ('DeathLoopDetector', '사망 반복', 'bug', ('belief_change', 'objective_start', 'objective_done', 'observation'),
+     ('death_loop',)),
     ('FrameHitchDetector', '프레임 정지', 'perf', ('session_start', 'belief_change', 'perf_frame'),
      ('frame_hitch',)),
     ('StutterDetector', '스터터', 'perf', ('session_start', 'belief_change', 'perf_frame'), ('stutter',)),
@@ -611,6 +613,8 @@ def _evidence(kind, d: dict) -> str | None:
         'softlock': lambda: (f"상태 {f('state')}에서 행동 {f('action')}이 {f('count')}회 되풀이, "
                              f"기대 {f('expected')} / 관측 {f('observed')}"),
         'objective_blocked': lambda: f"목표 {f('objective')} 막힘: {f('reason')}",
+        'death_loop': lambda: (f"목표 {f('objective_text')}({f('objective')})에서 사망 {f('deaths')}번, "
+                               f"첫 사망부터 {f('span_s')}초(창 {f('window_s')}초)"),
     }
     return lines[kind]() if isinstance(kind, str) and kind in lines else None
 

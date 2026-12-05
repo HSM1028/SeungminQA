@@ -593,6 +593,136 @@ class SimpleDetectorsTest(unittest.TestCase):
         self.assertEqual(len(det.feed(E(5, 'objective_blocked', {'id': 'o1', 'reason': 'x'}))), 1)
 
 
+def objective(t, oid='quest:1', text='Enter the mall.'):
+    return E(t, 'objective_start', {'id': oid, 'type': 'quest', 'text': text})
+
+
+def seen(t, state='gameplay', confidence=0.9):
+    return E(t, 'observation', {'frame_id': 1, 'state': state, 'confidence': confidence, 'signals': {}})
+
+
+def life(t_play, t_dead):
+    """t_play에 gameplay로 돌아와 t_dead - 3초에 확신 있는 게임 화면, 사망 화면이 떠오르는 동안은 기본 규칙
+    gameplay 0.5(32~35차 모양), t_dead에 믿음이 dead가 된다."""
+    return [belief(t_play, 'gameplay'), seen(t_dead - 3), seen(t_dead - 1, confidence=0.5),
+            belief(t_dead, 'dead', to='death')]
+
+
+class DeathLoopTest(unittest.TestCase):
+    def test_three_deaths_on_one_objective_within_window(self):
+        # 32차 모양: 목표 하나에서 약 60초마다 죽는다
+        det = d.DeathLoopDetector()
+        ev = [belief(0, 'gameplay'), objective(10)]
+        for k in range(3):
+            ev += life(2 + 60 * k, 60 + 60 * k)
+        out = feed_all(det, ev)
+        self.assertEqual(len(out), 1)
+        c = out[0]
+        self.assertEqual((c['kind'], c['severity']), ('death_loop', 'S3'))
+        self.assertEqual((c['t0_ns'], c['t1_ns']), (177 * NS, 180 * NS))   # 직전 게임 화면 → 사망
+        dt = c['detail']
+        self.assertEqual((dt['objective'], dt['objective_text']), ('quest:1', 'Enter the mall.'))
+        self.assertEqual((dt['deaths'], dt['loop_deaths'], dt['span_s'], dt['window_s']), (3, 3, 120.0, 300.0))
+        self.assertEqual(dt['death_t_ns'], [60 * NS, 120 * NS, 180 * NS])
+        self.assertEqual(dt['alive_s'], [50.0, 58.0, 58.0])        # 첫 사망은 목표 시작(10초)부터
+        self.assertEqual(dt['pre_t_ns'], [57 * NS, 117 * NS, 177 * NS])   # 0.5짜리 사망 화면 관측은 아니다
+        self.assertEqual(dt['frame_marks_ns'], dt['pre_t_ns'])
+
+    def test_once_per_loop_and_again_after_quiet_window(self):
+        det = d.DeathLoopDetector()
+        ev = [objective(0)]
+        for k in range(6):
+            ev += life(1 + 60 * k, 60 + 60 * k)                     # 60..360초, 3번째(180초)에 낸다
+        self.assertEqual([c['t1_ns'] for c in feed_all(det, ev)], [180 * NS])
+        ev = []
+        for k in range(3):
+            ev += life(361 + 400 + 60 * k, 360 + 400 + 60 * (k + 1))   # 300초 넘게 안 죽은 뒤 다시 3번
+        out = feed_all(det, ev)
+        self.assertEqual([c['t1_ns'] for c in out], [940 * NS])
+        self.assertEqual(out[0]['detail']['loop_deaths'], 3)
+
+    def test_deaths_spread_wider_than_window_do_not_fire(self):
+        det = d.DeathLoopDetector()
+        ev = [objective(0)]
+        for k in range(6):
+            ev += life(1 + 160 * k, 160 + 160 * k)                  # 3번이 320초에 걸친다
+        self.assertEqual(feed_all(det, ev), [])
+        self.assertEqual(det.judged, 6)
+
+    def test_new_objective_starts_over(self):
+        det = d.DeathLoopDetector()
+        ev = [objective(0)] + life(1, 60) + life(61, 120) + [objective(130, 'quest:2', 'Talk.')] + life(131, 180)
+        self.assertEqual(feed_all(det, ev), [])
+        out = feed_all(det, life(181, 240) + life(241, 300))
+        self.assertEqual([c['detail']['objective'] for c in out], ['quest:2'])
+        self.assertEqual(out[0]['detail']['death_t_ns'], [180 * NS, 240 * NS, 300 * NS])
+
+    def test_same_objective_restarted_keeps_counting(self):
+        det = d.DeathLoopDetector()
+        ev = [objective(0)] + life(1, 60) + life(61, 120) + [objective(125)] + life(126, 180)
+        self.assertEqual(len(feed_all(det, ev)), 1)
+
+    def test_dead_again_before_gameplay_counts_once(self):
+        det = d.DeathLoopDetector()
+        ev = [objective(0)] + life(1, 60) + [belief(61, 'loading'), belief(62, 'dead')] + life(70, 120)
+        self.assertEqual(feed_all(det, ev), [])
+        self.assertEqual(det.judged, 2)
+        self.assertEqual(len(feed_all(det, life(121, 180))), 1)
+
+    def test_deaths_without_objective_are_not_counted(self):
+        det = d.DeathLoopDetector()
+        ev = [belief(0, 'dead')]                                    # 세션이 사망 화면에서 시작
+        for k in range(3):
+            ev += life(1 + 60 * k, 60 + 60 * k)
+        self.assertEqual(feed_all(det, ev), [])
+        self.assertEqual(det.judged, 0)
+
+    def test_missing_pre_death_observation(self):
+        det = d.DeathLoopDetector()
+        ev = [objective(0)]
+        for k in range(3):
+            ev += [belief(1 + 60 * k, 'gameplay'), belief(60 + 60 * k, 'dead')]   # 관측 없음
+        c = feed_all(det, ev)[0]
+        self.assertEqual((c['t0_ns'], c['t1_ns']), (180 * NS, 180 * NS))
+        self.assertEqual(c['detail']['pre_t_ns'], [None, None, None])
+        self.assertEqual(c['detail']['frame_marks_ns'], [])
+
+    def test_stale_observation_before_respawn_is_not_pre_death(self):
+        det = d.DeathLoopDetector()
+        ev = [objective(0)] + life(1, 60) + life(61, 120) + [belief(121, 'gameplay'), belief(180, 'dead')]
+        c = feed_all(det, ev)[0]
+        self.assertEqual(c['detail']['pre_t_ns'][-1], None)         # 117초 관측은 앞 삶의 것이다
+
+    def test_pre_death_needs_confident_gameplay_observation(self):
+        det = d.DeathLoopDetector()
+        ev = [objective(0)] + life(1, 60) + life(61, 120)
+        ev += [belief(121, 'gameplay'), seen(150, 'menu'), seen(170, confidence='0.9'), seen(175, confidence=0.59),
+               seen(176, confidence=True), belief(180, 'dead')]
+        c = feed_all(det, ev)[0]
+        self.assertEqual(c['detail']['pre_t_ns'][-1], None)
+        self.assertEqual(c['t0_ns'], 180 * NS)
+
+    def test_pre_death_older_than_ten_seconds_is_dropped(self):
+        # 확신 있는 관측 뒤 0.6 아래 관측만 오래 이어지면 t0이 사망 앞 몇 분으로 늘지 않는다(12-05 reviewer)
+        det = d.DeathLoopDetector()
+        ev = [objective(0)] + life(1, 60) + life(61, 120)
+        ev += [belief(121, 'gameplay'), seen(169.9), seen(175, confidence=0.5), belief(180, 'dead')]
+        c = feed_all(det, ev)[0]
+        self.assertEqual(c['detail']['pre_t_ns'], [57 * NS, 117 * NS, None])
+        self.assertEqual((c['t0_ns'], c['t1_ns']), (180 * NS, 180 * NS))
+        self.assertEqual(c['detail']['frame_marks_ns'], [57 * NS, 117 * NS])
+
+    def test_objective_done_stops_counting_on_that_objective(self):
+        det = d.DeathLoopDetector()
+        done = E(125, 'objective_done', {'id': 'quest:1', 'ok': True, 'ms': 1})
+        ev = [objective(0)] + life(1, 60) + life(61, 120) + [done] + life(126, 180)
+        self.assertEqual(feed_all(det, ev), [])
+        self.assertEqual(det.judged, 2)                              # 목표를 모르는 사망은 세지 않는다
+        other = E(185, 'objective_done', {'id': 'quest:9', 'ok': True, 'ms': 1})
+        ev = [objective(181, 'quest:2', 'Talk.'), other] + life(186, 240) + life(241, 300) + life(301, 360)
+        self.assertEqual([c['detail']['objective'] for c in feed_all(det, ev)], ['quest:2'])   # 다른 id의 done은 무시
+
+
 class JudgedTest(unittest.TestCase):
     """judged: 사건으로 규칙을 실제로 평가한 횟수. 게이트에서 건너뛴 것은 세지 않고, 후보 유무와 상관없다."""
 
@@ -658,7 +788,7 @@ class JudgedTest(unittest.TestCase):
         names = {type(x).__name__ for x in d.default_detectors()}
         self.assertEqual(names, {'TerrainStuckDetector', 'SoftlockDetector', 'FreezeDetector',
                                  'BlackScreenDetector', 'CrashDetector', 'ForbiddenDetector',
-                                 'ObjectiveBlockedDetector'})
+                                 'ObjectiveBlockedDetector', 'DeathLoopDetector'})
         self.assertIsNot(d.default_detectors()[0], d.default_detectors()[0])
 
 
