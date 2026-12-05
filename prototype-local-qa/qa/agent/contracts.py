@@ -77,7 +77,7 @@ EVENT_KINDS = frozenset({
     'route_bias_set', 'loop_heading_set', 'loop_heading_result', 'loop_heading_retry', 'loop_heading_seek', 'loop_heading_unseen',
     'loop_heading_exhausted', 'loop_heading_rearm', 'loop_heading_stall',
     # 위층 목표 맴돌이 벗어나기(UpperEscape)
-    'upper_escape_start', 'upper_escape_seg', 'upper_escape_end',
+    'upper_escape_start', 'upper_escape_seg', 'upper_escape_end', 'upper_unstick',
     # 컷신 건너뛰기 효과 없음: 분류 의심(gameplay 행동 트리에 제어를 넘긴다)
     'cutscene_skip_ineffective',
     # 타임라인 자체
@@ -150,6 +150,7 @@ EVENT_DATA = {
     'upper_escape_start': 'n, stalled_ms, m',  # UpperEscape(src mission)가 벗어나기를 켰다. m은 정체 동안의 최저 확정 거리(못 읽었으면 null)
     'upper_escape_seg': 'n, seg, offset',  # 벗어나기의 새 방향 구간. offset은 그때 시점 기준 각도(오른쪽 +)
     'upper_escape_end': 'n, reason',  # 벗어나기 끝(reason timeout|reset: 죽음·로딩)
+    'upper_unstick': 'seg',  # 벗어나기 구간의 빠져나오기 걸음을 끝냈다
     'loop_heading_set': 'id, deg, offset, marker_bearing, m, start_m',  # LoopHeading(src mission)이 heading 편향을 보냈다(ack 전). deg는 마커 방위+offset, m은 확정 거리, start_m은 고리의 첫 끝 거리
     'loop_heading_result': 'id, ok, reason, m',            # ok True면 reason closer(에피소드 최저보다 step_m 작아짐). False면 end|farther|timeout|unacked(max_resend번 보내도 route 잎이 받아들이지 않음)|interrupted(max_interrupts번 넘게 중단)
     'loop_heading_retry': 'id, offset, cause, walk_ms, n',  # 시도가 중단돼(cause halted|lost|new_bias, 또는 걸은 시간이 짧은 end|timeout) 같은 오프셋을 다시 낸다. n은 그 오프셋의 중단 수
