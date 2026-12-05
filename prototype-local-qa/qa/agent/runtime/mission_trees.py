@@ -50,7 +50,7 @@ task_mission: 과제 가지(bb.goal.type == 'mission')의 본문. 할 일이 없
     경로가 보이면 route 가지가 맡는다(한 관측 깜빡임으로 경로 잎을 끊지 않는다: 12-05 Head B).
     카드 mission.marker.near_m이 있으면 목표가 가까울 때(marker_near)만 걷는다(멀면 마커 방향이 건물을 뚫고 가리킨다).
   - 카드 mission.upper_escape가 있으면 마커 걷기 앞에 위층 맴돌이 벗어나기(upper_escape_active, 경로 안 보임 → upper_turn 뒤 explore_roam, mission_upper)를
-    넣는다. 전투 가지보다 뒤다.
+    넣는다. unstick이 참이면 그 앞에 구간마다 한 번의 빠져나오기 걸음(upper_unstick_pending)을 넣는다. 전투 가지보다 뒤다.
 mission_dialog: dialog 부류의 기본 행동(카드 default_actions.dialog). 강조된 선택지를 고르고, 막힌 안내면 비켜선다.
 
 돌파(bb['breakthrough'], R17) 중에는 물러나기·자리 옮기기·제자리 서기(combat_hold_ready, hit_turn_holding) 가지의 조건이 거짓이다.
@@ -62,10 +62,12 @@ from agent.runtime.mission_breakaway import breakaway_ms
 from agent.runtime.mission_damage import TURN_MS, window_ms
 from agent.runtime.mission_relocate import relocate_ms
 from agent.runtime.mission_retreat import retreat_ms
-from agent.runtime.trees import ROUTE_DETOUR_MS, act, cond, cooldown, guard, seq, subtree, timeout
+from agent.runtime.trees import ROUTE_DETOUR_MS, act, cond, cooldown, fallback, guard, seq, subtree, timeout
 
 PROMPT_MS = 5000
 MARKER_MS = 20_000
+UNSTICK_MS = 25_000
+"""빠져나오기 걸음(약 12.5초)의 상한."""
 UPPER_MS = 600_000
 """위층 벗어나기 가지의 Repeat를 감싸는 안전 상한. 카드 escape_ms(생산자가 끄는 시간)보다 훨씬 길다: 먼저 터지면 그 틱에 마커 가지가 끼어든다."""
 DENIED_BACKOFF_MS = 3000
@@ -155,6 +157,17 @@ def mission_library(card) -> dict[str, dict]:
                                   timeout(PROMPT_MS, act('press_prompt_cue'))))
     if 'talk_hold' in spec:
         branches.append(guard('mission_talk_hold', cond('bb_true', path='talk_hold.active'), act('noop')))
+    if 'upper_escape' in spec and spec['upper_escape'].get('unstick'):
+        # 구간마다 좁은 틈에서 빠져나오는 걸음을 한 번 끝까지 간다(mission_upper). 끝나야 done을 적어 이 가지가 닫힌다
+        # 잎이 실패하거나 Timeout이 터져도 done을 적는다(같은 구간에서 처음부터 되풀이하지 않는다)
+        branches.append(guard('mission_upper_unstick', cond('upper_unstick_pending'), fallback(
+            'upper_unstick_once', timeout(UNSTICK_MS, seq(
+                'upper_unstick_steps', act('hold_control', name='back', ms=2500), act('hold_control', name='left', ms=1500),
+                act('hold_control', name='back', ms=1500), act('hold_control', name='right', ms=2500), act('control', name='jump'),
+                act('hold_control', name='forward', ms=800), act('turn_away', min_deg=80, max_deg=110),
+                act('hold_control', name='back', ms=1500), act('control', name='jump'),
+                act('hold_control', name='forward', ms=2000), act('upper_unstick_done'))),
+            act('upper_unstick_done'))))
     if 'upper_escape' in spec:
         # 위층 아이콘 아래 맴돌이를 벗어나는 동안(mission_upper): 경로가 안 보이면 새 방향으로 돌고 탐색한다. 마커 걷기보다 앞이다
         branches.append(guard('mission_upper', seq('upper_escaping', cond('upper_escape_active'), cond('route_hidden')), timeout(

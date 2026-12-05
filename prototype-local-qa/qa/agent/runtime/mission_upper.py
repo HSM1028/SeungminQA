@@ -7,6 +7,9 @@ d60run30_2(20261206-060029) 사람 입력 전 307초: 화면 안 마커 관측 2
 
 판정: 전투가 아닌 gameplay 시간만 센다. 위층 증거를 본 지 hold_ms 안인 동안 정체 시간을 쌓고, 확정 거리(stable_m, fresh_ms 안)가
 최저보다 progress_m 이상 줄면 0으로 돌린다. 증거가 hold_ms 넘게 없어도 0이다. stall_ms에 닿으면 escape_ms 동안 벗어나기를 켠다.
+빠져나오기(카드 unstick true): 구간이 새로 설 때마다 BT 가지 mission_upper_unstick이 뒤로·옆·점프·돌아 뒤로·점프 걸음을 한 번 끝까지
+간다(경로가 보여도 돈다). 12-06 d60upper30: 30분 내내 좁은 틈에 끼었는데 장면 해시로 선 막힘(by_place)은 막힘 사다리의 첫 시점 회전에
+해시가 바뀌어 바로 풀려(0.4~0.9초) 사다리가 끊겼고, 화면 변화 막힘은 잦은 시점 회전의 움직임에 시계가 풀렸다(5번만 섬).
 죽음·로딩을 보면 모두 버린다. 목표 문구 바뀜은 보지 않는다(문구가 깨져 읽혀 가짜 바뀜이 많다).
 
 벗어나기: segment_ms마다 새 방향 하나를 고른다. offsets_deg(지금 시점 기준)의 후보 가운데 이미 가 본 방향(시점 이동 누적값으로 잰
@@ -15,7 +18,7 @@ d60run30_2(20261206-060029) 사람 입력 전 307초: 화면 안 마커 관측 2
 마커 걷기 가지보다 앞이라 벗어나는 동안에는 위층 아이콘을 따라가지 않는다. 계단·경사 지각은 없다(방향을 바꿔 가며 찾을 뿐이다).
 
 bb['upper_escape'] {'active': bool, 'seg': 늘기만 하는 구간 번호, 'target': 몸 방위 목표(시점 이동 누적 단위, 한 바퀴로 접음)}
-사건(src mission): upper_escape_start, upper_escape_seg, upper_escape_end. 키는 contracts.EVENT_DATA 참고.
+사건(src mission): upper_escape_start, upper_escape_seg, upper_escape_end, upper_unstick. 키는 contracts.EVENT_DATA 참고.
 카드 mission.upper_escape(있으면 켠다, 값은 모두 선택). perception.quest_marker의 ring.near(objective_close 신호)가 있어야 뜻이 있다.
 시험: python -m unittest agent.tests.test_mission_upper
 """
@@ -167,6 +170,21 @@ def upper_escape_active(ctx) -> bool:
     return isinstance(state, dict) and state.get('active') is True
 
 
+def upper_unstick_pending(ctx) -> bool:
+    """벗어나기 구간의 빠져나오기 걸음을 아직 끝내지 않았다(전투 중이면 거짓)."""
+    return upper_escape_active(ctx) and ctx.snap.get('upper_unstick_done') != ctx.snap.get('upper_escape')['seg']
+
+
+def upper_unstick_done(ctx) -> Status:
+    """지금 구간의 빠져나오기를 끝냈다고 적는다."""
+    state = ctx.snap.get('upper_escape')
+    if not isinstance(state, dict):
+        return Status.FAILURE
+    ctx.bb.set('upper_unstick_done', state.get('seg'))
+    ctx.emit(SRC, 'upper_unstick', {'seg': state.get('seg')})
+    return Status.SUCCESS
+
+
 class UpperTurn:
     """벗어나기 구간마다 한 번 목표 몸 방위로 돈다. 돌았으면(또는 이미 돈 구간이면) SUCCESS."""
 
@@ -202,3 +220,5 @@ class UpperTurn:
 def register_upper_leaves(registry: Registry) -> None:
     registry.register_condition('upper_escape_active', upper_escape_active)
     registry.register_action('upper_turn', UpperTurn)
+    registry.register_condition('upper_unstick_pending', upper_unstick_pending)
+    registry.register_action('upper_unstick_done', upper_unstick_done, instant=True)
