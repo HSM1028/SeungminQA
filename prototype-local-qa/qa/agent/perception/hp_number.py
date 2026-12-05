@@ -21,6 +21,9 @@
 
 확정(HpStabilizer, objective_dist와 같은 꼴):
 - 형식에 맞는(0..max_hp) 읽기가 연달아 두 번, 서로 tol 안이면 뒤 값을 확정한다.
+- 연달아 두 번 읽은 값이 서로 tol 밖이어도 둘 다 확정값보다 작고 10 이상이면 둘 중 큰 값을 확정한다(연속 하강). 35차
+  20261205-114609 목숨1은 131 확정 뒤 98·12·13이 짝이 안 맞아 22.42초 회복 탭(hp 13)까지 1.2초 늦었다(21.20초 읽기 98).
+  아래 자리 빠짐 꼴 읽기는 이 규칙에도 쓰지 않는다(34차 20261205-113256 121.17초 화면 200을 '20'으로 두 번 읽었다).
 - 읽기 실패(None)는 짝을 끊지만 확정값은 둔다.
 - 확정값보다 자리 수가 적고 그 숫자 안에 들어 있으면서 tol보다 크게 다른 읽기는 확정에 쓰지 않는다(자리가 빠진 꼴,
   marker_dist.dropped_digits와 같다). 33차 157초 밝은 하늘 앞 '112'를 '1'로 읽은 것이 이 꼴이다. 다만 두 자리 이상인 같은
@@ -179,6 +182,11 @@ def read_number(crop: np.ndarray, digits: np.ndarray, level: float, match_min: f
     return int(text), text, worst
 
 
+def _digits_inside(v: int, s: int) -> bool:
+    """v가 s보다 자리 수가 적고 s의 숫자 안에 들어 있다(자리가 빠진 꼴, 예 200 -> 20, 131 -> 13)."""
+    return len(str(v)) < len(str(s)) and str(v) in str(s)
+
+
 class HpStabilizer:
     """읽기를 받아 확정값을 낸다(모듈 설명의 확정 규칙)."""
 
@@ -196,7 +204,7 @@ class HpStabilizer:
         s = self.stable
         if s is None or abs(v - s) <= self.tol:
             return False
-        return len(str(v)) < len(str(s)) and str(v) in str(s)
+        return _digits_inside(v, s)
 
     def feed(self, v: Optional[int]) -> Optional[int]:
         if v is not None and not 0 <= v <= self.max_hp:
@@ -216,10 +224,16 @@ class HpStabilizer:
             self._prev = None
             confirmed = False
         else:
-            confirmed = self._prev is not None and abs(v - self._prev) <= self.tol
-            self._prev = v
+            p, s = self._prev, self.stable
+            confirmed = p is not None and abs(v - p) <= self.tol
             if confirmed:
                 self.stable = v
+            elif (p is not None and s is not None and min(p, v) >= 10 and max(p, v) < s
+                  and not _digits_inside(min(p, v), max(p, v))):
+                # 연속 하강: 짝이 안 맞아도 두 읽기가 모두 확정값보다 작으면 둘 중 큰 값으로 확정한다. 작은 읽기가 큰 읽기의
+                # 자리 빠짐 꼴(150, 15)이면 받지 않는다: 150을 확정하면 뒤따르는 진짜 15가 자리 빠짐으로 걸려 늦어진다
+                self.stable, confirmed = max(p, v), True
+            self._prev = v
         self._misses = 0 if confirmed else self._misses + 1
         if self._misses >= self.stale_reads:
             self.stable = None

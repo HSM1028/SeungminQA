@@ -103,6 +103,49 @@ class StabilizerTest(unittest.TestCase):
         s.feed(150), s.feed(150)
         self.assertEqual([s.feed(v) for v in (15, 15, None, 15, 15, 15)], [150] * 6)   # 사이에 끊기면 다시 센다
 
+    def test_falling_reads_below_the_value_confirm_the_larger(self):
+        # 35차 20261205-114609 목숨1: 131 확정 뒤 98·12·13이 짝이 안 맞아 22.42초 회복 탭까지 hp 131이었다
+        s = HpStabilizer(200, 3, 20)
+        s.feed(131), s.feed(131)
+        self.assertEqual([s.feed(v) for v in (98, 12, 13)], [131, 98, 13])
+        s = HpStabilizer(200, 3, 20)
+        s.feed(180), s.feed(180)
+        self.assertEqual([s.feed(v) for v in (150, 120, 95, 60)], [180, 150, 120, 95])   # 계속 떨어지면 한 읽기 늦게 따라간다
+
+    def test_falling_rule_needs_two_reads_below_the_value_and_at_least_ten(self):
+        s = HpStabilizer(200, 3, 20)
+        s.feed(100), s.feed(100)
+        self.assertEqual((s.feed(120), s.feed(60)), (100, 100))          # 하나가 확정값보다 크다
+        self.assertEqual((s.feed(None), s.feed(50)), (100, 100))         # None이 끼면 짝이 아니다
+        self.assertEqual((s.feed(5), s.feed(40)), (100, 100))            # 한 자리 읽기는 이 규칙에 쓰지 않는다
+        self.assertEqual(s.feed(30), 40)
+        s = HpStabilizer(200, 3, 20)
+        self.assertEqual((s.feed(90), s.feed(60)), (None, None))         # 확정값이 없으면 쓰지 않는다
+
+    def test_dropped_digit_reads_do_not_join_the_falling_pair(self):
+        s = HpStabilizer(200, 3, 20)
+        s.feed(150), s.feed(150)
+        self.assertEqual((s.feed(90), s.feed(15), s.feed(80)), (150, 150, 150))   # '15'는 '150'의 자리 빠짐 꼴이라 짝을 끊는다
+        self.assertEqual(s.feed(70), 80)
+
+    def test_falling_rule_skips_a_pair_whose_smaller_read_is_digits_of_the_larger(self):
+        # 12-05 reviewer: 150, 15에서 150을 확정하면 뒤따르는 진짜 15가 '150'의 자리 빠짐 꼴로 걸려 다섯 번째에야 받는다
+        for hi, lo in ((150, 15), (120, 12)):
+            with self.subTest(hi=hi):
+                s = HpStabilizer(200, 3, 20)
+                s.feed(200), s.feed(200)
+                self.assertEqual([s.feed(v) for v in (hi, lo, lo)], [200, 200, lo])
+
+    def test_falling_rule_leaves_dropped_digit_pairs_to_drop_reads(self):
+        # 34차 20261205-113256 121.17·121.27초: 화면은 200인데 '20'으로 두 번 읽었다(둘 다 확정값보다 작고 10 이상)
+        s = HpStabilizer(200, 3, 20)
+        s.feed(200), s.feed(200)
+        self.assertEqual([s.feed(v) for v in (20, 20, None, None, None, 200)], [200] * 6)
+        s = HpStabilizer(200, 3, 20)
+        s.feed(131), s.feed(131)
+        self.assertEqual([s.feed(13) for _ in range(4)], [131] * 4)      # 131 -> 13도 DROP_READS(5)번째에야 받는다
+        self.assertEqual(s.feed(13), 13)
+
     def test_stale_after_unconfirmed_reads(self):
         s = HpStabilizer(200, 3, 3)
         s.feed(70), s.feed(70)
