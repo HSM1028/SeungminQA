@@ -203,7 +203,7 @@ EVENT_DATA = {
     'landmark_refuted': 'kind, refutes, retry_ms',     # 도착해 둘러봐도 단서가 없었다. retry_ms 동안 그 표지로 가지 않는다
     'goto_start': 'kind, x, z, dist, heading',
     'goto_end': 'kind, result, ms, dist',              # result: arrived|no_cue|timeout|failed|halted
-    'view': 'frame_id, strips, ms, front_blocked, side_open_left, side_open_right, cover_bearing_deg, cover_dist_rel, retreat_open_deg, retreat_open, depth_yaw_deg, at_cover',  # 깊이 지각(B2)이 2 Hz로 줄여 낸다. strips는 왼쪽부터 띠별 먼 정도(0..1). 뒤 아홉 개는 같은 순간의 깊이 신호(R3·R8·R10, 없으면 None)라 실행 중 타임라인에서 본다
+    'view': 'frame_id, strips, ms, front_blocked, side_open_left, side_open_right, cover_bearing_deg, cover_dist_rel, retreat_open_deg, retreat_open, depth_yaw_deg, at_cover, motion_stalled, stalled_ms, came_from_bearing_deg',  # 깊이 지각(B2)이 2 Hz로 줄여 낸다. strips는 왼쪽부터 띠별 먼 정도(0..1). 뒤 열두 개는 같은 순간의 깊이·이동 신호(R3·R8·R10·R12, 없으면 None)라 실행 중 타임라인에서 본다
     'scan': 'node, step, steps, yaw',                  # 탐색(D1)이 제자리에서 둘러본다. step번째/steps, yaw는 도
     'explore_stop': 'node, reason',                    # 탐색(D1)이 걷기를 멈춘 까닭. reason: near_wall|blocked|prompt|door
     'door_seen': 'node, bearing, width',               # 탐색(D1)이 문을 봤다. bearing은 정면 기준 도, width는 화면 폭 비율(0..1)
@@ -691,6 +691,12 @@ class Blackboard:
       retreat_open   float | None  그 후퇴 방향 칸의 트임 0..1(소수 셋째 자리, retreat_open_deg와 함께 None). 뒤쪽이 다 막혀도 방향은 가장 트인 쪽으로 나오지만 이 값이 낮다.
                                    눈으로 본 결과 0.4 이하는 모두 벽이나 차였다. 방향이 아니라 yaw 보정으로 옮기지 않는다
       depth_yaw_deg float | None  view 프레임 때 몸 yaw(마우스 회전 합 / 도당 단위, 시계 방향 +, 한계 없음). yaw를 못 얻으면 None. cover_cues가 방향 보정에 쓴다
+      motion_stalled bool | None   True면 이동 키를 약 1초(0.8~1.4초 앞 표본부터) 누르고 시점 회전이 없는데 미니맵이 안 흐른다, False면 흐른다, None이면 모름
+                                   (키·표본 부족, 회전, 암전). 생산자는 DepthPerception(motion.MotionTracker, view와 같은 bb.update). 카드에 perception.minimap_route와
+                                   controls.look.units_per_degree가 없거나 obs.state가 'gameplay'가 아니면 None. 읽는 쪽은 depth.motion_cues(snap, now_ns, yaw_deg)로 view 나이를 본다
+      stalled_ms     int | None    motion_stalled가 True로 이어진 ms(첫 기준 표본부터). False면 0, None이면 None. 생산자·읽는 법은 motion_stalled와 같다
+      came_from_bearing_deg float | None 최근 8초 안에 이동 키로 걸어온 쪽의 지금 방위(도, 정면 0, 시계 방향 +, -180..180). 정체한 구간은 세지 않는다.
+                                   걸은 양이 모자라거나 오락가락했으면 None. 생산자는 motion_stalled와 같고, motion_cues에 yaw_deg를 주면 depth_yaw_deg 뒤에 돈 만큼 고친다
       place_vec      dict | None   장면 서술자 {'t_ns', 'frame_id', 'vec': float32 (D,)}. 지각 스레드가 쓰고 MapMonitor가 읽는다
       cues           dict          {kind: {'t_ns','x','z','dist','heading','u','v','area'}} 마지막으로 확정된 표지 관측.
                                    표지 감시자가 쓰고 접근 잎이 읽는다(읽는 쪽이 t_ns로 나이를 본다)

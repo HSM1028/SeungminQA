@@ -7,6 +7,7 @@ grid[r][c]는 위에서 r번째·왼쪽에서 c번째 칸의 상대 역깊이다
 view와 함께 한 번에 쓰는 키: front_blocked(bool, 앞이 막혔다), side_open_left·side_open_right(0..1, 클수록 그쪽이 트였다). cues_from_grid가 만들고 depth_cues가 나이를 보며 읽는다.
 같은 때 쓰는 엄폐·후퇴 키: cover_bearing_deg·cover_dist_rel(가장 가까운 낮은 엄폐 덩어리(cover_blobs)의 방향·상대 거리), retreat_open_deg(뒤쪽 반원에서 가장 트인 방향), retreat_open(그 칸의 트임 0..1), depth_yaw_deg(프레임 때의 몸 yaw). DepthRing이 마우스 yaw 칸에 5초 기억해 만들고 cover_cues가 나이를 보며 읽는다.
 at_cover(bool|None)는 화면 가운데에 가까운 낮은 엄폐 덩어리가 있고 위협(threat_bearing)이 앞쪽인가다(at_cover_from). DepthPerception이 같은 때 쓰고 cover_cues가 함께 읽는다.
+motion_stalled·stalled_ms·came_from_bearing_deg(이동 정체와 걸어온 쪽)도 MotionTracker(motion 모듈)를 받았으면 같은 때 쓰고 motion_cues가 나이를 보며 읽는다.
 
 torch와 transformers는 DepthModel 안에서만 늦게 가져온다. 이 모듈을 가져오는 것만으로는 올라오지 않는다.
 """
@@ -17,11 +18,14 @@ import statistics
 import threading
 from collections import deque
 from collections.abc import Mapping
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import numpy as np
 
 from agent.contracts import Blackboard, Clock, Emit, FrameSource, default_clock, null_emit
+
+if TYPE_CHECKING:
+    from agent.perception.motion import MotionTracker
 
 MODEL_NAME = 'depth-anything/Depth-Anything-V2-Small-hf'
 SHORT_SIDE = 308
@@ -72,8 +76,10 @@ LOOK_SETTLE_MS = 150
 """프레임 시각 앞 이 안에 시점 회전이 있었으면 그 화면은 아직 안 돌았을 수 있어 DepthRing에 넣지 않는다."""
 
 _WINDOW = 200  # 추론 시간은 최근 이만큼만 남긴다
+_MOTION_KEYS = ('motion_stalled', 'stalled_ms', 'came_from_bearing_deg')
 _EVENT_CUE_KEYS = ('front_blocked', 'side_open_left', 'side_open_right', 'cover_bearing_deg', 'cover_dist_rel',
-                   'retreat_open_deg', 'retreat_open', 'depth_yaw_deg', 'at_cover')  # view 이벤트에 같이 싣는 깊이 신호(bb에 쓴 값 그대로)
+                   'retreat_open_deg', 'retreat_open', 'depth_yaw_deg', 'at_cover',
+                   *_MOTION_KEYS)  # view 이벤트에 같이 싣는 깊이·이동 신호(bb에 쓴 값 그대로)
 _THREAT_SOURCES = (('enemy_seen', 'enemy_yaw'), ('enemy_chevron', 'enemy_chevron_yaw'), ('enemy_cover', 'enemy_cover_yaw'),
                    (None, 'hit_direction_deg'))  # threat_bearing의 (참이어야 하는 신호, 방위 신호) 우선순위
 _EPS = 1e-6
@@ -388,6 +394,28 @@ def cover_cues(snap, now_ns: int, yaw_deg: Optional[float] = None, max_age_ms: f
     return out
 
 
+def motion_cues(snap, now_ns: int, yaw_deg: Optional[float] = None, max_age_ms: float = CUE_MAX_AGE_MS) -> dict:
+    """snap(bb.snapshot())의 이동 신호 {'motion_stalled', 'stalled_ms', 'came_from_bearing_deg'}. 믿을 수 없으면 값이 None이다.
+
+    view가 신선하지 않으면(depth_cues와 같은 규칙) 모두 None이다. motion_stalled는 bool, stalled_ms는 int(bool 아님),
+    came_from_bearing_deg는 유한한 수(bool 아님)가 아니면 None이다. came_from_bearing_deg는 cover_cues의 방향처럼
+    yaw_deg와 snap['depth_yaw_deg']가 모두 유한한 수면 wrap180(depth_yaw_deg - yaw_deg)를 더해 고친다.
+    """
+    out: dict = dict.fromkeys(_MOTION_KEYS)
+    if _fresh_view(snap, now_ns, max_age_ms) is None:
+        return out
+    stalled = snap.get('motion_stalled')
+    out['motion_stalled'] = stalled if isinstance(stalled, bool) else None
+    ms = snap.get('stalled_ms')
+    out['stalled_ms'] = ms if isinstance(ms, int) and not isinstance(ms, bool) else None
+    bearing = snap.get('came_from_bearing_deg')
+    if _num(bearing):
+        depth_yaw = snap.get('depth_yaw_deg')
+        out['came_from_bearing_deg'] = (round(_wrap180(bearing + _wrap180(depth_yaw - yaw_deg)), 1)
+                                        if _num(yaw_deg) and _num(depth_yaw) else float(bearing))
+    return out
+
+
 def input_size(h: int, w: int, short_side: int = SHORT_SIDE) -> tuple[int, int]:
     """h x w 화면에서 모델에 넣을 (높이, 너비). 짧은 변을 short_side에 맞추고 비율을 지키며 각 변을 14의 배수로 반올림한다(최소 14).
 
@@ -640,21 +668,26 @@ class DepthPerception:
     available이 False가 되고 그 뒤로 step()은 None, start()는 스레드를 시작하지 않는다.
     step()은 그 밖의 예외를 밖으로 던지지 않고 오류 수만 센다.
 
-    yaw는 선택이다. () -> (yaw_deg, last_look_ns) 또는 (yaw_deg, last_look_ns, moving: bool) 또는 None을 돌려주는 함수로,
+    yaw는 선택이다. () -> (yaw_deg, last_look_ns) 또는 (yaw_deg, last_look_ns, moving: bool) 또는
+    (yaw_deg, last_look_ns, moving, move) 또는 None을 돌려주는 함수로,
     yaw_deg는 마우스 회전으로 센 몸 yaw(시계 방향 양수), last_look_ns는 마지막 시점 회전 시각, moving은 이동 키를 누르는 중인가다(2개짜리는 False).
+    move는 (몸 기준 이동 방향 도 | None, sprint: bool)이고 모양이 틀리면 없는 것으로 본다.
     step()은 프레임을 받자마자(추론 전) 이것을 부르고, 던지면 None으로 보고 오류로 센다. yaw가 있고 프레임 앞 LOOK_SETTLE_MS 안에 회전이 없었으면
     그 프레임의 열 단서를 DepthRing에 넣고, 어느 쪽이든 링에서 엄폐·후퇴 신호를 뽑아 view와 같이 쓴다(cover_bearing_deg, cover_dist_rel, retreat_open_deg, retreat_open, depth_yaw_deg).
     yaw가 없으면 링 없이 지금 프레임만으로 cover를 내고 retreat_open_deg는 None이다.
     at_cover도 같이 쓴다. 위협 방위는 블랙보드 obs에서 threat_bearing으로 읽고(나이는 clock 기준), yaw가 있으면 그 world yaw를 기억해
     위협이 없는 걸음에도 THREAT_HOLD_MS 안이면 쓴다. yaw가 없는 걸음은 지금 읽은 위협만 쓰고 기억하지 않는다.
     이동 계수(_move_ms)는 yaw가 있는 연속한 두 걸음 사이에서 앞 걸음이 moving이었으면 그 프레임 간격(1000 ms로 자름)을 더한다.
+    motion(MotionTracker)을 받았으면 yaw와 move가 있고 블랙보드 obs의 state가 'gameplay'인 걸음마다 갱신해
+    motion_stalled·stalled_ms·came_from_bearing_deg를 view와 같이 쓴다. 그 밖의 걸음에는 motion의 기록을 지우고 세 값이 None이다.
     """
 
     def __init__(self, source: FrameSource, bb: Blackboard, model: Any = None,
                  clock: Clock = default_clock, emit: Emit = null_emit, hz: float = 5.0,
                  strips: int = 16, hfov_deg: float = 107.5, event_hz: float = 2.0,
                  model_name: str = MODEL_NAME, short_side: int = SHORT_SIDE, grid: tuple = GRID,
-                 fp16: bool = True, yaw: Optional[Callable[[], Any]] = None) -> None:
+                 fp16: bool = True, yaw: Optional[Callable[[], Any]] = None,
+                 motion: Optional[MotionTracker] = None) -> None:
         if hz <= 0:
             raise ValueError('hz는 0보다 커야 한다')
         if event_hz <= 0:
@@ -677,6 +710,8 @@ class DepthPerception:
         self._grid = (grid[0], grid[1])
         self._hfov_deg = float(hfov_deg)
         self._yaw = yaw
+        self._motion = motion
+        self._move: Optional[tuple[Optional[float], bool]] = None     # 이번 걸음에 yaw 함수가 준 move
         self._ring = DepthRing()
         self._near_hist: deque = deque(maxlen=AT_COVER_PERSIST_LOOKBACK)     # 앞 걸음들의 (프레임 t_ns, 가까운 가운데 덩어리 있음)
         self._threat: Optional[tuple[int, float]] = None     # 마지막으로 본 위협의 (프레임 t_ns, world yaw)
@@ -742,7 +777,7 @@ class DepthPerception:
             view = {'t_ns': int(frame.t_ns), 'frame_id': int(frame.frame_id),
                     'strips': values, 'grid': cells, 'hfov_deg': self._hfov_deg}
             written = {'view': view, **cues_from_grid(cells), **self._cover(frame, cells, yaw),
-                       'at_cover': self._at_cover(int(frame.t_ns), cells, yaw)}
+                       'at_cover': self._at_cover(int(frame.t_ns), cells, yaw), **self._motion_values(frame, yaw)}
             self._bb.update(written)
             self._processed += 1
             if self._last_event_ns is None or now - self._last_event_ns >= self._event_period_ns:
@@ -761,20 +796,26 @@ class DepthPerception:
 
         yaw가 있으면 이동 계수도 갱신한다: 앞 걸음에도 yaw가 있었고 그때 moving이었으면 프레임 간격(0..1000 ms)을 더하고, 이번 걸음의 moving·t_ns를 기억한다.
         yaw가 없으면 앞 걸음 기억을 지운다(간격을 걸은 시간으로 세지 않는다).
+        네 번째 원소 move는 반환에 넣지 않고 self._move에 둔다(없거나 모양이 틀리면 None).
         """
         got = None
+        self._move = None
         if self._yaw is not None:
             try:
                 got = self._yaw()
             except Exception as ex:
                 self._fail(ex)
-        if (not isinstance(got, (tuple, list)) or len(got) not in (2, 3) or not _num(got[0]) or not _num(got[1])):
+        if (not isinstance(got, (tuple, list)) or len(got) not in (2, 3, 4) or not _num(got[0]) or not _num(got[1])):
             self._prev_moving = None
             return None
         if self._prev_moving:
             self._move_ms += min(1000.0, max(0.0, (t_ns - self._prev_t_ns) / 1e6))
-        self._prev_moving = bool(got[2]) if len(got) == 3 else False
+        self._prev_moving = bool(got[2]) if len(got) >= 3 else False
         self._prev_t_ns = t_ns
+        move = got[3] if len(got) == 4 else None
+        if (isinstance(move, (tuple, list)) and len(move) == 2 and (move[0] is None or _num(move[0]))
+                and isinstance(move[1], bool)):
+            self._move = (None if move[0] is None else float(move[0]), move[1])
         return float(got[0]), int(got[1])
 
     def _cover(self, frame, cells, yaw: Optional[tuple[float, int]]) -> dict:
@@ -813,6 +854,26 @@ class DepthPerception:
         except Exception as ex:
             self._fail(ex)
             return None
+
+    def _motion_values(self, frame, yaw: Optional[tuple[float, int]]) -> dict:
+        """view와 같이 쓸 {'motion_stalled', 'stalled_ms', 'came_from_bearing_deg'}. motion·yaw·move가 없거나 obs의 state가 'gameplay'가 아니면
+        motion의 기록을 지우고 모두 None이다. 계산이 틀리면 None이고 오류로 세며 motion의 기록을 지운다."""
+        out: dict = dict.fromkeys(_MOTION_KEYS)
+        if self._motion is None:
+            return out
+        try:
+            state = getattr(self._bb.snapshot().get('obs'), 'state', None)
+            if yaw is None or self._move is None or state != 'gameplay':
+                self._motion.clear()
+                return out
+            out.update(self._motion.update(int(frame.t_ns), np.asarray(frame.image), yaw[0], yaw[1], self._move))
+        except Exception as ex:
+            try:
+                self._motion.clear()                  # 반쯤 갱신된 기록을 이어 쓰지 않는다
+            except Exception as clear_ex:
+                self._fail(clear_ex)
+            self._fail(ex)                            # last_error에는 처음 원인이 남는다
+        return out
 
     # ------------------------------------------------------------ 스레드
 
