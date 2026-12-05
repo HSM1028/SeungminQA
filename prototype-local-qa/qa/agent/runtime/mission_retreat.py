@@ -68,6 +68,7 @@ from agent.perception.depth import cover_cues
 from agent.runtime.leaves import _key, _send_look, look_units
 from agent.runtime.mission_combat import _can_fire, _config, _finite, _frame_fresh, _signals, enemy_engageable
 from agent.runtime.mission_crouch import stand_before_move
+from agent.runtime.mission_firehold import fire_hold_enabled, note_tap, pressing
 
 SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
 
@@ -151,8 +152,12 @@ def draw_weapon(ctx) -> Status:
     state['drawn'] = True
     ctx.bb.set('combat_retreat', state)                # 보내기가 거절돼도 되풀이하지 않는다
     cfg = _config(ctx)
+    if pressing(ctx):                                  # 연사 누름 중이면 무기는 나와 있다: 탭은 누름의 기한만 늘린다
+        return FAILURE
     if not ctx.actuator.send(Intent('tap', key=cfg['fire_key'], ms=cfg['fire_ms'], tag='draw')):
         return FAILURE
+    if fire_hold_enabled(ctx):
+        note_tap(ctx, cfg['fire_ms'])                  # 바로 뒤의 누름이 이 탭에 이어 붙지 않게 gap_ms를 센다
     ctx.emit('bt', 'weapon_draw', {'ms': int((ctx.now_ns - episode) / 1e6)})
     return SUCCESS
 

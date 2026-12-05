@@ -118,8 +118,9 @@ class CyberpunkWiringTest(unittest.TestCase):
         # 12-05 Head U4b: 맞은 쪽으로 돌기(mission_hit_turn)와 돈 뒤 서기(mission_hit_hold)는 조준선 빨강 발사 바로 뒤, 엄폐물 돌기 앞이다
         # 12-05 Head U6: 무기 바꾸기(mission_weapon_switch)와 재장전(mission_reload)은 무기 꺼내기 뒤, 회복·교전 앞이다(늘 FAILURE)
         # 12-05 Head U8a: 전투 중 웅크리기(mission_combat_posture)는 무기 가지 뒤, 회복 앞이다(늘 FAILURE)
-        self.assertEqual(names(self.agent.library['task_mission']['children'])[:16],
-                         ['mission_crouch', 'mission_pitch', 'mission_draw', 'mission_weapon_switch', 'mission_reload',
+        # 12-06 Head U10: 발사 누름 감시(mission_fire_hold)는 맨 앞 곁가지다(늘 FAILURE)
+        self.assertEqual(names(self.agent.library['task_mission']['children'])[:17],
+                         ['mission_fire_hold', 'mission_crouch', 'mission_pitch', 'mission_draw', 'mission_weapon_switch', 'mission_reload',
                           'mission_combat_posture', 'mission_heal', 'mission_combat',
                           'mission_chevron', 'mission_reticle_red', 'mission_hit_turn', 'mission_hit_hold', 'mission_cover',
                           'mission_retreat', 'mission_relocate', 'mission_combat_hold'])
@@ -693,8 +694,8 @@ class ChevronAgentLoopTest(unittest.TestCase):
         return agent, [i for tick in self.per_tick for i in tick]
 
     def shots(self, sent):
-        """무기 꺼내기 탭을 뺀 마우스 탭(발사)."""
-        return [i for i in sent if i.key in MOUSE_KEYS and i.kind == 'tap' and i.tag != 'draw']
+        """무기 꺼내기 탭을 뺀 마우스 발사(단발 탭, 또는 U10의 누름)."""
+        return [i for i in sent if i.key in MOUSE_KEYS and i.kind in ('tap', 'hold') and i.tag != 'draw']
 
     def test_a_steady_chevron_keeps_the_combat_hold_past_hold_max_ms(self):
         # 12-05 Head U4a: 40차 232.6초 유지가 풀린 뒤 234~255초 전투 중 경로 이동 41번. 피격이 없어 쏘지는 않는다.
@@ -771,7 +772,8 @@ class ChevronAgentLoopTest(unittest.TestCase):
 
     def test_red_reticle_fires_without_skull_or_chevron_after_two_observations(self):
         # 12-05 Head U5c(main-detect D2: 쏜 순간 조준선 빨강이면 0.35초 안 명중 65%): 해골·갈매기표가 없어도 조준선 빨강이 연속 2관측이면
-        # 쏜다. 실제 MissionMonitor의 bb.reticle_red_streak와 task_mission 가지를 거친다. 발사 간격(250 ms)마다, 가지를 쥐어 물러나지 않는다
+        # 쏜다. 실제 MissionMonitor의 bb.reticle_red_streak와 task_mission 가지를 거친다. 가지를 쥐어 물러나지 않는다
+        # 12-06 Head U10: 카드 fire_hold가 있어 단발 탭 대신 270 ms 누르고 150 ms 뒤에 다시 누른다
         agent, sent = self.run_agent(chevron=lambda k: False, hp=lambda k: 200, xh=lambda k: ('red', False), ticks=80)
         fired = [k for k, tick in enumerate(self.per_tick) if self.shots(tick)]
         self.assertTrue(fired)
@@ -779,8 +781,9 @@ class ChevronAgentLoopTest(unittest.TestCase):
         reported = [d for s, k, d in self.events if k == 'fire_reticle_red']
         self.assertEqual(len(reported), len(fired))
         self.assertTrue(all(d['streak'] >= 2 for d in reported))
-        self.assertTrue(all(b - a >= 3 for a, b in zip(fired, fired[1:])))    # 틱 100 ms, 발사 간격 250 ms
-        self.assertTrue(all(i.key == 'mouse_left' and i.kind == 'tap' for i in self.shots(sent)))
+        self.assertTrue(all(b - a >= 5 for a, b in zip(fired, fired[1:])))    # 틱 100 ms, 누름 300 ms + gap 150 ms
+        self.assertTrue(all(i.key == 'mouse_left' and i.kind == 'hold' and i.ms == 270 for i in self.shots(sent)))
+        self.assertEqual({d['reason'] for s, k, d in self.events if k == 'fire_hold'}, {'max'})
         self.assertFalse(any(k in ('fire_chevron', 'engage_start', 'relocate_start', 'retreat_start') for s, k, d in self.events))
         self.assertGreaterEqual(agent.bb.get('reticle_red_streak')['n'], 2)
 
