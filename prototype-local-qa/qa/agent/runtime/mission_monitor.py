@@ -94,7 +94,7 @@ ammo_reload_until_ns는 None) 죽어 있는 동안 읽기를 받지 않는다: �
 mission_combat의 reticle_red_ready가 n이 카드 streak 이상이고 frame_id가 지금 관측일 때만 쏘게 한다. 전투 신호·체력·탄약 문은 그쪽이 본다.
 reticle_state 신호가 한 번도 없는 카드는 bb 키를 쓰지 않는다.
 마지막 청록·빨강 판독(12-05 Head U5d, 같은 신호·같은 가드): 새로 센 프레임이 gameplay이고 frame_id가 정수이고 reticle_state가 'cyan' 또는 'red'이면
-bb.reticle_last {'state', 'frame_id', 't_ns'(obs.t_ns가 유한한 숫자면 그것, 아니면 지금 시각)}을 쓴다. 'unknown'이거나 신호가 없으면 앞 값을 그대로 두고,
+bb.reticle_last {'state', 'frame_id', 't_ns'(obs.t_ns가 유한한 숫자면 그것, 아니면 지금 시각), 'n'(그 관측의 reticle_red_streak 연속 수, 빨강이 아니거나 전투 밖이면 0, U5e)}을 쓴다. 'unknown'이거나 신호가 없으면 앞 값을 그대로 두고,
 gameplay가 아니거나 frame_id가 정수가 아니면 None을 쓴다(죽음·메뉴에서 지워진다). combat 신호와 상관없다. 57차 20261205-224529는 청록이 프레임마다
 깜박여(243.10 청록, 243.20~243.53 모름, 243.63 청록) 모름 틱에 쏘았으므로, mission_combat이 마지막 판독이 청록이면 잠깐 붙들어 쏘지 않는 데 쓴다.
 피격 방향 연속 관측(12-05 Head U4b, 카드에 mission.combat.hit_turn이 있을 때만. 45차 20261205-201459: 호가 등 뒤에 계속 떴는데 돌지 않아 발사 0):
@@ -111,6 +111,7 @@ U4c(12-05 Head, 53차 20261205-214350): bb.hit_dir_streak에 'behind_n'을 더�
 정면 대상 관측(같은 frame_id는 한 번만, hit_turn 절이 있을 때만): 믿음 부류가 gameplay이고 그 관측의 전투 신호 combat이 True 그 자체인 유효 프레임에서
 조준선 빨강(reticle_state 'red')·갈매기표(enemy_chevron True)·enemy_seen True 중 하나가 보이면 bb.combat_target_ns = 관측 시각(obs.t_ns, 숫자가 아니면 지금 시각).
 죽으면(믿음 부류 dead·상태 dying/death·체력 죽음) None으로 지운다. mission_hitturn의 hit_turn_ready가 target_ms(카드, 기본 1000) 안이면 돌지 않게 한다.
+자세 믿음(12-05 Head U8a): 카드에 mission.crouch가 있으면 update마다 mission_crouch.watch_crouch를 불러 bb.crouched·bb.combat_crouch를 갱신한다.
 """
 from __future__ import annotations
 
@@ -118,6 +119,7 @@ import math
 from typing import Any, Mapping, Optional
 
 from agent.contracts import Emit
+from agent.runtime.mission_crouch import crouch_clause, watch_crouch
 
 SRC = 'mission'
 
@@ -227,6 +229,7 @@ class MissionMonitor:
                 'min_chars': int(_num(quest.get('min_chars'), _DEFAULT_MIN_CHARS, 0)),
             }
         self._combat = self._section(card, 'combat_hud') is not None
+        self._crouch = crouch_clause(mission)       # 자세 믿음(U8a): mission.crouch가 있을 때만
         retreat = mission.get('retreat') if isinstance(mission, Mapping) else None
         self._hold_max_ms = _num(retreat.get('hold_max_ms'), 0.0, 0.0) if isinstance(retreat, Mapping) else 0.0
         self._seen_ns = 0
@@ -299,6 +302,8 @@ class MissionMonitor:
             self._update_quest(snap, now_ns, bb)
         if self._combat:
             self._update_combat(snap, now_ns, bb)
+        if self._crouch is not None:
+            watch_crouch(self._crouch, snap, now_ns, bb, self._emit)
 
     # ------------------------------------------------------------ 퀘스트
 
@@ -498,7 +503,7 @@ class MissionMonitor:
         elif state in ('cyan', 'red'):                # 'unknown'·없음은 앞 값을 그대로 둔다(청록이 프레임마다 깜박인다, 모듈 설명 U5d)
             obs_ns = getattr(obs, 't_ns', None)
             t_ns = obs_ns if isinstance(obs_ns, (int, float)) and not isinstance(obs_ns, bool) and math.isfinite(obs_ns) else now_ns
-            bb.set('reticle_last', {'state': state, 'frame_id': frame_id, 't_ns': t_ns})
+            bb.set('reticle_last', {'state': state, 'frame_id': frame_id, 't_ns': t_ns, 'n': self._red_n})
 
     def _update_hit_dir(self, snap: Mapping[str, Any], obs, signals: Mapping, now_ns: int, bb) -> None:
         """피격 방향 호 연속 관측(모듈 설명 U4b). 카드에 mission.combat.hit_turn이 없으면 bb 키를 건드리지 않는다."""

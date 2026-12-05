@@ -117,9 +117,10 @@ class CyberpunkWiringTest(unittest.TestCase):
         # 12-05 Head U5c: 조준선 빨강 발사(mission_reticle_red)는 고립 갈매기표 교전 뒤, 엄폐물 돌기 앞이다
         # 12-05 Head U4b: 맞은 쪽으로 돌기(mission_hit_turn)와 돈 뒤 서기(mission_hit_hold)는 조준선 빨강 발사 바로 뒤, 엄폐물 돌기 앞이다
         # 12-05 Head U6: 무기 바꾸기(mission_weapon_switch)와 재장전(mission_reload)은 무기 꺼내기 뒤, 회복·교전 앞이다(늘 FAILURE)
-        self.assertEqual(names(self.agent.library['task_mission']['children'])[:15],
+        # 12-05 Head U8a: 전투 중 웅크리기(mission_combat_posture)는 무기 가지 뒤, 회복 앞이다(늘 FAILURE)
+        self.assertEqual(names(self.agent.library['task_mission']['children'])[:16],
                          ['mission_crouch', 'mission_pitch', 'mission_draw', 'mission_weapon_switch', 'mission_reload',
-                          'mission_heal', 'mission_combat',
+                          'mission_combat_posture', 'mission_heal', 'mission_combat',
                           'mission_chevron', 'mission_reticle_red', 'mission_hit_turn', 'mission_hit_hold', 'mission_cover',
                           'mission_retreat', 'mission_relocate', 'mission_combat_hold'])
 

@@ -1673,7 +1673,10 @@ class CyanHoldFineAimTest(unittest.TestCase):
 
     @staticmethod
     def see(rig, chevron, aim=(0.0, 0.0), reticle='unknown', dt_ms=100, **sig):
-        """aim(yaw, pitch)에 표적이 있고 조준선이 reticle인 관측 하나. 갈매기표는 chevron_track·hit_ns도, 청록·빨강이면 reticle_last도 쓴다."""
+        """aim(yaw, pitch)에 표적이 있고 조준선이 reticle인 관측 하나. 갈매기표는 chevron_track·hit_ns도, 조준선은 reticle_red_streak(빨강 연속 수)를,
+        청록·빨강이면 reticle_last도 쓴다."""
+        prev = rig.bb.get('reticle_red_streak')
+        run = prev['n'] if isinstance(prev, dict) and prev.get('frame_id') == rig.frame else 0
         yaw, pitch = aim
         if chevron:
             rig.observe(dt_ms, **{**CHEV, 'enemy_chevron_yaw': yaw, 'enemy_chevron_pitch': pitch, 'reticle_state': reticle, **sig})
@@ -1681,8 +1684,10 @@ class CyanHoldFineAimTest(unittest.TestCase):
             rig.bb.set('hit_ns', int((rig.t_ms - 500) * MS))
         else:
             rig.observe(dt_ms, enemy_yaw=yaw, enemy_pitch=pitch, reticle_state=reticle, **sig)
+        run = run + 1 if reticle == 'red' else 0
+        rig.bb.set('reticle_red_streak', {'n': run, 'frame_id': rig.frame, 't_ns': int(rig.t_ms * MS)})
         if reticle in ('cyan', 'red'):
-            rig.bb.set('reticle_last', {'state': reticle, 'frame_id': rig.frame, 't_ns': int(rig.t_ms * MS)})
+            rig.bb.set('reticle_last', {'state': reticle, 'frame_id': rig.frame, 't_ns': int(rig.t_ms * MS), 'n': run})
 
     def test_flickering_cyan_then_unknown_does_not_fire_and_aims_finely(self):
         # (a)(h) 57차 243.3초: 청록 관측 다음 모름 관측, 같은 표적. 탭 없이 미세 조준 move만 나간다
@@ -1721,9 +1726,9 @@ class CyanHoldFineAimTest(unittest.TestCase):
 
     def test_the_lock_carries_into_the_next_engagement_after_the_pitch_undo(self):
         # 리뷰 P1 교전 경계: 교전 A가 청록 미세 조준 뒤 cyan으로 끝나며 세로를 되돌리면(last_look_ns > 청록 t_ns) 붙든 청록이 풀린다.
-        # 200 ms 뒤 모름 틱에 새 교전 B가 시작돼도 쏘지 않는다(bb.combat_cyan_lock). 지금 빨강이면 풀리고, CYAN_HOLD_MS 뒤에는 지금처럼 쏜다
+        # 200 ms 뒤 모름 틱에 새 교전 B가 시작돼도 쏘지 않는다(bb.combat_cyan_lock). 빨강 2연속이면 풀리고(U5e), CYAN_HOLD_MS 뒤에는 지금처럼 쏜다
         for name, chevron in self.LEAVES:
-            for end in ('red', 'expire', 'red between'):
+            for end in ('red', 'expire', 'red between', 'one red between'):
                 with self.subTest(leaf=name, end=end):
                     rig = self.rig(chevron, track_look=True)
                     self.see(rig, chevron, self.OFF, 'cyan', dt_ms=0)
@@ -1746,8 +1751,12 @@ class CyanHoldFineAimTest(unittest.TestCase):
                     self.assertEqual((taps(sent), moves(sent), status), ([], [], R))
                     if end == 'red':
                         self.see(rig, chevron, (0.3, 0.2), 'red', dt_ms=150)
-                    elif end == 'red between':                                        # 교전 사이에 모니터만 본 빨강도 잠금을 푼다
+                        self.assertEqual(taps(rig.tick()[1]), [])                       # 빨강 한 관측으로는 풀지도 쏘지도 않는다
+                        self.see(rig, chevron, (0.3, 0.2), 'red', dt_ms=150)
+                    elif end in ('red between', 'one red between'):                   # 교전 사이에 모니터만 본 빨강 2연속도 잠금을 푼다
                         rig.halt()
+                        if end == 'red between':
+                            self.see(rig, chevron, (0.3, 0.2), 'red', dt_ms=150)
                         self.see(rig, chevron, (0.3, 0.2), 'red', dt_ms=150)
                         self.see(rig, chevron, (0.3, 0.2), 'unknown', dt_ms=150)
                         rig.leaf = EngageChevron() if chevron else EngageEnemy()
@@ -1757,7 +1766,7 @@ class CyanHoldFineAimTest(unittest.TestCase):
                         rig.leaf = EngageChevron() if chevron else EngageEnemy()      # 잠금이 CYAN_HOLD_MS 넘게 묵은 뒤 새 교전
                         self.see(rig, chevron, (0.3, 0.2), 'unknown', dt_ms=2100)
                         rig.begin()
-                    self.assertEqual(len(taps(rig.tick()[1])), 1)
+                    self.assertEqual(len(taps(rig.tick()[1])), 0 if end == 'one red between' else 1)
 
     def test_held_cyan_is_released_by_a_look_after_the_cyan_frame(self):
         # (c) 그 청록 프레임 뒤에 시점을 돌렸으면(last_look_ns > 청록 t_ns) 돌린 뒤의 조준선은 다른 곳이라 붙들지 않는다
@@ -1815,13 +1824,16 @@ class CyanHoldFineAimTest(unittest.TestCase):
         self.assertEqual(len(taps(rig.all_sent)), 1)
 
     def test_fine_aim_flow_turns_on_cyan_then_fires_on_red(self):
-        # (f) 청록 + 표적 2.2도 -> move만, 다음 관측 빨강 + 표적 0.2도 -> 탭 1, fire_chevron의 reticle 'red'
+        # (f) 청록 + 표적 2.2도 -> move만, 빨강 + 표적 0.2도 한 관측은 기다리고(U5e) 두 번째 -> 탭 1, fire_chevron의 reticle 'red'
         rig = self.rig(True)
         self.see(rig, True, (-2.2, 2.2), 'cyan', dt_ms=0)
         rig.begin()
         status, sent = rig.tick()
         self.assertEqual(([i.kind for i in sent], status), (['move'], R))
         self.assertEqual(rig.kinds('fire_chevron'), [])
+        self.see(rig, True, (-0.2, 0.2), 'red')
+        status, sent = rig.tick()
+        self.assertEqual((sent, status), ([], R))
         self.see(rig, True, (-0.2, 0.2), 'red')
         status, sent = rig.tick()
         self.assertEqual(([i.kind for i in sent], status), (['tap'], R))
@@ -1889,7 +1901,10 @@ class CyanHoldFineAimTest(unittest.TestCase):
                 self.assertEqual((taps(sent), moves(sent), status), ([], [], R))
                 self.assertEqual(rig.kinds('engage_end'), [])
                 self.assertIsNone(rig.bb.get('combat_cyan_end_ns'))
-                self.see(rig, chevron, (0.2, 0.0), 'red', dt_ms=150)                 # 빨강: 잠금이 풀리고 쏜다
+                self.see(rig, chevron, (0.2, 0.0), 'red', dt_ms=150)                 # 빨강 한 관측: 아직 기다린다(U5e)
+                status, sent = rig.tick()
+                self.assertEqual((taps(sent), moves(sent), status), ([], [], R))
+                self.see(rig, chevron, (0.2, 0.0), 'red', dt_ms=150)                 # 빨강 2연속: 잠금이 풀리고 쏜다
                 status, sent = rig.tick()
                 self.assertEqual(len(taps(sent)), 1)
                 self.assertEqual(len(rig.kinds('engage_end')), 0)
@@ -1956,11 +1971,13 @@ class CyanHoldFineAimTest(unittest.TestCase):
                 self.assertTrue(chevron_engageable(rig.make_ctx()) if chevron else rig.cond())
 
     def test_unknown_after_red_is_not_locked_even_with_an_old_cyan_in_the_same_engagement(self):
-        # 잠금은 지금 'red'일 때만 풀린다: 청록 -> 빨강 -> 모름이면 쏜다(리뷰 P1의 반대쪽 경계)
+        # 잠금은 이어진 빨강이 푼다: 청록 -> 빨강 2관측 -> 모름이면 쏜다(리뷰 P1의 반대쪽 경계, U5e)
         rig = self.rig(False, track_look=True)
         self.see(rig, False, self.OFF, 'cyan', dt_ms=0)
         rig.begin()
         self.assertEqual(len(moves(rig.tick()[1])), 1)
+        self.see(rig, False, (0.0, 0.0), 'red', dt_ms=150)
+        self.assertEqual(taps(rig.tick()[1]), [])
         self.see(rig, False, (0.0, 0.0), 'red', dt_ms=150)
         self.assertEqual(len(taps(rig.tick()[1])), 1)
         self.see(rig, False, (0.0, 0.0), 'unknown', dt_ms=300)
@@ -2004,6 +2021,125 @@ class CyanHoldFineAimTest(unittest.TestCase):
                 rig.observe(100, enemy_seen=False, reticle_state='cyan')
                 rig.halt()
                 self.assertEqual(rig.bb.get('combat_cyan_end_ns') is not None, want)
+
+
+class CyanUnlockStreakTest(unittest.TestCase):
+    """12-05 Head U5e: 59차는 조준선이 100 ms 안에 빨강과 청록으로 깜박여 청록 잠금(U5d)이 빨강 한 관측에 풀리고 갈매기표·교전 발사가 청록 위로
+    나갔다. 잠금이 켜져 있으면 빨강이 연속 cyan_unlock_streak(기본 2)관측이어야 풀고 쏜다. 잠금이 없으면 빨강 한 관측에 쏜다."""
+
+    CARD = CyanHoldFineAimTest.CARD
+    OFF = CyanHoldFineAimTest.OFF
+    LEAVES = CyanHoldFineAimTest.LEAVES
+    rig = CyanHoldFineAimTest.rig
+    see = staticmethod(CyanHoldFineAimTest.see)
+
+    def locked(self, chevron, **over):
+        """비킨 표적의 청록에서 미세 조준하며 잠긴 교전."""
+        rig = self.rig(chevron, **over)
+        self.see(rig, chevron, self.OFF, 'cyan', dt_ms=0)
+        rig.begin()
+        status, sent = rig.tick()
+        self.assertEqual((taps(sent), len(moves(sent)), status), ([], 1, R))
+        return rig
+
+    def look(self, rig, chevron, reticle, aim=(0.2, 0.0), dt_ms=150):
+        self.see(rig, chevron, aim, reticle, dt_ms=dt_ms)
+        return rig.tick()
+
+    def test_locked_one_red_waits_and_two_fire(self):
+        for name, chevron in self.LEAVES:
+            with self.subTest(name):
+                rig = self.locked(chevron)
+                status, sent = self.look(rig, chevron, 'red')
+                self.assertEqual((sent, status), ([], R))
+                self.assertEqual(rig.kinds('engage_end'), [])
+                self.assertIsNotNone(rig.bb.get('combat_cyan_lock'))
+                status, sent = self.look(rig, chevron, 'red')
+                self.assertEqual((len(taps(sent)), status), (1, R))
+                self.assertIsNone(rig.bb.get('combat_cyan_lock'))
+                self.assertEqual(len(rig.kinds('fire_chevron')), 1 if chevron else 0)
+
+    def test_locked_one_red_off_fine_only_aims_finely(self):
+        for name, chevron in self.LEAVES:
+            with self.subTest(name):
+                rig = self.locked(chevron)
+                status, sent = self.look(rig, chevron, 'red', aim=(1.5, 0.0))
+                self.assertEqual((taps(sent), len(moves(sent)), status), ([], 1, R))
+
+    def test_without_a_lock_one_red_fires(self):
+        for name, chevron in self.LEAVES:
+            with self.subTest(name):
+                rig = self.rig(chevron)
+                self.see(rig, chevron, (0.2, 0.0), 'red', dt_ms=0)
+                rig.begin()
+                self.assertEqual(len(taps(rig.tick()[1])), 1)
+
+    def test_one_red_fires_once_cyan_is_older_than_the_hold(self):
+        # 빨강-모름이 번갈아 와 연속 2를 못 채워도, 청록이 2초 넘게 안 보였으면 빨강 한 관측에 쏜다(리뷰 P2)
+        for name, chevron in self.LEAVES:
+            with self.subTest(name):
+                rig = self.locked(chevron)
+                for reticle in ('red', 'unknown') * 7:
+                    self.assertEqual(taps(self.look(rig, chevron, reticle)[1]), [], reticle)
+                self.assertEqual(len(taps(self.look(rig, chevron, 'red')[1])), 1)
+
+    def test_an_unknown_between_reds_counts_again(self):
+        for name, chevron in self.LEAVES:
+            with self.subTest(name):
+                rig = self.locked(chevron)
+                for reticle in ('red', 'unknown', 'red', 'cyan'):
+                    self.see(rig, chevron, self.OFF, reticle, dt_ms=150)
+                    self.assertEqual(taps(rig.tick()[1]), [], reticle)
+                self.assertEqual(taps(self.look(rig, chevron, 'red')[1]), [])
+                self.assertEqual(len(taps(self.look(rig, chevron, 'red')[1])), 1)
+
+    def test_a_streak_of_another_frame_does_not_unlock(self):
+        for streak in (None, {'n': 5}, {'n': 5, 'frame_id': -1}, {'n': '5', 'frame_id': None}):
+            with self.subTest(streak=streak):
+                rig = self.locked(False)
+                self.see(rig, False, (0.2, 0.0), 'red', dt_ms=150)
+                rig.bb.set('reticle_red_streak', streak)
+                self.assertEqual(taps(rig.tick()[1]), [])
+
+    def test_the_next_engagement_after_a_guard_cyan_end_needs_two_reds(self):
+        # 실제 트리: FINE 안 청록은 잎의 _judge에 닿기 전에 가드가 닫는다(halted + cyan_halt). 이 길로 끝나도 다음 교전의 첫 빨강은 쏘지 않는다
+        for name, chevron in self.LEAVES:
+            for need, shots in ((2, (1, 0, 0, 0, 0, 1)), (1, (1, 0, 1, 0, 1, 1))):
+                with self.subTest(leaf=name, cyan_unlock_streak=need):
+                    rig = self.rig(chevron, cyan_unlock_streak=need)
+                    rig.bb.set('combat_since_ns', 0)
+                    node = CyanGuardPathTest.tree(self, chevron)
+                    got = []
+                    for k, reticle in enumerate(('red', 'cyan', 'red', 'cyan', 'red', 'red')):
+                        self.see(rig, chevron, (0.0, 0.0), reticle, dt_ms=300 if k else 0)
+                        got.append(len(taps(CyanGuardPathTest.tick(rig, node)[1])))
+                    self.assertEqual(tuple(got), shots)
+
+    def test_the_real_monitor_and_tree_through_a_flicker(self):
+        rig = self.rig(False)
+        mon = MissionMonitor(rig.card, lambda *a: None)
+        node = CyanGuardPathTest.tree(self, False)
+        got = []
+        for reticle in ('red', 'cyan', 'red', 'cyan', 'red', 'unknown', 'red', 'red', 'unknown'):
+            rig.observe(300, reticle_state=reticle)
+            mon.update(rig.bb.snapshot(), int(rig.t_ms * MS), rig.bb)
+            got.append(len(taps(CyanGuardPathTest.tick(rig, node)[1])))
+        self.assertEqual(got, [1, 0, 0, 0, 0, 0, 0, 1, 1])                  # 이어진 빨강 뒤 모름은 잠금 없이 지금처럼 쏜다
+
+    def test_card_value_sets_the_count_and_bad_values_fall_back_to_two(self):
+        for value, need in ((1, 1), (2, 2), (3, 3), (3.0, 3), (0, 2), (-1, 2), (1.5, 2), ('3', 2), (None, 2), (True, 2), (MISSING, 2)):
+            with self.subTest(cyan_unlock_streak=value):
+                rig = self.locked(False, **({} if value is MISSING else {'cyan_unlock_streak': value}))
+                got = [len(taps(self.look(rig, False, 'red', dt_ms=300)[1])) for _ in range(need)]
+                self.assertEqual(got, [0] * (need - 1) + [1])
+
+    def test_fire_reticle_red_ignores_the_lock(self):
+        rig = Rig(FakeCard(reticle_red={'streak': 2}, cyan_unlock_streak=3))
+        rig.observe(0, enemy_seen=False, reticle_state='red')
+        rig.bb.set('combat_cyan_lock', {'episode': None, 't_ns': 0})
+        rig.bb.set('reticle_red_streak', {'n': 2, 'frame_id': rig.frame, 't_ns': 0})
+        self.assertIs(fire_reticle_red(rig.make_ctx()), S)
+        self.assertEqual(len(taps(rig.all_sent)), 1)
 
 
 class AmmoGateTest(unittest.TestCase):
