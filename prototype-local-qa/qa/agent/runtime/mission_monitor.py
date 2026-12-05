@@ -31,7 +31,8 @@
   사건 data 키는 agent.contracts.EVENT_DATA를 따른다(progress는 signal, value라 id는 value 자리의 n으로 대신한다).
 
 전투: 카드에 perception.combat가 있으면 obs.signals['combat']의 상승에서 combat_start(frac=combat_frac), 하강에서
-combat_end(ms=지속 ms)를 낸다.
+combat_end(ms=지속 ms)를 낸다. 전투 중에는 bb.combat_since_ns에 시작 시각을, 끝나면 None을 쓴다(전투 한 번을 가르는 값:
+mission_retreat가 전투마다 무기 꺼내기·물러나기 수를 센다).
 """
 from __future__ import annotations
 
@@ -142,7 +143,7 @@ class MissionMonitor:
         if self._quest is not None:
             self._update_quest(snap, now_ns, bb)
         if self._combat:
-            self._update_combat(snap, now_ns)
+            self._update_combat(snap, now_ns, bb)
 
     # ------------------------------------------------------------ 퀘스트
 
@@ -214,7 +215,7 @@ class MissionMonitor:
 
     # ------------------------------------------------------------ 전투
 
-    def _update_combat(self, snap: Mapping[str, Any], now_ns: int) -> None:
+    def _update_combat(self, snap: Mapping[str, Any], now_ns: int, bb=None) -> None:
         obs = snap.get('obs')
         signals = getattr(obs, 'signals', None)
         if not isinstance(signals, Mapping) or not isinstance(signals.get('combat'), bool):
@@ -225,11 +226,15 @@ class MissionMonitor:
             self._combat_t_ns = now_ns
             self._combat_episodes += 1
             self._emit(SRC, 'combat_start', {'frac': _num(signals.get('combat_frac'), 0.0, 0.0)})
+            if bb is not None:
+                bb.set('combat_since_ns', now_ns)
         elif not on and self._in_combat:
             self._in_combat = False
             ms = (now_ns - self._combat_t_ns) / 1e6
             self._combat_ms += ms
             self._emit(SRC, 'combat_end', {'ms': ms})
+            if bb is not None:
+                bb.set('combat_since_ns', None)
 
     def stats(self) -> dict:
         return {'objectives': self._n, 'last_objective': self._last_text,

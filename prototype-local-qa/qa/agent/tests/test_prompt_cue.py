@@ -130,9 +130,23 @@ class PromptCueTest(unittest.TestCase):
         from agent.world.gamecard import GameCard
         card = GameCard.load(Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json')
         spec = card.prompt_cue()
-        self.assertEqual((spec['rect'], spec['gt'], spec['ref_width']), ([0.4, 0.77, 0.5, 0.87], 0.7, 1280))
+        self.assertEqual((spec['rect'], spec['gt'], spec['ref_width']), ([0.4, 0.77, 0.55, 0.87], 0.7, 1280))
         self.assertEqual((spec['deny_ranges'], spec['deny_gt']), (RED, 0.1))
         self.assertFalse(make_signals(spec, card.base_dir)(frame(at=None))['prompt_cue'])
+
+    def test_cyberpunk_rect_reaches_the_short_talk_prompt(self):
+        # 28차(20261205-092514) 130초: '[F] Talk'은 글자가 짧아 F 상자가 (636, 580)에 있었고 옛 rect(x 640까지)는 그 상자를 다 담지 못했다
+        from agent.world.gamecard import GameCard
+        card = GameCard.load(Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json')
+        spec = card.prompt_cue()
+        key = load_template(spec['template'], card.base_dir)
+        for x, want in ((552, True), (636, True)):                 # 'Continue conversation' 자리, 'Talk' 자리
+            with self.subTest(x=x):
+                img = np.full((720, 1280, 3), 25, np.uint8)
+                img[580:580 + key.shape[0], x:x + key.shape[1]] = key[..., None]
+                self.assertIs(make_signals(spec, card.base_dir)(img)['prompt_cue'], want)
+                old = make_signals(dict(spec, rect=[0.4, 0.77, 0.5, 0.87]), card.base_dir)(img)['prompt_cue']
+                self.assertIs(old, x == 552)
 
 
 if __name__ == '__main__':

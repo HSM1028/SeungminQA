@@ -4,6 +4,10 @@ task_mission: 과제 가지(bb.goal.type == 'mission')의 본문. 할 일이 없
   - 교전이 못 되돌린 세로 회전이 남았고 지금 되돌려도 되면(pitch_restore_pending) 되돌린다(restore_pitch). 전투 가지보다 앞이다.
   - 전투 신호가 켜져 있고 적 해골 표시가 보이면(enemy_engageable) 잠깐 서서 겨누고 쏜다(engage_enemy, 최대 engage_ms).
     끝나면 yield_ms 동안 조건이 거짓이라 이동(prompt·마커·route)이 돈다. 발사는 이 가지에서만 나온다.
+  - 카드 mission.retreat이 있으면(mission.combat과 함께) 전투 가지 앞에 무기 꺼내기(weapon_draw_pending → draw_weapon: 전투마다
+    fire_key 한 번), 뒤에 물러나기(retreat_ready → combat_retreat: 겨눌 적이 없으면 180도 돌아 run_ms 달리고 다시 돌아 선다,
+    전투마다 max_retreats번)와 전투 중 제자리 서기(combat_on → noop)를 넣는다. 전투 신호가 켜진 동안 task_mission이 이겨
+    route의 경로 달리기·우회가 돌지 않는다(27차 20261205-091606 253~256·258~260초에 무기를 넣은 채 적에게 달려가 죽었다).
   - 카드 mission.damage가 있으면 피해 반사(bb.damage_reflex.active, mission_damage.DamageReflex) 동안 뒤로 물러나(back_ms)
     150~180도 돌아서고 잠깐 선 뒤 걷는다(forward_ms). 반사는 전투 신호가 꺼졌을 때만 켜지니 전투 가지와 겹치지 않는다.
     안내·대화 유지 가지보다 앞이라 대화 유지 중에 불이 붙어도 반사가 이긴다.
@@ -21,6 +25,7 @@ mission_dialog: dialog 부류의 기본 행동(카드 default_actions.dialog). �
 from __future__ import annotations
 
 from agent.runtime.mission_damage import TURN_MS, window_ms
+from agent.runtime.mission_retreat import retreat_ms
 from agent.runtime.trees import ROUTE_DETOUR_MS, act, cond, cooldown, guard, seq, subtree, timeout
 
 PROMPT_MS = 5000
@@ -42,8 +47,14 @@ def mission_library(card) -> dict[str, dict]:
     if 'combat' in spec:
         branches.append(guard('mission_pitch', cond('pitch_restore_pending'), act('restore_pitch')))
         engage_ms = spec['combat'].get('engage_ms', COMBAT_ENGAGE_MS)
+        if 'retreat' in spec:
+            branches.append(guard('mission_draw', cond('weapon_draw_pending'), act('draw_weapon')))
         branches.append(guard('mission_combat', cond('enemy_engageable'),
                               timeout(engage_ms + 500, act('engage_enemy'))))
+        if 'retreat' in spec:
+            branches.append(guard('mission_retreat', cond('retreat_ready'),
+                                  timeout(retreat_ms(spec['retreat']), act('combat_retreat'))))
+            branches.append(guard('mission_combat_hold', cond('combat_on'), act('noop')))
     if 'damage' in spec:
         # 뒤로 → 돌아서기 → TURN_MS 서기 → 걷기. 합이 DamageReflex 창과 같아 창이 끝나기 전에 순서가 다시 돌지 않는다
         dmg = spec['damage']

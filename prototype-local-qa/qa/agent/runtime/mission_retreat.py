@@ -1,0 +1,194 @@
+"""전투 중 물러나기·무기 꺼내기·제자리 서기 BT 잎(카드 mission.retreat).
+
+  조건  weapon_draw_pending, retreat_ready, combat_on
+  행동  draw_weapon(즉시형), combat_retreat(지속형)
+
+왜 있나: 27차(20261205-091606) 253.2초 전투가 시작된 뒤 3초 동안 해골이 안 보여(enemy_engageable 거짓) 전투 가지가 돌지
+않았고, 이미 돌던 경로 우회·달리기가 무기를 넣은 채 적 쪽으로 달렸다(체력 200→107). 256.2초 첫 교전의 첫 탭은 무기를 꺼내는
+데 쓰였고, 교전 뒤 양보(yield_ms) 동안 경로 달리기가 되살아나 적에게 돌진했다(257.9~260.3초, 체력 11→0). 그래서
+- 전투가 시작되면 그 전투에서 한 번 fire_key를 탭해 무기를 꺼낸다(draw_weapon, 사건 weapon_draw).
+- 전투 신호가 켜졌고 겨눌 적이 없으면(enemy_engageable 거짓) 180도 돌아 온 쪽으로 run_ms 달린 뒤 다시 180도 돌아 적 쪽을
+  보고 settle_ms 선다(combat_retreat, 사건 retreat_start·retreat_end). 그때 해골이 보이면 앞선 전투 가지가 교전한다.
+  한 전투에서 max_retreats번까지만 한다(끝없이 도망만 가지 않게).
+- 전투 신호가 켜져 있는 동안 위 둘이 아니면 제자리에 선다(combat_on → noop). task_mission이 이기니 route의 follow_route·우회·
+  달리기가 돌지 않는다.
+180도는 지금 바라보는 쪽 기준이다. 전투가 시작될 때 대개 경로 방향(적 쪽)을 보고 달리던 중이라 그 반대가 온 쪽이다.
+
+전투 한 번은 MissionMonitor가 쓰는 bb['combat_since_ns'](전투 신호가 켜진 시각, 꺼지면 None)로 가른다.
+블랙보드(이 잎들만 쓴다): bb['combat_retreat'] {'episode': int, 'retreats': int, 'drawn': bool, 'running': bool}. episode가
+지금 전투와 다르면 새 전투로 보고 0부터 센다. running은 물러나기가 도는 중이라는 표시다: 그동안 retreat_ready는 상한·프레임
+신선도를 다시 보지 않는다(세 번째 물러나기가 시작 틱에 수를 3으로 올리자 다음 틱 가드가 끊어 180도 돈 채로 서는 일을 막는다).
+안전 규칙: 무기 꺼내기 탭은 mission_combat과 같은 조건(신호 combat이 True 그 자체이고 게임 화면)일 때만 보낸다.
+카드에 mission.retreat이나 mission_combat의 설정(mission.combat·perception.enemy_marker·perception.combat)이 없으면 조건은
+거짓이고 행동은 FAILURE이다.
+"""
+from __future__ import annotations
+
+from typing import Any, Optional
+
+from agent.contracts import Intent, Status
+from agent.runtime.leaves import _key, _send_look, look_units
+from agent.runtime.mission_combat import _can_fire, _config, _finite, _frame_fresh, enemy_engageable
+
+SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
+
+LEASE_MS = 300
+TURN_DEG = 180.0
+
+
+def _spec(ctx) -> Optional[dict]:
+    """mission.retreat 절. mission_combat 설정도 다 있을 때만."""
+    card = ctx.services.get('card')
+    mission_fn = getattr(card, 'mission', None)
+    mission = mission_fn() if callable(mission_fn) else None
+    spec = mission.get('retreat') if isinstance(mission, dict) else None
+    if not isinstance(spec, dict) or _config(ctx) is None:
+        return None
+    return spec
+
+
+def _episode(ctx) -> Optional[int]:
+    since = ctx.bb.get('combat_since_ns') if getattr(ctx, 'bb', None) is not None else None
+    return int(since) if _finite(since) else None
+
+
+def _state(ctx, episode: int) -> dict:
+    """지금 전투의 기록. 다른 전투의 기록이면 새로 시작한다."""
+    state = ctx.bb.get('combat_retreat')
+    if not isinstance(state, dict) or state.get('episode') != episode:
+        state = {'episode': episode, 'retreats': 0, 'drawn': False, 'running': False}
+    return dict(state)
+
+
+def combat_on(ctx) -> bool:
+    """카드에 mission.retreat이 있고 전투 중이다(combat is True, 게임 화면)."""
+    return _spec(ctx) is not None and _can_fire(ctx)
+
+
+def weapon_draw_pending(ctx) -> bool:
+    """전투 중이고 이 전투에서 아직 무기 꺼내기 탭을 보내지 않았다."""
+    episode = _episode(ctx)
+    return combat_on(ctx) and episode is not None and not _state(ctx, episode)['drawn']
+
+
+def draw_weapon(ctx) -> Status:
+    """fire_key를 한 번 탭한다(무기를 넣고 있으면 꺼내고, 들고 있으면 한 발 쏜다). 이 전투에서는 다시 하지 않는다."""
+    episode = _episode(ctx)
+    if not combat_on(ctx) or episode is None:
+        return FAILURE
+    state = _state(ctx, episode)
+    state['drawn'] = True
+    ctx.bb.set('combat_retreat', state)                # 보내기가 거절돼도 되풀이하지 않는다
+    cfg = _config(ctx)
+    if not ctx.actuator.send(Intent('tap', key=cfg['fire_key'], ms=cfg['fire_ms'], tag='draw')):
+        return FAILURE
+    ctx.emit('bt', 'weapon_draw', {'ms': int((ctx.now_ns - episode) / 1e6)})
+    return SUCCESS
+
+
+def retreat_ready(ctx) -> bool:
+    """전투 중이고 겨눌 적이 없고(enemy_engageable 거짓), 물러나기가 도는 중이거나 프레임이 신선하고 이 전투의 물러나기가
+    max_retreats번 남았다."""
+    spec = _spec(ctx)
+    episode = _episode(ctx)
+    if spec is None or episode is None or not _can_fire(ctx) or enemy_engageable(ctx):
+        return False
+    state = _state(ctx, episode)
+    return bool(state.get('running')) or (_frame_fresh(ctx) and state['retreats'] < spec['max_retreats'])
+
+
+class CombatRetreat:
+    """180도 돌기 → run_ms 동안 앞으로 달리기(forward + sprint) → 180도 돌기 → settle_ms 서기. 지속형이다.
+
+    시작할 때 이 전투의 물러나기 수를 하나 올리고 retreat_start{n}을 낸다. 전투 신호가 꺼지거나 게임 화면이 아니면 끝
+    (combat_off, FAILURE), 다 하면 끝(done, SUCCESS), 입력이 거절되면 끝(refused, FAILURE). halt돼도(앞 가지에 해골이
+    보였을 때 등) retreat_end{reason halted}를 낸다. 끝·halt 때 누른 이동 키를 뗀다.
+    """
+
+    def __init__(self) -> None:
+        self._active = False
+        self._result = FAILURE
+        self._keys: list = []
+
+    def start(self, ctx) -> None:
+        self._active = False
+        self._result = FAILURE
+        spec, episode = _spec(ctx), _episode(ctx)
+        keys = [_key(ctx, 'forward'), _key(ctx, 'sprint')]
+        if spec is None or episode is None or keys[0] is None:
+            return
+        state = _state(ctx, episode)
+        state['retreats'] += 1
+        state['running'] = True
+        ctx.bb.set('combat_retreat', state)
+        self._episode = episode
+        self._spec = spec
+        self._keys = [k for k in keys if k]
+        self._t0 = ctx.now_ns
+        self._phase = 'turn'
+        self._phase_t0 = ctx.now_ns
+        self._active = True
+        ctx.emit('bt', 'retreat_start', {'n': state['retreats']})
+
+    def tick(self, ctx) -> Status:
+        if not self._active:
+            return self._result
+        if not _can_fire(ctx):
+            return self._finish(ctx, 'combat_off', FAILURE)
+        elapsed = (ctx.now_ns - self._phase_t0) / 1e6
+        card = ctx.services.get('card')
+        if self._phase == 'turn':
+            if not _send_look(ctx, look_units(card, TURN_DEG)):
+                return self._finish(ctx, 'refused', FAILURE)
+            self._next(ctx, 'run')
+        elif self._phase == 'run':
+            if elapsed >= self._spec['run_ms']:
+                self._release(ctx)
+                self._next(ctx, 'face')
+            else:
+                lease = max(1, min(LEASE_MS, int(self._spec['run_ms'] - elapsed)))
+                for key in self._keys:
+                    if not ctx.actuator.send(Intent('hold', key=key, ms=lease, tag='retreat')):
+                        return self._finish(ctx, 'refused', FAILURE)
+        elif self._phase == 'face':
+            if not _send_look(ctx, look_units(card, TURN_DEG)):
+                return self._finish(ctx, 'refused', FAILURE)
+            self._next(ctx, 'settle')
+        elif elapsed >= self._spec['settle_ms']:
+            return self._finish(ctx, 'done', SUCCESS)
+        return RUNNING
+
+    def halt(self, ctx) -> None:
+        if self._active:
+            self._finish(ctx, 'halted', FAILURE)
+
+    def _next(self, ctx, phase: str) -> None:
+        self._phase = phase
+        self._phase_t0 = ctx.now_ns
+
+    def _release(self, ctx) -> None:
+        for key in self._keys:
+            ctx.actuator.send(Intent('release', key=key, tag='retreat'))
+
+    def _finish(self, ctx, reason: str, status: Status) -> Status:
+        self._active = False
+        self._result = status
+        self._release(ctx)
+        state = _state(ctx, self._episode)
+        state['running'] = False
+        ctx.bb.set('combat_retreat', state)
+        ctx.emit('bt', 'retreat_end', {'reason': reason, 'ms': int((ctx.now_ns - self._t0) / 1e6)})
+        return status
+
+
+def retreat_ms(spec: dict) -> float:
+    """물러나기 한 번을 감싸는 Timeout. 돌기 두 번과 단계 넘김이 한 틱씩이라 틱이 200 ms로 늘어도 서기가 잘리지 않게 1초를 둔다."""
+    return spec['run_ms'] + spec['settle_ms'] + 1000
+
+
+def register_retreat_leaves(registry: Any) -> None:
+    registry.register_condition('combat_on', combat_on)
+    registry.register_condition('weapon_draw_pending', weapon_draw_pending)
+    registry.register_action('draw_weapon', draw_weapon, instant=True)
+    registry.register_condition('retreat_ready', retreat_ready)
+    registry.register_action('combat_retreat', CombatRetreat)
