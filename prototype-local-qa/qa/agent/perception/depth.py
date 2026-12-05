@@ -4,11 +4,13 @@ BT 틱은 이 스레드를 기다리지 않는다. 소비자는 다음 틱에 �
 bb['view'] = {'t_ns': 프레임 시각, 'frame_id': int, 'strips': [float × N], 'grid': [[float × C] × R], 'hfov_deg': float}
 (통째로 바꿔 쓴다). strips[k]는 왼쪽부터 k번째 세로 띠에서 가장 먼 곳의 점수(0..1, 클수록 멀다)다.
 grid[r][c]는 위에서 r번째·왼쪽에서 c번째 칸의 상대 역깊이다(grid_from_disparity. 약 1이면 발밑 앞 바닥만큼 가깝고, 클수록 가깝고, 0에 가까우면 멀다).
+view와 함께 한 번에 쓰는 키: front_blocked(bool, 앞이 막혔다), side_open_left·side_open_right(0..1, 클수록 그쪽이 트였다). cues_from_grid가 만들고 depth_cues가 나이를 보며 읽는다.
 
 torch와 transformers는 DepthModel 안에서만 늦게 가져온다. 이 모듈을 가져오는 것만으로는 올라오지 않는다.
 """
 from __future__ import annotations
 
+import math
 import threading
 from collections import deque
 from typing import Any, Optional
@@ -23,6 +25,15 @@ GRID = (16, 9)
 """view grid의 (열, 행). 카드 perception.depth.grid로 바꾼다."""
 GRID_MAX = 10.0
 """grid 칸 값의 상한(ref가 0에 가까운 화면에서 값이 터지지 않게)."""
+
+FRONT_BLOCK = 0.6
+"""가운데 행의 가운데 열 grid 최댓값이 이 이상이면 앞이 막혔다(front_blocked)."""
+FRONT_OPEN = 0.5
+"""depth_cues의 'front'(가운데 행·가운데 열 grid 최댓값)가 이보다 작으면 앞이 트였다고 본다(route 잎이 썸네일 막힘 오탐을 거른다)."""
+CUE_MAX_AGE_MS = 1000
+"""view의 t_ns가 now에서 이보다 낡았으면 depth_cues는 None을 준다."""
+CUE_FUTURE_TOL_MS = 50
+"""view의 t_ns가 now보다 이만큼까지 미래인 것은 신선하게 본다(스냅샷이 틱의 now 뒤에 찍혀 view가 조금 앞설 수 있다). 더 미래면 None이다."""
 
 _WINDOW = 200  # 추론 시간은 최근 이만큼만 남긴다
 _EPS = 1e-6
@@ -73,6 +84,58 @@ def grid_from_disparity(disp: np.ndarray, cols: int = GRID[0], rows: int = GRID[
             cell = row[:, c0:max(int(w * (c + 1) / cols), c0 + 1)]
             cells.append(round(min(GRID_MAX, max(0.0, float(np.median(cell)) / ref)), 3))
         out.append(cells)
+    return out
+
+
+def front_score(grid) -> float:
+    """grid의 가운데 행(rows // 2)에서 가운데 열(cols의 6/16~10/16, 16열이면 6~9열) 칸들의 최댓값. 클수록 앞이 가깝다."""
+    row = grid[len(grid) // 2]
+    cols = len(row)
+    lo = cols * 6 // 16
+    return float(max(float(v) for v in row[lo:max(cols * 10 // 16, lo + 1)]))
+
+
+def cues_from_grid(grid) -> dict:
+    """grid(위 행부터 [[float × cols] × rows])의 가운데 행에서 앞 막힘과 좌우 트임을 낸다.
+
+    front_blocked: 가운데 열(cols의 6/16~10/16, 16열이면 6~9열)의 최댓값 >= FRONT_BLOCK(bool).
+    side_open_left·side_open_right: 바깥 q = max(1, cols // 4)열의 중앙값 m으로 round(clip(1 - m, 0, 1), 3). 1에 가까울수록 트였다.
+    """
+    row = [float(v) for v in grid[len(grid) // 2]]
+    cols = len(row)
+    q = max(1, cols // 4)
+    return {'front_blocked': front_score(grid) >= FRONT_BLOCK,
+            'side_open_left': round(min(1.0, max(0.0, 1.0 - float(np.median(row[:q])))), 3),
+            'side_open_right': round(min(1.0, max(0.0, 1.0 - float(np.median(row[-q:])))), 3)}
+
+
+def depth_cues(snap, now_ns: int, max_age_ms: float = CUE_MAX_AGE_MS) -> dict:
+    """snap(bb.snapshot())의 깊이 신호 {'front_blocked', 'side_open_left', 'side_open_right', 'front'}. 믿을 수 없으면 값이 None이다.
+
+    snap['view']가 dict가 아니거나, 그 t_ns가 int(bool 아님)가 아니거나, 나이((now_ns - t_ns)/1e6)가 max_age_ms보다 크거나 -CUE_FUTURE_TOL_MS보다 작으면(너무 미래) 모두 None.
+    그 밖에는 snap의 값을 그대로 주되 없거나 타입이 틀린 키(front_blocked는 bool, side_open은 유한한 수, bool 아님)는 None이다.
+    'front'는 bb 키가 아니라 신선한 view['grid']에서 front_score(grid)로 그때그때 구한다(grid가 없거나 모양이 틀리거나 유한하지 않으면 None).
+    """
+    none = {'front_blocked': None, 'side_open_left': None, 'side_open_right': None, 'front': None}
+    view = snap.get('view')
+    if not isinstance(view, dict):
+        return none
+    t_ns = view.get('t_ns')
+    if not isinstance(t_ns, int) or isinstance(t_ns, bool):
+        return none
+    age_ms = (now_ns - t_ns) / 1e6
+    if age_ms < -CUE_FUTURE_TOL_MS or age_ms > max_age_ms:
+        return none
+    blocked = snap.get('front_blocked')
+    out: dict = {'front_blocked': blocked if isinstance(blocked, bool) else None}
+    try:
+        front = front_score(view.get('grid'))
+    except (TypeError, ValueError, IndexError, KeyError):
+        front = None
+    out['front'] = front if front is not None and math.isfinite(front) else None
+    for key in ('side_open_left', 'side_open_right'):
+        v = snap.get(key)
+        out[key] = v if (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)) else None
     return out
 
 
@@ -255,7 +318,7 @@ class DepthPerception:
             self._times.append(ms)
             view = {'t_ns': int(frame.t_ns), 'frame_id': int(frame.frame_id),
                     'strips': values, 'grid': cells, 'hfov_deg': self._hfov_deg}
-            self._bb.set('view', view)
+            self._bb.update({'view': view, **cues_from_grid(cells)})
             self._processed += 1
             if self._last_event_ns is None or now - self._last_event_ns >= self._event_period_ns:
                 self._last_event_ns = now

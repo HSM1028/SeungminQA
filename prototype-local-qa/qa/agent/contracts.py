@@ -63,7 +63,7 @@ EVENT_KINDS = frozenset({
     'route', 'route_stuck', 'route_action', 'action_blocked',
     # 미니맵 경로 잎(follow_minimap_route)
     'route_detour', 'route_detour_end', 'route_bias', 'route_reanchor', 'route_end', 'route_end_switch',
-    'route_heading', 'route_heading_end', 'route_stall', 'route_detour_marker',
+    'route_heading', 'route_heading_end', 'route_stall', 'route_stall_veto', 'route_detour_marker',
     # 미션 행동(안내 누르기, 전투 감시, 전투 대응)
     'prompt_pressed', 'prompt_blocked', 'combat_start', 'combat_end', 'engage_start', 'engage_end',
     'talk_hold_start', 'talk_hold_end', 'damage_reflex_start', 'damage_reflex_end', 'weapon_draw', 'retreat_start', 'retreat_end', 'combat_hold_timeout', 'heal_tap',
@@ -114,8 +114,8 @@ EVENT_DATA = {
     'route_stuck': 'count, still_ms, angle',
     'route_action': 'action, ms',                          # route_slm이 실행한 SLM 행동
     'action_blocked': 'action, ms, repeats',
-    'route_detour': 'kind, bout, step, side, turn_deg, flip',  # 경로 잎의 막힘 돌아가기 걸음(src bt). kind jump|turn. side·turn_deg·flip은 turn일 때만
-    'route_detour_end': 'reason, ms',                      # reason: walked|blocked|aborted|halted
+    'route_detour': 'kind, bout, step, side, turn_deg, flip, side_src',  # 경로 잎의 막힘 돌아가기 걸음(src bt). kind jump|turn. side·turn_deg·flip·side_src는 turn일 때만(side_src depth|track: 도는 쪽을 깊이로 골랐는가)
+    'route_detour_end': 'reason, ms',                      # reason: walked|blocked|aborted|halted|still_blocked(돈 뒤 깊이가 아직 앞이 막혔다고 해 다음 걸음으로 간다)
     'route_detour_marker': 'marker, route',               # 돌아가는 걸음을 마커 쪽으로 더 걷기 시작했다(마커 정면, 경로가 마커와 크게 갈린다)
     'route_bias': 'id, src, applied, reason, deg, pick',   # bb route_bias를 다뤘다. reason: ok|no_frame|far|lost|expired
     'route_reanchor': 'rot_deg, expected, pick, ok, age_ms',   # 재개 때 보낸 look 누적값으로 따르던 갈래를 다시 잡았다(pick None이면 못 잡음)
@@ -123,7 +123,8 @@ EVENT_DATA = {
     'route_end_switch': 'angle, held_ms',                  # 보류 뒤 뒤쪽으로 전환했다
     'route_heading': 'id, src, deg, applied, reason',      # bb route_bias(mode heading)를 다뤘다. reason: ok|no_frame|expired|no_counter
     'route_heading_end': 'id, reason, ms',                 # heading이 끝났다. reason: until|new_bias|halted|released|lost
-    'route_stall': 'ms, diff',                             # 전진 중 미니맵 축소 그림이 ms 동안 안 변했다(src bt). diff: 칸당 평균 자릿수 차. 돌아가기를 시작한다
+    'route_stall': 'ms, diff, src',                        # 전진 중 막혔다(src bt). src thumb: 미니맵 축소 그림이 ms 동안 안 변했다(diff: 칸당 평균 자릿수 차). src depth: 깊이 front_blocked가 ms 동안 이어졌다(diff None). 돌아가기를 시작한다
+    'route_stall_veto': 'ms, diff, front',                 # 썸네일 막힘이 났지만 깊이 front(가운데 grid 최댓값)가 트였다고 해 돌아가기를 하지 않았다(src bt)
     'prompt_pressed': 'text, tries',                       # press_prompt가 안내를 눌렀다(src bt). tries는 같은 글자를 누른 횟수. press_prompt_cue는 text '(cue)'
     'prompt_blocked': 'text, tries, block_ms',             # 눌러도 안내가 남아(src bt) 또는 누름 뒤 대화가 확인되지 않아(src mission, TalkHold no_talk) block_ms 동안 그 글자를 누르지 않는다
     'combat_start': 'frac',                                # MissionMonitor(src mission). frac는 첫 check의 비율
@@ -586,6 +587,10 @@ class Blackboard:
       view           dict | None   깊이 지각이 쓰는 최신 깊이 {'t_ns', 'frame_id', 'strips': [float × 16], 'grid': [[float × 16] × 9], 'hfov_deg'}.
                                    strips[k]는 왼쪽부터 k번째 세로 띠에서 가장 먼 곳의 점수(0..1, 클수록 멀다).
                                    grid[r][c]는 위에서 r행·왼쪽에서 c열 칸의 상대 역깊이(약 1이면 발밑 앞 바닥, 클수록 가깝다, 0에 가까우면 멀다)
+      front_blocked  bool | None   앞이 막혔다. grid 가운데 행(9행 중 4행)의 가운데 열(16열 중 6~9열) 최댓값 >= 0.6이면 True.
+                                   깊이 지각(DepthPerception)이 view와 함께 한 번에 쓴다. 읽는 쪽은 depth.depth_cues(snap, now_ns)로 view.t_ns 나이를 본다(낡으면 None)
+      side_open_left float | None  왼쪽이 트인 정도 0..1(같은 행 바깥 4열 중앙값 m의 1 - m, 클수록 트였다). 생산자·읽는 법은 front_blocked와 같다
+      side_open_right float | None 오른쪽(12~15열)이 트인 정도 0..1. 정의는 side_open_left와 같다
       place_vec      dict | None   장면 서술자 {'t_ns', 'frame_id', 'vec': float32 (D,)}. 지각 스레드가 쓰고 MapMonitor가 읽는다
       cues           dict          {kind: {'t_ns','x','z','dist','heading','u','v','area'}} 마지막으로 확정된 표지 관측.
                                    표지 감시자가 쓰고 접근 잎이 읽는다(읽는 쪽이 t_ns로 나이를 본다)

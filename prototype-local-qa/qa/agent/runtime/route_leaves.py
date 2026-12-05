@@ -17,6 +17,7 @@ from typing import NamedTuple, Optional
 
 from agent.bt.registry import HOLD_LEASE_MS, Registry
 from agent.contracts import MAX_MOVE, Intent, Status
+from agent.perception.depth import FRONT_OPEN, depth_cues
 from agent.runtime.leaves import DEFAULT_LOOK, DEFAULT_TAP_MS, _key, look_units
 
 SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
@@ -65,8 +66,26 @@ MARKER_WALK_MS = 3000.0
 """돌아가는 걸음이 walk_ms를 다 걸었을 때 화면 목표 마커가 정면(|marker_bearing| <= MARKER_AHEAD_DEG)이고 따르는 경로 각(RouteSteer._prev, 관측 시각에서
 RESYNC_MS 안에 받아들인 것)이 마커와 MARKER_SPLIT_DEG 이상 갈리되 옆(|각| <= MARKER_ROUTE_MAX_DEG)이면(경로가 방금 피한 장애물 쪽으로
 되돌린다. 경로가 등 뒤인 되돌아가기는 아니다: 12-05 06–07시 세션들에서 |경로| 107–160도, 마커 정면인 walked 끝이 150번 넘게 있었다)
-마커 쪽으로 이만큼 더 걷는다. 37–41차(160311·163408·165235·181721·182609) 하역장 앞 80 m에서 상자 수레를 오른쪽으로 돌아
+마커 쪽으로 이만큼 더 걷는다(깊이 신호 front_blocked가 신선하게 True면 걷지 않는다). 37–41차(160311·163408·165235·181721·182609) 하역장 앞 80 m에서 상자 수레를 오른쪽으로 돌아
 마커가 -5~-13도 정면인데 경로 -64~-83도로 되돌아 밴 옆면에 붙었다(11번)."""
+SIDE_MARGIN = 0.2
+"""깊이 신호 side_open_right - side_open_left가 이 이상이면 오른쪽(+1), 왼쪽 - 오른쪽이 이 이상이면 왼쪽(-1)으로 돌아간다. 그보다 작으면 깊이로는 고르지 않는다
+(38–45차 저장 프레임 재생: 첫 돌기 때 깊이로 고를 수 있는 묶음 18/23, 수레 앞 오른쪽 트임 m 0.16–0.3·왼쪽 1.0)."""
+FRONT_STALL_MS = 600.0
+"""걷는 중 신선한 깊이 view의 front_blocked가 첫 True view부터 지금 view까지 이만큼 이어지면 막힘(route_stall src depth)으로 보고 돌아가기를 시작한다."""
+DEPTH_SETTLE_MS = 100.0
+"""돌아가는 걸음의 돌기를 마친 시각보다 이만큼 뒤의 t_ns를 가진 깊이 view만 '돈 뒤 앞'으로 본다(그 전 view는 아직 안 돈 화면이다)."""
+LOOK_WAIT_MS = 700.0
+"""돈 뒤 앞 확인('look' 단계)을 기다리는 최대 시간. 그동안 그런 view가 안 오면 지금처럼 걷는다."""
+VETO_WINDOW_MS = 10000.0
+"""썸네일 막힘을 깊이로 거른(veto) 시각에서 이 안에 다시 막힘이 서면 이번에는 거르지 않고 돌아가기를 한다(진짜 막혔는데 앞이 트여 보여도 영원히 갇히지 않게).
+거른 시각은 veto했을 때만 갱신한다."""
+STILL_BLOCKED_MAX = 6
+"""한 묶음에서 돈 뒤 앞이 아직 막혔다(still_blocked)며 다음 걸음으로 가는 최대 횟수. 넘으면 깊이를 무시하고 걷는다."""
+FAST_WINDOW_MS = 15000.0
+FAST_MAX = 2
+"""(a) 빠른 막힘이 최근 FAST_WINDOW_MS(관측 시각) 안에 이미 FAST_MAX번 났으면 (a)는 더 내지 않는다(깊이 오탐이 이어져도 영원히 돌기만 하지 않게. 썸네일 막힘은 그대로).
+기록은 start를 거쳐도 남기고(start는 20초쯤마다 다시 불린다) halt에서 지운다."""
 
 
 def _diff(a: float, b: float) -> float:
@@ -257,8 +276,10 @@ class RouteDetour:
 
     막힘이 이어지는 동안(마지막 걸음이 끝난 뒤 bout_ms 안에 다시 막히면 같은 묶음)은 같은 쪽으로 돌되 step_deg씩 늘려
     (최대 max_deg) 벽을 한쪽으로 끼고 돈다. 묶음에서 돈 각도의 합이 flip_deg를 넘기려 하면 반대쪽으로 바꾸고 step_deg부터 다시 센다.
-    새 묶음의 첫 방향은 경로 쪽 남은 각도(track_deg, 오른쪽 +)의 부호를 따른다(없거나 0이면 오른쪽).
+    새 묶음의 첫 방향은 prefer_side(깊이로 고른 트인 쪽, +1/-1)가 있으면 그것을, 없으면 경로 쪽 남은 각도(track_deg, 오른쪽 +)의 부호를 따른다(없거나 0이면 오른쪽).
     새 묶음의 첫 걸음은 jump=True면 돌지 않고 점프다(돌 각도 0을 돌려준다. k·cum·steps는 세지 않고 jumps만 센다).
+    점프만 한 묶음의 첫 돌기(k == 0)는 prefer_side가 있으면 쪽을 그것으로 바꾼 뒤 돈다(flip으로 세지 않는다).
+    side_src는 이번 걸음의 쪽을 정한 것('depth' 깊이로 골랐다, 'track' 경로·기본 부호. 쪽 바꾸기(flip)는 'track')이다.
     묶음 안의 다음 걸음은 그 쪽으로 step_deg부터 돈다.
     """
 
@@ -270,6 +291,7 @@ class RouteDetour:
         self.k = 0                                # 묶음 안의 걸음 번호
         self.cum = 0.0                            # 이 쪽으로 돈 누적 각도
         self.last_flip = False                    # 직전 begin이 쪽을 바꿨는가
+        self.side_src = 'track'                   # 도는 쪽을 정한 것: 'depth'(prefer_side) 또는 'track'
         self.steps = 0
         self.flips = 0
         self.bouts = 0
@@ -282,22 +304,31 @@ class RouteDetour:
         self.flip_deg = float(flip_deg)
         self.walk_ms = float(walk_ms)
 
-    def begin(self, now_ns: int, track_deg: Optional[float], jump: bool = False) -> tuple[int, float]:
+    def begin(self, now_ns: int, track_deg: Optional[float], jump: bool = False,
+              prefer_side: Optional[int] = None) -> tuple[int, float]:
         """돌아가는 걸음 하나를 시작한다. (쪽 +1/-1, 돌 각도)를 돌려준다. 돌 각도 0은 점프 걸음이다(jump=True이고 새 묶음일 때만)."""
         self.last_flip = False
+        prefer = prefer_side if prefer_side in (1, -1) else None
         if self.last_end is None or (now_ns - self.last_end) / 1e6 > self.bout_ms:
-            self.side = -1 if (track_deg is not None and track_deg < 0) else 1
+            if prefer is not None:
+                self.side, self.side_src = prefer, 'depth'
+            else:
+                self.side = -1 if (track_deg is not None and track_deg < 0) else 1
+                self.side_src = 'track'
             self.k = 0
             self.cum = 0.0
             self.bouts += 1
             if jump:
                 self.jumps += 1
                 return self.side, 0.0
+        elif self.k == 0 and prefer is not None:      # 점프만 한 묶음의 첫 돌기: 깊이가 쪽을 정한다(flip이 아니다)
+            self.side, self.side_src = prefer, 'depth'
         self.k += 1
         turn = min(self.step_deg * self.k, self.max_deg)
         self.last_flip = self.cum + turn > self.flip_deg
         if self.last_flip:
             self.side = -self.side
+            self.side_src = 'track'
             self.cum = 0.0
             self.k = 1
             turn = min(self.step_deg, self.max_deg)
@@ -434,18 +465,28 @@ class FollowMinimapRoute:
     walk_ms 동안 걷는다. 그 밖의 걸음은 앞·달리기를 떼고 제자리에서 돈 뒤(관측 한 장에 한 번, 한 번에 30도 이하, tag 'detour')
     walk_ms 동안 앞으로 걷는다. 도는 쪽과 각도는 RouteDetour가 정한다(같은 묶음이면 같은 쪽으로 점점 크게, 경로 쪽 남은 각도
     RouteSteer._track의 부호가 묶음의 첫 방향. |_track|이 deadzone 이하이거나 없으면 화면 목표 마커 쪽(marker_seen이 참이고
-    marker_bearing이 0이 아닌 수일 때, 36차 20261205-155347 278초에 _track +2·마커 -20인데 오른쪽 벽으로 돌았다)). 걷는 동안 새로 막히면(걷기 시작 뒤 blocked가 한 번 False였다가 다시 True) 걸음을 일찍 끝내고(blocked) 다음 걸음을
+    marker_bearing이 0이 아닌 수일 때, 36차 20261205-155347 278초에 _track +2·마커 -20인데 오른쪽 벽으로 돌았다).
+    깊이 신호(bb의 front_blocked·side_open_left·side_open_right를 depth_cues로 읽는다. 신선할 때만)가 있고 side_open_right - left가 SIDE_MARGIN 이상이면 오른쪽,
+    left - right가 SIDE_MARGIN 이상이면 왼쪽이 이 모든 것보다 앞선다. 점프만 한 묶음의 첫 돌기에서도 같다. 깊이가 없거나 낡았거나 차이가 작으면 위 규칙 그대로다). 걷는 동안 새로 막히면(걷기 시작 뒤 blocked가 한 번 False였다가 다시 True) 걸음을 일찍 끝내고(blocked) 다음 걸음을
     바로 시작한다. 점프는 시점을 돌리지 않아 막힘 신호가 그대로 남으므로, 안 풀리면 walk_ms를 다 걷고(walked) 다음 걸음으로 간다.
     walk_ms를 다 걸었을 때 마커가 정면이고 경로가 마커와 크게 갈리되 등 뒤는 아니면(heading·전투·막힘 중이 아닐 때) 그 조건이 이어지는 동안 MARKER_WALK_MS까지
-    더 걷는다(사건 bt/route_detour_marker(marker, route), 끝나면 reason은 그대로 walked).
+    더 걷는다(사건 bt/route_detour_marker(marker, route), 끝나면 reason은 그대로 walked). 깊이 신호 front_blocked가 신선하게 True면(앞이 막혔다) 마커 쪽으로 더 걷지 않는다.
     돌아가는 동안에도 RouteSteer는 관측마다 돌려 경로를 놓치지 않지만 그 조향은 쓰지 않는다. 사건 bt/route_detour
-    (kind jump|turn, bout, step, turn이면 side·turn_deg·flip), bt/route_detour_end(reason walked|blocked|aborted|halted, ms).
+    (kind jump|turn, bout, step, turn이면 side·turn_deg·flip·side_src depth|track), bt/route_detour_end(reason walked|blocked|aborted|halted, ms).
     돌아가는 걸음이 끝나기 전에는 ms가 지나도 SUCCESS로 끝내지 않는다. 기억(RouteDetour)은 halt를 거쳐도 남긴다.
     갇힘(카드 perception.minimap_route.stall과 detour가 둘 다 있을 때만. 없으면 동작이 그대로다): 벽 모서리에 전진을 누른 채 걸려도 화면 움직임은
     커서 blocked가 안 서므로, 신호 route_thumb(미니맵 축소 그림. 걸으면 흐르고 막히면 가만하다)을 StallWatch(lag_ms, still_max, stall_ms)로 본다.
     걷는 중(마지막으로 받아들인 조향이 전진이고 돌아가는 걸음이 없다)인 새 관측마다 update하고, 그림이 stall_ms 동안 안 변했으면
-    사건 bt/route_stall(ms, diff)을 내고 그 틱을 blocked가 선 것으로 보아 돌아가기를 시작한다(돌아가는 걸음 중에는 보지 않는다).
+    사건 bt/route_stall(ms, diff, src thumb)을 내고 그 틱을 blocked가 선 것으로 보아 돌아가기를 시작한다(돌아가는 걸음 중에는 보지 않는다).
     기억은 halt·_stop·돌아가기 시작에서 지운다.
+    깊이 보태기(depth_cues가 신선하게 값을 줄 때만, 이번 관측의 combat이 True이거나 heading 중이면 꺼진다. 깊이가 없거나 낡으면 아래는 하나도 일어나지 않고 동작이 그대로다):
+    (a) 빠른 막힘: 걷는 중(StallWatch의 walking과 같다) front_blocked가 True인 view가 첫 True view의 t_ns부터 지금 view까지 FRONT_STALL_MS 이어지면(같은 view는 한 번만 센다.
+    False view·깊이 없음·걷지 않음·전투·heading이면 다시 센다) 사건 bt/route_stall(ms, diff None, src depth)을 내고 돌아가기를 시작한다(썸네일 막힘은 src thumb).
+    (b) 돈 뒤 앞 확인: 돌아가는 걸음이 돌기를 마친 틱에 깊이가 있으면 바로 걷지 않고 키를 뗀 채 'look' 단계에서 돈 끝 + DEPTH_SETTLE_MS보다 뒤 view를 최대 LOOK_WAIT_MS 기다린다.
+    그 view의 front_blocked가 True면 사건 bt/route_detour_end(reason still_blocked)로 걸음을 끝내고 같은 틱에 같은 묶음의 다음 걸음(더 돈다)을 시작한다(한 묶음 STILL_BLOCKED_MAX번까지,
+    넘으면 깊이를 무시하고 걷는다). False면 걷고, view가 안 오면 LOOK_WAIT_MS 뒤에 걷는다.
+    (c) 썸네일 막힘 거르기: StallWatch가 막힘을 냈는데 depth_cues의 front(grid 가운데 행·가운데 열 최댓값)가 수이고 FRONT_OPEN보다 작으면(앞이 트였다) route_stall과 돌아가기를 하지 않고
+    사건 bt/route_stall_veto(ms, diff, front)만 낸다(직전에 거른 관측 시각에서 VETO_WINDOW_MS 안에 다시 서면 거르지 않고 원래대로 돌아가기를 한다. 거른 시각은 veto했을 때만 갱신한다. 40–45차 하역장 리스폰 막힘 12번은 웅크린 걸음 + 곧은 길에서 썸네일 차 0.08–0.14인 오탐이었다. depth front 0.08. 실제 막힘 9번은 front 0.79–1.55).
     편향(bb['route_bias'], 읽기만 한다. 없거나 모양이 틀리면 무시하고 동작은 달라지지 않는다): 다른 곳이 낸 '이 출구 쪽' 각도
     {deg, t_ns, until_ns, src, id}를 새 id마다 한 번 다룬다. 잎은 소비한 관측(t_ns, 주 판독, 갈래 묶음)을 약 HISTORY_MS 기억해 두고,
     t_ns에서 BIAS_MATCH_MS 안인 관측(갈래 하나 이상)의 갈래 중 deg에 가장 가까운 것(BIAS_PICK_DEG 이내)을 고른 뒤, 그 뒤 관측들을
@@ -495,7 +536,7 @@ class FollowMinimapRoute:
         self._steer = RouteSteer()
         self._dt = RouteDetour()
         self._dt_on = False                           # 카드에 detour가 있다
-        self._dt_phase: Optional[str] = None          # 돌아가는 걸음의 단계: None(없음), 'turn', 'walk'
+        self._dt_phase: Optional[str] = None          # 돌아가는 걸음의 단계: None(없음), 'turn', 'look'(돈 뒤 앞 확인), 'walk'
         self._dt_remain = 0.0                         # 더 돌 각도(오른쪽 +)
         self._dt_t0 = 0                               # 걸음 시작 시각
         self._dt_walk_t0 = 0                          # 걷기 시작 시각
@@ -504,6 +545,13 @@ class FollowMinimapRoute:
         self._sw = StallWatch()
         self._sw_on = False                           # 카드에 stall이 있고 detour도 켜져 있다(갇힘의 대응이 돌아가기다)
         self._stall = False                           # 이번 틱에 갇힘이 감지됐다(_detour_tick이 읽고 지운다)
+        self._fs_first: Optional[int] = None          # 이어진 front_blocked view의 첫 t_ns(빠른 막힘)
+        self._fs_last: Optional[int] = None           # 마지막으로 센 view의 t_ns
+        self._fs_fires: list[int] = []                # (a)가 난 관측 시각들(start를 거쳐도 남기고 halt에서 지운다)
+        self._dt_look_t0 = 0                          # 'look' 단계 시작(돈 끝) 시각
+        self._veto_ns: Optional[int] = None           # 마지막으로 썸네일 막힘을 거른(veto) 관측 시각(start·halt를 거쳐도 남긴다)
+        self._still_n = 0                             # 이 묶음에서 still_blocked로 끝낸 걸음 수
+        self._still_bout = 0                          # _still_n이 센 묶음 번호(RouteDetour.bouts)
         self._jump: Optional[str] = None
         self._jump_ms = DEFAULT_TAP_MS
         self._last_frame_id: Optional[int] = None
@@ -537,6 +585,7 @@ class FollowMinimapRoute:
         stall = spec.get('stall')
         self._sw_on = bool(stall) and self._dt_on
         self._sw.reset()
+        self._fs_reset()
         self._stall = False
         if self._sw_on:
             self._sw.configure(*(stall[k] for k in ('lag_ms', 'still_max', 'stall_ms')))
@@ -593,8 +642,16 @@ class FollowMinimapRoute:
                 walking = self._walk is not None and self._walk[0] and self._dt_phase is None
                 hit = self._sw.update(obs.t_ns, signals.get('route_thumb'), walking)
                 if hit is not None:
-                    ctx.emit('bt', 'route_stall', {'ms': hit['ms'], 'diff': hit['diff']})
-                    self._stall = True
+                    front = depth_cues(ctx.snap, ctx.now_ns)['front'] if self._depth_on(ctx) else None
+                    recent = self._veto_ns is not None and 0 <= obs.t_ns - self._veto_ns <= VETO_WINDOW_MS * 1e6
+                    if front is not None and front < FRONT_OPEN and not recent:     # 깊이는 앞이 트였다고 한다: 썸네일 오탐
+                        self._veto_ns = obs.t_ns
+                        ctx.emit('bt', 'route_stall_veto', {'ms': hit['ms'], 'diff': hit['diff'], 'front': round(front, 3)})
+                    else:
+                        ctx.emit('bt', 'route_stall', {'ms': hit['ms'], 'diff': hit['diff'], 'src': 'thumb'})
+                        self._stall = True
+            if self._dt_on and not self._stall:
+                self._front_stall(ctx)
             deferred = False
             if self._hd is not None:                             # heading 중에는 다시 잡지 않는다(그동안 남이 돌린 look은 기준에 흡수한다)
                 self._yaw_ext = True
@@ -640,6 +697,8 @@ class FollowMinimapRoute:
 
     def halt(self, ctx) -> None:
         self._sw.reset()
+        self._fs_reset()
+        self._fs_fires.clear()
         self._detour_end(ctx, 'halted')
         self._heading_end(ctx, 'halted')
         self._release(ctx)
@@ -847,7 +906,65 @@ class FollowMinimapRoute:
                     not blocked and walked_ms < self._dt.walk_ms + MARKER_WALK_MS and self._marker_lead(ctx)):
                 self._detour_end(ctx, 'walked')
             return ok
+        if self._dt_phase == 'look':
+            return self._detour_look(ctx, new_frame)
         return self._detour_turn(ctx, new_frame)
+
+    def _depth_on(self, ctx) -> bool:
+        """깊이 보태기((a)(b)(c))를 쓸 수 있는 상태: 이번 관측의 신호 combat이 True가 아니고 heading 중이 아니다."""
+        obs = ctx.snap.get('obs')
+        signals = getattr(obs, 'signals', None) or {}
+        return self._hd is None and signals.get('combat') is not True
+
+    def _fs_reset(self) -> None:
+        self._fs_first = self._fs_last = None
+
+    def _front_stall(self, ctx) -> None:
+        """(a) 빠른 막힘. 걷는 중 새 관측마다 신선한 front_blocked view가 FRONT_STALL_MS 이어지는지 본다."""
+        walking = self._walk is not None and self._walk[0] and self._dt_phase is None
+        cues = depth_cues(ctx.snap, ctx.now_ns) if walking and self._depth_on(ctx) else None
+        if cues is None or cues['front_blocked'] is not True:
+            self._fs_reset()
+            return
+        view_t = ctx.snap['view']['t_ns']
+        if view_t == self._fs_last:                            # 같은 view는 한 번만 센다
+            return
+        if self._fs_first is None or view_t < self._fs_last:
+            self._fs_first = view_t
+        self._fs_last = view_t
+        ms = (view_t - self._fs_first) / 1e6
+        if ms >= FRONT_STALL_MS:
+            now = ctx.snap['obs'].t_ns
+            self._fs_fires = [t for t in self._fs_fires if 0 <= now - t <= FAST_WINDOW_MS * 1e6]
+            if len(self._fs_fires) >= FAST_MAX:                # 최근에 이미 FAST_MAX번 났다: 이번에는 내지 않는다(창이 지나면 다시 난다)
+                return
+            self._fs_fires.append(now)
+            ctx.emit('bt', 'route_stall', {'ms': round(ms), 'diff': None, 'src': 'depth'})
+            self._stall = True
+            self._fs_reset()
+
+    def _detour_look(self, ctx, new_frame: bool) -> bool:
+        """(b) 돈 뒤 앞 확인: 돈 끝 + DEPTH_SETTLE_MS보다 뒤 view를 LOOK_WAIT_MS까지 기다린다. 막혔으면 다음 걸음, 아니면(시간이 다 됐어도) 걷는다."""
+        if self._depth_on(ctx):
+            cues = depth_cues(ctx.snap, ctx.now_ns)
+            if cues['front_blocked'] is not None and ctx.snap['view']['t_ns'] > self._dt_look_t0 + int(DEPTH_SETTLE_MS * 1e6):
+                if cues['front_blocked']:
+                    self._still_n += 1
+                    self._detour_end(ctx, 'still_blocked')
+                    return self._detour_begin(ctx, new_frame)
+            elif (ctx.now_ns - self._dt_look_t0) / 1e6 < LOOK_WAIT_MS:
+                return True
+        self._detour_walk(ctx)
+        return self._walk_inputs(ctx, True, False, False)
+
+    def _look_start(self, ctx) -> bool:
+        """다 돈 틱에 깊이를 쓸 수 있으면 'look' 단계로 간다(키는 뗀 채)."""
+        if (self._still_n >= STILL_BLOCKED_MAX or not self._depth_on(ctx)
+                or depth_cues(ctx.snap, ctx.now_ns)['front_blocked'] is None):
+            return False
+        self._dt_phase = 'look'
+        self._dt_look_t0 = ctx.now_ns
+        return True
 
     def _detour_track(self, ctx) -> Optional[float]:
         """돌아가기 첫 방향이 따를 경로 쪽 남은 각도. heading 중이면 목표까지 남은 각 err(0이면 _track).
@@ -864,6 +981,20 @@ class FollowMinimapRoute:
             if bearing:
                 return bearing
         return track
+
+    @staticmethod
+    def _depth_side(ctx) -> Optional[int]:
+        """깊이 신호(신선할 때만)로 고른 트인 쪽. 오른쪽 - 왼쪽 >= SIDE_MARGIN이면 +1, 반대면 -1, 그 밖(신호 없음·낡음·차이 작음)은 None."""
+        cues = depth_cues(ctx.snap, ctx.now_ns)
+        left, right = cues['side_open_left'], cues['side_open_right']
+        if left is None or right is None:
+            return None
+        diff = round(right - left, 3)                           # 0.7 - 0.5 같은 부동소수점 오차가 경계를 넘지 않게
+        if diff >= SIDE_MARGIN:
+            return 1
+        if -diff >= SIDE_MARGIN:
+            return -1
+        return None
 
     @staticmethod
     def _marker(ctx) -> Optional[float]:
@@ -885,7 +1016,8 @@ class FollowMinimapRoute:
         marker, route = self._marker(ctx), steer._prev
         fresh = (route is not None and steer._track_ns is not None and obs is not None
                  and 0 <= (obs.t_ns - steer._track_ns) / 1e6 <= RESYNC_MS)
-        lead = (self._hd is None and signals.get('combat') is not True and marker is not None and fresh
+        lead = (self._hd is None and signals.get('combat') is not True
+                and depth_cues(ctx.snap, ctx.now_ns)['front_blocked'] is not True and marker is not None and fresh
                 and abs(marker) <= MARKER_AHEAD_DEG and _diff(route, marker) >= MARKER_SPLIT_DEG
                 and abs(route) <= MARKER_ROUTE_MAX_DEG)
         if lead and not self._dt_marker:
@@ -895,7 +1027,10 @@ class FollowMinimapRoute:
 
     def _detour_begin(self, ctx, new_frame: bool) -> bool:
         self._sw.reset()
-        side, turn = self._dt.begin(ctx.now_ns, self._detour_track(ctx), self._jump is not None)
+        self._fs_reset()
+        side, turn = self._dt.begin(ctx.now_ns, self._detour_track(ctx), self._jump is not None, self._depth_side(ctx))
+        if self._dt.bouts != self._still_bout:
+            self._still_bout, self._still_n = self._dt.bouts, 0
         self._dt_t0 = ctx.now_ns
         bout = self._dt.bouts
         if not turn:                                  # 새 묶음의 첫 걸음: 앞을 누른 채 점프하고 걷는다
@@ -908,7 +1043,7 @@ class FollowMinimapRoute:
         self._dt_phase = 'turn'
         self._dt_remain = side * turn
         ctx.emit('bt', 'route_detour', {'kind': 'turn', 'side': side, 'turn_deg': turn, 'step': self._dt.k, 'bout': bout,
-                                        'flip': self._dt.last_flip})
+                                        'flip': self._dt.last_flip, 'side_src': self._dt.side_src})
         return self._detour_turn(ctx, new_frame)
 
     def _detour_turn(self, ctx, new_frame: bool) -> bool:
@@ -921,6 +1056,8 @@ class FollowMinimapRoute:
             return False
         self._dt_remain -= chunk
         if abs(self._dt_remain) < 1e-9:
+            if self._look_start(ctx):
+                return True
             self._detour_walk(ctx)
             return self._walk_inputs(ctx, True, False, False)
         return True
@@ -978,6 +1115,7 @@ class FollowMinimapRoute:
     def _stop(self, ctx) -> None:
         """누르고 있던 키가 있으면 떼고 걷기 상태 기억을 지운다. 돌아가는 걸음이 있으면 끝낸다."""
         self._sw.reset()
+        self._fs_reset()
         self._detour_end(ctx, 'aborted')
         if self._pressed:
             self._release(ctx)

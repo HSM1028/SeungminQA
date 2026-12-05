@@ -9,7 +9,8 @@ import numpy as np
 
 from agent.contracts import Blackboard, Frame
 from agent.perception import depth
-from agent.perception.depth import (GRID, DepthPerception, DepthUnavailable, grid_from_disparity, input_size,
+from agent.perception.depth import (CUE_FUTURE_TOL_MS, CUE_MAX_AGE_MS, FRONT_BLOCK, FRONT_OPEN, GRID, DepthPerception, DepthUnavailable,
+                                    cues_from_grid, depth_cues, front_score, grid_from_disparity, input_size,
                                     strips_from_disparity)
 
 H, W = 100, 200
@@ -149,7 +150,173 @@ class TestGridFromDisparity(unittest.TestCase):
         self.assertEqual(len(grid_from_disparity(np.ones((3, 5)), cols=16, rows=9)), 9)
 
 
+def row_grid(row, rows=9):
+    """가운데 행(rows // 2)만 row이고 나머지 행은 막힘·트임과 무관한 값(5.0)인 grid."""
+    g = [[5.0] * len(row) for _ in range(rows)]
+    g[rows // 2] = list(row)
+    return g
+
+
+class TestFrontScore(unittest.TestCase):
+    def test_is_the_max_of_the_middle_columns_of_the_middle_row(self):
+        row = [0.2] * 16
+        row[5], row[6], row[9], row[10] = 3.0, 0.45, 0.8, 4.0          # 6~9열만 본다
+        score = front_score(row_grid(row))
+        self.assertEqual(score, 0.8)
+        self.assertIs(type(score), float)
+        self.assertEqual(FRONT_OPEN, 0.5)
+
+    def test_cues_from_grid_uses_it(self):
+        for v in (0.0, 0.3, 0.59, 0.6, 1.4):
+            g = row_grid([v] * 16)
+            self.assertEqual(cues_from_grid(g)['front_blocked'], front_score(g) >= FRONT_BLOCK)
+
+    def test_small_grids_and_bad_grids(self):
+        self.assertEqual(front_score([[0.1, 0.9, 0.5]]), 0.9)
+        self.assertEqual(front_score([[0.3]]), 0.3)
+        for bad in (None, [], [[]], 5):
+            with self.subTest(bad=bad), self.assertRaises((TypeError, ValueError, IndexError)):
+                front_score(bad)
+
+
+class TestCuesFromGrid(unittest.TestCase):
+    def test_front_blocked_uses_the_middle_columns_of_the_middle_row(self):
+        for v, blocked in ((0.7, True), (FRONT_BLOCK, True), (0.59, False)):
+            for col in (6, 7, 8, 9):
+                with self.subTest(v=v, col=col):
+                    row = [0.2] * 16
+                    row[col] = v
+                    self.assertIs(cues_from_grid(row_grid(row))['front_blocked'], blocked)
+
+    def test_front_blocked_ignores_other_columns_and_rows(self):
+        row = [0.2] * 16
+        for col in (0, 5, 10, 15):
+            row[col] = 3.0                      # 가운데 열 밖
+        g = row_grid(row)
+        self.assertIs(cues_from_grid(g)['front_blocked'], False)     # 다른 행의 5.0도 안 본다
+        self.assertEqual(FRONT_BLOCK, 0.6)
+
+    def test_side_open_is_one_minus_the_outer_median(self):
+        row = [0.2] * 4 + [1.0] * 8 + [1.3] * 4
+        cues = cues_from_grid(row_grid(row))
+        self.assertEqual(cues['side_open_left'], 0.8)
+        self.assertEqual(cues['side_open_right'], 0.0)             # 1 - 1.3은 0으로 자른다
+        self.assertIs(type(cues['front_blocked']), bool)
+        row = [0.0] * 3 + [0.9] + [0.5] * 8 + [0.3, 0.3, 0.9, 0.9]  # 중앙값은 이상치 하나에 안 흔들린다
+        cues = cues_from_grid(row_grid(row))
+        self.assertEqual(cues['side_open_left'], 1.0)
+        self.assertEqual(cues['side_open_right'], 0.4)
+
+    def test_side_open_is_rounded_to_three_places(self):
+        row = [0.123456] * 16
+        self.assertEqual(cues_from_grid(row_grid(row))['side_open_left'], 0.877)
+
+    def test_small_grids_do_not_raise(self):
+        cues = cues_from_grid([[0.1, 0.9, 0.5]])                   # 3x1: 가운데 열 1, 바깥 1열씩
+        self.assertEqual(cues, {'front_blocked': True, 'side_open_left': 0.9, 'side_open_right': 0.5})
+        for cols, rows in ((1, 1), (2, 2), (4, 3), (5, 4), (9, 9)):
+            with self.subTest(cols=cols, rows=rows):
+                cues = cues_from_grid([[0.3] * cols for _ in range(rows)])
+                self.assertEqual(set(cues), {'front_blocked', 'side_open_left', 'side_open_right'})
+                self.assertIs(cues['front_blocked'], False)
+
+
+class TestDepthCues(unittest.TestCase):
+    NOW = 5_000 * 1_000_000
+
+    def snap(self, age_ms=100, **over):
+        s = {'view': {'t_ns': self.NOW - int(age_ms * 1_000_000)}, 'front_blocked': True,
+             'side_open_left': 0.25, 'side_open_right': 0.75}
+        s.update(over)
+        return s
+
+    def none(self):
+        return {'front_blocked': None, 'side_open_left': None, 'side_open_right': None, 'front': None}
+
+    def test_fresh_values_are_passed_through(self):
+        self.assertEqual(depth_cues(self.snap(), self.NOW),
+                         {'front_blocked': True, 'side_open_left': 0.25, 'side_open_right': 0.75, 'front': None})   # grid가 없으면 front는 None
+        self.assertEqual(depth_cues(self.snap(age_ms=CUE_MAX_AGE_MS), self.NOW)['side_open_left'], 0.25)   # 1000 ms는 아직 신선
+        self.assertEqual(depth_cues(self.snap(front_blocked=False, side_open_left=1), self.NOW)['front_blocked'], False)
+        self.assertEqual(depth_cues(self.snap(side_open_left=1), self.NOW)['side_open_left'], 1)
+
+    def test_no_view_or_bad_view_is_all_none(self):
+        self.assertEqual(depth_cues({}, self.NOW), self.none())
+        for view in (None, [], 'x', {}, {'t_ns': None}, {'t_ns': 1.5e9}, {'t_ns': '1'}, {'t_ns': True}):
+            with self.subTest(view=view):
+                self.assertEqual(depth_cues(self.snap(view=view), self.NOW), self.none())
+
+    def test_stale_or_future_view_is_all_none(self):
+        self.assertEqual(depth_cues(self.snap(age_ms=CUE_MAX_AGE_MS + 1), self.NOW), self.none())
+        self.assertEqual(depth_cues(self.snap(age_ms=-CUE_FUTURE_TOL_MS - 1), self.NOW), self.none())
+        self.assertEqual(depth_cues(self.snap(age_ms=-80), self.NOW), self.none())
+        self.assertEqual(depth_cues(self.snap(age_ms=1500), self.NOW, max_age_ms=2000)['front_blocked'], True)
+
+    def test_a_view_slightly_in_the_future_is_still_fresh(self):
+        want = {'front_blocked': True, 'side_open_left': 0.25, 'side_open_right': 0.75, 'front': None}
+        for age_ms in (-1, -30, -CUE_FUTURE_TOL_MS):                        # 스냅샷이 틱의 now 뒤에 찍혔다
+            with self.subTest(age_ms=age_ms):
+                self.assertEqual(depth_cues(self.snap(age_ms=age_ms), self.NOW), want)
+
+    def test_missing_or_mistyped_keys_are_none_each(self):
+        s = self.snap()
+        del s['front_blocked']
+        self.assertEqual(depth_cues(s, self.NOW),
+                         {'front_blocked': None, 'side_open_left': 0.25, 'side_open_right': 0.75, 'front': None})
+        for bad in (1, 0, 'True', None):
+            self.assertIsNone(depth_cues(self.snap(front_blocked=bad), self.NOW)['front_blocked'])
+        for bad in (True, None, '0.5', float('nan'), float('inf')):
+            with self.subTest(bad=bad):
+                cues = depth_cues(self.snap(side_open_left=bad, side_open_right=bad), self.NOW)
+                self.assertIsNone(cues['side_open_left'])
+                self.assertIsNone(cues['side_open_right'])
+                self.assertIs(cues['front_blocked'], True)
+
+
+    def test_front_comes_from_the_fresh_view_grid(self):
+        grid = row_grid([0.2] * 6 + [0.45] + [0.2] * 9)
+        s = self.snap()
+        s['view']['grid'] = grid
+        self.assertEqual(depth_cues(s, self.NOW)['front'], 0.45)
+        s = self.snap(age_ms=CUE_MAX_AGE_MS + 1)
+        s['view']['grid'] = grid
+        self.assertEqual(depth_cues(s, self.NOW), self.none())             # 낡으면 front도 None
+        s = self.snap()
+        s['view']['grid'] = grid
+        del s['front_blocked']
+        self.assertEqual(depth_cues(s, self.NOW)['front'], 0.45)           # bb 키와 무관하다
+
+    def test_front_is_none_for_a_dict_shaped_grid(self):
+        s = self.snap()
+        s['view']['grid'] = {'a': 1}                                        # front_score가 KeyError를 던진다
+        self.assertIsNone(depth_cues(s, self.NOW)['front'])
+        self.assertIs(depth_cues(s, self.NOW)['front_blocked'], True)
+
+    def test_front_is_none_for_a_missing_or_bad_grid(self):
+        for grid in (None, [], [[]], 'x', [['a', 'b']], [[float('nan')] * 16], [[float('inf')] * 16]):
+            with self.subTest(grid=grid):
+                s = self.snap()
+                s['view']['grid'] = grid
+                self.assertIsNone(depth_cues(s, self.NOW)['front'])
+
+
 class TestStep(unittest.TestCase):
+    def test_step_writes_the_cues_with_the_view(self):
+        r = Rig()
+        r.source.put(1, t_ns=1_000_000_000)
+        r.dp.step()
+        view = r.bb.get('view')
+        want = cues_from_grid(view['grid'])
+        self.assertIs(want['front_blocked'], True)                  # left_far_disp: 오른쪽 절반이 가까워 가운데 열에 걸린다
+        self.assertGreater(want['side_open_left'], 0.5)             # 왼쪽이 멀다
+        self.assertEqual(want['side_open_right'], 0.0)
+        snap = r.bb.snapshot()
+        for key, value in want.items():
+            self.assertEqual(snap[key], value)
+        self.assertEqual(depth_cues(snap, 1_000_000_000 + 100_000_000), {**want, 'front': front_score(view['grid'])})
+        self.assertEqual(set(view), {'t_ns', 'frame_id', 'strips', 'grid', 'hfov_deg'})   # view 모양은 그대로
+        self.assertEqual(set(r.events[0][2]), {'frame_id', 'strips', 'ms'})               # 사건 data도 그대로
+
     def test_blackboard_format(self):
         r = Rig(hfov_deg=100.0)
         r.source.put(7, t_ns=12_345)
