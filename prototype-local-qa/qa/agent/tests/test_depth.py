@@ -1,16 +1,28 @@
 """perception.depth 단위 시험. torch 없이 돈다. 가짜 모델·가짜 소스·가짜 시계로 step()을 직접 부른다."""
 import ast
+import contextlib
 import inspect
+import json
+import os
+import subprocess
+import sys
 import threading
 import time
+import types
 import unittest
+from unittest import mock
 
 import numpy as np
+
+try:
+    import torch
+except ImportError:  # torch가 없으면 ViewPost 시험만 건너뛴다
+    torch = None
 
 from agent.contracts import Blackboard, Frame
 from agent.perception import depth
 from agent.perception.depth import (CUE_FUTURE_TOL_MS, CUE_MAX_AGE_MS, FRONT_BLOCK, FRONT_OPEN, GRID, DepthPerception, DepthUnavailable,
-                                    cues_from_grid, depth_cues, front_score, grid_from_disparity, input_size,
+                                    ViewPost, cues_from_grid, depth_cues, front_score, grid_from_disparity, input_size,
                                     strips_from_disparity)
 
 H, W = 100, 200
@@ -593,6 +605,329 @@ class TestNoEagerTorch(unittest.TestCase):
                 continue
             for n in names:
                 self.assertNotIn(n.split('.')[0], heavy, f'모듈 최상단에서 {n}을 가져온다')
+
+    def test_importing_depth_does_not_import_torch(self):
+        """agent.perception.depth를 가져오는 것만으로는 torch가 올라오지 않는다(새 프로세스에서 sys.modules를 본다)."""
+        qa_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        code = ('import sys; sys.path.insert(0, sys.argv[1]); import agent.perception.depth; '
+                'sys.exit(1 if "torch" in sys.modules or "transformers" in sys.modules else 0)')
+        done = subprocess.run([sys.executable, '-c', code, qa_root], capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+
+class FakeViewModel:
+    """infer_view만 있는 가짜 모델. infer는 불리면 안 된다. 받은 인자를 기록한다."""
+
+    def __init__(self, strips, grid):
+        self.strips = strips
+        self.grid = grid
+        self.view_calls = []
+        self.fail = None
+
+    def infer(self, image):
+        raise AssertionError('infer_view가 있으면 infer는 쓰지 않는다')
+
+    def infer_view(self, image, strips, cols, rows):
+        self.view_calls.append((image.shape, strips, cols, rows))
+        if self.fail is not None:
+            raise self.fail
+        return list(self.strips), [list(r) for r in self.grid]
+
+
+class TestStepInferView(unittest.TestCase):
+    def test_step_uses_infer_view_when_the_model_has_it(self):
+        grid = [[0.0] * 5 for _ in range(3)]
+        grid[1] = [0.0, 0.1, 0.9, 0.1, 0.0]           # 가운데 행 가운데 열이 가깝다
+        model = FakeViewModel([0.1, 0.2, 0.3, 0.4], grid)
+        r = Rig(model=model, strips=4, grid=(5, 3))
+        r.source.put(3, t_ns=5)
+        out = r.dp.step()
+        self.assertEqual(model.view_calls, [((H, W, 3), 4, 5, 3)])
+        view = r.bb.get('view')
+        self.assertEqual(out, view)
+        self.assertEqual(view['strips'], [0.1, 0.2, 0.3, 0.4])
+        self.assertEqual(view['grid'], grid)
+        self.assertEqual(set(view), {'t_ns', 'frame_id', 'strips', 'grid', 'hfov_deg'})
+        snap = r.bb.snapshot()
+        for key, value in cues_from_grid(grid).items():
+            self.assertEqual(snap[key], value)
+        self.assertIs(snap['front_blocked'], True)
+        self.assertEqual(r.dp.stats()['processed'], 1)
+
+    def test_infer_view_unavailable_turns_the_perception_off(self):
+        model = FakeViewModel([0.0], [[0.0]])
+        model.fail = DepthUnavailable('GPU 없음')
+        r = Rig(model=model, strips=1, grid=(1, 1))
+        r.source.put(1)
+        self.assertIsNone(r.dp.step())
+        self.assertFalse(r.dp.available)
+
+    def test_infer_view_error_is_counted_not_raised(self):
+        model = FakeViewModel([0.0], [[0.0]])
+        model.fail = RuntimeError('boom')
+        r = Rig(model=model, strips=1, grid=(1, 1))
+        r.source.put(1)
+        self.assertIsNone(r.dp.step())
+        self.assertTrue(r.dp.available)
+        self.assertEqual(r.dp.stats()['errors'], 1)
+        self.assertIsNone(r.bb.get('view'))
+
+    def test_step_keeps_the_infer_path_without_infer_view(self):
+        model = FakeModel()
+        self.assertFalse(hasattr(model, 'infer_view'))
+        r = Rig(model=model)
+        r.source.put(1)
+        r.dp.step()
+        self.assertEqual(model.calls, 1)
+        view = r.bb.get('view')
+        self.assertEqual(view['strips'], strips_from_disparity(left_far_disp()))
+        self.assertEqual(view['grid'], grid_from_disparity(left_far_disp()))
+
+
+def _post_cases():
+    """(이름, 2차원 배열) 목록. 모델 출력 크기·작고 홀수인 모양·NaN/inf·상수·전부 0·음수."""
+    rng = np.random.default_rng(1234)
+    cases = []
+    for h, w in ((308, 546), (60, 160), (13, 5), (7, 9), (1, 1), (1, 40), (40, 1), (28, 28), (14, 98), (100, 200)):
+        cases.append((f'random {h}x{w}', rng.random((h, w)) * 40.0 + 0.1))
+    base = rng.random((60, 160)) * 20.0 + 0.5
+    bad = base.copy()
+    bad[rng.random(bad.shape) < 0.05] = np.nan
+    bad[rng.random(bad.shape) < 0.03] = np.inf
+    bad[rng.random(bad.shape) < 0.03] = -np.inf
+    cases.append(('nan inf', bad))
+    cases.append(('all nan', np.full((30, 50), np.nan)))
+    cases.append(('constant', np.full((60, 160), 3.5)))
+    cases.append(('all zero (ref eps)', np.zeros((60, 160))))
+    cases.append(('negative', base - 12.0))
+    cases.append(('bottom zero, top large', np.vstack([np.full((50, 160), 30.0), np.zeros((10, 160))])))
+    cases.append(('left far right near', left_far_disp()))
+    ramp = np.tile(np.linspace(0.0, 25.0, 546), (308, 1))
+    cases.append(('ramp 308x546', ramp))
+    return cases
+
+
+@unittest.skipIf(torch is None, 'torch가 없다')
+class TestViewPost(unittest.TestCase):
+    """ViewPost(텐서 후처리)가 CPU 함수 strips_from_disparity·grid_from_disparity와 같은 값을 낸다. CPU torch로 돈다."""
+
+    def check(self, name, arr, strips=16, cols=16, rows=9, dtype=None):
+        arr = arr if dtype is None else arr.astype(dtype)
+        post = ViewPost(arr.shape[0], arr.shape[1], strips, cols, rows)
+        got_strips, got_grid = post(torch.from_numpy(np.ascontiguousarray(arr)))
+        want_strips = strips_from_disparity(arr, strips)
+        want_grid = grid_from_disparity(arr, cols, rows)
+        self.assertEqual(len(got_strips), strips, name)
+        self.assertEqual((len(got_grid), len(got_grid[0])), (rows, cols), name)
+        self.assertTrue(all(type(v) is float for v in got_strips), name)
+        self.assertEqual(got_strips, want_strips, name)
+        self.assertEqual(got_grid, want_grid, name)
+
+    def test_matches_the_cpu_functions_float64(self):
+        for name, arr in _post_cases():
+            with self.subTest(name):
+                self.check(name, arr)
+
+    def test_matches_the_cpu_functions_float32_like_the_model_output(self):
+        for name, arr in _post_cases():
+            with self.subTest(name):
+                self.check(name, arr, dtype=np.float32)
+
+    def test_other_strip_and_grid_sizes(self):
+        for name, arr in _post_cases()[:3]:
+            for strips, cols, rows in ((1, 1, 1), (5, 4, 3), (7, 16, 9), (20, 3, 12)):
+                with self.subTest(f'{name} {strips} {cols}x{rows}'):
+                    self.check(name, arr, strips, cols, rows)
+
+    def test_all_zero_uses_the_eps_reference(self):
+        post = ViewPost(30, 50, 4, 5, 3)
+        strips, grid = post(torch.zeros(30, 50))
+        self.assertEqual(strips, [1.0] * 4)             # q05 0, ref eps -> 1 - 0 = 1
+        self.assertEqual(grid, [[0.0] * 5] * 3)
+
+    def test_grid_is_clipped_and_rounded(self):
+        arr = np.full((60, 160), 0.001)
+        arr[:, :80] = 500.0                              # ref(가운데)는 작고 왼쪽은 아주 크다
+        arr[:, 70:90] = 0.001
+        _, grid = ViewPost(60, 160, 16, 16, 9)(torch.from_numpy(arr))
+        self.assertEqual(max(max(r) for r in grid), 10.0)
+        self.assertTrue(all(v == round(v, 3) for r in grid for v in r))
+
+    def test_zero_ref_raises_like_the_cpu_path(self):
+        arr = np.full((90, 160), -depth._EPS)            # ref = 중앙값 + _EPS = 정확히 0
+        with self.assertRaises(ZeroDivisionError):
+            strips_from_disparity(arr, 4)
+        with self.assertRaises(ValueError):
+            ViewPost(90, 160, 4, 5, 3)(torch.from_numpy(arr))
+
+    def test_wrong_shape_is_rejected(self):
+        with self.assertRaises(ValueError):
+            ViewPost(10, 10)(torch.zeros(10, 11))
+
+    def test_indices_are_put_on_the_device_once(self):
+        post = ViewPost(20, 30, 4, 5, 3)
+        post(torch.zeros(20, 30))
+        post(torch.ones(20, 30))
+        self.assertEqual(list(post._on), [torch.device('cpu')])
+
+
+class FakeTensor:
+    """모양만 가진 가짜 텐서. [0]·.float()는 자기 자신(또는 앞 차원을 뗀 것)을 낸다."""
+
+    def __init__(self, shape):
+        self.shape = tuple(shape)
+
+    def __getitem__(self, i):
+        return FakeTensor(self.shape[1:])
+
+    def float(self):
+        return self
+
+
+class FakeGraph:
+    def __init__(self):
+        self.replays = 0
+
+    def replay(self):
+        self.replays += 1
+
+
+class FakeStaticIn:
+    def __init__(self):
+        self.copies = 0
+
+    def copy_(self, x):
+        self.copies += 1
+
+
+class FakeHF:
+    """즉시 실행 경로의 모델. 호출 수를 센다."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self, pixel_values):
+        self.calls += 1
+        return types.SimpleNamespace(predicted_depth=FakeTensor((1,) + tuple(pixel_values.shape[2:])))
+
+
+class FakePost:
+    made = []
+
+    def __init__(self, h, w, strips, cols, rows):
+        self.key = (h, w, strips, cols, rows)
+        FakePost.made.append(self.key)
+
+    def __call__(self, d):
+        return ([0.0] * self.key[2], [[0.0] * self.key[3]] * self.key[4])
+
+
+class TestGraphLifecycle(unittest.TestCase):
+    """DepthModel의 CUDA 그래프 수명을 CUDA·torch 없이 시험한다. _preprocess·_capture·모델을 가짜로 바꾼다."""
+
+    def setUp(self):
+        FakePost.made = []
+        patcher = mock.patch.object(depth, 'ViewPost', FakePost)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def make(self, cuda_graph=True, capture_error=None):
+        m = depth.DepthModel(cuda_graph=cuda_graph)
+        m._torch = types.SimpleNamespace(inference_mode=contextlib.nullcontext)
+        m._model = FakeHF()
+        m._preprocess = lambda image: FakeTensor((1, 3) + tuple(image.shape[:2]))
+        m.captures = []
+
+        def capture(x):
+            m.captures.append(tuple(x.shape))
+            if capture_error is not None:
+                raise capture_error
+            m._graph, m._static_in, m._graph_shape = FakeGraph(), FakeStaticIn(), tuple(x.shape)
+            m._static_out = FakeTensor((1,) + tuple(x.shape[2:]))
+
+        m._capture = capture
+        return m
+
+    def run_view(self, m, h=28, w=42, strips=4, cols=5, rows=3):
+        return m.infer_view(np.zeros((h, w, 3), np.uint8), strips, cols, rows)
+
+    def test_capture_failure_falls_back_to_eager_for_good(self):
+        m = self.make(capture_error=RuntimeError('boom'))
+        self.assertIsNone(m.graph_active)                # 아직 돌지 않았다
+        strips, grid = self.run_view(m)
+        self.assertEqual((len(strips), len(grid), len(grid[0])), (4, 3, 5))
+        self.assertEqual(m._model.calls, 1)              # 같은 호출이 즉시 실행 결과를 낸다
+        self.assertEqual(m.graph_fallback_reason, 'RuntimeError: boom')
+        self.assertIs(m.graph_active, False)
+        self.assertIsNone(m._graph)
+        for _ in range(2):
+            self.run_view(m)
+        self.assertEqual(m.captures, [(1, 3, 28, 42)])   # 다시 잡지 않는다
+        self.assertEqual(m._model.calls, 3)
+
+    def test_same_shape_replays_and_new_shape_recaptures(self):
+        m = self.make()
+        self.run_view(m)
+        first = m._graph
+        self.assertIs(m.graph_active, True)
+        self.run_view(m)
+        self.run_view(m)
+        self.assertEqual(m.captures, [(1, 3, 28, 42)])
+        self.assertIs(m._graph, first)
+        self.assertEqual(first.replays, 3)
+        self.assertEqual(m._static_in.copies, 3)
+        self.assertEqual(m._model.calls, 0)              # 그래프가 도는 동안은 즉시 실행을 안 부른다
+        self.run_view(m, h=14, w=70)
+        self.assertEqual(m.captures, [(1, 3, 28, 42), (1, 3, 14, 70)])
+        self.assertIsNot(m._graph, first)
+        self.assertEqual(m._graph.replays, 1)
+        self.assertIsNone(m.graph_fallback_reason)
+
+    def test_cuda_graph_false_never_captures(self):
+        m = self.make(cuda_graph=False)
+        for _ in range(3):
+            self.run_view(m)
+        self.assertEqual(m.captures, [])
+        self.assertEqual(m._model.calls, 3)
+        self.assertIs(m.graph_active, False)
+        self.assertIsNone(m.graph_fallback_reason)
+
+    def test_infer_view_caches_view_post_per_key(self):
+        m = self.make(cuda_graph=False)
+        self.run_view(m)
+        self.run_view(m)
+        self.assertEqual(FakePost.made, [(28, 42, 4, 5, 3)])
+        self.run_view(m, h=14, w=70)
+        self.run_view(m, strips=8)
+        self.run_view(m, cols=6)
+        self.run_view(m, rows=2)
+        self.run_view(m)
+        self.assertEqual(FakePost.made, [(28, 42, 4, 5, 3), (14, 70, 4, 5, 3), (28, 42, 8, 5, 3),
+                                         (28, 42, 4, 6, 3), (28, 42, 4, 5, 2)])
+
+
+class TestGraphStats(unittest.TestCase):
+    def test_stats_report_the_graph_state_and_are_json_serialisable(self):
+        model = FakeViewModel([0.0], [[0.0]])
+        model.graph_active = True
+        model.graph_fallback_reason = None
+        r = Rig(model=model, strips=1, grid=(1, 1))
+        st = r.dp.stats()
+        self.assertIs(st['graph'], True)
+        self.assertIsNone(st['graph_fallback_reason'])
+        model.graph_active = False
+        model.graph_fallback_reason = 'RuntimeError: boom'
+        st = r.dp.stats()
+        self.assertIs(st['graph'], False)
+        self.assertEqual(st['graph_fallback_reason'], 'RuntimeError: boom')
+        json.dumps(st)
+
+    def test_stats_graph_is_none_when_the_model_has_no_such_attribute(self):
+        r = Rig()
+        st = r.dp.stats()
+        self.assertIsNone(st['graph'])
+        self.assertIsNone(st['graph_fallback_reason'])
+        json.dumps(st)
 
 
 if __name__ == '__main__':
