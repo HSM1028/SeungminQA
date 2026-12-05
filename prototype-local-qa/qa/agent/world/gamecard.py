@@ -795,6 +795,13 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                 pos(name, sec, k, False)
             if spec.get('combat') is None:
                 out.append(f'{w}.retreat: mission.combat이 필요함')
+            heal = sec.get('heal')
+            if heal is not None:
+                key = heal.get('key') if isinstance(heal, dict) else None
+                if not _text(key) or key in MOUSE_KEYS or key.lower() in ('enter', 'return'):
+                    out.append(f'{w}.retreat.heal.key: 마우스 키·enter가 아닌 비어 있지 않은 문자열이어야 함(필수)')
+                if isinstance(heal, dict) and 'max_taps' in heal:
+                    pos('retreat.heal', heal, 'max_taps', True)
         elif name == 'loop_heading':
             offsets = sec.get('offsets_deg')
             if 'offsets_deg' in sec and (not isinstance(offsets, list) or not offsets

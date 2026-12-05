@@ -251,7 +251,9 @@ class RetreatAgentLoopTest(unittest.TestCase):
     def test_draws_once_retreats_three_times_then_stands(self):
         agent, per_tick = self.run_agent(True, 200)
         sent = [i for tick in per_tick for i in tick]
-        self.assertEqual([(i.key, i.tag) for i in sent if i.kind == 'tap'], [('mouse_left', 'draw')])
+        self.assertEqual([(i.key, i.tag) for i in sent if i.kind == 'tap'],
+                         [('mouse_left', 'draw'), ('x', 'heal'), ('x', 'heal')])                       # 회복은 물러나기 시작 때 2번까지
+        self.assertEqual([d for s, k, d in self.events if k == 'heal_tap'], [{'n': 1}, {'n': 2}])
         self.assertEqual({i.tag for i in sent if i.kind == 'hold' and i.key == 'w'}, {'retreat'})      # 경로 달리기 없음
         self.assertFalse(any(i.tag in ('route', 'detour', 'sprint') for i in sent))
         ends = [d for s, k, d in self.events if k == 'retreat_end']

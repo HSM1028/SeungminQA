@@ -575,7 +575,8 @@ class MarkerDistCardTest(unittest.TestCase):
     # ---------------------------------------------------------- retreat
 
     def test_retreat_events_and_keys_registered(self):
-        for kind, keys in (('weapon_draw', 'ms'), ('retreat_start', 'n'), ('retreat_end', 'reason, ms'), ('combat_hold_timeout', 'ms')):
+        for kind, keys in (('weapon_draw', 'ms'), ('retreat_start', 'n'), ('retreat_end', 'reason, ms'), ('combat_hold_timeout', 'ms'),
+                           ('heal_tap', 'n')):
             with self.subTest(kind=kind):
                 self.assertIn(kind, EVENT_KINDS)
                 self.assertEqual(EVENT_DATA[kind], keys)
@@ -593,9 +594,26 @@ class MarkerDistCardTest(unittest.TestCase):
             with self.subTest(key=key, bad=bad):
                 self.assertProblem(card({'retreat': {key: bad}}), f'mission.retreat.{key}')
 
+    def test_retreat_heal_key_and_max_taps(self):
+        base = {'combat': {'fire_key': 'mouse_left'}}
+        ok = card({**base, 'retreat': {'heal': {'key': 'x'}}}, combat=COMBAT, enemy_marker=ENEMY_MARKER)
+        self.assertEqual(validate_card(ok), [])
+        for heal in ({'key': 'mouse_left'}, {'key': ''}, {'key': 'enter'}, {}, 'x'):
+            with self.subTest(heal=heal):
+                self.assertProblem(card({**base, 'retreat': {'heal': heal}}, combat=COMBAT, enemy_marker=ENEMY_MARKER),
+                                   'mission.retreat.heal.key')
+        for bad in (0, 1.5, 'x'):
+            with self.subTest(max_taps=bad):
+                self.assertProblem(card({**base, 'retreat': {'heal': {'key': 'x', 'max_taps': bad}}}, combat=COMBAT,
+                                        enemy_marker=ENEMY_MARKER), 'mission.retreat.heal.max_taps')
+
     def test_cyberpunk_card_retreats_in_combat(self):
         c = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
-        self.assertEqual(c.mission()['retreat'], {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000})
+        retreat = dict(c.mission()['retreat'])
+        heal = retreat.pop('heal')
+        self.assertEqual(retreat, {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000})
+        self.assertEqual((heal['key'], heal['max_taps']), ('x', 2))
+        self.assertIsNone(c.control('heal'))                                    # SLM 기준선 행동 목록에 끼지 않는다
         self.assertEqual(c.mission()['combat']['yield_ms'], 800)
         self.assertEqual(c.control('sprint')['key'], 'shift')
 

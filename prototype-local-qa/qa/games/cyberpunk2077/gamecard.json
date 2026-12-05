@@ -968,7 +968,7 @@
     "loop_heading": {"stall_ms": 75000, "stall_near_m": 100},
     "talk_hold": {"idle_ms": 20000, "max_ms": 180000},
     "damage": {"back_ms": 1500, "forward_ms": 2500, "refractory_ms": 6000},
-    "retreat": {"run_ms": 3500, "settle_ms": 1000, "max_retreats": 3, "hold_max_ms": 45000},
+    "retreat": {"run_ms": 3500, "settle_ms": 1000, "max_retreats": 3, "hold_max_ms": 45000, "heal": {"key": "x", "max_taps": 2, "note": "X 칸 회복 주사기(충전 2개). 회복량은 재지 않았다. 27차 체력 막대 빨간 비율은 HP 0에서도 0.22~0.34라 HP를 못 따른다"}},
     "combat": {
       "fire_key": "mouse_left",
       "yield_ms": 800
