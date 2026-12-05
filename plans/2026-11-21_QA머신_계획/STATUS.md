@@ -288,6 +288,7 @@
    - **56차 크래시 증거(오늘 첫 실제 게임 크래시, incident inc-0001 crash S1).** 엔진 자체 watchdog assert `Watchdog timeout! (120 seconds)`(engineWatchdog.cpp 224), isOom false, 게임 18.8시간 연속 실행, q110_voodoo 02_get_inside_the_mall, Coastview (-2385, -2136, 8). 154.1초에 게임 CPU 680→200%, GPU 32→0%(VRAM 5637 MB·handles 14800 평평, 누수 징후 없음), 154 s + 120 s = 22:24:21 크래시와 맞는다. 0.5초 전 153.65초에 hit_turn behind 돌기(마우스 -3249 단위)가 있었으나 인과는 모른다. 하네스 hang 탐지 163.0초(멈춤 뒤 약 9초), R0 session.md 101행에 inc-0001 새 후보로 나온다. Windows 응용 프로그램 오류 0건, TDR 없음. 덤프·로그 복사본과 요약은 노트 폴더 main-live-2/crash56/, 세이브는 `C:\QA_Backups6-12-05\CP2077_after56\`로 복사(193 파일, 원본과 같은 크기). 크래시 리포터 창은 보내지도 닫지도 않았다.
    - **갈매기표 놓침 고침 병합 `1d954ab`(lane-mission, 끝 5b4489d, lone_chevron region x 0.22~0.78·y 0.15~0.76). 전체 시험 4479 OK, l3 eval 0.9985·forbidden→gameplay 0. 게임이 꺼져 있어 실게임 확인은 재시작 뒤.**
    - **R9 병합 `9eecb72`(lane-route, 커밋 62cfe86, 목표 15 m 안 벽 훑기: 마커 기준 45·90·135° 후보를 깊이로 보고 트인 쪽으로 기존 걷기 키 2.5초, 새 키 없음). 전체 시험 4522 OK, l3 eval 0.9985·forbidden→gameplay 0. 실게임 확인은 재시작 뒤(route_scan_* 순서, 셔터 구멍 통과, hit_turn과 함께 동작).**
+   - **R7c 병합 `32d1f1d`(lane-route, 커밋 c6ff3d7, 감시 모드 막힘 1·2번째는 옆키 a·d 1.5초 뒤 경로 키로 복귀, 3번째에 stall로 끝, 새 키 없음). 전체 시험 4533 OK, l3 eval 0.9985·forbidden→gameplay 0. 실게임 확인은 재시작 뒤.**
    - **32차를 `92` §2 완료 기준에 대조(기준별 사실, 통과 주장 아님).** 세션 `20261205-103036`, summary.json·timeline 기준.
 
      | §2 항목 | 기준 | 32차 사실 |
