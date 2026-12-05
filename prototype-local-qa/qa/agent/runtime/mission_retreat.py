@@ -205,13 +205,16 @@ def tap_heal(ctx) -> Status:
 
 
 def retreat_ready(ctx) -> bool:
-    """전투 유지 중이고(combat_on) 해골이 안 보이고(enemy_seen 거짓, enemy_engageable 거짓), 물러나기가 도는 중이거나
-    프레임이 신선하고 이 전투의 물러나기가 max_retreats번 남았다."""
+    """전투 유지 중이고(combat_on) 해골이 안 보이고(enemy_seen 거짓, enemy_engageable 거짓), 이 전투에서 빠져나가기(mission_breakaway)를
+    하지 않았고, 물러나기가 도는 중이거나 프레임이 신선하고 이 전투의 물러나기가 max_retreats번 남았다."""
     spec = _spec(ctx)
     episode = _episode(ctx)
     if spec is None or episode is None or not combat_on(ctx) or enemy_engageable(ctx):
         return False
     if _signals(ctx).get('enemy_seen') is True:                # 보이는 적에게는 등을 돌리지 않는다(양보 중이면 선다)
+        return False
+    ba = ctx.bb.get('combat_breakaway')                         # 빠져나간 전투에서는 돌아서 적 쪽으로 달리지 않는다(G)
+    if isinstance(ba, dict) and ba.get('episode') == episode and ba.get('done'):
         return False
     state = _state(ctx, episode)
     return bool(state.get('running')) or (_frame_fresh(ctx) and state['retreats'] < spec['max_retreats'])
@@ -314,3 +317,5 @@ def register_retreat_leaves(registry: Any) -> None:
     registry.register_action('tap_heal', tap_heal, instant=True)
     registry.register_condition('retreat_ready', retreat_ready)
     registry.register_action('combat_retreat', CombatRetreat)
+    from agent.runtime.mission_breakaway import register_breakaway_leaves   # mission_breakaway가 이 모듈을 가져오므로 늦게 가져온다
+    register_breakaway_leaves(registry)

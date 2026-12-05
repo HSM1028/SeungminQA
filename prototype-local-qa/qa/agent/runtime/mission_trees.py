@@ -6,7 +6,9 @@ task_mission: 과제 가지(bb.goal.type == 'mission')의 본문. 할 일이 없
     끝나면 yield_ms 동안 조건이 거짓이라 이동(prompt·마커·route)이 돈다. 발사는 이 가지에서만 나온다.
   - 카드 mission.retreat이 있으면(mission.combat과 함께) 전투 가지 앞에 무기 꺼내기(weapon_draw_pending → draw_weapon: 전투마다
     fire_key 한 번)와 회복(heal이 있으면 heal_ready → tap_heal: 체력 숫자가 문턱 아래일 때, 못 읽으면 전투 시작 뒤 at_ms 시각에), 뒤에 물러나기(retreat_ready → combat_retreat: 겨눌 적이 없으면 180도 돌아 run_ms 달리고 다시 돌아 선다,
-    전투마다 max_retreats번)와 전투 중 제자리 서기(combat_on → noop)를 넣는다. 전투 신호가 켜진 동안 task_mission이 이겨
+    전투마다 max_retreats번)와 전투 중 제자리 서기(combat_on → noop)를 넣는다. retreat.breakaway가 있으면 회복 뒤·교전 앞에
+    빠져나가기(breakaway_ready → combat_breakaway: 같은 목표에서 전투 뒤 사망이 deaths번 이어진 뒤의 전투마다 180도 돌아 run_ms 달린다,
+    mission_breakaway)를 넣는다. 전투 신호가 켜진 동안 task_mission이 이겨
     route의 경로 달리기·우회가 돌지 않는다(27차 20261205-091606 253~256·258~260초에 무기를 넣은 채 적에게 달려가 죽었다).
   - 카드 mission.damage가 있으면 피해 반사(bb.damage_reflex.active, mission_damage.DamageReflex) 동안 뒤로 물러나(back_ms)
     150~180도 돌아서고 잠깐 선 뒤 걷는다(forward_ms). 반사는 전투 신호가 꺼졌을 때만 켜지니 전투 가지와 겹치지 않는다.
@@ -24,6 +26,7 @@ mission_dialog: dialog 부류의 기본 행동(카드 default_actions.dialog). �
 """
 from __future__ import annotations
 
+from agent.runtime.mission_breakaway import breakaway_ms
 from agent.runtime.mission_damage import TURN_MS, window_ms
 from agent.runtime.mission_retreat import retreat_ms
 from agent.runtime.trees import ROUTE_DETOUR_MS, act, cond, cooldown, guard, seq, subtree, timeout
@@ -51,6 +54,9 @@ def mission_library(card) -> dict[str, dict]:
             branches.append(guard('mission_draw', cond('weapon_draw_pending'), act('draw_weapon')))
             if 'heal' in spec['retreat']:                     # tap_heal은 늘 FAILURE라 뒤 가지를 끊지 않는다
                 branches.append(guard('mission_heal', cond('heal_ready'), act('tap_heal')))
+            if 'breakaway' in spec['retreat']:                # 교전보다 앞: 달리는 동안 해골이 보여도 서지 않는다
+                branches.append(guard('mission_breakaway', cond('breakaway_ready'),
+                                      timeout(breakaway_ms(spec['retreat']), act('combat_breakaway'))))
         branches.append(guard('mission_combat', cond('enemy_engageable'),
                               timeout(engage_ms + 500, act('engage_enemy'))))
         if 'retreat' in spec:

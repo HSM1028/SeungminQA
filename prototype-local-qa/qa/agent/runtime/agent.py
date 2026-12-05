@@ -28,6 +28,7 @@ from agent.runtime.mission_heading import LoopHeading, loop_heading_enabled
 from agent.runtime.mission_leaves import register_mission_leaves
 from agent.runtime.mission_steer import register_marker_leaves
 from agent.runtime.mission_monitor import MissionMonitor
+from agent.runtime.mission_breakaway import DeathStreak, breakaway_enabled
 from agent.runtime.mission_damage import DamageReflex, damage_reflex_enabled
 from agent.runtime.mission_talk import TalkHold, talk_hold_enabled
 from agent.runtime.mission_trees import mission_library
@@ -171,6 +172,8 @@ class Agent:
         self.talk_hold = TalkHold(card, emit) if talk_hold_enabled(card) else None
         # 전투가 아닌 gameplay에서 피해(화상 아이콘, 체력 막대 등장)를 입으면 잠깐 bb.damage_reflex를 켠다. mission.damage가 있을 때만
         self.damage_reflex = DamageReflex(card, emit) if damage_reflex_enabled(card) else None
+        # 같은 목표에서 전투 뒤 사망이 이어지면 bb.breakaway를 켠다(다음 전투부터 빠져나가기). mission.retreat.breakaway가 있을 때만
+        self.death_streak = DeathStreak(card, emit) if breakaway_enabled(card) else None
         self.slm = SlmBridge(advisor, card, emit, subtree_ok=self.subtrees.ok)
         # 지도(구조형 월드모델의 공간 부분). 게임 카드에 map이 있고 월드모델을 켰을 때만 만든다.
         # 자기 입력으로 자세를 추정하고, 다닌 곳을 노드와 방향 칸으로 남긴다. 틱 스레드만 만진다
@@ -401,6 +404,8 @@ class Agent:
             self.talk_hold.update(snap, now, self.bb)
         if self.damage_reflex is not None:
             self.damage_reflex.update(snap, now, self.bb)
+        if self.death_streak is not None:             # 감시자 뒤: 같은 틱의 bb.combat_since_ns·objective를 본다
+            self.death_streak.update(snap, now, self.bb)
         # heading을 먼저 돌린다: 같은 틱에 낸 유효한 heading 편향을 DistBias가 보고 양보한다(버려질 dist 편향·사건을 안 낸다)
         if self.loop_heading is not None:
             self.loop_heading.update(snap, now, self.bb, last_look_ns=getattr(self.actuator, 'last_look_ns', None))
@@ -488,6 +493,7 @@ class Agent:
             'mission': self.mission.stats() if self.mission is not None else None,
             'talk_hold': self.talk_hold.stats() if self.talk_hold is not None else None,
             'damage_reflex': self.damage_reflex.stats() if self.damage_reflex is not None else None,
+            'breakaway': self.death_streak.stats() if self.death_streak is not None else None,
             'dist_bias': self.dist_bias.stats() if self.dist_bias is not None else None,
             'loop_heading': self.loop_heading.stats() if self.loop_heading is not None else None,
         }

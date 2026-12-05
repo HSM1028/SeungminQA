@@ -67,6 +67,7 @@ EVENT_KINDS = frozenset({
     # 미션 행동(안내 누르기, 전투 감시, 전투 대응)
     'prompt_pressed', 'prompt_blocked', 'combat_start', 'combat_end', 'engage_start', 'engage_end',
     'talk_hold_start', 'talk_hold_end', 'damage_reflex_start', 'damage_reflex_end', 'weapon_draw', 'retreat_start', 'retreat_end', 'combat_hold_timeout', 'heal_tap',
+    'combat_death', 'breakaway_on', 'breakaway_off', 'breakaway_start', 'breakaway_end',
     # 거리 변화로 낸 route 편향(DistBias), 경로 끝 고리에서 낸 heading 편향(LoopHeading)
     'route_bias_set', 'loop_heading_set', 'loop_heading_result', 'loop_heading_retry', 'loop_heading_seek', 'loop_heading_unseen',
     'loop_heading_exhausted', 'loop_heading_rearm', 'loop_heading_stall',
@@ -141,6 +142,11 @@ EVENT_DATA = {
     'damage_reflex_end': 'reason, ms',                     # 피해 반사를 풀었다. reason done(창 끝)|combat(전투 신호)|left(gameplay가 아님)
     'weapon_draw': 'ms',                                   # draw_weapon(src bt)이 이 전투에서 무기 꺼내기 탭을 보냈다. ms는 전투 시작부터
     'retreat_start': 'n',                                  # combat_retreat(src bt)이 물러나기를 시작했다. n은 이 전투에서 몇 번째인지
+    'combat_death': 'n, objective',                        # DeathStreak(src mission): 전투 중이나 끝난 지 death_ms 안에 죽었다. n은 같은 목표에서 잇따른 진 전투 수
+    'breakaway_on': 'deaths, objective',                   # 진 전투가 deaths번 이어져 bb.breakaway.active를 켰다(다음 전투부터 빠져나가기)
+    'breakaway_off': 'reason, deaths',                     # 빠져나가기를 풀었다. reason objective(목표 문구 바뀜)|quiet(전투 없이 reset_ms)
+    'breakaway_start': 'n',                                # combat_breakaway(src bt)가 180도 돌아 달리기를 시작했다. n은 몇 번째 빠져나가기
+    'breakaway_end': 'reason, ms',                         # 빠져나가기가 끝났다. reason done|combat_off|refused|halted
     'retreat_end': 'reason, ms',                           # 물러나기가 끝났다. reason done|combat_off|refused|halted(앞 가지가 이김)
     'heal_tap': 'n',                                       # tap_heal: mission.retreat.heal.key를 탭했다(n: 이 전투에서 몇 번째, 최대 max_taps, ms: 전투 시작 뒤 ms, by: 'hp'(체력 숫자 문턱)|'time'(at_ms), hp: 그때 확정 체력|None)
     'combat_hold_timeout': 'ms',                           # MissionMonitor: 전투 신호가 켜진 채 해골을 ms 동안 못 봐(hold_max_ms) 전투 중 서기를 푼다
@@ -365,9 +371,9 @@ CARD_KEYS = {
         '"damage"?: {"back_ms"?: 기본 1500, "forward_ms"?: 기본 2500, "refractory_ms"?: 기본 6000} 전투 신호가 꺼진 gameplay에서 신호 burn_cue가 참이거나 '
         'hp_bar가 거짓에서 참으로 바뀌면 피해 반사(bb.damage_reflex)를 back_ms + 1000 + forward_ms 동안 켜고, 그동안 task_mission이 뒤로 물러나 '
         '150~180도 돌아서 걷는다. 전투 신호가 켜지면 풀고, 끝나면 refractory_ms 동안 다시 켜지 않는다(DamageReflex), '
-        '"retreat"?: {"run_ms"?: 기본 3500, "settle_ms"?: 기본 1000, "max_retreats"?: 정수 기본 3, "hold_max_ms"?: 기본 45000, "heal"?: {"key": 회복 키(마우스·enter 아님), "max_taps"?: 정수 기본 2, "at_ms"?: 양수 목록 기본 [1500, 3000], "tap_ms"?: 기본 150, "hp_frac"?: 0..1 기본 0.6, "min_gap_ms"?: 기본 2000}} 전투마다 처음 한 번 fire_key를 탭해 무기를 꺼내고, '
+        '"retreat"?: {"run_ms"?: 기본 3500, "settle_ms"?: 기본 1000, "max_retreats"?: 정수 기본 3, "hold_max_ms"?: 기본 45000, "heal"?: {"key": 회복 키(마우스·enter 아님), "max_taps"?: 정수 기본 2, "at_ms"?: 양수 목록 기본 [1500, 3000], "tap_ms"?: 기본 150, "hp_frac"?: 0..1 기본 0.6, "min_gap_ms"?: 기본 2000}, "breakaway"?: {"deaths"?: 정수 기본 2, "run_ms"?: 기본 10000, "reset_ms"?: 기본 120000, "death_ms"?: 기본 15000}} 전투마다 처음 한 번 fire_key를 탭해 무기를 꺼내고, '
         '전투 신호가 켜졌는데 해골이 안 보이면 180도 돌아 run_ms 달린 뒤 다시 돌아 settle_ms 선다(전투마다 max_retreats번). '
-        '그 밖의 전투 중에는 제자리에 서서 경로 달리기를 막되 해골을 못 본 채 hold_max_ms가 지나면 푼다. heal이 있으면 확정 체력(신호 hp)이 max_hp x hp_frac 이하일 때 회복 키를 tap_ms 탭하고(두 번째는 min_gap_ms 뒤 다시 문턱 아래로 떨어졌을 때), 체력을 못 읽으면 전투 신호가 켜진 뒤 at_ms 시각마다 탭한다(전투마다 max_taps번까지, mission_retreat)} '
+        '그 밖의 전투 중에는 제자리에 서서 경로 달리기를 막되 해골을 못 본 채 hold_max_ms가 지나면 푼다. heal이 있으면 확정 체력(신호 hp)이 max_hp x hp_frac 이하일 때 회복 키를 tap_ms 탭하고(두 번째는 min_gap_ms 뒤 다시 문턱 아래로 떨어졌을 때), 체력을 못 읽으면 전투 신호가 켜진 뒤 at_ms 시각마다 탭한다(전투마다 max_taps번까지, mission_retreat). breakaway가 있으면 같은 목표에서 전투 중이나 끝난 지 death_ms 안의 사망이 deaths번 이어진 뒤 전투마다 한 번 180도 돌아 run_ms 동안 forward + sprint로 달리고 돌아서지 않는다. 목표 문구가 바뀌거나 전투 없이 reset_ms가 지나면 푼다(mission_breakaway)} '
         '열 절 가운데 하나 이상 있어야 하고, 절이 없으면 그 기능은 꺼진다. 숫자는 모두 양수다(pitch_scale은 0만 아니면 된다). '
         'marker는 perception.quest_marker가, combat은 perception.enemy_marker와 perception.combat이, dist_bias는 perception.marker_dist가, '
         'loop_heading은 perception.marker_dist와 perception.quest_marker가, damage는 perception.combat과 perception.hp_bar·burn_cue 중 하나 이상이, '
