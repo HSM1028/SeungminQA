@@ -321,5 +321,55 @@ class RelocateTest(unittest.TestCase):
         self.assertEqual(rig.kinds('relocate_start')[-1]['key'], 'a')
 
 
+class ScanHoldTest(unittest.TestCase):
+    """12-05 Head R9(54차): route 벽 훑기 중(bb.route_scan_active True)이고 마지막 hit_turn 돌기 뒤 hold_ms 안이면 relocate는 시작하지 않는다."""
+
+    @staticmethod
+    def rig(hit=True, **bb) -> RelocateRig:
+        rig = RelocateRig(LCard(hit_turn={'hold_ms': 1500}, reticle_red={}) if hit else LCard())
+        rig.bb.set('combat_hit_turn', {'t_ns': 2000 * MS, 'deg': -118.0, 'frame_id': 1})
+        for k, v in bb.items():
+            rig.bb.set(k, v)
+        return rig
+
+    def test_scanning_inside_hold_ms_is_not_ready_and_outside_is(self):
+        rig = self.rig(route_scan_active=True)
+        rig.at(3000)                                           # 진척 없이 3000 ms, 돌기 뒤 1000 ms
+        self.assertFalse(rig.ready())
+        rig.at(3499)
+        self.assertFalse(rig.ready())
+        rig.at(3500)                                           # 돌기 뒤 1500 ms 정각: 원래대로
+        self.assertTrue(rig.ready())
+
+    def test_not_scanning_is_the_old_behaviour(self):
+        for bb in ({}, {'route_scan_active': False}, {'route_scan_active': 1}):
+            with self.subTest(bb=bb):
+                rig = self.rig(**bb)
+                rig.at(3000)
+                self.assertTrue(rig.ready())
+
+    def test_scan_until_in_the_past_is_not_scanning(self):
+        rig = self.rig(route_scan_active=True, route_scan_until_ns=3000 * MS - 1)
+        rig.at(3000)
+        self.assertTrue(rig.ready())
+        rig = self.rig(route_scan_active=True, route_scan_until_ns=3000 * MS)
+        rig.at(3000)
+        self.assertFalse(rig.ready())
+
+    def test_without_the_hit_turn_clause_there_is_no_gate(self):
+        rig = self.rig(hit=False, route_scan_active=True)
+        rig.at(3000)
+        self.assertTrue(rig.ready())
+
+    def test_a_running_relocation_is_not_stopped_by_the_gate(self):
+        rig = self.rig()
+        rig.at(3000)
+        rig.begin()
+        rig.observe(100, **NO_MARK)
+        rig.tick()
+        rig.bb.set('route_scan_active', True)
+        self.assertTrue(rig.ready())
+
+
 if __name__ == '__main__':
     unittest.main()

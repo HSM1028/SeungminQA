@@ -102,6 +102,11 @@ obs.t_ns(프레임을 찍은 시각, 숫자가 아니면 지금 시각)다. 마�
 않고 건너뛴다(돌기 전 낡은 호). 돌기 전에 시작한 연속은 돌기 뒤 첫 유효 관측에서 버리고 n=1·t0_ns를 새로 시작한다(호가 같은 부호로 이어져도 돌기 뒤 streak관측이 다시
 모이면 gap_ms 뒤 다시 돈다). mission_hitturn의 hit_turn_ready가 n이 카드 streak 이상이고 frame_id가 지금 관측이고 t0_ns가 마지막 돌기 뒤일 때만 돌게 한다.
 절이 없는 카드는 bb 키를 쓰지 않는다.
+U4c(12-05 Head, 53차 20261205-214350): bb.hit_dir_streak에 'behind_n'을 더한다: 같은 연속 안에서 |각|이 behind_deg(카드 hit_turn.behind_deg, 기본 145)를 넘은
+관측이 끊기지 않고 이어진 수(연속이 새로 시작하면 그 관측이 넘으면 1 아니면 0, 연속이 이어지는데 넘지 않으면 0, 연속이 끊기면 0).
+정면 대상 관측(같은 frame_id는 한 번만, hit_turn 절이 있을 때만): 믿음 부류가 gameplay이고 그 관측의 전투 신호 combat이 True 그 자체인 유효 프레임에서
+조준선 빨강(reticle_state 'red')·갈매기표(enemy_chevron True)·enemy_seen True 중 하나가 보이면 bb.combat_target_ns = 관측 시각(obs.t_ns, 숫자가 아니면 지금 시각).
+죽으면(믿음 부류 dead·상태 dying/death·체력 죽음) None으로 지운다. mission_hitturn의 hit_turn_ready가 target_ms(카드, 기본 1000) 안이면 돌지 않게 한다.
 """
 from __future__ import annotations
 
@@ -125,7 +130,8 @@ HP_GAP_MS = 300                                     # 0 읽기 사이가 이보�
 HIT_TURN_MIN_DEG = 60.0                             # 피격 방향 연속으로 세는 최소 각(mission_hitturn.DEFAULT_MIN_DEG와 같다)
 HIT_RECENT_KEEP = 8                                 # bb.hit_dir_streak.recent_ns에 남기는 최근 관측 시각 수(피격 방향 연속)
 HIT_BEHIND_DEG = 150.0                              # 앞 값·이번 값이 모두 이 이상이면 부호가 뒤집혀도 같은 등 뒤 호로 이어 센다(피격 방향 연속)
-HIT_TURN_SETTLE_MS = 100                            # 돌기 뒤 이만큼 안 찍힌 관측은 낡은 호다(mission_steer.LOOK_SETTLE_MS와 같다)
+HIT_BEHIND_CARD_DEG = 145.0                         # 카드 hit_turn.behind_deg 기본(mission_hitturn 설명 U4c: 바로 뒤 큰 돌기)
+HIT_TURN_SETTLE_MS = 100                           # 돌기 뒤 이만큼 안 찍힌 관측은 낡은 호다(mission_steer.LOOK_SETTLE_MS와 같다)
 STABLE_JITTER = 0.1
 """연달은 두 읽기를 같은 글자로 보는 편집거리 비율 상한. 같은 문구를 다시 읽은 OCR 흔들림은 이 안이다."""
 FAMILY_KEEP = 8
@@ -237,6 +243,10 @@ class MissionMonitor:
         hit_turn = combat_spec.get('hit_turn') if isinstance(combat_spec, Mapping) else None
         self._hit_min: Optional[float] = (          # 피격 방향 연속(U4b): 카드에 mission.combat.hit_turn 절이 있을 때만
             _num(hit_turn.get('min_deg'), HIT_TURN_MIN_DEG, 0.0) or HIT_TURN_MIN_DEG if isinstance(hit_turn, Mapping) else None)
+        self._behind_deg = (                        # 바로 뒤 연속(U4c): 연속 관측이 모두 이 각을 넘으면 behind_n이 센다
+            _num(hit_turn.get('behind_deg'), HIT_BEHIND_CARD_DEG, 0.0) or HIT_BEHIND_CARD_DEG if isinstance(hit_turn, Mapping) else None)
+        self._hit_behind_n = 0                      # 같은 연속 안에서 |각| > behind_deg로 이어진 관측 수
+        self._target_set = False                    # bb.combat_target_ns에 값을 쓴 적 있다(죽으면 지운다)
         self._hit_n = 0                             # 같은 부호 피격 방향 연속 관측 수
         self._hit_sign = 0
         self._hit_deg: Optional[float] = None       # 앞 관측의 피격 방향 각(연속일 때)
@@ -490,6 +500,7 @@ class MissionMonitor:
         self._hit_frame = frame_id if valid else None
         obs_ns = getattr(obs, 't_ns', None)
         t_ns = int(obs_ns) if isinstance(obs_ns, (int, float)) and not isinstance(obs_ns, bool) and math.isfinite(obs_ns) else now_ns
+        self._update_target(snap, signals, valid, t_ns, bb)
         turn = bb.get('combat_hit_turn')
         turned = turn.get('t_ns') if isinstance(turn, Mapping) else None
         if isinstance(turned, (int, float)) and not isinstance(turned, bool) and math.isfinite(turned):
@@ -499,26 +510,48 @@ class MissionMonitor:
             if self._hit_t0 is not None and self._hit_t0 <= boundary:   # 돌기 전에 시작한 연속은 버리고 새로 센다
                 self._hit_n, self._hit_sign, self._hit_t0, self._hit_deg = 0, 0, None, None
                 self._hit_recent = []
+                self._hit_behind_n = 0
         deg = signals.get('hit_direction_deg')
         finite = isinstance(deg, (int, float)) and not isinstance(deg, bool) and math.isfinite(deg)
         gameplay = getattr(snap.get('belief'), 'state_class', None) == 'gameplay'
         if valid and gameplay and signals.get('combat') is True and finite and abs(deg) > self._hit_min:
             sign = 1 if deg > 0 else -1
             behind = self._hit_deg is not None and abs(deg) >= HIT_BEHIND_DEG and abs(self._hit_deg) >= HIT_BEHIND_DEG
+            far = abs(deg) > self._behind_deg                 # 바로 뒤 큰 각(U4c): 이어진 관측이 모두 이 각을 넘어야 센다
             if self._hit_n > 0 and (sign == self._hit_sign or behind):
                 self._hit_n += 1
                 self._hit_sign = sign
                 self._hit_recent = [*self._hit_recent, t_ns][-HIT_RECENT_KEEP:]
+                self._hit_behind_n = self._hit_behind_n + 1 if far else 0
             else:
                 self._hit_n, self._hit_sign, self._hit_t0 = 1, sign, t_ns
                 self._hit_recent = [t_ns]
+                self._hit_behind_n = 1 if far else 0
             self._hit_deg = float(deg)
         else:
             self._hit_n, self._hit_sign, self._hit_t0, self._hit_deg = 0, 0, None, None
             self._hit_recent = []
+            self._hit_behind_n = 0
         bb.set('hit_dir_streak', {'n': self._hit_n, 'sign': self._hit_sign, 'deg': float(deg) if finite else None,
                                   'frame_id': frame_id, 't0_ns': self._hit_t0, 't_ns': t_ns,
-                                  'recent_ns': list(self._hit_recent)})
+                                  'recent_ns': list(self._hit_recent), 'behind_n': self._hit_behind_n})
+
+    def _update_target(self, snap: Mapping[str, Any], signals: Mapping, valid: bool, t_ns: int, bb) -> None:
+        """정면에 쏠 대상을 마지막으로 본 관측 시각 bb.combat_target_ns(모듈 설명 U4c). 전투 신호가 True인 gameplay의 유효 프레임에서
+        조준선 빨강·갈매기표·enemy_seen 중 하나가 보이면 그 관측 시각을 쓴다. 죽으면(믿음 부류 dead·상태 dying/death·체력 죽음) 지운다."""
+        belief = snap.get('belief')
+        if (self._dead or getattr(belief, 'state_class', None) == 'dead'
+                or getattr(belief, 'state', None) in ('dying', 'death')):
+            if self._target_set:
+                self._target_set = False
+                bb.set('combat_target_ns', None)
+            return
+        gameplay = getattr(belief, 'state_class', None) == 'gameplay'
+        if (valid and gameplay and signals.get('combat') is True
+                and (signals.get('reticle_state') == 'red' or signals.get('enemy_chevron') is True
+                     or signals.get('enemy_seen') is True)):
+            self._target_set = True
+            bb.set('combat_target_ns', t_ns)
 
     def _update_ammo(self, snap: Mapping[str, Any], obs, signals: Mapping, now_ns: int, bb) -> None:
         """탄약 읽기 확정(모듈 설명). 카드에 perception.ammo가 없으면 신호가 없어 bb 키를 건드리지 않는다."""

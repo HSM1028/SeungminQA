@@ -158,7 +158,7 @@ EVENT_DATA = {
     'fire_reticle_red': 'streak',                          # fire_reticle_red(src bt)가 조준선 빨강 연속 streak관측으로 쐈다(해골·갈매기표 없이도, 청록이면 쏘지 않는다). streak은 그때 빨강 연속 관측 수
     'weapon_switch': 'from, to, mag, reserve',             # switch_weapon(src bt)가 탄약 없음(0, 0) 확정 + 전투 중에 다음 슬롯 키를 탭했다(mission.weapon.switch). from·to는 키 이름("1"·"2"·"3"), mag·reserve는 그때 확정 탄약
     'reload': 'mag, reserve',                              # tap_reload(src bt)가 탄창 0·예비 > 0이고 게임 자동 재장전 대기가 지난 gameplay에서 mission.weapon.reload.key(r)를 탭했다. mag·reserve는 그때 확정 탄약
-    'hit_turn': 'deg, units',                              # turn_to_hit(src bt)가 피격 방향 호 쪽으로 가로로 돌았다(쏘지 않는다). deg는 호 각(정면 0, 시계 방향 +), units는 보낸 가로 마우스 단위 합
+    'hit_turn': 'deg, units, behind, gain',                # turn_to_hit(src bt)가 피격 방향 호 쪽으로 가로로 돌았다(쏘지 않는다). deg는 호 각(정면 0, 시계 방향 +), units는 보낸 가로 마우스 단위 합, behind는 바로 뒤(최근 streak관측이 모두 |각| > behind_deg, 곧 behind_n >= streak) 큰 돌기였는지(bool), gain은 쓴 배율(behind면 behind_gain)
     'cover_turn': 'yaw',                                   # turn_to_cover(src bt)가 갈매기표 없는 마름모(엄폐물 뒤 적) 쪽으로 돌았다. 쏘지 않는다
     'relocate_start': 'n, kind, key, bearing',             # combat_relocate(src bt)가 전투 중 진척 없이 stall_ms가 지나 자리를 옮기기 시작했다. kind strafe|advance, bearing은 마커 쪽으로 돈 각(안 돌았으면 0.0)
     'relocate_end': 'reason, ms, flipped',                 # 자리 옮기기가 끝났다. reason done|combat_off|refused|halted, flipped는 옆걸음이 막혀 반대쪽으로 바꿨다
@@ -410,11 +410,15 @@ CARD_KEYS = {
         '(신호 reticle_state, perception.enemy_marker.crosshair가 없으면 검증 오류)이 연속 streak관측이면 해골·갈매기표·마름모가 없어도 fire_key를 발사 간격마다 탭한다'
         '(fire_reticle_red, 사건 fire_reticle_red). 청록이면 쏘지 않고, 확정 체력이 0이거나 탄약이 비었거나 재장전을 기다리는 중이어도 쏘지 않는다 (mission())',
     'mission.combat.hit_turn':
-        '{"min_deg"?: 0 초과 180 미만 기본 60, "streak"?: 양의 정수 기본 2, "gap_ms"?: 양수 기본 2000, "hold_ms"?: 양수 기본 1200, "gain"?: 양수 기본 1.0, "note"?: 근거 글} '
+        '{"min_deg"?: 0 초과 180 미만 기본 60, "streak"?: 양의 정수 기본 2, "gap_ms"?: 양수 기본 2000, "hold_ms"?: 양수 기본 1200, "gain"?: 양수 기본 1.0, '
+        '"target_ms"?: 양수 기본 1000, "behind_deg"?: min_deg 초과 180 미만 기본 145, "behind_gain"?: 양수 기본 1.0, "scan_gap_ms"?: 양수 기본 6000, "note"?: 근거 글} '
         'mission.combat의 하위 절(있으면 켠다, 없으면 꺼짐). perception.hit_direction이 없으면 검증 오류. 전투 신호가 True인 gameplay에서 피격 방향 호(신호 hit_direction_deg, '
         '정면 0·시계 방향 +)가 |각| > min_deg로 같은 부호 연속 streak관측이면 그쪽으로 마우스로 가로만 돈다(각 x gain, 세로·발사 없음, turn_to_hit, 사건 hit_turn). '
         '돌기는 gap_ms에 한 번까지이고, 돈 뒤 hold_ms 동안은 자리 옮기기·물러나기·제자리 서기·경로로 돌아가지 않고 제자리에 선다(교전·갈매기표·조준선 빨강 발사는 그 사이에도 먼저). '
-        '연속을 이루는 관측은 마지막 돌기 뒤의 것이어야 한다. 체력 0·dying·게임 화면 밖·전투 꺼짐·물러나기·빠져나가기 중에는 돌지 않는다 (mission())',
+        '연속을 이루는 관측은 마지막 돌기 뒤의 것이어야 한다. 체력 0·dying·게임 화면 밖·전투 꺼짐·물러나기·빠져나가기 중에는 돌지 않는다. '
+        '최근 target_ms 안에 조준선 빨강·갈매기표·enemy_seen이 보였으면(정면에 쏠 대상이 있으면) 돌지 않는다. 최근 streak관측이 모두 |각| > behind_deg(바로 뒤)이면 gain 대신 '
+        'behind_gain으로 돈다. bb.route_scan_active가 True(route 벽 훑기 중)이면 돌기 간격을 scan_gap_ms로 하고 돈 뒤 서지 않으며(돌기를 마치면 훑기로 돌아간다) '
+        '마지막 돌기 뒤 hold_ms 안에는 자리 옮기기가 시작하지 않는다 (mission())',
     'mission.weapon':
         '{"switch"?: {"keys"?: "1"·"2"·"3" 가운데서만 고른 비어 있지 않은 중복 없는 목록 기본 ["1", "2", "3"], "wait_ms"?: 양수 기본 1500, "tap_ms"?: 양수 기본 80}, '
         '"reload"?: {"key"?: "r"만, "gap_ms"?: 양수 기본 3000, "tap_ms"?: 양수 기본 80, "mag_max"?: 0 이상 정수 기본 0}, "note"?: 근거 글} '

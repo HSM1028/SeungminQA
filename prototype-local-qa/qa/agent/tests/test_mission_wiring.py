@@ -147,8 +147,9 @@ class CyberpunkWiringTest(unittest.TestCase):
                                                                   trees.act('noop')))
         data = json.loads((GAMES / 'cyberpunk2077' / 'gamecard.json').read_text(encoding='utf-8'))
         clause = data['mission']['combat']['hit_turn']
-        self.assertEqual({k: clause[k] for k in ('min_deg', 'streak', 'gap_ms', 'hold_ms', 'gain')},
-                         {'min_deg': 60, 'streak': 2, 'gap_ms': 2000, 'hold_ms': 1200, 'gain': 0.5})
+        self.assertEqual({k: clause[k] for k in ('min_deg', 'streak', 'gap_ms', 'hold_ms', 'gain', 'target_ms', 'behind_deg', 'behind_gain', 'scan_gap_ms')},
+                         {'min_deg': 60, 'streak': 2, 'gap_ms': 4000, 'hold_ms': 1500, 'gain': 0.5, 'target_ms': 1000,
+                          'behind_deg': 145, 'behind_gain': 1.0, 'scan_gap_ms': 6000})   # 12-05 Head U4c, R9
         self.assertIn('45차', clause['note'])
         del data['mission']['combat']['hit_turn']
         lib = mission_library(GameCard.from_dict(data))
@@ -436,18 +437,19 @@ class CoverAgentLoopTest(unittest.TestCase):
 
 class HitTurnAgentLoopTest(unittest.TestCase):
     """Agent.tick 전체로 돈다. 12-05 Head U4b, 45차 20261205-201459: 해골이 잠깐 보인 뒤 사라지고 피격 방향 호가 등 뒤(-118도)에 계속 뜬다.
-    사이버펑크 카드 값(min_deg 60, streak 2, gap 2000 ms, hold 1200 ms)으로 한 번 돌고, 서 있는 동안 자리 옮기기·물러나기·경로가 돌지 않는다."""
+    사이버펑크 카드 값(min_deg 60, streak 2, gap 4000 ms, hold 1500 ms, target 1000 ms, behind 145도)으로 한 번 돌고, 서 있는 동안 자리 옮기기·물러나기·경로가 돌지 않는다.
+    12-05 Head U4c: 해골이 보인 뒤 1초는 돌지 않는다(해골이 k < 3에 보이면 약 1.2초째 틱부터 돈다)."""
 
     ARC_FROM = 5                                                              # 관측 번호: 이때부터 호가 -118도로 이어진다
 
-    def run_agent(self, ticks=80, deg=-118.0, hp_drop_k=None):
-        """deg는 호 각(숫자 또는 관측 번호 -> 각), hp_drop_k는 이 관측 번호부터 체력이 200 -> 150(새 피격)."""
+    def run_agent(self, ticks=80, deg=-118.0, hp_drop_k=None, skull_until=3, scan=False, scan_until=None):
+        """deg는 호 각(숫자 또는 관측 번호 -> 각), hp_drop_k는 이 관측 번호부터 체력이 200 -> 150(새 피격), skull_until은 이 관측 번호 전까지 해골이 보인다, scan이면 bb.route_scan_active가 True다(R9 훑기 중), scan_until이 있으면 bb.route_scan_until_ns로 쓴다."""
         state = {'k': 0}
 
         def fake(image):
             k = state['k']
             state['k'] += 1
-            skull = k < 3
+            skull = k < skull_until
             hp = 150 if hp_drop_k is not None and k >= hp_drop_k else 200
             return {'combat': True, 'enemy_seen': skull, 'enemy_count': int(skull), 'enemy_yaw': 0.0, 'enemy_pitch': 0.0,
                     'hp': hp, 'hp_read': hp, 'enemy_chevron': False, 'enemy_chevron_x': -1.0, 'enemy_chevron_y': -1.0,
@@ -465,6 +467,10 @@ class HitTurnAgentLoopTest(unittest.TestCase):
         agent = build_agent('cyberpunk2077', extra_signals=[fake], emit=emit)
         game, clock = agent.source, agent.clock
         for _ in range(ticks):
+            if scan:
+                agent.bb.set('route_scan_active', True)
+                if scan_until is not None:
+                    agent.bb.set('route_scan_until_ns', scan_until)
             n = len(game.intents)
             agent.tick()
             clock.advance(100)
@@ -482,28 +488,40 @@ class HitTurnAgentLoopTest(unittest.TestCase):
         self.assertGreaterEqual(len(turns), 1)
         k_turn, data = turns[0]
         self.assertGreaterEqual(k_turn, self.ARC_FROM + 1)                    # 연속 2관측이 있어야 돈다
-        self.assertEqual(data, {'deg': -118.0, 'units': look_units(card, -118.0 * 0.5)})   # 카드 gain 0.5(52차: 호 각은 방위의 약 2배)
+        self.assertEqual(data, {'deg': -118.0, 'units': look_units(card, -118.0 * 0.5), 'behind': False, 'gain': 0.5})   # 카드 gain 0.5(52차: 호 각은 방위의 약 2배)
         moves = [i for i in self.per_tick[k_turn] if i.kind == 'move']
         self.assertEqual(sum(i.dx for i in moves), data['units'])             # 가로만, 세로·발사 없음
         self.assertTrue(all(i.dy == 0 for i in moves))
         self.assertFalse([i for i in self.per_tick[k_turn] if i.key in MOUSE_KEYS])
-        self.assertEqual(len([1 for k, d in turns if k < k_turn + 20]), 1)    # 2초 미만에는 다시 돌지 않는다(정확히 2초째 틱은 gap이 지나 돈다)
+        self.assertEqual(len([1 for k, d in turns if k < k_turn + 40]), 1)    # 4초 미만에는 다시 돌지 않는다(정확히 4초째 틱은 gap이 지나 돈다)
         self.assertGreaterEqual(agent.bb.get('hit_dir_streak')['n'], 2)
         busy = ('relocate', 'retreat', 'route', 'detour', 'sprint', 'forward')
-        for k in range(k_turn + 1, k_turn + 12):                              # 돈 뒤 1.2초
+        for k in range(k_turn + 1, k_turn + 15):                              # 돈 뒤 1.5초(12-05 U4c: hold_ms 1200 -> 1500)
             self.assertEqual([i for i in self.per_tick[k] if i.tag in busy], [], k)
-        self.assertFalse(any(kind in ('relocate_start', 'retreat_start') and k_turn <= k <= k_turn + 11
+        self.assertFalse(any(kind in ('relocate_start', 'retreat_start') and k_turn <= k <= k_turn + 14
                              for k, kind, d in self.stamped))
+        starts = [k for k, kind, d in self.stamped if kind in ('relocate_start', 'retreat_start') and k > k_turn]
+        self.assertTrue(starts)                                                # 서기가 풀리면 자리 옮기기·물러나기가 다시 돈다(대조군)
+        self.assertGreaterEqual(starts[0], k_turn + 15)
+
+    def test_the_hold_blocks_relocation_for_1500_ms_after_the_turn_not_1200(self):
+        # 12-05 Head U4c: 53차에서 돌기와 자리 옮기기가 사격 시간을 먹었다. hit_hold 가지가 cover·retreat·relocate보다 앞이라 돈 뒤 1.5초는 막는다
+        self.run_agent()
+        k_turn = self.turns()[0][0]
+        relocate = [k for k, kind, d in self.stamped if kind == 'relocate_start']
+        self.assertFalse([k for k in relocate if k_turn <= k < k_turn + 15])
+        holds = [i for k in range(k_turn + 1, k_turn + 15) for i in self.per_tick[k]]
+        self.assertEqual([i for i in holds if i.tag in ('relocate', 'retreat')], [])
 
     def test_an_unbroken_arc_with_a_new_hit_turns_again_after_gap_ms_but_not_before(self):
         # 12-05 Main: 첫 돌기가 덜 돌았거나 공격자가 계속 등 뒤면 호가 -118도로 이어진다. 돌기 뒤 streak관측이 다시 모이고 2초가 지나고
         # 돌기 뒤 새 피격(체력 감소)이 있으면 다시 돈다
-        self.run_agent(hp_drop_k=15)
+        self.run_agent(hp_drop_k=15, ticks=100)
         turns = self.turns()
         self.assertGreaterEqual(len(turns), 2)
         (k1, _), (k2, _) = turns[0], turns[1]
-        self.assertGreaterEqual(k2 - k1, 20)                                  # 틱 100 ms, gap_ms 2000
-        self.assertLessEqual(k2 - k1, 24)                                     # 돌기 뒤 관측이 바로 다시 모여 gap이 끝나는 틱에 돈다
+        self.assertGreaterEqual(k2 - k1, 40)                                  # 틱 100 ms, gap_ms 4000(U4c: 2000 -> 4000)
+        # 둘째 돌기는 물러나기(k 42~88)가 끝난 뒤에 돈다(돌던 물러나기는 끊지 않는다)
 
     def test_an_unbroken_arc_without_a_new_hit_or_angle_change_turns_only_once(self):
         # 12-05 Main(리뷰 P2): 호가 화면에 고정돼 돌아도 같은 각으로 남으면 2초마다 빙빙 돌지 않는다
@@ -511,10 +529,42 @@ class HitTurnAgentLoopTest(unittest.TestCase):
         self.assertEqual(len(self.turns()), 1)
 
     def test_an_angle_change_of_30_degrees_turns_again_without_a_hit(self):
-        self.run_agent(deg=lambda k: -118.0 if k < 25 else 118.0)
+        self.run_agent(deg=lambda k: -118.0 if k < 55 else 118.0, ticks=100)    # 첫 돌기 뒤 gap 4초가 지나서 각이 바뀐다
         turns = self.turns()
         self.assertEqual(len(turns), 2)
         self.assertEqual(turns[1][1]['deg'], 118.0)
+
+    def test_a_target_in_front_blocks_the_turn(self):
+        # 12-05 Head U4c: 해골이 계속 보이면(정면에 쏠 대상) 호가 등 뒤에 떠 있어도 돌지 않는다. 해골이 사라진 뒤 1초가 지나야 돈다
+        self.run_agent(skull_until=80)
+        self.assertEqual(self.turns(), [])
+        self.run_agent(skull_until=20)                                        # 관측 19(1.9초)까지 해골: 약 2.9초째 틱부터 돈다
+        turns = self.turns()
+        self.assertEqual(len(turns), 1)
+        self.assertGreaterEqual(turns[0][0], 29)
+
+    def test_while_route_scanning_the_turn_is_followed_by_route_not_by_a_noop_stand(self):
+        # 12-05 Head R9(54차 20261205-215246): 전투 유지 상한(hold_max_ms 45초) 뒤에는 task_mission이 실패해 route가 도는데, 돈 뒤 서기(noop)가 route를 막았다.
+        # 훑기 중(bb.route_scan_active True)에는 서지 않아 돌기 바로 다음 틱부터 route가 걷는다. 훑기가 아니거나 기한(until)이 지났으면 1.5초 선다
+        arc = lambda k: -118.0 if (k // 70) % 2 == 0 else 118.0          # 70틱마다 각이 바뀌어(30도 넘게) 새 피격 없이도 다시 돈다
+        busy = ('route', 'detour', 'sprint', 'forward')
+
+        def after_last_turn(**kw):
+            self.run_agent(ticks=620, deg=arc, **kw)
+            k = [x for x, _ in self.turns() if x > 470][0]                # 45초(k 450) 뒤의 첫 돌기
+            return [[i for i in self.per_tick[kk] if i.tag in busy] for kk in range(k + 1, k + 15)]
+
+        self.assertTrue(all(after_last_turn(scan=True)))                  # 훑기 중: 돌기 뒤 매 틱 route가 걷는다
+        self.assertFalse(any(after_last_turn()))                           # 대조군: 훑기가 아니면 1.5초 선다
+        self.assertFalse(any(after_last_turn(scan=True, scan_until=0)))    # until이 지났으면 active여도 훑기가 아니다
+
+    def test_a_behind_arc_turns_big_with_gain_1(self):
+        # 12-05 Head U4c: 호가 |각| 145도 넘게 이어지면 0.5가 아니라 1.0으로 한 번 크게 돈다(52·53차: 140도 넘는 각은 호 각 변화가 회전의 약 1.3배)
+        self.run_agent(deg=-170.0)
+        turns = self.turns()
+        self.assertEqual(len(turns), 1)
+        card = game_files('cyberpunk2077')[0]
+        self.assertEqual(turns[0][1], {'deg': -170.0, 'units': look_units(card, -170.0), 'behind': True, 'gain': 1.0})
 
     def test_a_sign_flip_near_180_still_turns_once(self):
         # 12-05 Main(리뷰 P1): 공격자가 바로 뒤라 호가 179 / -179로 번갈아 읽혀도 한 번 돈다(마지막 값 쪽으로)
@@ -522,6 +572,7 @@ class HitTurnAgentLoopTest(unittest.TestCase):
         turns = self.turns()
         self.assertEqual(len(turns), 1)
         self.assertEqual(abs(turns[0][1]['deg']), 179.0)
+        self.assertTrue(turns[0][1]['behind'])                                # 부호가 뒤집혀도 바로 뒤 연속이다
 
     def test_no_turn_without_two_observations_or_for_a_small_angle(self):
         agent = self.run_agent(deg=-40.0)                                      # 호가 60도 안쪽(앞쪽 옆)이다
