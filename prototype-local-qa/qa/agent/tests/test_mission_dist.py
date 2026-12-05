@@ -208,6 +208,65 @@ class DistBiasTest(unittest.TestCase):
         self.hold(600, 10000)                         # 15초 지남
         self.assertEqual(len(self.events), 2)
 
+    def test_waypoint_jump_moves_the_reference_without_a_turn(self):
+        # 12-05 Head: 'Enter the mall.' 첫 경유 지점(10~15 M) 뒤 마커가 하역장 안 100~125 M로 옮겨 간다. 멀어짐이 아니다
+        for m in (40, 30, 15, 10):
+            self.tick(m)
+        self.events.clear()
+        self.hold(125, 10000)
+        self.assertEqual([e[2]['reason'] for e in self.events], [])
+        self.assertEqual((self.bias.stats()['ref_m'], self.bias.stats()['waypoint_jumps']), (125, 1))
+        self.setUp()
+        self.tick(25)                                   # 2 Hz 읽기가 10~15 M를 놓쳤다(37차 200.6초: 20 M 뒤 125 M)
+        self.hold(125, 5000)
+        self.assertEqual(self.events, [])
+        self.tick(100)                                  # 새 기준 125에서 25 줄면 keep
+        self.assertEqual([(e[2]['reason'], e[2]['m'], e[2]['ref_m']) for e in self.events], [('closer', 100, 125)])
+
+    def test_jump_rule_needs_a_near_last_value_and_a_big_new_value(self):
+        for name, before, after in (('from 60 M', 60, 125), ('to 75 M', 10, 75)):
+            with self.subTest(name):
+                self.setUp()
+                self.tick(before)
+                self.hold(after, 4000)
+                self.assertEqual([e[2]['reason'] for e in self.events], ['farther'])
+                self.assertEqual(self.bias.stats()['waypoint_jumps'], 0)
+
+    def test_jump_seen_after_a_gap_without_route_still_counts(self):
+        self.tick(10)
+        self.hold(10, 1000, route=False)                # 경유 지점에서 경로가 안 보인 사이 마커가 옮겨 갔다
+        self.hold(125, 5000)
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.bias.stats()['waypoint_jumps'], 1)
+
+    def test_jump_boundaries_objective_change_and_long_gap(self):
+        cases = (('50 -> 80 jump', [(50, 100), (80, 4000)], [], 1),
+                 ('51 -> 125 not', [(51, 100), (125, 4000)], ['farther'], 0),
+                 ('50 -> 79 not', [(50, 100), (79, 4000)], ['farther'], 0))
+        for name, steps, reasons, jumps in cases:
+            with self.subTest(name):
+                self.setUp()
+                for m, ms in steps:
+                    self.hold(m, ms)
+                self.assertEqual([e[2]['reason'] for e in self.events], reasons)
+                self.assertEqual(self.bias.stats()['waypoint_jumps'], jumps)
+        self.setUp()
+        self.tick(10, objective='A')
+        self.hold(125, 4000, objective='B')             # 목표가 바뀌면 처음 값으로 다시 잡는다
+        self.assertEqual((self.events, self.bias.stats()['waypoint_jumps']), ([], 0))
+        self.setUp()
+        self.tick(10)
+        self.hold(10, 16000, combat=True)               # 전투로 16초 쉬었다: 그 사이 걸어서 멀어질 수 있다
+        self.hold(125, 4000)
+        self.assertEqual([e[2]['reason'] for e in self.events], ['farther'])
+        self.assertEqual(self.bias.stats()['waypoint_jumps'], 0)
+
+    def test_gradual_walk_away_still_turns(self):
+        for m in (60, 70, 80, 90, 100):                 # 32차 20261205-103036 922~932초: 10 M씩 멀어졌다
+            self.hold(m, 3000)
+        self.assertEqual([(e[2]['reason'], e[2]['m'], e[2]['ref_m']) for e in self.events], [('farther', 100, 60)])   # 실행 기록과 같다
+        self.assertEqual(self.bias.stats()['waypoint_jumps'], 0)
+
     def test_alternating_values_never_turn(self):
         self.tick(500)
         for i in range(100):                          # 10초 동안 매 틱 500/525
