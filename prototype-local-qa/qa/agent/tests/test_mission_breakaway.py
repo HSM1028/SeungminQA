@@ -664,6 +664,19 @@ class BreakawayLeafTest(unittest.TestCase):
         self.assertEqual(rig.kinds('breakaway_end')[-1]['reason'], 'objective')
 
 
+class FireHoldTest(unittest.TestCase):
+    def test_start_releases_a_running_fire_hold(self):
+        rig = BaRig(deaths=0, run_ms=2000)
+        rig.bb.set('breakaway', {'active': False, 'deaths': 1, 'objective': MALL, 'objective_deaths': 1})
+        rig.see(100)
+        rig.bb.set('fire_hold', {'active': True, 'key': 'mouse_left', 't0_ns': 0, 'ms': 270, 'owner': None, 'end_ns': None})
+        rig.sent.clear()
+        CombatBreakaway().start(rig.make_ctx())
+        self.assertIn(('release', 'mouse_left', 'fire'), [(i.kind, i.key, i.tag) for i in rig.sent])
+        self.assertEqual(rig.kinds('fire_hold')[-1]['reason'], 'breakaway')
+        self.assertFalse(rig.bb.get('fire_hold')['active'])
+
+
 class TaskMissionTreeTest(unittest.TestCase):
     """실제 task_mission 트리: 돌파는 교전·물러나기·자리 옮기기보다 앞이다. 전투 시작 0 ms, 무기는 이미 꺼냈다."""
 

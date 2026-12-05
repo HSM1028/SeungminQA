@@ -71,7 +71,7 @@ EVENT_KINDS = frozenset({
     'talk_hold_start', 'talk_hold_end', 'damage_reflex_start', 'damage_reflex_end', 'weapon_draw', 'retreat_start', 'retreat_end', 'combat_hold_timeout', 'heal_tap',
     'combat_death', 'breakaway_on', 'breakaway_off', 'breakaway_start', 'breakaway_end',
     'stealth_on', 'stealth_off', 'crouch_tap', 'crouch_skip', 'cover_turn', 'fire_chevron', 'relocate_start', 'relocate_end',
-    'fire_reticle_red', 'hit_turn', 'weapon_switch', 'reload', 'crouch_on', 'crouch_off',
+    'fire_reticle_red', 'hit_turn', 'weapon_switch', 'reload', 'crouch_on', 'crouch_off', 'fire_hold',
     # 거리 변화로 낸 route 편향(DistBias), 경로 끝 고리에서 낸 heading 편향(LoopHeading)
     'route_bias_set', 'loop_heading_set', 'loop_heading_result', 'loop_heading_retry', 'loop_heading_seek', 'loop_heading_unseen',
     'loop_heading_exhausted', 'loop_heading_rearm', 'loop_heading_stall',
@@ -167,6 +167,7 @@ EVENT_DATA = {
     'crouch_tap': 'life, ms, objective, reason, stance',   # tap_crouch(src bt)가 mission.stealth.key를 탭했다. reason first(목숨의 첫 탭)|restore(서기가 이어져 복구), stance는 그때 확정 자세. life는 은신 중 몇 번째 목숨, ms는 그 목숨 gameplay 시작부터
     'fire_chevron': 'x, y, w, h, ring, yaw, pitch, reticle',       # engage_chevron(src bt)이 고립 갈매기표를 보고 쐈다. x·y 0..1, w·h px, ring 고리 빨강 비율, reticle 발사 틱의 조준선 색(없으면 'none')
     'fire_reticle_red': 'streak',                          # fire_reticle_red(src bt)가 조준선 빨강 연속 streak관측으로 쐈다(해골·갈매기표 없이도, 청록이면 쏘지 않는다). streak은 그때 빨강 연속 관측 수
+    'fire_hold': 'ms, reason',                             # 발사 키 누르고 있기(mission.combat.fire_hold)를 놓았다(src bt). ms는 실제 누른 시간, reason combat_off|not_gameplay|dead|ammo_empty|cyan|unknown|lost|max|engage_end|breakaway(경로 쪽 돌파 시작)
     'weapon_switch': 'from, to, mag, reserve',             # switch_weapon(src bt)가 탄약 없음(0, 0) 확정 + 전투 중에 다음 슬롯 키를 탭했다(mission.weapon.switch). from·to는 키 이름("1"·"2"·"3"), mag·reserve는 그때 확정 탄약
     'reload': 'mag, reserve',                              # tap_reload(src bt)가 탄창 0·예비 > 0이고 게임 자동 재장전 대기가 지난 gameplay에서 mission.weapon.reload.key(r)를 탭했다. mag·reserve는 그때 확정 탄약
     'hit_turn': 'deg, units, behind, gain',                # turn_to_hit(src bt)가 피격 방향 호 쪽으로 가로로 돌았다(쏘지 않는다). deg는 호 각(정면 0, 시계 방향 +), units는 보낸 가로 마우스 단위 합, behind는 바로 뒤(최근 streak관측이 모두 |각| > behind_deg, 곧 behind_n >= streak) 큰 돌기였는지(bool), gain은 쓴 배율(behind면 behind_gain)
@@ -442,6 +443,11 @@ CARD_KEYS = {
         '{"streak"?: 양의 정수 기본 2, "note"?: 근거 글} mission.combat의 하위 절(있으면 켠다, 없으면 꺼짐). 전투 신호가 True인 gameplay에서 조준선 빨강'
         '(신호 reticle_state, perception.enemy_marker.crosshair가 없으면 검증 오류)이 연속 streak관측이면 해골·갈매기표·마름모가 없어도 fire_key를 발사 간격마다 탭한다'
         '(fire_reticle_red, 사건 fire_reticle_red). 청록이면 쏘지 않고, 확정 체력이 0이거나 탄약이 비었거나 재장전을 기다리는 중이어도 쏘지 않는다 (mission())',
+    'mission.combat.fire_hold':
+        '{"ms"?: 100..280 기본 270, "gap_ms"?: 양수 기본 150, "note"?: 근거 글} mission.combat의 하위 절(있으면 켠다, 없으면 단발 탭만). 전투 신호가 True인 '
+        'gameplay에서 체력·탄약 문이 열리고 조준선 빨강(신호 reticle_state)이 연속 2관측이면 교전 잎과 조준선 빨강 발사가 단발 탭 대신 fire_key를 ms 동안 '
+        '누르고(다시 보내 늘리지 않는다), 마지막 누름 뒤 gap_ms가 지나야 다시 누른다. 빨강이 모자라면 교전 잎은 단발 탭을 그대로 한다. 전투 꺼짐·게임 화면 밖·'
+        '죽음·탄약 없음·청록·모름·(교전 잎 누름의) 표적 없음·ms 경과·교전 끝이면 놓는다(fire_hold_guard, 사건 fire_hold) (mission())',
     'mission.combat.hit_turn':
         '{"min_deg"?: 0 초과 180 미만 기본 60, "streak"?: 양의 정수 기본 2, "gap_ms"?: 양수 기본 2000, "hold_ms"?: 양수 기본 1200, "gain"?: 양수 기본 1.0, '
         '"target_ms"?: 양수 기본 1000, "behind_deg"?: min_deg 초과 180 미만 기본 145, "behind_gain"?: 양수 기본 1.0, "scan_gap_ms"?: 양수 기본 6000, "note"?: 근거 글} '
@@ -513,9 +519,14 @@ CARD_KEYS = {
         '없으면 None)를 낸다(hit_direction()). 반지름·개수는 ref_width 폭 기준',
     'perception.ammo':
         '{"template": 숫자 템플릿 띠(0..9, 12x19 px씩), "rect"?: 비율 사각형 기본 screen.hud_rois.ammo, "ref_width"?: 기본 1280, "cyan"?: [G 하한, B 하한, G-R 하한] 기본 [110, 110, 40], '
-        '"glyph_h"?: [최소, 최대] 기본 [14, 26], "glyph_w"?: [최소, 최대] 기본 [3, 18], "match_min"?: 0..1 기본 0.7, "margin"?: 0..1 기본 0.02, "low_total"?: 정수 기본 10} '
-        '탄약 HUD(사이버펑크 오른쪽 아래 청록 탄창 | 예비 세 자리 두 묶음)를 숫자 템플릿으로 읽어 신호 ammo_mag·ammo_reserve·ammo_empty(둘 다 0)·ammo_low(합 <= low_total)를 낸다 '
-        '(ammo()). 못 읽으면 넷 다 None. mission.combat이 빈 총이면 쏘지 않는 근거로 쓴다',
+        '"glyph_h"?: [최소, 최대] 기본 [14, 26], "glyph_w"?: [최소, 최대] 기본 [3, 18], "match_min"?: 0..1 기본 0.7, "margin"?: 0..1 기본 0.02, "low_total"?: 정수 기본 10, '
+        '"red_template": 빨간 숫자 템플릿 띠(같은 꼴, 필수), "red"?:[R 하한, R-G 하한, R-B 하한](초과) 기본 [170, 100, 90], '
+        '"red_glyph_h"?: [최소, 최대] 기본 [11, 24], "red_glyph_w"?: [최소, 최대] 기본 [3, 16], "red_margin"?: 0..1 기본 0.04, '
+        '"red_gap"?: 청록 끝과 첫 빨간 숫자 사이 상한 px 정수 기본 20, "red_inner"?: 빨간 숫자 사이 상한 px 정수 기본 8} '
+        '탄약 HUD(사이버펑크 오른쪽 아래: 청록 세 자리 탄창, 두 자루면 왼 | 오른 두 묶음, 그 오른쪽 빨간 네 자리 예비)를 숫자 템플릿으로 읽어 신호 ammo_mag(두 자루면 합)·ammo_reserve(빨간 예비)·'
+        'ammo_empty(둘 다 0)·ammo_low(합 <= low_total)·ammo_mag_left·ammo_mag_right(두 자루 꼴만)를 낸다 '
+        '(ammo()). 못 읽으면(빨간 예비만 못 읽어도) 여섯 다 None. 한 자루 꼴의 탄창 0·예비 0도 여섯 다 None(숨은 다른 자루의 탄을 알 수 없어 빈 총으로 확정하지 않는다). '
+        'mission.combat이 빈 총이면 쏘지 않는 근거로 쓴다',
     'perception.burn_cue':
         'perception.prompt_cue와 같은 꼴. 화상 상태 아이콘(사이버펑크: 체력 막대 오른쪽 청록 불꽃)을 찾아 신호 burn_cue·burn_cue_score·'
         'burn_cue_deny를 낸다 (burn_cue()). mission.damage가 피해 근거로 쓴다',
@@ -579,7 +590,8 @@ class Observation:
                hp_read(int|None, 이번 프레임 읽기)·hp(int|None, 확정 체력)·hp_frac(hp/max_hp|None)  카드에 perception.hp_number가 있을 때만,
                stance_read·stance('stand'|'crouch'|None, 자세 아이콘)  카드에 perception.stance가 있을 때만,
                hit_direction_deg(float|None, 피격 방향 호. 정면 0, 시계 방향 +, -180..180)  카드에 perception.hit_direction이 있을 때만,
-               ammo_mag·ammo_reserve(int|None, 탄창·예비)·ammo_empty(bool|None, 둘 다 0)·ammo_low(bool|None, 합 <= low_total. 못 읽으면 넷 다 None)  카드에 perception.ammo가 있을 때만,
+               ammo_mag(int|None, 탄창. 두 자루면 합)·ammo_reserve(int|None, 빨간 예비)·ammo_empty(bool|None, 둘 다 0)·ammo_low(bool|None, 합 <= low_total)·
+               ammo_mag_left·ammo_mag_right(int|None, 두 자루 꼴의 각 탄창. 한 자루면 None. 못 읽으면 여섯 다 None)  카드에 perception.ammo가 있을 때만,
                self_motion(0..1, 카드에 perception.motion_roi가 있을 때만. 미니맵·HUD 같은 가림 영역을 뺀
                화면 변화다. 막힘·부딪힘·진행 판정은 이 값이 있으면 motion보다 먼저 쓴다).
     landmarks  {kind: {'u','v','area','width'}}. 화면에서 찾은 색 단서. u는 오른쪽이 +, v는 아래가 +(-1..1),

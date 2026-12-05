@@ -2531,9 +2531,9 @@ class ReticleRedTest(unittest.TestCase):
         self.assertTrue(self.ready(rig))
         status, sent = self.fire(rig)
         self.assertIs(status, S)
-        self.assertEqual([(i.kind, i.key, i.ms, i.tag) for i in sent], [('tap', 'mouse_left', 80, 'fire')])
+        self.assertEqual([(i.kind, i.key, i.ms, i.tag) for i in sent], [('hold', 'mouse_left', 270, 'fire')])   # U10: 카드 fire_hold
         self.assertEqual(rig.kinds('fire_reticle_red'), [('bt', 'fire_reticle_red', {'streak': 2})])
-        self.look(rig, dt_ms=100, state='gameplay')                            # 카드 발사 간격 250 ms 안
+        self.look(rig, dt_ms=100, state='gameplay')                            # 누르는 동안
         self.assertEqual(self.fire(rig), (S, []))
         for label, kw in (('dying', {'state': 'dying'}), ('cyan', {'state': 'gameplay', 'reticle_state': 'cyan'}),
                           ('combat off', {'state': 'gameplay', 'combat': False}),

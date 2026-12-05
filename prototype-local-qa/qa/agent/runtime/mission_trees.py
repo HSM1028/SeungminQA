@@ -1,6 +1,8 @@
 """미션 서브트리. 카드의 mission 절로 만든다(core_library와 같은 방식).
 
 task_mission: 과제 가지(bb.goal.type == 'mission')의 본문. 할 일이 없으면 FAILURE라 루트가 route·기본 진행으로 넘어간다.
+  - 카드 mission.combat.fire_hold가 있으면 맨 앞에 발사 누름 감시(fire_hold_enabled → fire_hold_guard, mission_firehold, 12-06 Head U10: 누르는 중이면
+    놓을 이유를 매 틱 보고 놓는다)를 넣는다. 늘 FAILURE다.
   - 교전이 못 되돌린 세로 회전이 남았고 지금 되돌려도 되면(pitch_restore_pending) 되돌린다(restore_pitch). 전투 가지보다 앞이다.
   - 전투 신호가 켜져 있고 적 해골 표시가 보이면(enemy_engageable) 잠깐 서서 겨누고 쏜다(engage_enemy, 최대 engage_ms).
     끝나면 yield_ms 동안 조건이 거짓이라 이동(prompt·마커·route)이 돈다. 발사는 이 가지에서만 나온다.
@@ -86,6 +88,9 @@ def mission_library(card) -> dict[str, dict]:
         return {}
     branches = []
     weapon = _weapon_branches(spec)
+    combat = spec.get('combat')
+    if isinstance(combat, dict) and isinstance(combat.get('fire_hold'), dict):   # 발사 누름 감시(U10): 어느 가지보다 앞, 늘 FAILURE
+        branches.append(guard('mission_fire_hold', cond('fire_hold_enabled'), act('fire_hold_guard')))
     if 'stealth' in spec:                                     # tap_crouch는 늘 FAILURE라 뒤 가지(경로 따라가기)를 끊지 않는다
         branches.append(guard('mission_crouch', cond('crouch_due'), act('tap_crouch')))
     if 'combat' not in spec:                                  # 재장전은 전투 신호가 필요 없다: 전투 가지가 없어도 웅크리기 뒤에서 돈다

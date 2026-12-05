@@ -51,6 +51,7 @@ from agent.perception.depth import depth_cues, motion_cues
 from agent.runtime.leaves import _key, _send_look, look_units
 from agent.runtime.mission_combat import _can_fire, _finite, _frame_fresh, _hp_dead, _pos, _signals
 from agent.runtime.mission_crouch import stand_before_move
+from agent.runtime.mission_firehold import release_hold
 from agent.runtime.mission_relocate import _open_side
 from agent.runtime.mission_retreat import LEASE_MS, _body_yaw_deg, _episode, _spec, combat_on
 from agent.runtime.route_leaves import TURN_DEADZONE_DEG, RouteSteer, _branches
@@ -320,6 +321,7 @@ class CombatBreakaway:
         self._active = True
         ctx.emit('bt', 'breakaway_start', {'n': state['n'], 'why': why, 'bearing': _route_bearing(_signals(ctx)),
                                            'dist_m': _near_dist(ctx, cfg)})
+        release_hold(ctx, 'breakaway')                     # 누르고 있던 발사 키(U10)는 돌파가 시작될 때 놓는다
         stand_before_move(ctx)                             # 웅크렸으면 첫 이동 키보다 먼저 일어선다(U8a)
 
     def tick(self, ctx) -> Status:
