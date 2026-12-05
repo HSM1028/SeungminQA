@@ -9,6 +9,7 @@ from pathlib import Path
 from agent.bt import default_registry, validate_tree
 from agent.contracts import Frame
 from agent.perception.minimap_route import RouteParams, detect_route
+from agent.perception.registry import flatten
 from agent.runtime import trees
 from agent.runtime.agent import Agent
 from agent.runtime.landmark_leaves import register_landmark_leaves
@@ -291,7 +292,7 @@ class RouteSlmDetectorTest(unittest.TestCase):
 
 class CyberpunkCardTest(unittest.TestCase):
     def test_route_guard_sits_right_before_the_default_gameplay_subtree(self):
-        data = json.loads((CYBERPUNK / 'gamecard.json').read_text(encoding='utf-8'))
+        data = flatten(json.loads((CYBERPUNK / 'gamecard.json').read_text(encoding='utf-8')))[0]
         card = GameCard.from_dict(data, CYBERPUNK)
         self.assertIsNotNone(card.minimap_route())
         library = trees.core_library(card)
@@ -317,7 +318,7 @@ class FollowRouteTimeoutTest(unittest.TestCase):
     """follow_route의 Timeout: 잎이 위협 멈춤·지켜보기 동안 RUNNING이라(51차: R7 멈춤이 서브트리 진입 25.0초에 잘렸다) 카드에 threat가 있으면 그만큼 늘린다."""
 
     def ms(self, mutate=None) -> float:
-        data = json.loads((CYBERPUNK / 'gamecard.json').read_text(encoding='utf-8'))
+        data = flatten(json.loads((CYBERPUNK / 'gamecard.json').read_text(encoding='utf-8')))[0]
         if mutate is not None:
             mutate(data['perception']['minimap_route'])
         follow = trees._follow_route(GameCard.from_dict(data, CYBERPUNK))
@@ -325,7 +326,7 @@ class FollowRouteTimeoutTest(unittest.TestCase):
         return follow['ms']
 
     def test_threat_with_watch_adds_hold_ms_and_watch_max_ms(self):
-        spec = json.loads((CYBERPUNK / 'gamecard.json').read_text(encoding='utf-8'))['perception']['minimap_route']
+        spec = flatten(json.loads((CYBERPUNK / 'gamecard.json').read_text(encoding='utf-8')))[0]['perception']['minimap_route']
         self.assertIn('watch', spec['threat'])
         self.assertEqual(self.ms(), 25_000 + spec['threat']['hold_ms'] + spec['threat']['watch']['max_ms'])
 
