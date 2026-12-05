@@ -326,12 +326,16 @@ def _check_perception(spec: Any, out: list[str], screen: Any = None, states: Any
         _check_combat(spec['combat'], out)
     if spec.get('talk_sub') is not None:
         _check_combat(spec['talk_sub'], out, 'perception.talk_sub')
+    if spec.get('hp_bar') is not None:
+        _check_combat(spec['hp_bar'], out, 'perception.hp_bar')
     if spec.get('enemy_marker') is not None:
         _check_enemy_marker(spec['enemy_marker'], out)
     if spec.get('prompt_cue') is not None:
         _check_prompt_cue(spec['prompt_cue'], out)
     if spec.get('talk_cue') is not None:
         _check_prompt_cue(spec['talk_cue'], out, 'perception.talk_cue')
+    if spec.get('burn_cue') is not None:
+        _check_prompt_cue(spec['burn_cue'], out, 'perception.burn_cue')
 
 
 DEFAULT_KNN = {'k': 3, 'min_confidence': 0.6}
@@ -538,6 +542,7 @@ DEFAULT_MISSION = {
                      'exhausted_reset_ms': 120000, 'exhausted_reset_ends': 4, 'objective_reset_m': 100,
                      'stall_ms': 75000, 'stall_near_m': 100},
     'talk_hold': {'idle_ms': 20000, 'max_ms': 180000},
+    'damage': {'back_ms': 1500, 'forward_ms': 2500, 'refractory_ms': 6000},
 }
 """mission 절에서 적지 않은 값. 절이 카드에 있을 때만 채운다."""
 
@@ -614,7 +619,7 @@ def _check_marker_dist(spec: Any, out: list[str]) -> None:
 
 
 def _check_combat(spec: Any, out: list[str], w: str = 'perception.combat') -> None:
-    """perception.combat(전투 HUD)·perception.talk_sub(대사 자막): 색 비율 검사 목록과 히스테리시스 프레임 수. checks는 필수."""
+    """perception.combat(전투 HUD)·perception.talk_sub(대사 자막)·perception.hp_bar(체력 막대): 색 비율 검사 목록과 히스테리시스 프레임 수. checks는 필수."""
     if not isinstance(spec, dict):
         out.append(f'{w}: 객체가 아님')
         return
@@ -646,7 +651,7 @@ def _check_combat(spec: Any, out: list[str], w: str = 'perception.combat') -> No
 
 
 def _check_prompt_cue(spec: Any, out: list[str], w: str = 'perception.prompt_cue') -> None:
-    """perception.prompt_cue(상호작용 안내 키 상자)·perception.talk_cue(대사 중 HUD 안내) 템플릿. template·rect는 필수."""
+    """perception.prompt_cue(상호작용 안내 키 상자)·perception.talk_cue(대사 중 HUD 안내)·perception.burn_cue(화상 아이콘) 템플릿. template·rect는 필수."""
     if not isinstance(spec, dict):
         out.append(f'{w}: 객체가 아님')
         return
@@ -718,14 +723,14 @@ def _check_enemy_marker(spec: Any, out: list[str]) -> None:
 
 
 def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: list[str]) -> None:
-    """mission 섹션(선택). prompt·quest·choice·marker·combat·dist_bias·loop_heading·talk_hold 중 하나 이상. roi는 screen.text_rois에, control은 controls의 null 아닌 조작에 있어야 한다."""
+    """mission 섹션(선택). prompt·quest·choice·marker·combat·dist_bias·loop_heading·talk_hold·damage 중 하나 이상. roi는 screen.text_rois에, control은 controls의 null 아닌 조작에 있어야 한다."""
     w = 'mission'
     if not isinstance(spec, dict):
         out.append(f'{w}: 객체가 아님')
         return
     sections = [k for k in DEFAULT_MISSION if spec.get(k) is not None]
     if not sections:
-        out.append(f'{w}: prompt·quest·choice·marker·combat·dist_bias·loop_heading·talk_hold 중 하나 이상 있어야 함')
+        out.append(f'{w}: prompt·quest·choice·marker·combat·dist_bias·loop_heading·talk_hold·damage 중 하나 이상 있어야 함')
         return
     rois = screen.get('text_rois') if isinstance(screen, dict) else None
     ctl = controls if isinstance(controls, dict) else {}
@@ -780,8 +785,8 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
         elif name == 'dist_bias':
             for k in DEFAULT_MISSION['dist_bias']:
                 pos(name, sec, k, False)
-        elif name == 'talk_hold':
-            for k in DEFAULT_MISSION['talk_hold']:
+        elif name in ('talk_hold', 'damage'):
+            for k in DEFAULT_MISSION[name]:
                 pos(name, sec, k, False)
         elif name == 'loop_heading':
             offsets = sec.get('offsets_deg')
@@ -810,6 +815,12 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
     if spec.get('dist_bias') is not None:
         if not isinstance(perception, dict) or perception.get('marker_dist') is None:
             out.append(f'{w}.dist_bias: perception.marker_dist가 필요함')
+    if spec.get('damage') is not None:
+        # 전투 신호가 없으면 전투 중 피해에도 반사가 돌아 전투 가지와 겹친다
+        if not isinstance(perception, dict) or perception.get('combat') is None:
+            out.append(f'{w}.damage: perception.combat이 필요함')
+        if not isinstance(perception, dict) or (perception.get('hp_bar') is None and perception.get('burn_cue') is None):
+            out.append(f'{w}.damage: perception.hp_bar·burn_cue 중 하나 이상이 필요함')
     if spec.get('loop_heading') is not None:
         for k in ('marker_dist', 'quest_marker'):
             if not isinstance(perception, dict) or perception.get(k) is None:
@@ -1071,7 +1082,7 @@ class GameCard:
         return out
 
     def mission(self) -> Optional[dict]:
-        """미션 행동 설정. 카드의 mission 깊은 사본에서 있는 절(prompt·quest·choice·marker·combat·dist_bias·loop_heading·talk_hold)만 남기고
+        """미션 행동 설정. 카드의 mission 깊은 사본에서 있는 절(prompt·quest·choice·marker·combat·dist_bias·loop_heading·talk_hold·damage)만 남기고
         적지 않은 값을 DEFAULT_MISSION으로 채운다(prompt의 deny·allow는 기본값이 없어 적었을 때만 있다: allow가 없으면 제한 없음).
         없거나 null이면 None(미션 행동을 끈다)."""
         spec = self.data.get('mission')
@@ -1142,6 +1153,26 @@ class GameCard:
         if spec is None:
             return None
         out = copy.deepcopy(DEFAULT_COMBAT)
+        out.update(copy.deepcopy(spec))
+        return out
+
+    def hp_bar(self) -> Optional[dict]:
+        """체력 막대 지각 설정(perception.combat과 같은 꼴). 깊은 사본에 on_frames·off_frames 기본값을 채운다.
+        없거나 null이면 None(hp_bar 신호를 내지 않는다)."""
+        spec = (self.data.get('perception') or {}).get('hp_bar')
+        if spec is None:
+            return None
+        out = copy.deepcopy(DEFAULT_COMBAT)
+        out.update(copy.deepcopy(spec))
+        return out
+
+    def burn_cue(self) -> Optional[dict]:
+        """화상 상태 아이콘 지각 설정. perception.burn_cue 깊은 사본에 적지 않은 값을 DEFAULT_PROMPT_CUE로 채운다.
+        없거나 null이면 None(burn_cue 신호를 내지 않는다)."""
+        spec = (self.data.get('perception') or {}).get('burn_cue')
+        if spec is None:
+            return None
+        out = copy.deepcopy(DEFAULT_PROMPT_CUE)
         out.update(copy.deepcopy(spec))
         return out
 

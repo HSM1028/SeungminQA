@@ -28,6 +28,7 @@ from agent.runtime.mission_heading import LoopHeading, loop_heading_enabled
 from agent.runtime.mission_leaves import register_mission_leaves
 from agent.runtime.mission_steer import register_marker_leaves
 from agent.runtime.mission_monitor import MissionMonitor
+from agent.runtime.mission_damage import DamageReflex, damage_reflex_enabled
 from agent.runtime.mission_talk import TalkHold, talk_hold_enabled
 from agent.runtime.mission_trees import mission_library
 from agent.runtime.monitors import (
@@ -168,6 +169,8 @@ class Agent:
         self.loop_heading = LoopHeading(card, emit) if loop_heading_enabled(card) else None
         # 대화를 시작한 뒤(안내·선택 F, 대화 화면) 목표가 바뀌거나 대화 표시 없이 idle_ms가 지날 때까지 bb.talk_hold를 켠다. mission.talk_hold가 있을 때만
         self.talk_hold = TalkHold(card, emit) if talk_hold_enabled(card) else None
+        # 전투가 아닌 gameplay에서 피해(화상 아이콘, 체력 막대 등장)를 입으면 잠깐 bb.damage_reflex를 켠다. mission.damage가 있을 때만
+        self.damage_reflex = DamageReflex(card, emit) if damage_reflex_enabled(card) else None
         self.slm = SlmBridge(advisor, card, emit, subtree_ok=self.subtrees.ok)
         # 지도(구조형 월드모델의 공간 부분). 게임 카드에 map이 있고 월드모델을 켰을 때만 만든다.
         # 자기 입력으로 자세를 추정하고, 다닌 곳을 노드와 방향 칸으로 남긴다. 틱 스레드만 만진다
@@ -258,6 +261,14 @@ class Agent:
         if talk_spec is not None:
             from agent.perception import prompt_cue
             extra_signals = [prompt_cue.make_signals(talk_spec, card.base_dir, name='talk_cue'), *(extra_signals or [])]
+        hp_spec = card.hp_bar() if hasattr(card, 'hp_bar') else None
+        if hp_spec is not None:
+            from agent.perception import combat_hud
+            extra_signals = [combat_hud.make_signals(hp_spec, name='hp_bar'), *(extra_signals or [])]
+        burn_spec = card.burn_cue() if hasattr(card, 'burn_cue') else None
+        if burn_spec is not None:
+            from agent.perception import prompt_cue
+            extra_signals = [prompt_cue.make_signals(burn_spec, card.base_dir, name='burn_cue'), *(extra_signals or [])]
         self.perception = FastPerception(
             source, classifier or build_classifier(card), self._on_observation,
             clock=clock, emit=emit, hz=hz, extra_signals=extra_signals,
@@ -384,6 +395,8 @@ class Agent:
             self.mission.update(snap, now, self.bb)
         if self.talk_hold is not None:                # 감시자 뒤: 같은 틱에 바뀐 bb.objective를 본다
             self.talk_hold.update(snap, now, self.bb)
+        if self.damage_reflex is not None:
+            self.damage_reflex.update(snap, now, self.bb)
         # heading을 먼저 돌린다: 같은 틱에 낸 유효한 heading 편향을 DistBias가 보고 양보한다(버려질 dist 편향·사건을 안 낸다)
         if self.loop_heading is not None:
             self.loop_heading.update(snap, now, self.bb, last_look_ns=getattr(self.actuator, 'last_look_ns', None))
@@ -469,6 +482,7 @@ class Agent:
             'route': dict(self.route_stats) if self.route_stats is not None else None,
             'mission': self.mission.stats() if self.mission is not None else None,
             'talk_hold': self.talk_hold.stats() if self.talk_hold is not None else None,
+            'damage_reflex': self.damage_reflex.stats() if self.damage_reflex is not None else None,
             'dist_bias': self.dist_bias.stats() if self.dist_bias is not None else None,
             'loop_heading': self.loop_heading.stats() if self.loop_heading is not None else None,
         }
