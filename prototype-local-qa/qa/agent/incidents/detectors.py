@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+from collections import deque
 from typing import Any, Optional
 
 Candidate = dict
@@ -15,6 +16,10 @@ _DARK_LIMIT = 0.97
 _BEARING_MOVED = 20.0  # 도. 정지 탐지에서 시점 입력 직후 미니맵 경로 방향이 이만큼 바뀌면 화면이 움직였다
 _SURE = 0.6            # 관측 확신 문턱(분류기 ChainClassifier의 min_confidence 기본값과 같다)
 _PRE_DEATH_NS = 10_000_000_000   # 사망 반복: 직전 게임 화면은 사망 앞 10초 안이어야 한다(실측 2.4~3.1초)
+_MOVE_KEYS = frozenset('wasd')
+_SCENES_MAX = 20000      # 자리 끼임: 기억하는 장면 해시 수의 상한(30분 기록은 2천 개 아래다)
+_STUCK_TAIL_NS = 30_000_000_000   # 자리 끼임: 후보 t0은 t1의 30초 앞(증거 묶음이 창 전체의 프레임을 복사하지 않는다)
+_STUCK_MARKS = 6         # 자리 끼임: 창 전체에서 고르게 고르는 프레임 시각 수
 
 
 def _cand(kind: str, severity: str, t0_ns: int, t1_ns: int, **detail: Any) -> Candidate:
@@ -476,7 +481,154 @@ class DeathLoopDetector(Detector):
                       frame_marks_ns=[x['pre_t_ns'] for x in recent if x['pre_t_ns'] is not None])]
 
 
-def default_detectors() -> list:
-    return [TerrainStuckDetector(), SoftlockDetector(), FreezeDetector(),
-            BlackScreenDetector(), CrashDetector(), ForbiddenDetector(),
-            ObjectiveBlockedDetector(), DeathLoopDetector()]
+class PositionStuckDetector(Detector):
+    """이동 입력은 나가는데 오래 새 장면이 거의 나오지 않는 자리 끼임. 위치 읽기가 없어 장면 해시(signals.place)를
+    위치 대리값으로 쓴다.
+
+    장면이 새것이란 이 세션에서 앞서 본 모든 장면 해시와 scene_bits 비트보다 많이 다른 것이다. 믿음 부류가
+    gameplay인 관측만 센다. 최근 window_s초 창에서 새 장면 비율이 new_scene_frac 이하이고 이동 키(w·a·s·d)를
+    누른 채인 관측의 비율이 move_frac 이상이면 후보를 한 번 낸다. 창은 gameplay가 아닌 믿음(사망·로딩·메뉴 등)과
+    GAP_S 넘는 관측 공백에서 처음부터 다시 채운다(장면 기억은 남는다). 목표 바뀜은 창을 끊지 않는다: 목표 글 OCR이
+    흔들려 같은 목표가 1~2초 사이에 새 id로 바뀐다(실측: 20261205-054241은 15분에 12번). 진행했다면 새 장면이
+    나온다. 낸 뒤에는 창의 새 장면 비율이 rearm_frac을 넘어야(그 자리를 벗어나야) 다시 낼 수 있다.
+    후보 t0은 t1의 30초 앞이고, 창 전체는 detail(since_ns, 키 누름 수, 시점 이동량, 끼임 복구 수,
+    frame_marks_ns)에 있다.
+    문턱(12-06 실측, 12-03~06 사이버펑크 기록 95개): window_s 300·scene_bits 10·new_scene_frac 0.04에서 11개
+    기록이 한 번씩 걸리고, 창 안 프레임 6장씩을 보면 모두 같은 자리 맴돎이다: 20261206-063535(323초, 어두운 모서리
+    틈 30분), 20261206-034730(780초, 로비 구석), 20261205-031031·032320·033729(426·404·542초, 어두운 방과 계단 앞),
+    041231(1739초, 세탁실), 054241(896초, 주차장 같은 자리), 065130·070830·072549·074714(481·299·304·538초, 벽 앞).
+    이 기록들에 맞춘 사후 문턱이고, 발화 대부분이 문턱 바로 아래(23/596 = 0.0386)다. 걸리지 않은 기록이 정상인지는
+    확인하지 않았다. 새 실행으로 확인해야 한다.
+    알려진 한계: 같은 곳에서 정당하게 5분 넘게 움직이며 머무는 상황(긴 방어전 등)도 끼임으로 낸다. 어두운 장면은
+    해시가 담는 것이 적어 새 장면이 덜 나온다. 장면이 계속 바뀌는 곳(군중·날씨) 안의 끼임은 놓친다. 300초 넘게
+    이어지지 않는 gameplay(사망이 잦은 교전)는 판정하지 않는다. 증거 묶음의 입력 표는 t1 앞 45초만 담는다
+    (창 전체는 detail의 개수, 원본은 타임라인).
+    """
+
+    INPUT_KINDS: tuple[str, ...] = ('belief_change', 'objective_start', 'objective_done', 'observation',
+                                    'input_sent', 'input_released', 'recovery_start')
+    CANDIDATE_KINDS: tuple[str, ...] = ('position_stuck',)
+    GAP_S = 10.0
+
+    def __init__(self, window_s: float = 300.0, new_scene_frac: float = 0.04, scene_bits: int = 10,
+                 move_frac: float = 0.2, rearm_frac: float = 0.12, min_hz: float = 1.0) -> None:
+        self._window_s = window_s
+        self._window_ns = int(window_s * 1e9)
+        self._new_frac = new_scene_frac
+        self._bits = scene_bits
+        self._move_frac = move_frac
+        self._rearm_frac = rearm_frac
+        self._min_n = max(2, int(window_s * min_hz))
+        self._belief = _BeliefClass()
+        self._scenes: deque = deque(maxlen=_SCENES_MAX)
+        self._held: set = set()
+        self._objective: Optional[tuple] = None   # (id, text)
+        self._fired = False
+        self._reset()
+
+    def _reset(self) -> None:
+        self._obs: deque = deque()      # (t_ns, 새 장면, 이동 중)
+        self._new = 0
+        self._moving = 0
+        self._acts: deque = deque()     # (t_ns, 이름, 값): 창 안의 이동 키 누름, 시점 이동량, 끼임 복구
+
+    def _feed_input(self, event: dict, kind: str, data: dict) -> None:
+        if kind == 'input_released':
+            keys = data.get('keys') or ()
+            self._held.difference_update((keys,) if isinstance(keys, str) else keys)
+            return
+        key = data.get('key')
+        if key is None:
+            dx = abs(_num(data.get('dx')))
+            if dx:
+                self._acts.append((event['t_ns'], 'look_dx', dx))
+        elif key in _MOVE_KEYS:
+            if data.get('down') is True:
+                if key not in self._held:
+                    self._held.add(key)
+                    self._acts.append((event['t_ns'], key, 1))
+            elif data.get('down') is False:
+                self._held.discard(key)
+
+    def feed(self, event: dict) -> list[Candidate]:
+        kind = event.get('kind')
+        data = event.get('data') or {}
+        if self._belief.update(event):
+            if self._belief.state_class != 'gameplay':
+                self._reset()
+                self._fired = False
+            return []
+        if kind in ('input_sent', 'input_released'):
+            self._feed_input(event, kind, data)
+            return []
+        if kind == 'objective_start':
+            self._objective = (data.get('id'), data.get('text'))
+            return []
+        if kind == 'objective_done':
+            if self._objective is not None and data.get('id') == self._objective[0]:
+                self._objective = None
+            return []
+        if kind == 'recovery_start':
+            if data.get('class') == 'stuck':
+                self._acts.append((event['t_ns'], 'recovery', 1))
+            return []
+        if kind != 'observation' or self._belief.state_class != 'gameplay':
+            return []
+        try:
+            scene = int((data.get('signals') or {}).get('place'), 16)
+        except (TypeError, ValueError):
+            return []
+        t = event['t_ns']
+        if self._obs and t - self._obs[-1][0] > self.GAP_S * 1e9:
+            self._reset()
+        new = all(bin(scene ^ old).count('1') > self._bits for old in self._scenes)
+        if new:
+            self._scenes.append(scene)
+        moving = bool(self._held)
+        self._obs.append((t, new, moving))
+        self._new += new
+        self._moving += moving
+        full = False
+        while t - self._obs[0][0] > self._window_ns:
+            _, was_new, was_moving = self._obs.popleft()
+            self._new -= was_new
+            self._moving -= was_moving
+            full = True
+        since = self._obs[0][0]
+        while self._acts and self._acts[0][0] < since:
+            self._acts.popleft()
+        n = len(self._obs)
+        # 창이 다 찼다: 방금 밀려난 관측이 있거나 창 길이에서 2초 안쪽까지 찼다
+        if n < self._min_n or not (full or t - since >= self._window_ns - 2_000_000_000):
+            return []
+        self.judged += 1
+        new_frac = self._new / n
+        if self._fired:
+            if new_frac > self._rearm_frac:
+                self._fired = False
+            return []
+        if new_frac > self._new_frac or self._moving / n < self._move_frac:
+            return []
+        self._fired = True
+        counts: dict = {}
+        for _, name, value in self._acts:
+            counts[name] = counts.get(name, 0) + value
+        marks = [self._obs[round(i * (n - 1) / (_STUCK_MARKS - 1))][0] for i in range(_STUCK_MARKS)]
+        objective = self._objective or (None, None)
+        return [_cand('position_stuck', 'S2', max(since, t - _STUCK_TAIL_NS), t,
+                      since_ns=since, still_s=round((t - since) / 1e9, 1), window_s=self._window_s,
+                      observations=n, new_scenes=self._new, new_scene_frac=round(new_frac, 4),
+                      scene_bits=self._bits, move_frac=round(self._moving / n, 3),
+                      key_presses={k: int(counts[k]) for k in sorted(_MOVE_KEYS) if k in counts},
+                      look_dx_abs=int(counts.get('look_dx', 0)), stuck_recoveries=int(counts.get('recovery', 0)),
+                      objective=objective[0], objective_text=objective[1], frame_marks_ns=marks)]
+
+
+def default_detectors(position_stuck: Any = None) -> list:
+    """position_stuck은 게임 카드의 rules.position_stuck: None이면 기본 문턱, 객체면 그 문턱, False면 뺀다."""
+    out = [TerrainStuckDetector(), SoftlockDetector(), FreezeDetector(),
+           BlackScreenDetector(), CrashDetector(), ForbiddenDetector(),
+           ObjectiveBlockedDetector(), DeathLoopDetector()]
+    if position_stuck is not False:
+        out.append(PositionStuckDetector(**(position_stuck or {})))
+    return out

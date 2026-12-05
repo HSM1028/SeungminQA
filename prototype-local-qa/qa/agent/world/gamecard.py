@@ -142,6 +142,33 @@ def _check_transitions(trs: Any, states: Any, out: list[str]) -> None:
                 _check_step(f'{w}.macro[{j}]', step, out)
 
 
+POSITION_STUCK_KEYS = ('window_s', 'new_scene_frac', 'scene_bits', 'move_frac', 'rearm_frac', 'min_hz')
+
+
+def _check_position_stuck(spec: Any, out: list[str]) -> None:
+    """rules.position_stuck(자리 끼임 사건의 문턱). 없거나 False거나 아는 키만 담은 객체."""
+    if spec is None or spec is False:
+        return
+    w = 'rules.position_stuck'
+    if not isinstance(spec, dict):
+        out.append(f'{w}: 객체 또는 false여야 함')
+        return
+    for k, v in spec.items():
+        if k not in POSITION_STUCK_KEYS:
+            out.append(f'{w}.{k}: 알 수 없는 이름')
+        elif k == 'scene_bits':
+            if not _int(v) or not 0 <= v <= 63:
+                out.append(f'{w}.{k}: 0..63 정수여야 함')
+        elif k in ('window_s', 'min_hz'):
+            if not _num(v) or v <= 0:
+                out.append(f'{w}.{k}: 양수여야 함')
+        elif not _num(v) or not 0 <= v <= 1:
+            out.append(f'{w}.{k}: 0..1이어야 함')
+    new, rearm = spec.get('new_scene_frac', 0.04), spec.get('rearm_frac', 0.12)   # 탐지기 기본값과 같다
+    if _num(new) and _num(rearm) and rearm < new:
+        out.append(f'{w}.rearm_frac: new_scene_frac보다 작으면 같은 끼임을 관측마다 다시 낸다')
+
+
 def _check_rules(rules: Any, states: Any, out: list[str]) -> None:
     if not isinstance(rules, dict):
         out.append('rules: 객체가 아님')
@@ -165,6 +192,7 @@ def _check_rules(rules: Any, states: Any, out: list[str]) -> None:
                 out.append(f'rules.forbidden_states: {s!r}은 states에 없음')
     if not isinstance(rules.get('not_bugs', []), list):
         out.append('rules.not_bugs: 목록이 아님')
+    _check_position_stuck(rules.get('position_stuck'), out)
     probe = rules.get('probe', DEFAULT_PROBE)
     if not isinstance(probe, dict):
         out.append('rules.probe: 객체가 아님')
@@ -2130,6 +2158,10 @@ class GameCard:
         if state in self.data['rules'].get('forbidden_states', []):
             return True
         return self.state_class(state) == 'forbidden'
+
+    def position_stuck(self) -> Any:
+        """rules.position_stuck의 사본: None(기본 문턱), False(끔), 객체(문턱)."""
+        return copy.deepcopy(self.data['rules'].get('position_stuck'))
 
     def probe_rules(self) -> dict:
         """탐침 설정. 카드에 적지 않은 값은 기본값."""

@@ -1,7 +1,10 @@
 """incidents.detectors 시험. 합성 사건 목록으로 각 탐지기의 참·거짓과 "한 번만, 풀리면 다시"를 본다."""
+import hashlib
 import unittest
+from pathlib import Path
 
 from agent.incidents import detectors as d
+from agent.world import gamecard
 
 NS = 1_000_000_000
 
@@ -788,8 +791,101 @@ class JudgedTest(unittest.TestCase):
         names = {type(x).__name__ for x in d.default_detectors()}
         self.assertEqual(names, {'TerrainStuckDetector', 'SoftlockDetector', 'FreezeDetector',
                                  'BlackScreenDetector', 'CrashDetector', 'ForbiddenDetector',
-                                 'ObjectiveBlockedDetector', 'DeathLoopDetector'})
+                                 'ObjectiveBlockedDetector', 'DeathLoopDetector', 'PositionStuckDetector'})
         self.assertIsNot(d.default_detectors()[0], d.default_detectors()[0])
+
+
+def scene(i):
+    """서로 10비트보다 많이 다른 장면 해시(색인마다 다른 SHA 앞 16자)."""
+    return hashlib.sha256(str(i).encode()).hexdigest()[:16]
+
+
+def walk(t0, t1, hashes, hz=2):
+    """t0..t1초에 hz로 관측. hashes(k)가 k번째 관측의 장면 번호."""
+    return [E(t0 + k / hz, 'observation', {'state': 'gameplay', 'signals': {'place': scene(hashes(k))}})
+            for k in range(int((t1 - t0) * hz))]
+
+
+def w_down(t, key='w', down=True):
+    return E(t, 'input_sent', {'key': key, 'down': down, 'dx': 0, 'dy': 0})
+
+
+class PositionStuckTest(unittest.TestCase):
+    def det(self):
+        return d.PositionStuckDetector(window_s=60.0)
+
+    def start(self):
+        return [belief(0, 'gameplay'), E(0, 'objective_start', {'id': 'q1', 'text': 'Find the van.'}), w_down(0)]
+
+    def test_same_scenes_while_moving_fires_once(self):
+        det = self.det()
+        ev = self.start() + [E(30, 'recovery_start', {'class': 'stuck'}),
+                             E(31, 'input_sent', {'key': None, 'dx': -500, 'dy': 0})]
+        ev += walk(1, 200, lambda k: k % 3)
+        ev.sort(key=lambda e: e['t_ns'])
+        out = feed_all(det, ev)
+        self.assertEqual(len(out), 1)
+        c = out[0]
+        self.assertEqual((c['kind'], c['severity']), ('position_stuck', 'S2'))
+        dt = c['detail']
+        self.assertEqual(c['t0_ns'], c['t1_ns'] - 30 * NS)
+        self.assertLessEqual(dt['since_ns'], c['t1_ns'] - 58 * NS)
+        self.assertEqual((dt['objective'], dt['stuck_recoveries'], dt['look_dx_abs']), ('q1', 1, 500))
+        self.assertEqual((dt['move_frac'], len(dt['frame_marks_ns'])), (1.0, 6))
+        self.assertEqual((dt['frame_marks_ns'][0], dt['frame_marks_ns'][-1]), (dt['since_ns'], c['t1_ns']))
+        self.assertGreater(det.judged, 0)
+
+    def test_new_scenes_or_no_movement_do_not_fire(self):
+        det = self.det()
+        self.assertEqual(feed_all(det, self.start() + walk(1, 200, lambda k: k // 4)), [])   # 2초마다 새 장면
+        self.assertGreater(det.judged, 0)
+        self.assertEqual(feed_all(self.det(), [belief(0, 'gameplay')] + walk(1, 200, lambda k: 0)), [])
+        self.assertEqual(feed_all(self.det(), [belief(0, 'gameplay'), w_down(0), w_down(0.5, down=False)]
+                                  + walk(1, 200, lambda k: 0)), [])
+
+    def test_window_restarts_on_death_and_gap(self):
+        for cut, t0 in (([belief(50, 'dead'), belief(51, 'gameplay')], 51), ([], 75)):
+            ev = self.start() + walk(1, 50, lambda k: 0) + cut + walk(t0, t0 + 54, lambda k: 0)
+            self.assertEqual(feed_all(self.det(), ev), [], cut)
+        ev = self.start() + walk(1, 50, lambda k: 0) + walk(50, 104, lambda k: 0)   # 끊지 않은 대조군
+        self.assertEqual(len(feed_all(self.det(), ev)), 1)
+
+    def test_input_released_stops_movement(self):
+        for keys in (['w'], 'w'):
+            ev = self.start() + [E(0.5, 'input_released', {'keys': keys, 'reason': 'release'})]
+            self.assertEqual(feed_all(self.det(), ev + walk(1, 200, lambda k: 0)), [], keys)
+
+    def test_objective_reread_keeps_window(self):
+        # 목표 글 OCR이 흔들려 같은 목표가 새 id로 바뀌어도 창은 이어지고, 후보는 마지막 목표를 적는다
+        ev = self.start() + walk(1, 40, lambda k: 0)
+        ev += [E(40, 'objective_done', {'id': 'q1'}), E(40, 'objective_start', {'id': 'q2', 'text': 'Fnd the van.'})]
+        out = feed_all(self.det(), ev + walk(40, 80, lambda k: 0))
+        self.assertEqual([c['detail']['objective'] for c in out], ['q2'])
+
+    def test_fires_again_only_after_leaving(self):
+        det = self.det()
+        out = feed_all(det, self.start() + walk(1, 100, lambda k: 0))
+        out += feed_all(det, walk(100, 200, lambda k: 100 + k // 2))    # 벗어남: 새 장면이 이어진다
+        out += feed_all(det, walk(200, 330, lambda k: 0))                # 아는 자리로 돌아와 다시 맴돈다
+        self.assertEqual(len(out), 2)
+
+    def test_default_detectors_take_card_thresholds(self):
+        self.assertNotIn(d.PositionStuckDetector, [type(x) for x in d.default_detectors(False)])
+        det = d.default_detectors({'window_s': 60, 'new_scene_frac': 0.1})[-1]
+        self.assertEqual((det._window_s, det._new_frac), (60, 0.1))
+
+    def test_card_check(self):
+        def errors(spec):
+            out = []
+            gamecard._check_position_stuck(spec, out)
+            return out
+        for ok in (None, False, {}, {'window_s': 300, 'new_scene_frac': 0.04, 'scene_bits': 10, 'move_frac': 0.2}):
+            self.assertEqual(errors(ok), [], ok)
+        for bad in (True, [], {'window': 1}, {'window_s': 0}, {'scene_bits': 1.5}, {'move_frac': 2},
+                    {'rearm_frac': 0.02}, {'new_scene_frac': 0.2}):
+            self.assertEqual(len(errors(bad)), 1, bad)
+        card = gamecard.GameCard.load(Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json')
+        self.assertEqual(card.position_stuck()['window_s'], 300)
 
 
 if __name__ == '__main__':
