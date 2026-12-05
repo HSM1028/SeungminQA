@@ -330,6 +330,8 @@ def _check_perception(spec: Any, out: list[str], screen: Any = None, states: Any
         _check_enemy_marker(spec['enemy_marker'], out)
     if spec.get('prompt_cue') is not None:
         _check_prompt_cue(spec['prompt_cue'], out)
+    if spec.get('talk_cue') is not None:
+        _check_prompt_cue(spec['talk_cue'], out, 'perception.talk_cue')
 
 
 DEFAULT_KNN = {'k': 3, 'min_confidence': 0.6}
@@ -547,6 +549,7 @@ DEFAULT_MISSION = {
                      'seek_behind_deg': 150, 'seek_ms': 2000, 'seek_turn_max_deg': 360, 'seek_max_sends': 12,
                      'exhausted_reset_ms': 120000, 'exhausted_reset_ends': 4, 'objective_reset_m': 100,
                      'stall_ms': 75000, 'stall_near_m': 100},
+    'talk_hold': {'idle_ms': 20000, 'max_ms': 180000},
 }
 """mission 절에서 적지 않은 값. 절이 카드에 있을 때만 채운다."""
 
@@ -655,9 +658,8 @@ def _check_combat(spec: Any, out: list[str]) -> None:
             out.append(f'{w}.{k}: 1 이상 정수여야 함')
 
 
-def _check_prompt_cue(spec: Any, out: list[str]) -> None:
-    """perception.prompt_cue: 상호작용 안내 키 상자 템플릿. template·rect는 필수."""
-    w = 'perception.prompt_cue'
+def _check_prompt_cue(spec: Any, out: list[str], w: str = 'perception.prompt_cue') -> None:
+    """perception.prompt_cue(상호작용 안내 키 상자)·perception.talk_cue(대사 중 HUD 안내) 템플릿. template·rect는 필수."""
     if not isinstance(spec, dict):
         out.append(f'{w}: 객체가 아님')
         return
@@ -729,14 +731,14 @@ def _check_enemy_marker(spec: Any, out: list[str]) -> None:
 
 
 def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: list[str]) -> None:
-    """mission 섹션(선택). prompt·quest·choice·marker·combat·dist_bias·loop_heading 중 하나 이상. roi는 screen.text_rois에, control은 controls의 null 아닌 조작에 있어야 한다."""
+    """mission 섹션(선택). prompt·quest·choice·marker·combat·dist_bias·loop_heading·talk_hold 중 하나 이상. roi는 screen.text_rois에, control은 controls의 null 아닌 조작에 있어야 한다."""
     w = 'mission'
     if not isinstance(spec, dict):
         out.append(f'{w}: 객체가 아님')
         return
     sections = [k for k in DEFAULT_MISSION if spec.get(k) is not None]
     if not sections:
-        out.append(f'{w}: prompt·quest·choice·marker·combat·dist_bias·loop_heading 중 하나 이상 있어야 함')
+        out.append(f'{w}: prompt·quest·choice·marker·combat·dist_bias·loop_heading·talk_hold 중 하나 이상 있어야 함')
         return
     rois = screen.get('text_rois') if isinstance(screen, dict) else None
     ctl = controls if isinstance(controls, dict) else {}
@@ -790,6 +792,9 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                 out.append(f'{w}.combat.pitch_scale: 0이 아닌 숫자여야 함(음수면 세로가 뒤집힘)')
         elif name == 'dist_bias':
             for k in DEFAULT_MISSION['dist_bias']:
+                pos(name, sec, k, False)
+        elif name == 'talk_hold':
+            for k in DEFAULT_MISSION['talk_hold']:
                 pos(name, sec, k, False)
         elif name == 'loop_heading':
             offsets = sec.get('offsets_deg')
@@ -1087,7 +1092,7 @@ class GameCard:
         return out
 
     def mission(self) -> Optional[dict]:
-        """미션 행동 설정. 카드의 mission 깊은 사본에서 있는 절(prompt·quest·choice·marker·combat·dist_bias·loop_heading)만 남기고
+        """미션 행동 설정. 카드의 mission 깊은 사본에서 있는 절(prompt·quest·choice·marker·combat·dist_bias·loop_heading·talk_hold)만 남기고
         적지 않은 값을 DEFAULT_MISSION으로 채운다(prompt의 deny·allow는 기본값이 없어 적었을 때만 있다: allow가 없으면 제한 없음).
         없거나 null이면 None(미션 행동을 끈다)."""
         spec = self.data.get('mission')
@@ -1125,6 +1130,16 @@ class GameCard:
         """상호작용 안내 키 상자 지각 설정. 카드의 perception.prompt_cue 깊은 사본에 적지 않은 값을 DEFAULT_PROMPT_CUE로 채운다.
         없거나 null이면 None(prompt_cue 신호를 내지 않는다). template의 상대 경로는 base_dir 기준이다."""
         spec = (self.data.get('perception') or {}).get('prompt_cue')
+        if spec is None:
+            return None
+        out = copy.deepcopy(DEFAULT_PROMPT_CUE)
+        out.update(copy.deepcopy(spec))
+        return out
+
+    def talk_cue(self) -> Optional[dict]:
+        """대사 중 HUD 안내(예: 'Skip Ahead') 지각 설정. perception.talk_cue 깊은 사본에 적지 않은 값을 DEFAULT_PROMPT_CUE로 채운다.
+        없거나 null이면 None(talk_cue 신호를 내지 않는다)."""
+        spec = (self.data.get('perception') or {}).get('talk_cue')
         if spec is None:
             return None
         out = copy.deepcopy(DEFAULT_PROMPT_CUE)

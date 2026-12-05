@@ -479,6 +479,40 @@ class MarkerDistCardTest(unittest.TestCase):
             with self.subTest(text=text, spec=spec):
                 self.assertProblem(card(None, prompt_cue=spec), text)
 
+    # ---------------------------------------------------------- talk_hold, talk_cue
+
+    def test_talk_hold_events_registered(self):
+        for kind, keys in (('talk_hold_start', 'cause, objective'), ('talk_hold_end', 'reason, ms')):
+            with self.subTest(kind=kind):
+                self.assertIn(kind, EVENT_KINDS)
+                self.assertEqual(EVENT_DATA[kind], keys)
+        self.assertIn('perception.talk_cue', CARD_KEYS)
+        self.assertIn('talk_hold', CARD_KEYS['mission'])
+
+    def test_talk_hold_alone_passes_and_takes_defaults(self):
+        d = card({'talk_hold': {}})
+        self.assertEqual(validate_card(d), [])
+        self.assertEqual(GameCard.from_dict(d).mission(), {'talk_hold': {'idle_ms': 20000, 'max_ms': 180000}})
+
+    def test_talk_hold_rejections(self):
+        for key, bad in (('idle_ms', 0), ('idle_ms', 'x'), ('max_ms', -1), ('max_ms', True)):
+            with self.subTest(key=key, bad=bad):
+                self.assertProblem(card({'talk_hold': {key: bad}}), f'mission.talk_hold.{key}')
+
+    def test_talk_cue_uses_the_prompt_cue_checks(self):
+        self.assertEqual(validate_card(card(None, talk_cue=self.CUE)), [])
+        self.assertEqual(GameCard.from_dict(card(None, talk_cue=self.CUE)).talk_cue(),
+                         dict(self.CUE, gt=0.7, ref_width=1280, deny_gt=0.1))
+        self.assertIsNone(GameCard.from_dict(card(None)).talk_cue())
+        self.assertProblem(card(None, talk_cue={'rect': self.CUE['rect']}), 'perception.talk_cue.template')
+        self.assertProblem(card(None, talk_cue=dict(self.CUE, gt=2)), 'perception.talk_cue.gt')
+
+    def test_cyberpunk_card_holds_talks(self):
+        # 26차(20261205-085507): 선택지 F 뒤 걸어 나가 대사가 끊겼다
+        c = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
+        self.assertEqual(c.mission()['talk_hold'], {'idle_ms': 20000, 'max_ms': 180000})
+        self.assertTrue((c.base_dir / c.talk_cue()['template']).is_file())
+
     def test_cue_m_needs_prompt_cue_and_a_positive_number(self):
         self.assertProblem(card({'prompt': {'roi': 'prompt', 'control': 'interact', 'cue_m': 50}}),
                            'mission.prompt.cue_m: perception.prompt_cue가 필요함')

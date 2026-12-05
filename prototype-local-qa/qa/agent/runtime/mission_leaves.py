@@ -7,6 +7,7 @@
 블랙보드(틱을 도는 쪽만 쓴다):
   bb['mission_prompt'] {'text': 마지막으로 누른 정규화 글자, 'tries': int, 'blocked': {정규화 글자: until_ns}}
   bb['mission_choice'] {'text': 마지막으로 고른 정규화 prompt 글자('' 가능), 'count': int}
+  bb['talk_pressed_ns'] int  안내·선택 키를 보낸 마지막 시각(mission_talk.TalkHold가 읽는다)
 글자는 느린 지각이 쓴 `text`(snap)를 읽기만 한다. 틱 안에서 OCR·파일·sleep을 쓰지 않는다.
 안내 키 상자(빠른 지각 신호 obs.signals.prompt_cue): 안내는 그 대상을 마주 볼 때만 0.3~0.6초 떠서 2 Hz OCR이 놓치거나 깨진 글자로
 읽는다(25차 20261205-082910: 안내 두 번, 살아 있는 prompt 읽기 281번 가운데 허용 단어 0번). 그래서 prompt.cue_m이 있으면 신호가 참이고
@@ -109,7 +110,11 @@ def _tap_ms(ctx, name: str) -> int:
 
 
 def _tap(ctx, name: str, key: str) -> bool:
-    return bool(ctx.actuator.send(Intent('tap', key=key, ms=_tap_ms(ctx, name), tag=name)))
+    """대화 키(안내·선택)를 탭한다. 보냈으면 bb.talk_pressed_ns에 지금 시각을 쓴다(TalkHold가 대화 유지를 시작한다)."""
+    ok = bool(ctx.actuator.send(Intent('tap', key=key, ms=_tap_ms(ctx, name), tag=name)))
+    if ok:
+        ctx.bb.set('talk_pressed_ns', ctx.now_ns)
+    return ok
 
 
 def _blocked_until(ctx, norm: str) -> Optional[float]:

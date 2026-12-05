@@ -114,6 +114,18 @@ class PromptCueTest(unittest.TestCase):
         self.assertEqual(color_frac(np.zeros((4, 4), np.uint8), RED), 0.0)    # 회색조
         self.assertEqual(color_frac(np.full((4, 4, 3), BREAK_IN[0], np.uint8), []), 0.0)
 
+    def test_signal_name_is_an_argument(self):
+        out = make_signals(self.spec, self.base, name='talk_cue')(frame())
+        self.assertEqual(set(out), {'talk_cue', 'talk_cue_score', 'talk_cue_deny'})
+        self.assertTrue(out['talk_cue'])
+
+    def test_cyberpunk_talk_cue_spec_loads(self):
+        from agent.world.gamecard import GameCard
+        card = GameCard.load(Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json')
+        spec = card.talk_cue()
+        self.assertEqual((spec['template'], spec['rect'], spec['gt']), ('templates/skip_ahead.png', [0.85, 0.6, 1.0, 1.0], 0.8))
+        self.assertFalse(make_signals(spec, card.base_dir, name='talk_cue')(frame(at=None))['talk_cue'])
+
     def test_cyberpunk_card_spec_loads(self):
         from agent.world.gamecard import GameCard
         card = GameCard.load(Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json')

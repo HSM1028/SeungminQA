@@ -7,6 +7,8 @@ task_mission: 과제 가지(bb.goal.type == 'mission')의 본문. 할 일이 없
   - 게임 중 상호작용 안내가 쓸 만하면(prompt_usable) 멈춰서 누른다(press_prompt).
   - 카드 mission.prompt.cue_m이 있으면 안내 키 상자가 보이고 목표가 cue_m 안일 때(prompt_cue_near) 글자 없이 누른다(press_prompt_cue).
     이 가지가 이기면 이동·시점 회전이 멎어 마주 볼 때만 뜨는 안내가 화면에 남는다.
+  - 카드 mission.talk_hold가 있으면 대화 유지(bb.talk_hold.active, mission_talk.TalkHold) 동안 제자리에 선다(noop: 이동·시점 회전 없음).
+    안내 가지보다 뒤라 유지 중에 뜬 안내는 누르고, 마커·route·탐색보다 앞이라 걸어 나가 대화를 끊지 않는다.
   - 미니맵 경로가 안 보이고 목표 마커가 보이면 마커 쪽으로 걷는다(steer_to_marker). 경로가 보이면 route 가지가 맡는다.
     카드 mission.marker.near_m이 있으면 목표가 가까울 때(marker_near)만 걷는다(멀면 마커 방향이 건물을 뚫고 가리킨다).
 mission_dialog: dialog 부류의 기본 행동(카드 default_actions.dialog). 강조된 선택지를 고르고, 막힌 안내면 비켜선다.
@@ -43,6 +45,8 @@ def mission_library(card) -> dict[str, dict]:
         if spec['prompt'].get('cue_m') is not None:
             branches.append(guard('mission_prompt_cue', cond('prompt_cue_near'),
                                   timeout(PROMPT_MS, act('press_prompt_cue'))))
+    if 'talk_hold' in spec:
+        branches.append(guard('mission_talk_hold', cond('bb_true', path='talk_hold.active'), act('noop')))
     if 'marker' in spec:
         guards = [{'type': 'Inverter', 'child': cond('bb_true', path='obs.signals.route_visible')},
                   cond('bb_true', path='obs.signals.marker_seen')]

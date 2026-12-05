@@ -28,6 +28,7 @@ from agent.runtime.mission_heading import LoopHeading, loop_heading_enabled
 from agent.runtime.mission_leaves import register_mission_leaves
 from agent.runtime.mission_steer import register_marker_leaves
 from agent.runtime.mission_monitor import MissionMonitor
+from agent.runtime.mission_talk import TalkHold, talk_hold_enabled
 from agent.runtime.mission_trees import mission_library
 from agent.runtime.monitors import (
     BumpMonitor, LandmarkMonitor, MapMonitor, ProgressMonitor, RecoveryMonitor, SlmBridge, StuckMonitor,
@@ -165,6 +166,8 @@ class Agent:
         self.dist_bias = DistBias(card, emit) if dist_bias_enabled(card) else None
         # 경로 끝 고리가 같은 거리에서 되풀이되면 heading 편향을 내는 생산자. mission.loop_heading, perception.marker_dist, perception.quest_marker가 모두 있을 때만 만든다
         self.loop_heading = LoopHeading(card, emit) if loop_heading_enabled(card) else None
+        # 대화를 시작한 뒤(안내·선택 F, 대화 화면) 목표가 바뀌거나 대화 표시 없이 idle_ms가 지날 때까지 bb.talk_hold를 켠다. mission.talk_hold가 있을 때만
+        self.talk_hold = TalkHold(card, emit) if talk_hold_enabled(card) else None
         self.slm = SlmBridge(advisor, card, emit, subtree_ok=self.subtrees.ok)
         # 지도(구조형 월드모델의 공간 부분). 게임 카드에 map이 있고 월드모델을 켰을 때만 만든다.
         # 자기 입력으로 자세를 추정하고, 다닌 곳을 노드와 방향 칸으로 남긴다. 틱 스레드만 만진다
@@ -247,6 +250,10 @@ class Agent:
         if cue_spec is not None:
             from agent.perception import prompt_cue
             extra_signals = [prompt_cue.make_signals(cue_spec, card.base_dir), *(extra_signals or [])]
+        talk_spec = card.talk_cue() if hasattr(card, 'talk_cue') else None
+        if talk_spec is not None:
+            from agent.perception import prompt_cue
+            extra_signals = [prompt_cue.make_signals(talk_spec, card.base_dir, name='talk_cue'), *(extra_signals or [])]
         self.perception = FastPerception(
             source, classifier or build_classifier(card), self._on_observation,
             clock=clock, emit=emit, hz=hz, extra_signals=extra_signals,
@@ -371,6 +378,8 @@ class Agent:
         self.slm.poll(self.bb, now)
         if self.mission is not None:
             self.mission.update(snap, now, self.bb)
+        if self.talk_hold is not None:                # 감시자 뒤: 같은 틱에 바뀐 bb.objective를 본다
+            self.talk_hold.update(snap, now, self.bb)
         # heading을 먼저 돌린다: 같은 틱에 낸 유효한 heading 편향을 DistBias가 보고 양보한다(버려질 dist 편향·사건을 안 낸다)
         if self.loop_heading is not None:
             self.loop_heading.update(snap, now, self.bb, last_look_ns=getattr(self.actuator, 'last_look_ns', None))
@@ -456,6 +465,7 @@ class Agent:
             'goal_done': self.bb.get('goal_done'),
             'route': dict(self.route_stats) if self.route_stats is not None else None,
             'mission': self.mission.stats() if self.mission is not None else None,
+            'talk_hold': self.talk_hold.stats() if self.talk_hold is not None else None,
             'dist_bias': self.dist_bias.stats() if self.dist_bias is not None else None,
             'loop_heading': self.loop_heading.stats() if self.loop_heading is not None else None,
         }

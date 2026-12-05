@@ -501,6 +501,7 @@ class TestPromptCue(unittest.TestCase):
         self.assertEqual(tick(leaf, self.h, 1100), R)
         self.assertEqual(self.h.act.kinds(), [('tap', 'f')])
         self.assertEqual(self.h.kinds('prompt_pressed')[-1][2], {'text': '(cue)', 'tries': 1})
+        self.assertEqual(self.h.bb.get('talk_pressed_ns'), ns(1100))  # TalkHold가 대화 유지를 시작한다
         self.obs(2700, cue=False)                                   # 대화가 열려 안내가 사라졌다
         self.assertEqual(tick(leaf, self.h, 2700), S)
 
@@ -520,6 +521,7 @@ class TestPromptCue(unittest.TestCase):
         self.assertEqual(tick(leaf, self.h, 2400), R)
         self.assertEqual(tick(leaf, self.h, 2500), F)
         self.assertEqual(self.h.act.kinds(), [])
+        self.assertIsNone(self.h.bb.get('talk_pressed_ns'))
 
     def test_cue_that_stays_is_blocked_after_tries(self):
         self.obs(1100)
