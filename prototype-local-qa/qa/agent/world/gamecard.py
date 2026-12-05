@@ -340,6 +340,8 @@ def _check_perception(spec: Any, out: list[str], screen: Any = None, states: Any
         _check_prompt_cue(spec['burn_cue'], out, 'perception.burn_cue')
     if spec.get('hp_number') is not None:
         _check_hp_number(spec['hp_number'], out)
+    if spec.get('stance') is not None:
+        _check_stance(spec['stance'], out)
 
 
 DEFAULT_KNN = {'k': 3, 'min_confidence': 0.6}
@@ -536,6 +538,9 @@ DEFAULT_MARKER_DIST = {'box_px': [-24, 10, 24, 27], 'ref_width': 1280, 'scale': 
 DEFAULT_HP_NUMBER = {'ref_width': 1280, 'level': 0.6, 'match_min': 0.75, 'tol': 3, 'stale_reads': 20}
 """perception.hp_number에서 적지 않은 값."""
 
+DEFAULT_STANCE = {'ref_width': 1280, 'red_min': 140, 'max_w': 20, 'confirm': 2, 'stale_reads': 10}
+"""perception.stance에서 적지 않은 값."""
+
 DEFAULT_COMBAT = {'on_frames': 3, 'off_frames': 10}
 """perception.combat에서 적지 않은 값."""
 
@@ -563,7 +568,8 @@ DEFAULT_MISSION = {
     'talk_hold': {'idle_ms': 20000, 'max_ms': 180000, 'confirm_ms': 10000, 'block_ms': [60000, 120000, 300000]},
     'damage': {'back_ms': 1500, 'forward_ms': 2500, 'refractory_ms': 6000},
     'retreat': {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000},
-    'stealth': {'deaths': 2, 'tap_ms': 150, 'settle_ms': 1000, 'block': ['sprint']},
+    'stealth': {'deaths': 2, 'tap_ms': 150, 'settle_ms': 1000, 'block': ['sprint'], 'restore_ms': 3000, 'cooldown_ms': 10000,
+                'max_taps': 5},
 }
 """mission 절에서 적지 않은 값. 절이 카드에 있을 때만 채운다."""
 
@@ -692,6 +698,29 @@ def _check_hp_number(spec: Any, out: list[str]) -> None:
         out.append(f'{w}.tol: 0 이상 정수여야 함')
     if 'stale_reads' in spec and (not _int(spec['stale_reads']) or spec['stale_reads'] < 1):
         out.append(f'{w}.stale_reads: 1 이상 정수여야 함')
+
+
+def _check_stance(spec: Any, out: list[str]) -> None:
+    """perception.stance: 자세 아이콘(빨간 사람)의 높이로 서기·웅크림을 가르는 영역과 높이 범위. rect·stand_h·crouch_h는 필수."""
+    w = 'perception.stance'
+    if not isinstance(spec, dict):
+        out.append(f'{w}: 객체가 아님')
+        return
+    if not _rect(spec.get('rect')):
+        out.append(f'{w}.rect: 비율 사각형 [x0, y0, x1, y1]이어야 함(필수)')
+    for k in ('stand_h', 'crouch_h'):
+        if not _pair(spec.get(k), lambda v: v > 0):
+            out.append(f'{w}.{k}: 양수 [최소, 최대]여야 함(필수, ref_width 폭 기준 px)')
+    if (_pair(spec.get('stand_h'), lambda v: v > 0) and _pair(spec.get('crouch_h'), lambda v: v > 0)
+            and spec['crouch_h'][1] >= spec['stand_h'][0]):
+        out.append(f'{w}.crouch_h: 최대가 stand_h 최소보다 작아야 함')
+    for k in ('ref_width', 'confirm', 'stale_reads'):
+        if k in spec and (not _int(spec[k]) or spec[k] < 1):
+            out.append(f'{w}.{k}: 1 이상 정수여야 함')
+    if 'red_min' in spec and (not _int(spec['red_min']) or not 0 <= spec['red_min'] <= 255):
+        out.append(f'{w}.red_min: 0..255 정수여야 함')
+    if 'max_w' in spec and (not _num(spec['max_w']) or spec['max_w'] <= 0):
+        out.append(f'{w}.max_w: 양수여야 함')
 
 
 def _check_prompt_cue(spec: Any, out: list[str], w: str = 'perception.prompt_cue') -> None:
@@ -880,8 +909,10 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
             key = sec.get('key')
             if not _text(key) or key in MOUSE_KEYS or key.lower() in ('enter', 'return'):
                 out.append(f'{w}.stealth.key: 마우스 키·enter가 아닌 비어 있지 않은 문자열이어야 함(필수)')
-            pos(name, sec, 'deaths', True)
-            for k in ('tap_ms', 'settle_ms'):
+            if 'deaths' in sec and (not _int(sec['deaths']) or sec['deaths'] < 0):
+                out.append(f'{w}.stealth.deaths: 0 이상 정수여야 함(0이면 첫 목숨부터)')
+            pos(name, sec, 'max_taps', True)
+            for k in ('tap_ms', 'settle_ms', 'restore_ms', 'cooldown_ms'):
                 pos(name, sec, k, False)
             block = sec.get('block')
             if 'block' in sec and (not isinstance(block, list) or not all(_text(b) and ctl.get(b) is not None for b in block)):
@@ -1288,6 +1319,16 @@ class GameCard:
         if spec is None:
             return None
         out = copy.deepcopy(DEFAULT_HP_NUMBER)
+        out.update(copy.deepcopy(spec))
+        return out
+
+    def stance(self) -> Optional[dict]:
+        """자세 아이콘 지각 설정. perception.stance 깊은 사본에 적지 않은 값을 DEFAULT_STANCE로 채운다.
+        없거나 null이면 None(stance_read·stance 신호를 내지 않는다)."""
+        spec = (self.data.get('perception') or {}).get('stance')
+        if spec is None:
+            return None
+        out = copy.deepcopy(DEFAULT_STANCE)
         out.update(copy.deepcopy(spec))
         return out
 
