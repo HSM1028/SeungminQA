@@ -339,6 +339,13 @@ def _lone(image_rgb: np.ndarray, comps: list[tuple], skulls: list[EnemyCandidate
 
 MARK_SIDE_PX = 5     # 명중 X 화소의 가로 양옆 표본 거리(ref_width 기준 px). 얇은 대각선이면 양옆이 빨강이 아니다
 RED_GB_MAX = 0.5     # 빨강은 G·B가 R의 이 비율 이하다. 41차 벽 베이지(245,190,146)·주황 불길(255,140,0)이 차이 문턱만으로는 빨강이었다
+# 청록 눈금의 배경 대비 조건(절대 문턱에 OR). 46차 20261205-202527 2.7~3.9초: 해 비친 베이지 밴(173,149,121 안팎, G-R 음수) 위에서 왼쪽 눈금만
+# (172,213,203)으로 옅어 G-R 41~42(문턱 40)에 걸렸다. 오른쪽(어두운 바탕)은 멀쩡해서 한쪽 줄당 개수가 min_px 미만이 되어 unknown이었다.
+# 눈금 화소의 (G-R)·(B-R)가 같은 열 바깥 가드 두 줄 가운데 더 높은 쪽보다 REL_GAIN 이상 크면 청록 눈금으로 센다(베이지 바탕 -25·-48 대비
+# 눈금 +66·+79). REL_MIN은 색 없는 흰 줄·하이라이트가 바탕 대비만으로 걸리지 않게 하는 절대 하한이다. 빨강에는 쓰지 않는다: 모양을 안 보고
+# 색 차이만 보면 벽돌색·피부색·불빛 면·녹슨 띠가 빨강이 되어, 청록(발사 금지)이던 장면이 빨강(발사)으로 뒤집힌다(리뷰 P1).
+REL_GAIN = 45        # 눈금 화소의 청록 색 차이가 바깥 가드 줄보다 이만큼 이상 커야 한다
+REL_MIN = 15         # 그래도 G-R·B-R 절대 하한
 
 
 def find_crosshair(image_rgb: np.ndarray, params: EnemyParams) -> Optional[tuple[str, bool]]:
@@ -346,6 +353,8 @@ def find_crosshair(image_rgb: np.ndarray, params: EnemyParams) -> Optional[tuple
 
     배경 빼기: 눈금은 얇은 가로줄이다. 눈금 칸 바로 위·아래 줄(dy ±(tick_half_px+2), X가 닿지 않는 바깥쪽 dx만) 가운데 색 화소 비율이
     적은 줄의 비율만큼을 칸 너비로 늘려 가장 많은 줄의 수에서 뺀다(한 줄에만 걸친 적 갈매기표·글자는 빼지 않는다: 40차 55.47초). 빨간 차체·불길·네온이 칸을 덮으면 빨강이 0 가까이로 줄어 청록 눈금이 이긴다.
+    배경 대비(청록만): 밝은 바탕(해 비친 베이지 벽·밴)에서는 눈금이 옅어져 절대 문턱(G-R 40)에 걸린다. 눈금 화소의 청록 색 차이가 같은 열 바깥 가드 줄
+    (cy±guard, X가 닿지 않는 dx g_lo부터)의 더 높은 쪽보다 REL_GAIN 이상 크면 절대 문턱 없이도 청록 화소로 센다(REL_* 상수).
     명중 X도 얇은 대각선이다: 빨간 대각선 화소의 가로 양옆(±MARK_SIDE_PX)이 둘 다 빨강이면 세지 않는다(빨간 면: 40~43차 빨간 손
     벽화, 죽는 화면 SYSTEM CRITICAL 가로 줄무늬). 한쪽 옆만 빨강인 것(명중 피해 숫자 '24 CRITICAL'이 붙은 X)은 센다."""
     xh = params.crosshair
@@ -366,17 +375,26 @@ def find_crosshair(image_rgb: np.ndarray, params: EnemyParams) -> Optional[tuple
     if g_lo > hi:
         g_lo = lo
 
-    def masks(rr, gg, bb):
+    def masks(rr, gg, bb, ref=None, off=0):
+        """ref: 가드 두 줄 (rr, gg, bb)(2 x n). 있으면 눈금 칸의 열 off..off+n에 청록 배경 대비 조건도 OR한다."""
         red = ((rr >= xh.red[0]) & (rr - gg >= xh.red[1]) & (rr - bb >= xh.red[2])
                & (gg <= RED_GB_MAX * rr) & (bb <= RED_GB_MAX * rr))
         cyan = ((gg >= xh.cyan[0]) & (bb >= xh.cyan[1]) & (gg - rr >= xh.cyan[2])
                 & (np.abs(gg - bb) <= xh.cyan[3]))
+        if ref is not None:
+            fr, fg, fb = ref
+            n = fr.shape[1]
+            tr, tg, tb = rr[:, off:off + n], gg[:, off:off + n], bb[:, off:off + n]
+            cyan[:, off:off + n] |= ((tg >= xh.cyan[0]) & (tb >= xh.cyan[1]) & (tg - tr >= REL_MIN) & (tb - tr >= REL_MIN)
+                                     & (tg - tr - (fg - fr).max(axis=0) >= REL_GAIN) & (tb - tr - (fb - fr).max(axis=0) >= REL_GAIN)
+                                     & (np.abs(tg - tb) <= xh.cyan[3]))
         return red, cyan
 
     counts = []
     for x0, x1, gx0, gx1 in ((cx - hi, cx - lo, cx - hi, cx - g_lo), (cx + lo, cx + hi, cx + g_lo, cx + hi)):
-        red, cyan = masks(*(c[cy - half:cy + half + 1, x0:x1 + 1] for c in (r, g, b)))
         rows = [cy - guard, cy + guard]
+        red, cyan = masks(*(c[cy - half:cy + half + 1, x0:x1 + 1] for c in (r, g, b)),
+                          ref=tuple(c[rows, gx0:gx1 + 1] for c in (r, g, b)), off=gx0 - x0)
         g_red, g_cyan = masks(*(c[rows, gx0:gx1 + 1] for c in (r, g, b)))
         width = x1 - x0 + 1
         bg_red, bg_cyan = (float(m.mean(axis=1).min()) * width for m in (g_red, g_cyan))

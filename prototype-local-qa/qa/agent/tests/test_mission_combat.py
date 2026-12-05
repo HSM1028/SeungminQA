@@ -1330,8 +1330,9 @@ class ChevronEngageTest(unittest.TestCase):
 
 
 class CyanGateTest(unittest.TestCase):
-    """12-05 Head U5: 40~42차 갈매기표 발사 303발 중 222발이 조준선 청록(밴 문·방벽·차체)이었다. 조준선이 청록이고 빨강·명중
-    (bb.aim_good_ns) 뒤 cyan_grace_ms가 지났으면 겨눈 표적에 쏘지 않고 교전을 끝낸다. 'unknown'은 지금처럼 쏜다."""
+    """12-05 Head U5: 40~42차 갈매기표 발사 303발 중 222발이 조준선 청록(밴 문·방벽·차체)이었다. 조준선이 청록이면 겨눈 표적에 쏘지 않고
+    교전을 끝낸다. 48차 20261205-204831 230~237초: 밴 차체의 불꽃이 명중 X로 오인되어 bb.aim_good_ns가 갱신돼도(조준선은 청록) 유예 없이
+    쏘지 않는다(청록 확정이면 어떤 발사 잎도 쏘지 않는다). 'unknown'은 지금처럼 쏜다."""
 
     def chev(self):
         rig = Rig()
@@ -1360,17 +1361,69 @@ class CyanGateTest(unittest.TestCase):
                 skull.observe(0, reticle_state=xh)
                 self.assertTrue(skull.cond())
 
-    def test_grace_after_red_or_hit_keeps_firing_on_cyan(self):
-        # 41차 178.3·179.4초 HEADSHOT: 176.05초 빨강 뒤 조준선 청록인 채 맞았다
-        for age, ok in ((0, True), (CYAN_GRACE_MS - 1, True), (CYAN_GRACE_MS + 1, False), (-10, False)):
+    def test_no_grace_after_red_or_hit_on_cyan(self):
+        # 41차 178.3·179.4초 HEADSHOT은 176.05초 빨강 뒤 조준선 청록인 채 맞았지만, 48차 233.63·234.17초는 밴 차체 불꽃의
+        # 명중 X 오인이 유예를 236초대까지 늘려 청록에서 16발을 쐈다. 그래서 빨강·명중 직후여도 청록이면 닫힌다
+        for age in (0, 1000, CYAN_GRACE_MS - 1, CYAN_GRACE_MS + 1, -10):
             with self.subTest(age=age):
                 rig = self.chev()
                 self.see(rig, dt_ms=0, reticle_state='cyan', good_age_ms=age)
-                self.assertEqual(chevron_engageable(rig.make_ctx()), ok)
-        rig = Rig(FakeCard(cyan_grace_ms=5000))                                    # 카드 값
+                self.assertFalse(chevron_engageable(rig.make_ctx()))
+                skull = Rig()
+                skull.observe(0, reticle_state='cyan')
+                skull.bb.set('aim_good_ns', int((skull.t_ms - age) * MS))
+                self.assertFalse(enemy_engageable(skull.make_ctx()))
+        rig = Rig(FakeCard(cyan_grace_ms=5000))                                    # 카드 유예를 늘려도 마찬가지
         rig.leaf = EngageChevron()
         self.see(rig, dt_ms=0, reticle_state='cyan', good_age_ms=4000)
-        self.assertTrue(chevron_engageable(rig.make_ctx()))
+        self.assertFalse(chevron_engageable(rig.make_ctx()))
+
+    def test_cyan_fires_nothing_even_right_after_red_or_a_hit_marker(self):
+        # 48차: aim_good_ns가 방금(0 ms, 1000 ms 전) 있고 명중 X(hit_confirm)가 보여도 어떤 발사 잎도 청록에서 탭하지 않는다
+        for age in (0, 1000):
+            with self.subTest(leaf='EngageEnemy', age=age):
+                rig = Rig()
+                rig.observe(0, reticle_state='cyan', hit_confirm=True)
+                rig.bb.set('aim_good_ns', int((rig.t_ms - age) * MS))
+                rig.begin()
+                status, sent = rig.tick()
+                self.assertEqual(taps(sent), [])
+                self.assertEqual(status, S)
+                self.assertEqual(rig.kinds('engage_end')[-1][2]['reason'], 'cyan')
+                self.assertEqual(rig.kinds('engage_end')[-1][2]['shots'], 0)
+            with self.subTest(leaf='EngageChevron', age=age):
+                rig = self.chev()
+                self.see(rig, dt_ms=0, reticle_state='cyan', hit_confirm=True, good_age_ms=age)
+                rig.begin()
+                status, sent = rig.tick()
+                self.assertEqual(taps(sent), [])
+                self.assertEqual(status, S)
+                self.assertEqual(rig.kinds('engage_end')[-1][2]['reason'], 'cyan')
+                self.assertEqual(rig.kinds('fire_chevron'), [])
+            with self.subTest(leaf='fire_reticle_red', age=age):
+                rig = Rig(FakeCard(reticle_red={'streak': 2}))
+                rig.observe(0, enemy_seen=False, reticle_state='cyan', hit_confirm=True)
+                rig.bb.set('reticle_red_streak', {'n': 2, 'frame_id': rig.frame, 't_ns': int(rig.t_ms * MS)})
+                rig.bb.set('aim_good_ns', int((rig.t_ms - age) * MS))
+                self.assertFalse(reticle_red_ready(rig.make_ctx()))
+                self.assertIs(fire_reticle_red(rig.make_ctx()), F)
+                self.assertEqual(taps(rig.all_sent), [])
+        for age in (0, 1000):                                                      # 'unknown'은 그대로 문을 지난다
+            with self.subTest(leaf='EngageEnemy unknown', age=age):
+                rig = Rig()
+                rig.observe(0, reticle_state='unknown', hit_confirm=True)
+                rig.bb.set('aim_good_ns', int((rig.t_ms - age) * MS))
+                rig.begin()
+                status, sent = rig.tick()
+                self.assertEqual(len(taps(sent)), 1)
+                self.assertEqual(status, R)
+            with self.subTest(leaf='EngageChevron unknown', age=age):
+                rig = self.chev()
+                self.see(rig, dt_ms=0, reticle_state='unknown', hit_confirm=True, good_age_ms=age)
+                rig.begin()
+                status, sent = rig.tick()
+                self.assertEqual(len(taps(sent)), 1)
+                self.assertEqual(status, R)
 
     def test_off_target_cyan_still_turns_toward_the_marker(self):
         rig = self.chev()
@@ -1583,7 +1636,7 @@ class CyanGuardPathTest(unittest.TestCase):
                  ('target off the reticle', {'enemy_pitch': 8.0}, None, False, False),
                  ('red reticle', {'reticle_state': 'red'}, None, False, False),
                  ('unknown reticle', {'reticle_state': 'unknown'}, None, False, False),
-                 ('cyan within the grace after red', {}, 1000, False, False),
+                 ('cyan right after red or a hit marker (no grace)', {}, 1000, False, True),
                  ('another engagement leaf took over', {}, None, True, False))
         for name, sig, good_age, superseded, want in cases:
             with self.subTest(name):
