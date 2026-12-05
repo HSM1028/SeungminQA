@@ -3101,5 +3101,286 @@ class StallLeafTest(unittest.TestCase):
         self.assertEqual(kinds(rig, 'route_stall'), [])
 
 
+THREAT = {'hsv_lo': [0, 120, 120], 'hsv_hi': [10, 255, 255], 'area_px': [4, 400], 'min_dist_px': 8, 'top_band': 0.6,
+          'hold_px': 45, 'front_deg': 90, 'hold_ms': 8000, 'face_deadzone_deg': 8, 'cooldown_ms': 45000}
+
+
+def threat_card(stall=None, threat=True, **over) -> GameCard:
+    """detour_card에 perception.minimap_route.threat(THREAT)를 더한 카드(점프 없음)."""
+    card = sim_card()
+    card['screen'] = {'hud_rois': {'minimap': [0.85, 0.035, 0.969, 0.27]}}
+    card['perception'] = {'minimap_route': {
+        'arrow': {'hsv_lo': [50, 100, 100], 'hsv_hi': [70, 255, 255], 'area_px': [10, 200]},
+        'route': {'hsv_lo': [5, 100, 100], 'hsv_hi': [25, 255, 255], 'min_extent_px': 10, 'min_area_px': 20},
+        'look_px': 5, 'seed_slack_px': 12, 'detour': dict(DETOUR)}}
+    if stall is not None:
+        card['perception']['minimap_route']['stall'] = dict(stall)
+    if threat:
+        card['perception']['minimap_route']['threat'] = dict(THREAT, **over)
+    card['controls']['look'] = {'units_per_degree': 20}
+    card['controls']['sprint'] = {'key': 'shift'}
+    del card['controls']['jump']
+    return GameCard.from_dict(card)
+
+
+def look(rig, icon=None, combat=False, route=0.0, front=None, **kw):
+    """관측 한 장을 올리고 위협 아이콘 신호(icon = (방위, 거리), 없으면 둘 다 None)를 달아 한 틱 돈다. front가 있으면 신선한 깊이 view(front_blocked)도 단다."""
+    rig.observe(route, **kw)
+    signals = rig.snap['obs'].signals
+    signals['threat_icon_bearing_deg'], signals['threat_icon_dist'] = icon if icon else (None, None)
+    if combat:
+        signals['combat'] = True
+    if front is not None:
+        set_depth(rig, 0.5, 0.5, front=front)
+    return rig.tick()
+
+
+class ThreatHoldTest(unittest.TestCase):
+    """카드 perception.minimap_route.threat가 있으면 위협 아이콘이 앞쪽 가까이 있을 때 멈춰 서서 아이콘을 향한다."""
+
+    @staticmethod
+    def rig(**kw):
+        rig = detour_rig(threat_card(**kw))
+        rig.step(0.0)                                       # 100 ms: 걷기 시작
+        assert rig.leaf._walk == (True, True)
+        return rig
+
+    def hold_until(self, rig, until_ms, icon=(0.0, 30.0), **kw):
+        """관측 시각이 until_ms가 될 때까지 100 ms씩 올리며 한 틱씩 돈다. 보낸 의도를 모두 모아 돌려준다."""
+        out = []
+        while rig.t_ms < until_ms:
+            look(rig, icon, **kw)
+            out.extend(sig(rig.sent))
+        return out
+
+    def test_trigger_releases_forward_turns_and_emits_once(self):
+        rig = self.rig()
+        status, sent = look(rig, (30.0, 40.0))              # 200 ms
+        self.assertEqual(status, R)
+        self.assertEqual(sent, [('release', 'w'), ('release', 'shift'), ('move', None, look_units(rig.ctx.services['card'], 15.0))])
+        self.assertEqual(tags(rig)[2], ('move', 'threat'))
+        self.assertEqual(kinds(rig, 'route_threat_hold'), [{'bearing': 30.0, 'dist': 40.0}])
+        self.assertIsNotNone(rig.leaf._th_hold)
+        status, sent = rig.tick()                           # 같은 관측: 보낼 것이 없다
+        self.assertEqual((status, sent), (R, []))
+        look(rig, (30.0, 40.0))
+        self.assertEqual(len(kinds(rig, 'route_threat_hold')), 1)
+
+    def test_trigger_only_in_the_front_half_and_within_hold_px(self):
+        for icon, held in (((90.0, 45.0), True), ((-90.0, 45.0), True), ((90.1, 30.0), False), ((-91.0, 30.0), False),
+                           ((0.0, 45.1), False), ((170.0, 20.0), False), ((0.0, 0.0), True)):
+            with self.subTest(icon=icon):
+                rig = self.rig()
+                look(rig, icon)
+                self.assertEqual(len(kinds(rig, 'route_threat_hold')), int(held))
+                self.assertEqual(rig.leaf._th_hold is not None, held)
+
+    def test_missing_or_partial_icon_signals_do_not_trigger(self):
+        for icon in (None, (None, 20.0), (10.0, None), (float('nan'), 20.0), (10.0, float('inf')), (True, 20.0)):
+            with self.subTest(icon=icon):
+                rig = self.rig()
+                look(rig, icon)
+                self.assertEqual(kinds(rig, 'route_threat_hold'), [])
+        rig = self.rig()
+        rig.step(0.0)                                       # 신호가 아예 없다
+        self.assertEqual(kinds(rig, 'route_threat_hold'), [])
+
+    def test_no_trigger_while_combat_or_heading_or_a_detour_step(self):
+        rig = self.rig()
+        _, sent = look(rig, (0.0, 20.0), combat=True)
+        self.assertEqual(kinds(rig, 'route_threat_hold'), [])
+        self.assertIn(('hold', 'w'), sent)                  # 평소처럼 걷는다(전투 중이라 달린다)
+        rig = YawRig(threat_card())
+        rig.step(-30.0)
+        rig.bb['route_bias'] = heading_of(deg=0.0, t_ms=200)
+        rig.step(-30.0)
+        self.assertIsNotNone(rig.leaf._hd)
+        for _ in range(5):
+            look(rig, (0.0, 20.0), route=-30.0)
+        self.assertEqual(kinds(rig, 'route_threat_hold'), [])
+        rig = self.rig()
+        rig.snap['blocked'] = True
+        rig.step(0.0)                                       # 돌아가기 걸음 시작
+        rig.snap['blocked'] = False
+        self.assertIsNotNone(rig.leaf._dt_phase)
+        while rig.leaf._dt_phase is not None:
+            look(rig, (0.0, 20.0))
+            if rig.leaf._dt_phase is not None:
+                self.assertEqual(kinds(rig, 'route_threat_hold'), [])
+        self.assertEqual(kinds(rig, 'route_detour_end')[0]['reason'], 'walked')
+        look(rig, (0.0, 20.0))                              # 걸음이 끝난 뒤에는 멈춘다
+        self.assertEqual(len(kinds(rig, 'route_threat_hold')), 1)
+
+    def test_turns_toward_the_icon_and_stops_inside_the_deadzone(self):
+        rig = self.rig()
+        card = rig.ctx.services['card']
+        look(rig, (30.0, 40.0))
+        for bearing, turn in ((-20.0, -10.0), (80.0, 30.0), (-100.0, -30.0), (8.1, 4.05)):
+            _, sent = look(rig, (bearing, 40.0))
+            self.assertEqual(sent, [('move', None, look_units(card, turn))], bearing)
+            self.assertEqual(tags(rig), [('move', 'threat')])
+            self.assertEqual(sent[0][2] > 0, bearing > 0)
+        for bearing in (8.0, 7.9, -8.0, 0.0):               # 8도 이하는 돌지 않는다
+            self.assertEqual(look(rig, (bearing, 40.0))[1], [])
+        self.assertEqual(look(rig, None)[1], [])            # 아이콘이 사라져도 선 채 기다린다
+        self.assertIsNotNone(rig.leaf._th_hold)
+        self.assertEqual(look(rig, (-40.0, 40.0))[1], [('move', None, look_units(card, -20.0))])   # 다시 보이면 다시 향한다
+        self.assertEqual(kinds(rig, 'route_threat_hold_end'), [])
+
+    def test_the_hold_sends_only_mouse_moves_and_never_forward_or_mouse_left(self):
+        rig = self.rig()
+        look(rig, (30.0, 40.0))
+        sent = self.hold_until(rig, 7900, icon=(25.0, 40.0))
+        self.assertTrue(sent)
+        self.assertTrue(all(s[0] == 'move' for s in sent), sent)
+        self.assertEqual(rig.leaf._walk, None)
+
+    def test_timeout_ends_the_hold_and_walking_resumes_with_forward(self):
+        rig = self.rig()
+        look(rig, (0.0, 40.0))                              # 200 ms: 시작
+        self.hold_until(rig, 8100)
+        self.assertEqual(kinds(rig, 'route_threat_hold_end'), [])
+        status, sent = look(rig, (0.0, 40.0))               # 8200 ms: 시작 + 8000
+        self.assertEqual(status, R)
+        self.assertEqual(kinds(rig, 'route_threat_hold_end'), [{'reason': 'timeout', 'ms': 8000}])
+        self.assertIn(('hold', 'w'), sent)
+        self.assertIsNone(rig.leaf._th_hold)
+        self.assertEqual(len(kinds(rig, 'route_threat_hold')), 1)    # 쿨다운이라 다시 멈추지 않는다
+        self.assertIn(('hold', 'w'), look(rig, (0.0, 40.0))[1])
+
+    def test_halt_ends_once_with_halted_and_releases_keys(self):
+        rig = self.rig()
+        look(rig, (0.0, 40.0))
+        self.hold_until(rig, 1000)
+        sent = rig.halt()
+        self.assertEqual(kinds(rig, 'route_threat_hold_end'), [{'reason': 'halted', 'ms': 800}])
+        self.assertEqual(sent, [('release', 'w'), ('release', 'shift')])
+        rig.halt()
+        self.assertEqual(len(kinds(rig, 'route_threat_hold_end')), 1)
+        self.assertIsNone(rig.leaf._th_hold)
+
+    def test_leaving_gameplay_or_losing_the_route_ends_with_halted(self):
+        rig = self.rig()
+        look(rig, (0.0, 40.0))
+        look(rig, (0.0, 40.0), state='paused')
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_threat_hold_end')], ['halted'])
+        rig = self.rig()
+        look(rig, (0.0, 40.0))
+        status, _ = look(rig, (0.0, 40.0), visible=False)
+        self.assertEqual(status, F)
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_threat_hold_end')], ['halted'])
+
+    def test_combat_seen_by_the_leaf_ends_the_hold_and_sends_nothing(self):
+        rig = self.rig()
+        look(rig, (30.0, 40.0))
+        self.hold_until(rig, 1000)
+        status, sent = look(rig, (30.0, 40.0), combat=True)
+        self.assertEqual(status, R)
+        self.assertEqual(sent, [])
+        self.assertEqual(kinds(rig, 'route_threat_hold_end'), [{'reason': 'combat', 'ms': 900}])
+        self.assertIsNone(rig.leaf._th_hold)
+        rig.halt()                                          # 이미 끝났으니 사건이 또 나지 않는다
+        self.assertEqual(len(kinds(rig, 'route_threat_hold_end')), 1)
+
+    def test_cooldown_blocks_a_second_hold_and_survives_start_and_halt(self):
+        rig = self.rig()
+        look(rig, (0.0, 40.0))                              # 200 ms
+        self.hold_until(rig, 8100)
+        look(rig, (0.0, 40.0))                              # 8200 ms: timeout. 쿨다운은 여기서부터 45000 ms
+        end_ms = rig.t_ms
+        rig.halt()
+        rig.leaf.start(rig.ctx)                             # start·halt를 거쳐도 쿨다운은 남는다
+        for dt, held in ((20000, False), (24900, False), (100, True)):
+            rig.observe(0.0, dt_ms=dt)
+            signals = rig.snap['obs'].signals
+            signals['threat_icon_bearing_deg'], signals['threat_icon_dist'] = 0.0, 40.0
+            rig.tick()
+            self.assertEqual(len(kinds(rig, 'route_threat_hold')), 2 if held else 1, rig.t_ms - end_ms)
+        self.assertEqual(rig.t_ms - end_ms, 45000)
+
+    def test_a_halted_hold_also_starts_the_cooldown(self):
+        rig = self.rig()
+        look(rig, (0.0, 40.0))
+        rig.halt()
+        rig.leaf.start(rig.ctx)
+        look(rig, (0.0, 40.0), dt_ms=1000)
+        self.assertEqual(len(kinds(rig, 'route_threat_hold')), 1)
+
+    def test_the_thumb_stall_does_not_count_the_hold_and_restarts_after_it(self):
+        rig = self.rig(stall=STALL)
+        for _ in range(4):
+            rig.step(0.0, thumb=THUMB)                      # 그림이 안 변한 채 걸었다(500 ms)
+        look(rig, (0.0, 40.0), thumb=THUMB)                 # 600 ms: 시작
+        self.hold_until(rig, 8500, thumb=THUMB)             # 멈춰 선 8초 동안 그림이 그대로다
+        self.assertEqual(kinds(rig, 'route_stall'), [])
+        self.assertEqual(kinds(rig, 'route_detour'), [])
+        self.assertEqual(kinds(rig, 'route_threat_hold_end'), [])
+        look(rig, (0.0, 40.0), thumb=THUMB)                 # 8600 ms: 시작 + 8000
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_threat_hold_end')], ['timeout'])
+        end_ms = rig.t_ms
+        while rig.t_ms < end_ms + 1500:                     # 끝난 뒤 새로 센다: 걷기 2000 ms 전에는 안 난다
+            look(rig, (0.0, 40.0), thumb=THUMB)
+        self.assertEqual(kinds(rig, 'route_stall'), [])
+        while rig.t_ms < end_ms + 3000:
+            look(rig, (0.0, 40.0), thumb=THUMB)
+        self.assertEqual([e['src'] for e in kinds(rig, 'route_stall')], ['thumb'])
+
+    def test_the_depth_fast_block_does_not_count_the_hold_and_restarts_after_it(self):
+        rig = self.rig()
+        look(rig, (0.0, 40.0), front=True)
+        self.hold_until(rig, 8200, front=True)              # 앞이 막혔다는 view가 8초 이어진다(시작 200 ms, 8200 ms 관측에서 timeout)
+        self.assertEqual(kinds(rig, 'route_stall'), [])
+        self.assertEqual(kinds(rig, 'route_detour'), [])
+        self.assertEqual([e['reason'] for e in kinds(rig, 'route_threat_hold_end')], ['timeout'])
+        end_ms = rig.t_ms
+        while rig.t_ms < end_ms + 500:                      # 끝난 뒤 새로 센다: 600 ms 전에는 안 난다
+            look(rig, (0.0, 40.0), front=True)
+        self.assertEqual(kinds(rig, 'route_stall'), [])
+        while rig.t_ms < end_ms + 1500:
+            look(rig, (0.0, 40.0), front=True)
+        self.assertEqual([e['src'] for e in kinds(rig, 'route_stall')], ['depth'])
+
+    def test_a_blocked_signal_does_not_start_a_detour_during_the_hold(self):
+        rig = self.rig()
+        look(rig, (0.0, 40.0))
+        rig.snap['blocked'] = True                          # 막힘 신호가 서도 선 채로 돌아가기를 시작하지 않는다
+        self.hold_until(rig, 2000)
+        self.assertEqual(kinds(rig, 'route_detour'), [])
+        self.assertIsNone(rig.leaf._dt_phase)
+
+    @staticmethod
+    def scenario(card, icon):
+        """걷다가 막혀 돌아가기까지 하는 대본을 돌려 틱마다 보낸 입력과 사건을 모은다."""
+        rig = detour_rig(card)
+        out = []
+        for k in range(60):
+            if k == 20:
+                rig.snap['blocked'] = True
+            if k == 21:
+                rig.snap['blocked'] = False
+            look(rig, icon, route=(0.0, 12.0, -25.0)[k % 3] if k > 30 else 0.0)
+            out.append(sig(rig.sent))
+        return out, rig.events
+
+    def test_without_threat_in_the_card_or_without_the_icon_inputs_and_events_are_identical(self):
+        base_sent, base_events = self.scenario(threat_card(threat=False), None)
+        self.assertIn('route_detour', [k for k, _ in base_events])
+        for card, icon in ((threat_card(threat=False), (10.0, 20.0)),        # 카드에 threat가 없으면 신호가 있어도 같다
+                           (threat_card(), None),                            # 카드에 threat가 있어도 아이콘이 없으면 같다
+                           (threat_card(), (None, None)),
+                           (threat_card(), (10.0, 80.0)),                    # 멀거나 뒤쪽이면 멈추지 않는다
+                           (threat_card(), (120.0, 20.0))):
+            with self.subTest(icon=icon):
+                sent, events = self.scenario(card, icon)
+                self.assertEqual(sent, base_sent)
+                self.assertEqual(events, base_events)
+        self.assertNotIn('route_threat_hold', [k for k, _ in base_events])
+
+    def test_event_kinds_and_fields_are_documented(self):
+        for kind, keys in (('route_threat_hold', {'bearing', 'dist'}), ('route_threat_hold_end', {'reason', 'ms'})):
+            self.assertIn(kind, EVENT_KINDS)
+            self.assertEqual({k.strip() for k in EVENT_DATA[kind].split(',')}, keys)
+
+
 if __name__ == '__main__':
     unittest.main()

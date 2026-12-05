@@ -28,6 +28,10 @@
 입력 프레임은 (H, W, 3) uint8 RGB다(harness.capture, contracts.Frame과 같다). roi는 (x0, y0, x1, y1) 프레임 비율.
 params는 detect_route의 필수 키워드 인자다. 호출자가 functools.partial(detect_route, params=...)로 감싸 쓴다.
 
+카드에 threat가 있으면 위협 아이콘 신호(threat_icons)도 낸다. 아직 경계 전인 NPC 적은 미니맵에 작은 흐린 베이지 아이콘으로
+보이고(경보가 켜지면 붉은 원), 지금까지 적을 알아챈 것은 늘 경로가 그 아이콘 무리 바로 옆을 지난 뒤였다. 가장 가까운 아이콘의
+방향과 거리를 내면 잎이 멈추고 그쪽을 볼 수 있다.
+
 시험: python -m unittest agent.tests.test_minimap_route
 """
 from __future__ import annotations
@@ -297,6 +301,42 @@ def route_thumb(rgb: np.ndarray, roi: Sequence[float], arrow: Optional[tuple[flo
     return ''.join('0123456789abcdef'[v] for v in digits.ravel().tolist())
 
 
+def threat_icons(rgb: np.ndarray, roi: Sequence[float], arrow: Optional[tuple[float, float]], *,
+                 hsv_lo: Sequence[int], hsv_hi: Sequence[int], area_px: Sequence[int], min_dist_px: float,
+                 top_band: float, bottom_band: float) -> Optional[tuple[float, float]]:
+    """미니맵에서 가장 가까운 위협(경계 전 NPC 적) 아이콘의 (방향 도, 거리 ROI 픽셀). 없으면 None.
+    arrow는 detect_route가 낸 ROI 픽셀 화살표 중심이고 None이면 None을 낸다(기준점이 없다).
+    ROI 픽셀 중 HSV가 [hsv_lo, hsv_hi](양 끝 포함)인 것에서 위 top_band(시계 글자)·아래 bottom_band(AREA 글자 띠) 비율의 행을
+    빼고, 넓이가 area_px[0]..area_px[1]인 연결 성분 가운데 중심이 화살표에서 min_dist_px 이상 떨어진 것만 본다(화살표 자신 제외).
+    방향은 degrees(atan2(dx, -dy)): 0 정면(위), + 오른쪽(시계 방향), -180..180이다."""
+    if arrow is None:
+        return None
+    h, w = rgb.shape[:2]
+    x0, y0, x1, y1 = int(roi[0] * w), int(roi[1] * h), int(roi[2] * w), int(roi[3] * h)
+    crop = np.ascontiguousarray(rgb[y0:y1, x0:x1, :3])
+    if crop.size == 0:
+        return None
+    ch = crop.shape[0]
+    mask = _in_hsv(cv2.cvtColor(crop, cv2.COLOR_RGB2HSV), hsv_lo, hsv_hi).astype(np.uint8)
+    mask[:int(top_band * ch)] = 0
+    mask[int((1.0 - bottom_band) * ch):] = 0
+    n, _, stats, cent = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    ax, ay = arrow
+    best = None
+    for i in range(1, n):
+        if not area_px[0] <= stats[i, cv2.CC_STAT_AREA] <= area_px[1]:
+            continue
+        dx, dy = float(cent[i][0]) - ax, float(cent[i][1]) - ay
+        dist = float(np.hypot(dx, dy))
+        if dist < min_dist_px:
+            continue
+        if best is None or dist < best[0]:
+            best = (dist, dx, dy)
+    if best is None:
+        return None
+    return float(np.degrees(np.arctan2(best[1], -best[2]))), best[0]
+
+
 def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
     """카드 perception.minimap_route spec(GameCard.minimap_route())로 프레임 -> 신호 dict 함수를 만든다.
 
@@ -304,10 +344,13 @@ def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
     route_arrow(bool. 미니맵에서 플레이어 화살표를 찾았다 = 경로가 없어도 미니맵 HUD가 그려지고 있다).
     카드에 branch_ring_px(> 0)가 있을 때만 route_branches(list[float] 도. 첫 원소가 route_bearing, 안 보이면 [])를 더한다.
     카드에 stall이 있을 때만 route_thumb(str 256자 16진. route_thumb 참고)을 더한다. 경로가 안 보이는 프레임에도 낸다.
+    카드에 threat가 있을 때만 threat_icon_bearing_deg(float 도 또는 None)·threat_icon_dist(float ROI 픽셀 또는 None)를 더한다
+    (threat_icons 참고. 화살표를 못 찾았거나 아이콘이 없으면 둘 다 None. 화살표는 detect_route가 찾은 것을 그대로 쓴다).
     """
     roi = tuple(float(v) for v in spec['roi'])
     params = RouteParams.from_spec(spec)
     stall = spec.get('stall')
+    threat = spec.get('threat')
 
     def signals(image: np.ndarray) -> dict:
         obs = detect_route(image, roi, params=params)
@@ -321,6 +364,12 @@ def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
         if stall:
             out['route_thumb'] = route_thumb(image, roi, obs.arrow, top_band=float(stall['top_band']),
                                              bottom_band=params.bottom_band, arrow_r_px=int(stall['arrow_r_px']))
+        if threat:
+            hit = threat_icons(image, roi, obs.arrow, hsv_lo=threat['hsv_lo'], hsv_hi=threat['hsv_hi'],
+                               area_px=threat['area_px'], min_dist_px=float(threat['min_dist_px']),
+                               top_band=float(threat['top_band']), bottom_band=params.bottom_band)
+            out['threat_icon_bearing_deg'] = None if hit is None else float(hit[0])
+            out['threat_icon_dist'] = None if hit is None else float(hit[1])
         return out
 
     return signals

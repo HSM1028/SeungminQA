@@ -529,6 +529,15 @@ class FollowMinimapRoute:
     lost(카운터가 사라졌다). 잎이 SUCCESS로 끝나 start되어도 이어진다(halt만 끝낸다).
     heading이 ok로 시작되면 끝 보류 에피소드와 후보 열을 끝낸다. heading 중 막힘 돌아가기의 첫 방향은 남은 각 err의 부호를 따른다
     (err가 0이면 RouteSteer._track).
+    위협 아이콘 멈춰 서기(카드에 perception.minimap_route.threat가 있을 때만. 없으면 동작이 그대로다. 신호 threat_icon_bearing_deg·threat_icon_dist):
+    이번 관측의 combat이 True가 아니고 heading·돌아가는 걸음 중이 아니고 쿨다운 중이 아닐 때 아이콘이 있고 |방위| <= front_deg이고 거리 <= hold_px이면
+    전진·달리기를 떼고 멈춘다(사건 bt/route_threat_hold(bearing, dist)). 멈춰 있는 동안 새 관측마다 아이콘 쪽으로 마우스만 돌려(경로 조향과 같은 TURN_GAIN·MAX_TURN_DEG,
+    |방위| <= face_deadzone_deg면 돌지 않는다. tag 'threat') 아이콘을 정면에 둔다. 아이콘이 사라지면 마지막으로 향한 채 기다린다. 키는 누르지 않고 mouse_left도 보내지 않는다.
+    멈춰 있는 동안 RouteSteer·돌아가기·썸네일 막힘·깊이 빠른 막힘·마커 보태기는 하지 않는다(끝나면 StallWatch·빠른 막힘 기억과 RouteSteer 따르던 갈래 기억을 놓는다.
+    멈춰서 돌린 시점 때문에 미니맵이 돌았다). 끝: hold_ms가 지나면 reason timeout(관측 시각)으로 끝내고 그 관측부터 다시 걷는다, 잎이 스스로 combat True를 보면 reason combat으로
+    끝내고 그 틱은 아무것도 보내지 않는다, halt·경로를 잃음·gameplay가 아닌 관측·입력 거절이면 reason halted(사건 bt/route_threat_hold_end(reason, ms), 한 번만).
+    쿨다운: 멈춤이 끝난 뒤(어떤 reason이든) cooldown_ms(관측 시각) 동안은 새로 멈추지 않는다(아이콘 한 무리를 한 목숨에 한 번만 멈추려는 것). start·halt를 거쳐도 남긴다.
+    멈춰 있는 동안에는 SUCCESS로 끝내지 않는다(RUNNING).
     """
 
     def __init__(self, ms: float = 20_000) -> None:
@@ -559,6 +568,9 @@ class FollowMinimapRoute:
         self._bias_id = None                          # 마지막으로 다룬 route_bias의 id
         self._route_end_n = 0                         # bb['route_end']에 쓴 누적 횟수
         self._hd: Optional[dict] = None               # 진행 중인 heading(id, target, until_ns, release, t0_ns, front)
+        self._th: Optional[dict] = None               # 카드 perception.minimap_route.threat(없으면 None: 멈춰 서기를 하지 않는다)
+        self._th_hold: Optional[dict] = None          # 진행 중인 위협 아이콘 멈춤(t0_ns: 시작한 관측 시각)
+        self._th_cool_ns: Optional[int] = None        # 마지막 멈춤이 끝난 시각(start·halt를 거쳐도 남긴다)
         self._yaw_ref: Optional[int] = None           # 잎 자신의 회전을 흡수한 look_dx_total(남이 보낸 look만 그 뒤에 남는다)
         self._resumed = False                         # start·halt 뒤 첫 gameplay 관측을 기다린다
         self._yaw_ext = False                         # 이번 틱에서 남의 look(ext)을 재서 썼다
@@ -589,6 +601,8 @@ class FollowMinimapRoute:
         self._stall = False
         if self._sw_on:
             self._sw.configure(*(stall[k] for k in ('lag_ms', 'still_max', 'stall_ms')))
+        threat = spec.get('threat')
+        self._th = {k: float(threat[k]) for k in ('hold_px', 'front_deg', 'hold_ms', 'face_deadzone_deg', 'cooldown_ms')} if threat else None
         look = ctx.services['card'].control('look') or {}
         self._upd = look.get('units_per_degree') or DEFAULT_LOOK / 45
         self._resumed = True
@@ -638,6 +652,12 @@ class FollowMinimapRoute:
             self._hist.append((obs.t_ns, float(bearing), branches, yaw_total))
             while (obs.t_ns - self._hist[0][0]) / 1e6 > HISTORY_MS:
                 self._hist.popleft()
+            if self._th is not None and self._threat_gate(ctx, obs, signals):     # 위협 아이콘 앞에서 멈춰 서 있다(다른 것은 하지 않는다)
+                if not self._threat_step(ctx, signals):
+                    self._threat_end(ctx, 'halted', obs.t_ns)
+                    self._release(ctx)
+                    return FAILURE
+                return self._running(ctx)
             if self._sw_on:
                 walking = self._walk is not None and self._walk[0] and self._dt_phase is None
                 hit = self._sw.update(obs.t_ns, signals.get('route_thumb'), walking)
@@ -680,6 +700,8 @@ class FollowMinimapRoute:
                 if self._steer.end_switches > end_switches:
                     ctx.emit('bt', 'route_end_switch', {'angle': round(float(bearing), 1),
                                                         'held_ms': round(self._steer.last_end_held_ms)})
+        elif self._th_hold is not None:                              # 같은 관측: 멈춰 선 채 기다린다(보낼 것이 없다)
+            return self._running(ctx)
         ok = self._detour_tick(ctx, new_frame) if self._dt_on else None     # 조향은 버리고 돌아가는 걸음을 한다
         if ok is None and steer is not None:
             _bump(stats, 'accepted')
@@ -701,6 +723,7 @@ class FollowMinimapRoute:
         self._fs_fires.clear()
         self._detour_end(ctx, 'halted')
         self._heading_end(ctx, 'halted')
+        self._threat_end(ctx, 'halted', ctx.now_ns)
         self._release(ctx)
         self._resumed = True
 
@@ -884,9 +907,75 @@ class FollowMinimapRoute:
         return pick if pick is not None and _diff(pick, expected) <= JUMP_DEG else None
 
     def _running(self, ctx) -> Status:
-        if self._dt_phase is not None:
+        if self._dt_phase is not None or self._th_hold is not None:
             return RUNNING
         return SUCCESS if (ctx.now_ns - self._t0) / 1e6 >= self.ms else RUNNING
+
+    @staticmethod
+    def _threat_icon(signals) -> Optional[tuple[float, float]]:
+        """신호 threat_icon_bearing_deg·threat_icon_dist를 (방위, 거리)로. 둘 다 bool이 아닌 유한한 수일 때만, 아니면 None(아이콘 없음)."""
+        bearing, dist = signals.get('threat_icon_bearing_deg'), signals.get('threat_icon_dist')
+        for v in (bearing, dist):
+            if isinstance(v, bool) or not isinstance(v, Real) or not math.isfinite(v):
+                return None
+        return float(bearing), float(dist)
+
+    def _threat_gate(self, ctx, obs, signals) -> bool:
+        """새 관측 한 장에서 위협 아이콘 멈춤이 이번 틱을 맡는가(MARKER·heading과 달리 입력은 _threat_step이 보낸다).
+        멈춤 중이면 combat True(끝, 이번 틱은 보낼 것 없이 True)·hold_ms 경과(끝, False로 평소 걷기로)를 먼저 보고, 아니면 True.
+        멈춤 중이 아니면 combat·heading·돌아가는 걸음·쿨다운이 아니고 아이콘이 앞쪽 front_deg 안, hold_px 안일 때 멈추기 시작한다."""
+        th, hold, t = self._th, self._th_hold, obs.t_ns
+        combat = signals.get('combat') is True
+        if hold is not None:
+            if combat:
+                self._threat_end(ctx, 'combat', t)
+                return True
+            if not 0 <= (t - hold['t0_ns']) / 1e6 < th['hold_ms']:
+                self._threat_end(ctx, 'timeout', t)
+                return False
+            return True
+        icon = self._threat_icon(signals)
+        if combat or self._hd is not None or self._dt_phase is not None or icon is None:
+            return False
+        if self._th_cool_ns is not None and 0 <= t - self._th_cool_ns < th['cooldown_ms'] * 1e6:
+            return False
+        bearing, dist = icon
+        if abs(bearing) > th['front_deg'] or dist > th['hold_px']:
+            return False
+        self._th_hold = {'t0_ns': t}
+        self._sw.reset()
+        self._fs_reset()
+        self._stall = False
+        self._release(ctx)                                     # 전진·달리기를 떼고 선다
+        ctx.emit('bt', 'route_threat_hold', {'bearing': round(bearing, 1), 'dist': round(dist, 1)})
+        return True
+
+    def _threat_step(self, ctx, signals) -> bool:
+        """멈춰 선 채 아이콘 쪽으로 마우스만 돌린다(경로 조향과 같은 TURN_GAIN·MAX_TURN_DEG. |방위| <= face_deadzone_deg면 돌지 않는다).
+        아이콘이 없으면 마지막으로 향한 채 기다린다. 보내기가 거절되면 False."""
+        icon = self._threat_icon(signals)
+        if self._th_hold is None or icon is None or abs(icon[0]) <= self._th['face_deadzone_deg']:
+            return True
+        turn = max(-MAX_TURN_DEG, min(MAX_TURN_DEG, icon[0] * TURN_GAIN))
+        dx = max(-MAX_MOVE, min(MAX_MOVE, look_units(ctx.services['card'], turn)))
+        return ctx.actuator.send(Intent('move', dx=dx, tag='threat'))
+
+    def _threat_end(self, ctx, reason: str, t_ns: int) -> None:
+        """위협 아이콘 멈춤이 있으면 끝낸다(키는 건드리지 않는다). 쿨다운을 시작하고, 멈춰 있는 동안 센 막힘 기억과
+        돌린 시점 때문에 어긋난 RouteSteer 기억(heading 끝과 같게 _hist·hold_behind_until_ns는 그대로)을 놓는다."""
+        hold = self._th_hold
+        if hold is None:
+            return
+        self._th_hold = None
+        self._th_cool_ns = t_ns
+        self._sw.reset()
+        self._fs_reset()
+        steer = self._steer
+        steer._track = steer._prev = None
+        steer._set = ()
+        steer._cand = []
+        steer._end_episode()
+        ctx.emit('bt', 'route_threat_hold_end', {'reason': reason, 'ms': round((t_ns - hold['t0_ns']) / 1e6)})
 
     def _detour_tick(self, ctx, new_frame: bool) -> Optional[bool]:
         """돌아가는 걸음이 이번 틱을 맡으면 보내기 성공 여부를, 아니면(막히지 않았고 걸음도 없다) None을 돌려준다."""
@@ -1117,6 +1206,7 @@ class FollowMinimapRoute:
         self._sw.reset()
         self._fs_reset()
         self._detour_end(ctx, 'aborted')
+        self._threat_end(ctx, 'halted', ctx.now_ns)
         if self._pressed:
             self._release(ctx)
         self._walk = None

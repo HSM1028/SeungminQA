@@ -511,6 +511,41 @@ def _check_minimap_route(spec: Any, out: list[str], screen: Any = None) -> None:
                 out.append(f'{wt}.still_max: 0..15 숫자여야 함(필수)')
             if not _int(stall) or not 500 <= stall <= 60000:
                 out.append(f'{wt}.stall_ms: 500..60000 정수여야 함(필수)')
+    if spec.get('threat') is not None:
+        wh = f'{w}.threat'
+        th = spec['threat']
+        if not isinstance(th, dict):
+            out.append(f'{wh}: 객체여야 함')
+        else:
+            ok = True
+            for k in ('hsv_lo', 'hsv_hi'):
+                v = th.get(k)
+                if not (isinstance(v, (list, tuple)) and len(v) == 3 and all(_int(c) for c in v)
+                        and all(0 <= c <= m for c, m in zip(v, (180, 255, 255)))):
+                    ok = False
+                    out.append(f'{wh}.{k}: [H 0..180, S 0..255, V 0..255] 정수 세 개여야 함(필수)')
+            if ok and any(lo > hi for lo, hi in zip(th['hsv_lo'], th['hsv_hi'])):
+                out.append(f'{wh}: hsv_lo가 hsv_hi보다 큰 채널이 있음')
+            a = th.get('area_px')
+            if not (isinstance(a, (list, tuple)) and len(a) == 2 and all(_int(c) and c > 0 for c in a) and a[0] <= a[1]):
+                out.append(f'{wh}.area_px: 0 < 최소 <= 최대인 정수 두 개여야 함(필수)')
+            if not _num(th.get('min_dist_px')) or th['min_dist_px'] < 0:
+                out.append(f'{wh}.min_dist_px: 0 이상 숫자여야 함(필수)')
+            if not _num(th.get('top_band')) or not 0 <= th['top_band'] <= 1:
+                out.append(f'{wh}.top_band: 0..1 숫자여야 함(필수)')
+            if not _num(th.get('hold_px')) or th['hold_px'] <= 0:
+                out.append(f'{wh}.hold_px: 0보다 큰 숫자여야 함(필수)')
+            if not _num(th.get('front_deg')) or not 0 < th['front_deg'] <= 180:
+                out.append(f'{wh}.front_deg: 0 초과 180 이하 숫자여야 함(필수)')
+            if not _num(th.get('hold_ms')) or th['hold_ms'] <= 0:
+                out.append(f'{wh}.hold_ms: 0보다 큰 숫자여야 함(필수)')
+            if not _num(th.get('face_deadzone_deg')) or th['face_deadzone_deg'] < 0:
+                out.append(f'{wh}.face_deadzone_deg: 0 이상 숫자여야 함(필수)')
+            # cooldown_ms < hold_ms면 멈춤이 끝나자마자(0이면 한 걸음 뒤) 다시 멈춰 같은 아이콘 앞에서 끝없이 선다
+            hold = th.get('hold_ms')
+            floor = hold if _num(hold) and hold > 0 else 0
+            if not _num(th.get('cooldown_ms')) or th['cooldown_ms'] < floor:
+                out.append(f'{wh}.cooldown_ms: hold_ms 이상 숫자여야 함(필수. 이보다 작으면 같은 아이콘 앞에서 끝없이 멈춤)')
     arrow = spec.get('arrow')
     if isinstance(arrow, dict):
         a = arrow.get('area_px')
