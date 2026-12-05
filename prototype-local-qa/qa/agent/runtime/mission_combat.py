@@ -17,7 +17,25 @@ bb.forbidden 아님)일 때만 보낸다. 그 밖에는 어떤 경우에도 쏘�
 pitch_pending_units: 교전이 끝날 때 되돌리지 못한 세로 회전(게임 화면이 아니거나 프레임이 낡았거나 보내기가 거절됐을 때)의
   남은 단위. 부호는 교전이 보낸 세로 이동(dy)과 같고(되돌리려면 반대로 보낸다), 0이면 없다. 이 값을 되돌리는 건 restore_pitch(게임 화면, forbidden 아님, 프레임이 신선할 때)이거나,
   그 전에 새 교전이 시작되면 그 교전이 자기 누적에 합쳐 가져간다.
-사건: engage_start{yaw, pitch, count}, engage_end{ms, shots, reason}(reason: budget|lost|combat_off|refused|halted|cyan).
+사건: engage_start{yaw, pitch, count}, engage_end{ms, shots, reason, by}(reason: budget|lost|combat_off|refused|halted|cyan). by는 reason halted일
+때만 있고 닫힌 가드의 절 이름(_skull_block·_chevron_block: config|combat_off|dead|ammo_empty|not_gameplay|hp_unread|skull_seen|hit_old|yield|
+at_cover|lost) 또는 'preempted'(가드는 열려 있거나 다른 교전 잎이 넘겨받았다)다.
+
+도는 교전 붙들기(12-06 U8c, 카드 mission.combat.survive {"lost_ms": 1200, "glitch_ms": 400, "cyan_streak": 2}): 64~66차(20261206-004207·005108·
+011102) 교전 74번이 모두 halted였다. 66차 저장 프레임 재생(깊이 없음)에서 halted 29번의 닫힌 절은 lost 17, FINE 안 청록 9, hit_old 1,
+hit_old+lost 1, skull_seen 1이었고, 64·65차 재생 34번은 lost 24, FINE 안 청록 7, 관측 한 장의 loading 2(1번은 lost와 겹침), 사망 1, hit_old 1이었다.
+절이 있으면 도는 교전(bb.combat_engage.running이 자기 SEEN_KEY)에 한해
+- lost는 max(lost_ms, survive.lost_ms)다. 갈매기표 교전은 같은 자리 연속이 끊겨 다시 1이 된 고립 갈매기표(enemy_chevron)도 본 것으로 친다
+  (쏘고 도는 것은 지금처럼 연속 관측만).
+- 믿음은 gameplay인데 관측 부류가 loading·unknown인 프레임은 마지막 gameplay 틱(bb.combat_engage.ok_ns) 뒤 glitch_ms 안이면 가드를 열어 둔다.
+  잎은 그 틱에 아무것도 보내지 않는다(연사 감시는 지금처럼 놓는다).
+- FINE 안 청록 한 관측으로는 가드가 닫히지 않는다. 잎은 쏘지 않고 기다리고 빨강 없이 cyan_streak번째 FINE 청록에서 cyan으로 끝난다.
+- 표적이 없는 틱에 조준선 빨강 발사 조건(_reticle_red_n)이 서면 잎이 fire_reticle_red를 한다(붙들기가 뒤의 빨강 발사 가지를 가리므로).
+시작 문, 전투 신호 꺼짐·사망·탄약 없음의 즉시 닫기, 청록 발사 금지(U5·U5d·U5e)는 그대로다. 절을 지우면 이전 동작 그대로다.
+입력 거절(12-06 U8c, mission_input): 입력 프로세스가 거절한 전투 세로 이동은 refund_pitch로 누적·남은 단위에서 뺀다(보낸 세로 이동은
+bb.combat_pitch_sent에 적어 알아본다. 도는 교전이면 bb.combat_pitch_owner·combat_pitch_refund를 거쳐 그 잎이 가져간다). bb.input_rest인 동안은
+세로 조준·세로 되돌리기를 쉰다(가로는 돈다). 누적 세로 상한은 교전마다의 max_pitch_deg(이어받은 남은 단위 포함, 받아들여진 이동의 셈)다.
+돌파(12-06 R17): bb['breakthrough'] {'active': True, 'until_ns'}(breaking_through)인 동안 물러나기·자리 옮기기·제자리 서기는 서지 않는다.
 
 죽음 가드: 1차는 카드 상태다(죽는 화면 dying·사망 화면 death는 게임 화면 부류가 아니라 _can_fire가 거짓). 2차로 체력으로 죽었다고
 보면(_hp_dead) 어느 교전도 하지 않는다: 확정 체력 hp가 0 이하이거나, MissionMonitor의 bb.hp_dead(tol보다 큰 체력에서 3초 안에
@@ -153,6 +171,9 @@ CYAN_UNLOCK_STREAK = 2                                # 청록 잠금을 푸는 
 HOLD_RED_STREAK = 2                                   # 발사 키를 누르고 있기 시작하려면 필요한 조준선 빨강 연속 관측 수(U10)
 MIN_TAP_MS, MAX_TAP_MS = 20, 6000
 FRAME_FRESH_MS = 200                                  # 루트 blind 가지(trees.py frame_stale ms=200)와 같은 기준
+SURVIVE_DEFAULTS = {'lost_ms': 1200, 'glitch_ms': 400, 'cyan_streak': 2}   # 도는 교전 붙들기(U8c, 카드 mission.combat.survive)
+GLITCH_CLASSES = ('loading', 'unknown')               # 믿음이 gameplay일 때 한두 장 튀는 관측 부류. dead·menu 따위는 바로 닫는다
+PITCH_SENT_MAX = 32                                   # bb.combat_pitch_sent에 남기는 전투 세로 이동 수
 
 
 # ---------------------------------------------------------------- 도우미
@@ -170,6 +191,17 @@ def _pos(section: dict, name: str, default: float) -> float:
 def _signals(ctx) -> dict:
     sig = getattr(ctx.snap.get('obs'), 'signals', None)
     return sig if isinstance(sig, dict) else {}
+
+
+def survive_clause(section: Any) -> Optional[dict]:
+    """mission.combat 절의 survive {'lost_ms', 'glitch_ms', 'cyan_streak'}(빠지거나 틀린 수치는 SURVIVE_DEFAULTS). 절이 없거나 객체가 아니면 None."""
+    clause = section.get('survive') if isinstance(section, dict) else None
+    if not isinstance(clause, dict):
+        return None
+    out = {name: _pos(clause, name, default) for name, default in SURVIVE_DEFAULTS.items()}
+    n = out['cyan_streak']
+    out['cyan_streak'] = int(n) if n >= 1 and n == int(n) else SURVIVE_DEFAULTS['cyan_streak']
+    return out
 
 
 def _config(ctx) -> Optional[dict]:
@@ -216,6 +248,7 @@ def _config(ctx) -> Optional[dict]:
         'reticle_streak': reticle_streak,
         'cyan_unlock_streak': int(unlock),
         'fire_hold': fire_hold_clause(section),           # 절이 없으면 None: 단발 탭만(U10)
+        'survive': survive_clause(section),               # 절이 없으면 None: 도는 교전도 시작 문 그대로 본다(U8c)
     }
 
 
@@ -270,6 +303,42 @@ def _set_pending(ctx, units: int) -> None:
     bb = getattr(ctx, 'bb', None)
     if bb is not None:
         bb.set('combat_engage', dict(_state(ctx), pitch_pending_units=int(units)))
+
+
+def _input_rest(ctx) -> bool:
+    """입력 거절이 이어져 웅크리기와 세로 조준을 쉰다(bb.input_rest, mission_input)."""
+    bb = getattr(ctx, 'bb', None)
+    return bb is not None and bb.get('input_rest') is True
+
+
+def _note_pitch(ctx, dy: int) -> None:
+    """받아들여진(큐에 들어간) 전투 세로 이동을 적는다. 뒤에 입력 프로세스가 거절하면 mission_input이 이 목록으로 알아본다."""
+    bb = getattr(ctx, 'bb', None)
+    if bb is not None and dy:
+        bb.set('combat_pitch_sent', [*(bb.get('combat_pitch_sent') or []), int(dy)][-PITCH_SENT_MAX:])
+
+
+def refund_pitch(bb, units: int) -> None:
+    """거절된 전투 세로 이동만큼 셈을 고친다(units는 -dy). 교전 잎이 도는 중(bb.combat_pitch_owner)이면 그 잎이 가져가게
+    bb.combat_pitch_refund에 모으고, 아니면 pitch_pending_units에 바로 더한다(도는 중에 pending에 넣으면 앞의 restore_pitch 가지가 교전을 끊는다)."""
+    if bb.get('combat_pitch_owner') is not None:
+        bb.set('combat_pitch_refund', int(bb.get('combat_pitch_refund') or 0) + int(units))
+        return
+    state = bb.get('combat_engage')
+    state = state if isinstance(state, dict) else {}
+    pending = state.get('pitch_pending_units')
+    bb.set('combat_engage', dict(state, pitch_pending_units=(int(pending) if _finite(pending) else 0) + int(units)))
+
+
+def breaking_through(ctx) -> bool:
+    """돌파 중이다(R17, bb['breakthrough'] {'active', 'until_ns'}를 mission_breakaway가 쓴다): active가 True 그 자체이고 until_ns가 유한하고
+    지금보다 뒤다. 키가 없거나 모양이 틀리면 거짓."""
+    bb = getattr(ctx, 'bb', None)
+    state = bb.get('breakthrough') if bb is not None else None
+    if not isinstance(state, dict) or state.get('active') is not True:
+        return False
+    until = state.get('until_ns')
+    return _finite(until) and ctx.now_ns < until
 
 
 def _cyan_blocked(ctx, cfg: dict) -> bool:
@@ -365,14 +434,16 @@ def _ammo_reloading(ctx) -> bool:
     return _finite(until) and ctx.now_ns < until
 
 
-def _at_cover(ctx, cfg: dict, target: Optional[tuple[float, float]]) -> bool:
+def _at_cover(ctx, cfg: dict, target: Optional[tuple[float, float]], running: bool = False) -> bool:
     """청록에 막혔고(_cyan_blocked) 표적이 조준선 위(|yaw|·|pitch| <= _fine_deg이고 지금 관측이 청록, _cyan_now, U5d)이거나, 방금 cyan으로
     끝났거나(_cyan_ended_recently) 자리 옮기기가 도는 중이다(_relocating): 겨눈 곳이 엄폐물이다. 앞의 둘은 붙든 청록으로도 막는다(_cyan_blocked 기준).
-    표적이 안 보이는 프레임은 청록만으로는 막지 않는다(조준선 밖 표적과 같다). FINE 밖이거나 지금 모름이면 가드가 열려 잎이 미세 조준을 하거나 기다린다."""
+    표적이 안 보이는 프레임은 청록만으로는 막지 않는다(조준선 밖 표적과 같다). FINE 밖이거나 지금 모름이면 가드가 열려 잎이 미세 조준을 하거나 기다린다.
+    running(도는 교전 붙들기, U8c)이고 survive.cyan_streak가 1보다 크면 FINE 안 청록 한 관측으로는 닫지 않는다(잎의 _judge가 세어 끝낸다)."""
     if not _cyan_blocked(ctx, cfg):
         return False
     fine = _fine_deg(cfg)
-    if target is not None and abs(target[0]) <= fine and abs(target[1]) <= fine and _cyan_now(ctx):
+    counted = running and cfg['survive']['cyan_streak'] > 1
+    if not counted and target is not None and abs(target[0]) <= fine and abs(target[1]) <= fine and _cyan_now(ctx):
         return True
     return _cyan_ended_recently(ctx, cfg) or _relocating(ctx)
 
@@ -403,42 +474,145 @@ def _skull_target(ctx) -> Optional[tuple[float, float]]:
     return float(yaw), float(pitch)
 
 
+# ---------------------------------------------------------------- 교전 가드의 절
+
+def _running_engage(ctx, cfg: dict, key: str) -> bool:
+    """붙들기 절이 있고 본 시각 자리가 key인 교전 잎이 도는 중이다(bb.combat_engage.running, U8c)."""
+    return cfg['survive'] is not None and _state(ctx).get('running') == key
+
+
+def _held_lost_ms(cfg: dict) -> float:
+    """도는 교전의 lost 상한."""
+    return cfg['lost_ms'] if cfg['survive'] is None else max(cfg['lost_ms'], cfg['survive']['lost_ms'])
+
+
+def _glitch(ctx, cfg: dict) -> bool:
+    """믿음 부류는 gameplay인데 관측 부류만 loading·unknown이고(forbidden 아님) 마지막 gameplay 교전 틱(ok_ns) 뒤 survive.glitch_ms 안이다."""
+    if cfg['survive'] is None or resolve(ctx.snap, 'belief.state_class') != 'gameplay':
+        return False
+    bb = getattr(ctx, 'bb', None)
+    obs = ctx.snap.get('obs')
+    if obs is None or (bb is not None and bb.get('forbidden')) or ctx.snap.get('forbidden'):
+        return False
+    state_class = getattr(ctx.services.get('card'), 'state_class', None)
+    observed = state_class(obs.state) if callable(state_class) else obs.state
+    ok = _state(ctx).get('ok_ns')
+    return observed in GLITCH_CLASSES and _finite(ok) and 0 <= (ctx.now_ns - ok) / 1e6 <= cfg['survive']['glitch_ms']
+
+
+def _body_block(ctx, cfg: Optional[dict]) -> Optional[str]:
+    """두 교전 가드의 앞 절. 붙들기와 상관없이 바로 닫는다."""
+    if cfg is None:
+        return 'config'
+    if _signals(ctx).get('combat') is not True:
+        return 'combat_off'
+    if _hp_dead(ctx):                                     # 죽는 화면(38차 145초): 쏘지 않는다
+        return 'dead'
+    return 'ammo_empty' if _ammo_empty(ctx) else None
+
+
+def _yielding(ctx) -> bool:
+    until = _state(ctx).get('yield_until_ns')
+    return _finite(until) and ctx.now_ns < until
+
+
+def _seen_within(ctx, cfg: dict, key: str) -> bool:
+    """bb.combat_engage[key]에 본 시각이 lost 상한(도는 교전이면 _held_lost_ms) 안이다."""
+    seen = _state(ctx).get(key)
+    limit = _held_lost_ms(cfg) if _running_engage(ctx, cfg, key) else cfg['lost_ms']
+    return _finite(seen) and (ctx.now_ns - seen) / 1e6 <= limit
+
+
+def _held_within(ctx, cfg: dict) -> bool:
+    """도는 갈매기표 교전이 연속 없는 표시를 붙든 시각(bb.combat_engage.chevron_held_ns)이 붙들기 lost 상한 안이다."""
+    held = _state(ctx).get('chevron_held_ns')
+    return _finite(held) and (ctx.now_ns - held) / 1e6 <= _held_lost_ms(cfg)
+
+
+def _skull_block(ctx) -> Optional[str]:
+    """enemy_engageable이 거짓인 절 이름(위에서부터 처음 걸리는 것). 참이면 None. engage_end의 by도 이 값이다."""
+    cfg = _config(ctx)
+    block = _body_block(ctx, cfg)
+    if block is not None:
+        return block
+    running = _running_engage(ctx, cfg, 'last_seen_ns')
+    if not _in_gameplay(ctx):
+        return None if running and _glitch(ctx, cfg) else 'not_gameplay'
+    if _yielding(ctx):
+        return 'yield'
+    if _at_cover(ctx, cfg, _skull_target(ctx), running):
+        return 'at_cover'
+    if _signals(ctx).get('enemy_seen') is True or _seen_within(ctx, cfg, 'last_seen_ns'):
+        return None
+    return 'lost'
+
+
+def _chevron_block(ctx) -> Optional[str]:
+    """chevron_engageable이 거짓인 절 이름. 참이면 None."""
+    cfg = _config(ctx)
+    block = _body_block(ctx, cfg)
+    if block is not None:
+        return block
+    running = _running_engage(ctx, cfg, 'chevron_seen_ns')
+    if not _in_gameplay(ctx):
+        return None if running and _glitch(ctx, cfg) else 'not_gameplay'
+    signals = _signals(ctx)
+    if not _finite(signals.get('hp')):
+        return 'hp_unread'
+    if signals.get('enemy_seen') is True:
+        return 'skull_seen'
+    if not _recent_hit(ctx):
+        return 'hit_old'
+    if _yielding(ctx):
+        return 'yield'
+    target = _chevron_target(ctx)
+    if _at_cover(ctx, cfg, target, running):
+        return 'at_cover'
+    if (target is not None or (running and (signals.get('enemy_chevron') is True or _held_within(ctx, cfg)))
+            or _seen_within(ctx, cfg, 'chevron_seen_ns')):
+        return None
+    return 'lost'
+
+
 # ---------------------------------------------------------------- 조건
 
 def enemy_engageable(ctx) -> bool:
     """지금 적을 겨누고 쏠 만하다: 설정이 다 있고, 전투 중이고(combat is True), 게임 화면이고, 양보 시간이 지났고,
-    적이 보이거나 lost_ms 안에 보았다. 체력으로 죽었다고 보면(_hp_dead) 거짓. 겨눈 곳이 엄폐물이면(_at_cover, U5) 거짓. 탄약이 없으면(_ammo_empty) 거짓."""
-    cfg = _config(ctx)
-    if cfg is None or not _can_fire(ctx) or _hp_dead(ctx) or _ammo_empty(ctx):   # 죽는 화면(38차 145초): 쏘지 않는다
-        return False
-    state = _state(ctx)
-    until = state.get('yield_until_ns')
-    if _finite(until) and ctx.now_ns < until:
-        return False
-    if _at_cover(ctx, cfg, _skull_target(ctx)):
-        return False
-    if _signals(ctx).get('enemy_seen') is True:
-        return True
-    seen = state.get('last_seen_ns')
-    return _finite(seen) and (ctx.now_ns - seen) / 1e6 <= cfg['lost_ms']
+    적이 보이거나 lost_ms 안에 보았다. 체력으로 죽었다고 보면(_hp_dead) 거짓. 겨눈 곳이 엄폐물이면(_at_cover, U5) 거짓. 탄약이 없으면(_ammo_empty) 거짓.
+    도는 교전은 붙들기(U8c, 모듈 설명)를 따른다. 절은 _skull_block 하나에 있다."""
+    return _skull_block(ctx) is None
 
 
 def pitch_restore_pending(ctx) -> bool:
-    """교전이 못 되돌린 세로 회전이 남았고, 지금 되돌려도 된다(설정이 다 있고, 게임 화면, forbidden 아님, 프레임 신선)."""
-    return _config(ctx) is not None and _pending(ctx) != 0 and _can_steer(ctx)
+    """교전이 못 되돌린 세로 회전이 남았고, 지금 되돌려도 된다(설정이 다 있고, 게임 화면, forbidden 아님, 프레임 신선, 입력 거절 쉼 아님,
+    이동 잎이 도는 중이 아님: 늦게 온 거절로 생긴 몫이 돌파·물러나기·자리 옮기기를 끊지 않게 이동 뒤에 되돌린다)."""
+    return (_config(ctx) is not None and _pending(ctx) != 0 and _can_steer(ctx) and not _input_rest(ctx)
+            and not _move_running(ctx))
+
+
+def _move_running(ctx) -> bool:
+    """이 전투의 자리 옮기기·물러나기·빠져나가기 잎이 도는 중이다."""
+    bb = getattr(ctx, 'bb', None)
+    since = bb.get('combat_since_ns') if bb is not None else None
+    if not _finite(since):
+        return False
+    states = (bb.get(name) for name in ('combat_relocate', 'combat_retreat', 'combat_breakaway'))
+    return any(isinstance(state, dict) and state.get('running') is True and state.get('episode') == int(since)
+               for state in states)
 
 
 def restore_pitch(ctx) -> Status:
     """남은 세로 회전의 반대 방향을 MAX_MOVE 크기씩 보내 되돌린다. 발사는 하지 않는다.
     다 보내면 SUCCESS, 보내기가 거절되면 남은 만큼을 두고 FAILURE. 되돌릴 게 없거나 되돌려도 되는 상황이 아니어도 FAILURE."""
     left = _pending(ctx)
-    if left == 0 or _config(ctx) is None or not _can_steer(ctx):
+    if left == 0 or _config(ctx) is None or not _can_steer(ctx) or _input_rest(ctx):
         return FAILURE
     while left != 0:
         step = max(-MAX_MOVE, min(MAX_MOVE, -left))
         if not _send_look(ctx, 0, step):
             _set_pending(ctx, left)
             return FAILURE
+        _note_pitch(ctx, step)
         left += step
     _set_pending(ctx, 0)
     return SUCCESS
@@ -505,31 +679,25 @@ def _hp_dead(ctx) -> bool:
     return bb is not None and bb.get('hp_dead') is True
 
 
+def _recent_hit(ctx) -> bool:
+    """CHEVRON_HIT_MS 안에 피격(bb.hit_ns)."""
+    hit = ctx.bb.get('hit_ns') if getattr(ctx, 'bb', None) is not None else None
+    return _finite(hit) and 0 <= (ctx.now_ns - hit) / 1e6 <= CHEVRON_HIT_MS
+
+
 def _chevron_armed(ctx) -> bool:
     """갈매기표 발사의 몸 쪽 문: 확정 체력 hp가 유한하고 체력으로 죽지 않았고(_hp_dead: hp 0 이하·bb.hp_dead), 해골이 보이지 않음,
     CHEVRON_HIT_MS 안에 피격(bb.hit_ns)."""
     signals = _signals(ctx)
     if not _finite(signals.get('hp')) or _hp_dead(ctx) or signals.get('enemy_seen') is True:
         return False
-    hit = ctx.bb.get('hit_ns') if getattr(ctx, 'bb', None) is not None else None
-    return _finite(hit) and 0 <= (ctx.now_ns - hit) / 1e6 <= CHEVRON_HIT_MS
+    return _recent_hit(ctx)
 
 
 def chevron_engageable(ctx) -> bool:
-    """고립 갈매기표로 겨누고 쏠 만하다(모듈 설명의 문 전부). 겨눈 곳이 엄폐물이면(_at_cover, U5) 거짓. 탄약이 없으면(_ammo_empty) 거짓."""
-    cfg = _config(ctx)
-    if cfg is None or not _can_fire(ctx) or not _chevron_armed(ctx) or _ammo_empty(ctx):
-        return False
-    state = _state(ctx)
-    until = state.get('yield_until_ns')
-    if _finite(until) and ctx.now_ns < until:
-        return False
-    if _at_cover(ctx, cfg, _chevron_target(ctx)):
-        return False
-    if _chevron_target(ctx) is not None:
-        return True
-    seen = state.get('chevron_seen_ns')
-    return _finite(seen) and (ctx.now_ns - seen) / 1e6 <= cfg['lost_ms']
+    """고립 갈매기표로 겨누고 쏠 만하다(모듈 설명의 문 전부). 겨눈 곳이 엄폐물이면(_at_cover, U5) 거짓. 탄약이 없으면(_ammo_empty) 거짓.
+    도는 교전은 붙들기(U8c, 모듈 설명)를 따른다. 절은 _chevron_block 하나에 있다."""
+    return _chevron_block(ctx) is None
 
 
 def _reticle_red_n(ctx, cfg: Optional[dict]) -> int:
@@ -622,6 +790,8 @@ class EngageEnemy:
        중이면(bb.ammo_reload_until_ns) 탭하지 않고 이어 간다(U5 탄약).
        카드에 fire_hold 절이 있고 빨강 연속이 있으면 탭 대신 fire_key를 누르고 있는다(U10, 모듈 설명). 끝·halt 때 누르는 중이면 놓는다.
     4. 적이 lost_ms 넘게 안 보이면 끝(lost, SUCCESS). 입력 보내기가 거절되면 끝(refused, FAILURE).
+    카드에 survive 절이 있으면 lost 상한·관측 부류 튐(그 틱은 보내지 않고 RUNNING)·청록 연속·표적 없는 틱의 조준선 빨강 발사는 모듈 설명의
+    '도는 교전 붙들기'(U8c)를 따른다.
     끝·halt 때 쏜 적이 있으면 fire_key를 떼고, 게임 화면이고 프레임이 신선하면 누적 세로 회전을 되돌리고(못 되돌린 남은 단위는
     bb pitch_pending_units에 두어 restore_pitch가 나중에 되돌린다), now + yield_ms까지 양보 시간을 두고, engage_end를 낸다.
     halt인데 지금 청록이고 표적이 FINE 안이면(표적이 안 보이면 마지막 판단 관측이 그랬을 때만) bb.combat_cyan_end_ns도 쓴다(가드가 먼저
@@ -639,6 +809,7 @@ class EngageEnemy:
         self._t0 = 0
         self._last_frame_id: Optional[int] = None
         self._last_seen: Optional[int] = None
+        self._held_ns: Optional[int] = None           # 겨눌 수 없는 표시를 마지막으로 붙든 시각(U8c). 다음 교전의 시작 문에는 쓰지 않는다
         self._last_fire_ns: Optional[int] = None
         self._shots = 0
         self._pressed = False                         # 발사 키를 보냈다(release할 때만 지운다)
@@ -650,6 +821,7 @@ class EngageEnemy:
         self._cyan_lock = False                       # 이 교전이 조준선 근처 표적에서 청록(지금 또는 붙든)을 본 뒤 아직 이어진 빨강을 못 봤다(U5d, U5e)
         self._cyan_seen_ns: Optional[int] = None      # 이 교전이 조준선 근처에서 청록(지금 또는 붙든)을 마지막으로 본 시각(U5e)
         self._turn_sent = False                       # 마지막 _turn이 move를 실제로 보냈다(U5d)
+        self._cyan_n = 0                              # 빨강 없이 센 FINE 안 청록 관측 수(U8c)
 
     def start(self, ctx) -> None:
         self._reset()
@@ -670,6 +842,10 @@ class EngageEnemy:
         target = self._target(ctx, signals)
         self._last_seen = ctx.now_ns if target is not None else (prior if _finite(prior) else ctx.now_ns)
         self._publish(ctx, '', pending=0)
+        if getattr(ctx, 'bb', None) is not None:
+            ctx.bb.set('combat_pitch_owner', id(self))
+        if _can_fire(ctx):
+            self._mark_ok(ctx)
         count = signals.get('enemy_count') if self.SEEN_KEY == 'last_seen_ns' else (1 if target is not None else 0)
         yaw, pitch = target if target is not None else (signals.get('enemy_yaw'), signals.get('enemy_pitch'))
         ctx.emit('bt', 'engage_start', {'yaw': _deg(yaw), 'pitch': _deg(pitch), 'count': int(count) if _finite(count) else 0})
@@ -677,11 +853,18 @@ class EngageEnemy:
     def tick(self, ctx) -> Status:
         if not self._active:
             return self._result
-        if not _can_fire(ctx):
-            return self._finish(ctx, 'combat_off', FAILURE)
         cfg = self._cfg
+        self._absorb_refund(ctx)
+        glitch = False
+        if not _can_fire(ctx):
+            glitch = _signals(ctx).get('combat') is True and not _hp_dead(ctx) and _glitch(ctx, cfg)
+            if not glitch:
+                return self._finish(ctx, 'combat_off', FAILURE)
         if (ctx.now_ns - self._t0) / 1e6 >= cfg['engage_ms']:
             return self._finish(ctx, 'budget', SUCCESS)
+        if glitch:                                        # 튄 관측: 아무것도 보내지 않고 기다린다(U8c)
+            return RUNNING
+        self._mark_ok(ctx)
         obs = ctx.snap.get('obs')
         if obs is not None and obs.frame_id != self._last_frame_id:
             self._last_frame_id = obs.frame_id
@@ -690,8 +873,13 @@ class EngageEnemy:
                     return self._finish(ctx, 'refused', FAILURE)
                 if self._cyan:
                     return self._finish(ctx, 'cyan', SUCCESS)
-        if (ctx.now_ns - self._last_seen) / 1e6 > cfg['lost_ms']:
+        seen = self._last_seen if self._held_ns is None else max(self._last_seen, self._held_ns)
+        if (ctx.now_ns - seen) / 1e6 > _held_lost_ms(cfg):
             return self._finish(ctx, 'lost', SUCCESS)
+        if (cfg['survive'] is not None and self._target(ctx, _signals(ctx)) is None and _reticle_red_n(ctx, cfg) > 0
+                and not self._before_last_look(ctx, ctx.snap.get('obs'))
+                and fire_reticle_red(ctx) is not SUCCESS):  # 붙들고 있는 동안 뒤의 빨강 발사 가지를 대신한다(U8c)
+            return self._finish(ctx, 'refused', FAILURE)
         return RUNNING
 
     def halt(self, ctx) -> None:
@@ -716,6 +904,30 @@ class EngageEnemy:
     def _on_fire(self, ctx, signals) -> None:
         """발사 탭을 보낸 뒤 부른다."""
 
+    def _block(self, ctx) -> Optional[str]:
+        """이 잎의 가드가 지금 닫힌 절. 열려 있으면 None."""
+        return _skull_block(ctx)
+
+    def _sustain(self, ctx, signals) -> None:
+        """조준할 표적이 없는 관측에서 부른다. 해골 잎은 아무것도 하지 않는다."""
+
+    def _mark_ok(self, ctx) -> None:
+        """마지막으로 게임 화면에서 돈 시각(관측 부류 튐을 재는 기준, U8c). 붙들기 절이 없으면 쓰지 않는다."""
+        if self._cfg['survive'] is not None and getattr(ctx, 'bb', None) is not None:
+            ctx.bb.set('combat_engage', dict(_state(ctx), ok_ns=ctx.now_ns))
+
+    def _absorb_refund(self, ctx) -> None:
+        """도는 중에 거절이 알려진 세로 이동(bb.combat_pitch_refund)을 자기 누적에서 뺀다(U8c)."""
+        bb = getattr(ctx, 'bb', None)
+        units = bb.get('combat_pitch_refund') if bb is not None else None
+        if not _finite(units) or not units:
+            return
+        bb.set('combat_pitch_refund', 0)
+        self._pitch_units += int(units)
+        per_unit = look_units(ctx.services.get('card'), 1.0) * self._cfg['pitch_scale']
+        if per_unit:
+            self._pitch_deg += units / per_unit
+
     def _judge(self, ctx, signals) -> bool:
         """새로 가라앉은 관측 하나로 쏘거나 돈다(둘 중 하나만). 입력이 거절되면 False."""
         state = signals.get('reticle_state')
@@ -725,10 +937,13 @@ class EngageEnemy:
         if unlocks:                                       # 이어진 빨강일 때만 청록 잠금이 풀린다(U5d, U5e)
             self._cyan_lock = False
             _set_cyan_lock(ctx, False)
+        if unlocks:                                       # 튄 빨강 한 관측은 청록 수를 지우지 않는다
+            self._cyan_n = 0
         target = self._target(ctx, signals)
         if target is None:
             self._last_aligned = False
             self._last_fine = False
+            self._sustain(ctx, signals)
             return True
         yaw, pitch = target
         cfg = self._cfg
@@ -743,12 +958,13 @@ class EngageEnemy:
             self._cyan_seen_ns = ctx.now_ns
             _set_cyan_lock(ctx, True)                     # 다음 교전까지 CYAN_HOLD_MS 잇는다(리뷰 P1 교전 경계)
         if state == 'cyan':
-            if self._last_fine:                           # 겨눈 곳이 엄폐물: 쏘지 않고 끝낸다(U5)
-                self._cyan = True
+            if self._last_fine:                           # 겨눈 곳이 엄폐물: 쏘지 않고 끝낸다(U5). 붙들기면 연속을 채워서(U8c)
+                self._cyan_n += 1
+                self._cyan = cfg['survive'] is None or self._cyan_n >= cfg['survive']['cyan_streak']
                 return True
             if not self._turn(ctx, yaw, pitch):           # 조준선에서 2~3도 비킨 표적: 쏘지 않고 미세 조준한다(U5d)
                 return False
-            if not self._turn_sent:                       # 보낼 move가 없다(세로 상한 등): 더 맞출 수 없으니 cyan으로 끝낸다
+            if not self._turn_sent and not _input_rest(ctx):  # 보낼 move가 없다(세로 상한 등): 더 맞출 수 없으니 cyan으로 끝낸다
                 self._cyan = True
             return True
         if not unlocks and (self._cyan_lock or _cyan_locked(ctx, cfg)):   # 모름·없음·아직 안 이어진 빨강: 잠긴 청록이면 쏘지 않는다. FINE 밖이면 미세 조준, 안이면 기다린다(끝내지 않는다)
@@ -804,33 +1020,44 @@ class EngageEnemy:
         dx = look_units(card, yaw * cfg['turn_gain'])
         dy = int(round(look_units(card, target - self._pitch_deg) * cfg['pitch_scale']))
         dy = max(-MAX_MOVE, min(MAX_MOVE, dy))
+        if _input_rest(ctx):                               # 입력 거절이 이어지면 세로 조준은 쉰다(U8c)
+            dy, target = 0, self._pitch_deg
         if dx == 0 and dy == 0:
             return True
         if not _send_look(ctx, dx, dy):
             return False
+        _note_pitch(ctx, dy)
         self._pitch_deg = target
         self._pitch_units += dy
         self._turn_sent = True
         return True
 
     def _undo_pitch(self, ctx) -> int:
-        """누적한 세로 회전을 되돌리고 못 되돌린 남은 단위를 돌려준다. 게임 화면이 아니거나 프레임이 낡았으면 보내지 않는다."""
+        """누적한 세로 회전을 되돌리고 못 되돌린 남은 단위를 돌려준다. 게임 화면이 아니거나 프레임이 낡았거나 입력 거절 쉼이면 보내지 않는다."""
         left = self._pitch_units
-        if left == 0 or not _can_steer(ctx):
+        if left == 0 or not _can_steer(ctx) or _input_rest(ctx):
             return left
         while left != 0:
             step = max(-MAX_MOVE, min(MAX_MOVE, -left))
             if not ctx.actuator.send(Intent('move', dx=0, dy=step, tag='look')):
                 return left
+            _note_pitch(ctx, step)
             left += step
         return 0
 
     def _finish(self, ctx, reason: str, status: Status) -> Status:
         cfg = self._cfg
-        self._active = False
-        self._result = status
         owner = _state(ctx).get('owner')
         superseded = owner is not None and owner != id(self)  # 다른 교전 잎이 이미 시작했다(그 잎의 탭·상태를 건드리지 않는다)
+        by = None
+        if reason == 'halted':                            # 상태를 바꾸기 전에 어느 절이 닫혔는지 본다(U8c)
+            by = 'preempted' if superseded else self._block(ctx) or 'preempted'
+        self._active = False
+        self._result = status
+        if not superseded:
+            self._absorb_refund(ctx)
+        if getattr(ctx, 'bb', None) is not None and ctx.bb.get('combat_pitch_owner') == id(self):
+            ctx.bb.set('combat_pitch_owner', None)
         if not superseded and release_hold(ctx, 'engage_end'):  # 누르는 중이면 여기서 놓는다(U10)
             self._pressed = False
         if self._pressed and not superseded:
@@ -853,7 +1080,10 @@ class EngageEnemy:
             ctx.bb.set('combat_cyan_end_ns', ctx.now_ns)  # _cyan_ended_recently(U5)
         if cyan_halt and cfg['cyan_unlock_streak'] > 1:
             _set_cyan_lock(ctx, True)                     # 가드가 먼저 닫힌 cyan 끝 뒤의 빨강 한 관측도 쏘지 않는다(U5e)
-        ctx.emit('bt', 'engage_end', {'ms': int((ctx.now_ns - self._t0) / 1e6), 'shots': self._shots, 'reason': reason})
+        data = {'ms': int((ctx.now_ns - self._t0) / 1e6), 'shots': self._shots, 'reason': reason}
+        if by is not None:
+            data['by'] = by
+        ctx.emit('bt', 'engage_end', data)
         return status
 
     def _publish(self, ctx, reason: str, yield_until_ns: Optional[int] = None, pending: Optional[int] = None) -> None:
@@ -870,8 +1100,13 @@ class EngageEnemy:
             prior = _state(ctx).get('last_seen_ns')
             state['last_seen_ns'] = prior if _finite(prior) else None
             state[self.SEEN_KEY] = self._last_seen
+            if self._active and self._held_ns is not None:
+                state['chevron_held_ns'] = self._held_ns
         elif _finite(_state(ctx).get('chevron_seen_ns')):
             state['chevron_seen_ns'] = _state(ctx)['chevron_seen_ns']
+        if self._cfg['survive'] is not None:              # 도는 교전 붙들기(U8c)
+            state['running'] = self.SEEN_KEY if self._active else None
+            state['ok_ns'] = _state(ctx).get('ok_ns')
         bb.set('combat_engage', state)
 
 
@@ -883,6 +1118,16 @@ class EngageChevron(EngageEnemy):
 
     def _target(self, ctx, signals) -> Optional[tuple[float, float]]:
         return _chevron_target(ctx) if _chevron_armed(ctx) else None     # 가드가 늦어도 잎 혼자 피격·체력 문을 다시 본다
+
+    def _block(self, ctx) -> Optional[str]:
+        return _chevron_block(ctx)
+
+    def _sustain(self, ctx, signals) -> None:
+        """붙들기(U8c): 연속이 끊겨 겨눌 수 없는 고립 갈매기표는 이 교전만 붙든다(몸 쪽 문은 그대로, 쏘지도 돌지도 않는다).
+        본 시각(chevron_seen_ns)은 늘리지 않는다: 예산으로 끝난 교전이 붙든 표시만으로 다시 시작하지 않게."""
+        if self._cfg['survive'] is not None and signals.get('enemy_chevron') is True and _chevron_armed(ctx):
+            self._held_ns = ctx.now_ns
+            self._publish(ctx, '')
 
     def _on_fire(self, ctx, signals) -> None:
         ctx.emit('bt', 'fire_chevron', {

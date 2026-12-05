@@ -1,6 +1,6 @@
 """전투 중 물러나기·무기 꺼내기·제자리 서기 BT 잎(카드 mission.retreat).
 
-  조건  weapon_draw_pending, heal_ready, retreat_ready, combat_on
+  조건  weapon_draw_pending, heal_ready, retreat_ready, combat_on, combat_hold_ready
   행동  draw_weapon(즉시형), tap_heal(즉시형), combat_retreat(지속형)
 
 왜 있나: 27차(20261205-091606) 253.2초 전투가 시작된 뒤 3초 동안 해골이 안 보여(enemy_engageable 거짓) 전투 가지가 돌지
@@ -59,6 +59,8 @@ retreat_open이 RETREAT_OPEN_MIN(0.4)보다 크면 고정 180도 대신 그 각�
 차량 확정(mission_gate.trigger_block 'in_vehicle', 12-06 Head U12) 중에는 보내지 않고 꺼낸 것으로 치지도 않는다(내린 뒤 꺼낸다).
 카드에 mission.retreat이나 mission_combat의 설정(mission.combat·perception.enemy_marker·perception.combat)이 없으면 조건은
 거짓이고 행동은 FAILURE이다.
+돌파(12-06 R17, bb['breakthrough'] {'active', 'until_ns'}를 mission_breakaway가 쓴다, mission_combat.breaking_through) 중에는 retreat_ready와
+제자리 서기(combat_hold_ready: combat_on이고 돌파 중이 아님)가 거짓이다(도는 물러나기도 끊는다). 키가 없거나 모양이 틀리면 이전 동작.
 """
 from __future__ import annotations
 
@@ -67,7 +69,8 @@ from typing import Any, Optional
 from agent.contracts import Intent, Status
 from agent.perception.depth import cover_cues
 from agent.runtime.leaves import _key, _send_look, look_units
-from agent.runtime.mission_combat import _can_fire, _config, _finite, _frame_fresh, _signals, enemy_engageable
+from agent.runtime.mission_combat import (_can_fire, _config, _finite, _frame_fresh, _signals, breaking_through,
+                                          enemy_engageable)
 from agent.runtime.mission_crouch import stand_before_move
 from agent.runtime.mission_firehold import fire_hold_enabled, note_tap, pressing
 from agent.runtime.mission_gate import trigger_block
@@ -141,6 +144,11 @@ def combat_on(ctx) -> bool:
         return False
     seen = ctx.bb.get('combat_seen_ns') if getattr(ctx, 'bb', None) is not None else None
     return not _finite(seen) or (ctx.now_ns - seen) / 1e6 < spec['hold_max_ms']
+
+
+def combat_hold_ready(ctx) -> bool:
+    """전투 중 제자리에 선다: combat_on이고 돌파 중이 아니다(R17)."""
+    return combat_on(ctx) and not breaking_through(ctx)
 
 
 def weapon_draw_pending(ctx) -> bool:
@@ -280,10 +288,10 @@ def _last_seen_ns(ctx, episode: int) -> Optional[float]:
 def retreat_ready(ctx) -> bool:
     """전투 유지 중이고(combat_on) 해골이 안 보이고(enemy_seen 거짓, enemy_engageable 거짓), 엄폐물 뒤 마름모(enemy_cover)도 안 보이고,
     이 전투에서 본 적 표시(해골·마름모·고립 갈매기표)를 RETREAT_SEEN_MS 이상 못 봤거나 본 적이 없고, 이 전투에서 빠져나가기(mission_breakaway)를
-    하지 않았고, 물러나기가 도는 중이거나 프레임이 신선하고 이 전투의 물러나기가 max_retreats번 남았다."""
+    하지 않았고, 물러나기가 도는 중이거나 프레임이 신선하고 이 전투의 물러나기가 max_retreats번 남았다. 돌파 중(R17)이면 거짓."""
     spec = _spec(ctx)
     episode = _episode(ctx)
-    if spec is None or episode is None or not combat_on(ctx) or enemy_engageable(ctx):
+    if spec is None or episode is None or not combat_on(ctx) or enemy_engageable(ctx) or breaking_through(ctx):
         return False
     if any(_signals(ctx).get(k) is True for k in ('enemy_seen', 'enemy_cover', 'enemy_chevron')):   # 보이는 적에게는 등을 돌리지 않는다
         return False
@@ -391,6 +399,7 @@ def retreat_ms(spec: dict) -> float:
 
 def register_retreat_leaves(registry: Any) -> None:
     registry.register_condition('combat_on', combat_on)
+    registry.register_condition('combat_hold_ready', combat_hold_ready)
     registry.register_condition('weapon_draw_pending', weapon_draw_pending)
     registry.register_action('draw_weapon', draw_weapon, instant=True)
     registry.register_condition('heal_ready', heal_ready)

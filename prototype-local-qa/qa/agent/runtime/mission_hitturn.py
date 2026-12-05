@@ -57,7 +57,8 @@ from typing import Any, Optional
 
 from agent.contracts import Status
 from agent.runtime.leaves import _send_look, look_units
-from agent.runtime.mission_combat import LOOK_SETTLE_MS, _finite, _frame_fresh, _hp_dead, _in_gameplay, _pos, _signals
+from agent.runtime.mission_combat import (LOOK_SETTLE_MS, _finite, _frame_fresh, _hp_dead, _in_gameplay, _pos, _signals,
+                                          breaking_through)
 
 SUCCESS, FAILURE = Status.SUCCESS, Status.FAILURE
 
@@ -184,10 +185,11 @@ def turn_to_hit(ctx) -> Status:
 
 
 def hit_turn_holding(ctx) -> bool:
-    """마지막 돌기 뒤 hold_ms 안이고 전투 신호가 True인 게임 화면이고 체력 0이 아니고 route 훑기 중이 아니다(제자리에 서서 앞쪽 교전을 기다린다)."""
+    """마지막 돌기 뒤 hold_ms 안이고 전투 신호가 True인 게임 화면이고 체력 0이 아니고 route 훑기 중이 아니다(제자리에 서서 앞쪽 교전을 기다린다).
+    돌파 중(R17, mission_combat.breaking_through)에는 서지 않는다."""
     spec = _spec(ctx)
     last = _last_turn(ctx)
-    if spec is None or last is None or not _alive_in_combat(ctx) or _route_scanning(ctx):
+    if spec is None or last is None or not _alive_in_combat(ctx) or _route_scanning(ctx) or breaking_through(ctx):
         return False
     return 0 <= (ctx.now_ns - last['t_ns']) / 1e6 < spec['hold_ms']
 

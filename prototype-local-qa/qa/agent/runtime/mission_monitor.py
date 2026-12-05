@@ -113,6 +113,8 @@ U4c(12-05 Head, 53차 20261205-214350): bb.hit_dir_streak에 'behind_n'을 더�
 죽으면(믿음 부류 dead·상태 dying/death·체력 죽음) None으로 지운다. mission_hitturn의 hit_turn_ready가 target_ms(카드, 기본 1000) 안이면 돌지 않게 한다.
 자세 믿음(12-05 Head U8a): 카드에 mission.crouch가 있으면 update마다 mission_crouch.watch_crouch를 불러 bb.crouched·bb.combat_crouch를 갱신한다.
 입력 안전 문(12-06 Head U12): 카드에 mission.safety_gate가 있으면 update마다 mission_gate.MissionGate.update를 불러 bb.safety_gate를 갱신한다.
+입력 거절 되먹임(12-06 U8c): update마다 맨 먼저 mission_input.InputLedger.update를 불러 bb.input_events를 맞추고 bb.input_rest 따위를 쓴다.
+agent.py가 되먹임을 주지 않으면 아무 일도 없다.
 """
 from __future__ import annotations
 
@@ -122,6 +124,7 @@ from typing import Any, Mapping, Optional
 from agent.contracts import Emit
 from agent.runtime.mission_crouch import crouch_clause, watch_crouch
 from agent.runtime.mission_gate import MissionGate, gate_clause
+from agent.runtime.mission_input import InputLedger
 
 SRC = 'mission'
 
@@ -234,6 +237,7 @@ class MissionMonitor:
         self._crouch = crouch_clause(mission)       # 자세 믿음(U8a): mission.crouch가 있을 때만
         gate = gate_clause(mission)                 # 입력 안전 문(U12): mission.safety_gate가 있을 때만
         self._gate = MissionGate(gate) if gate is not None else None
+        self._input = InputLedger()                 # 입력 거절 되먹임(U8c)
         retreat = mission.get('retreat') if isinstance(mission, Mapping) else None
         self._hold_max_ms = _num(retreat.get('hold_max_ms'), 0.0, 0.0) if isinstance(retreat, Mapping) else 0.0
         self._seen_ns = 0
@@ -302,6 +306,8 @@ class MissionMonitor:
     def update(self, snap: Mapping[str, Any], now_ns: int, bb) -> None:
         if not self.enabled or not isinstance(snap, Mapping):
             return
+        if bb is not None:
+            self._input.update(bb, now_ns)          # 웅크리기 감시와 이 틱의 BT보다 먼저
         if self._quest is not None:
             self._update_quest(snap, now_ns, bb)
         if self._combat:

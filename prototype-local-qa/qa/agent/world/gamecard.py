@@ -1198,6 +1198,14 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                     pos('combat.fire_hold', fh, 'gap_ms', False)
                     if 'ms' in fh and (not _num(fh['ms']) or not 100 <= fh['ms'] <= 280):
                         out.append(f'{w}.combat.fire_hold.ms: 100..280이어야 함')
+            sv = sec.get('survive')
+            if sv is not None:                                  # 도는 교전 붙들기(U8c): 절이 있으면 켠다
+                if not isinstance(sv, dict):
+                    out.append(f'{w}.combat.survive: 객체여야 함')
+                else:
+                    for k in ('lost_ms', 'glitch_ms'):
+                        pos('combat.survive', sv, k, False)
+                    pos('combat.survive', sv, 'cyan_streak', True)
             ht = sec.get('hit_turn')
             if ht is not None:                                  # 맞은 쪽으로 돌기(U4b): 절이 있으면 켠다
                 if not isinstance(ht, dict):
@@ -1212,6 +1220,10 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                         lo = ht['min_deg'] if _num(ht.get('min_deg')) else 60
                         if not _num(ht['behind_deg']) or not lo < ht['behind_deg'] < 180:
                             out.append(f'{w}.combat.hit_turn.behind_deg: min_deg 초과 180 미만 숫자여야 함')
+        elif name == 'crouch':                                  # U8c의 새 수치(나머지는 mission_crouch가 틀리면 기본값)
+            for k in ('move_rest_ms', 'hold_move_ms'):
+                pos(name, sec, k, False)
+            pos(name, sec, 'low_reads', True)
         elif name == 'dist_bias':
             for k in DEFAULT_MISSION['dist_bias']:
                 pos(name, sec, k, False)
