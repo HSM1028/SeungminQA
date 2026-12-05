@@ -3,9 +3,9 @@ import unittest
 from types import SimpleNamespace
 
 from agent.bt.registry import HOLD_LEASE_MS, Registry
-from agent.contracts import Observation, Status
+from agent.contracts import Belief, Blackboard, Observation, Status
 from agent.runtime.leaves import look_units
-from agent.runtime.mission_steer import SteerToMarker, register_marker_leaves
+from agent.runtime.mission_steer import ROUTE_HIDDEN_MS, RouteHidden, SteerToMarker, register_marker_leaves, route_hidden
 
 S, F, R = Status.SUCCESS, Status.FAILURE, Status.RUNNING
 MS = 1_000_000
@@ -297,6 +297,56 @@ class StaleAfterLookTest(unittest.TestCase):
         r.step(50.0, dt_ms=100)
         _, again = r.step(50.0, dt_ms=50)
         self.assertTrue(any(k == 'move' for k, *_ in again))
+
+
+class RouteHiddenTest(unittest.TestCase):
+    """12-05 Head(B): 경로가 한 관측만 안 보여도 마커 가지가 경로 잎을 끊었다(37차 은신 목숨 실행 기록의 task_mission 진입 16·시점 회전 9,
+    main-route 셈). 1초 넘게 안 보일 때만. 프레임 재생 수치는 mission_steer 모듈 설명."""
+
+    def setUp(self) -> None:
+        self.bb = Blackboard()
+        self.watch = RouteHidden()
+        self.t = 0
+        self.frame = 0
+
+    def step(self, visible, cls='gameplay', dt_ms=100, signal=True) -> bool:
+        self.t += dt_ms
+        self.frame += 1
+        signals = {'route_visible': visible, 'marker_seen': True} if signal else {'marker_seen': True}
+        self.bb.set('obs', Observation(self.t * MS, self.frame, cls, 1.0, signals))
+        self.bb.set('belief', Belief(cls, cls, 0, 1, 1.0))
+        self.watch.update(self.bb.snapshot(), self.t * MS, self.bb)
+        return route_hidden(SimpleNamespace(snap=self.bb.snapshot(), now_ns=self.t * MS))
+
+    def test_registered(self):
+        registry = Registry()
+        register_marker_leaves(registry)
+        self.assertIsNotNone(registry.get_condition('route_hidden'))
+        self.assertEqual(ROUTE_HIDDEN_MS, 1000)
+
+    def test_one_hidden_observation_does_not_count(self):
+        self.step(True)
+        self.assertFalse(self.step(False))
+        self.assertFalse(self.step(True))
+        self.assertIsNone(self.bb.get('route_hidden_since_ns'))
+        for _ in range(30):                             # 깜빡임이 되풀이돼도 이어지지 않으면 거짓
+            self.assertFalse(self.step(False, dt_ms=500))
+            self.assertFalse(self.step(True, dt_ms=500))
+
+    def test_hidden_for_a_second_counts_until_it_shows_again(self):
+        self.step(True)
+        results = [self.step(False) for _ in range(11)]
+        self.assertEqual(results.index(True), 10)       # 첫 안 보임(0.2초)에서 1초 뒤
+        self.assertFalse(self.step(True))
+        self.assertFalse(self.step(False))
+
+    def test_leaving_gameplay_resets_and_missing_signal_counts_as_hidden(self):
+        for _ in range(15):
+            self.step(False, cls='loading')
+        self.assertFalse(self.step(False))              # 로딩 동안은 세지 않는다
+        for _ in range(10):
+            last = self.step(False, signal=False)       # 경로 신호가 없는 카드: 예전처럼 안 보임으로 본다
+        self.assertTrue(last)
 
 
 if __name__ == '__main__':

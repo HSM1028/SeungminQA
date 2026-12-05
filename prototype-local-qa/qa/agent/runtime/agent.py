@@ -26,7 +26,7 @@ from agent.runtime.mission_combat import register_combat_leaves
 from agent.runtime.mission_dist import DistBias, dist_bias_enabled, register_dist_leaves
 from agent.runtime.mission_heading import LoopHeading, loop_heading_enabled
 from agent.runtime.mission_leaves import register_mission_leaves
-from agent.runtime.mission_steer import register_marker_leaves
+from agent.runtime.mission_steer import RouteHidden, register_marker_leaves
 from agent.runtime.mission_monitor import MissionMonitor
 from agent.runtime.mission_breakaway import DeathStreak, death_streak_enabled
 from agent.runtime.mission_stealth import StealthFilter, StealthMode, blocked_keys, stealth_enabled
@@ -177,6 +177,8 @@ class Agent:
         self.death_streak = DeathStreak(card, emit) if death_streak_enabled(card) else None
         # 같은 목표에서 진 전투가 이어지면 다음 목숨부터 bb.stealth를 켠다(웅크리기 탭, 전투 밖 달리기 막기). mission.stealth가 있을 때만
         self.stealth = StealthMode(card, emit) if stealth_enabled(card) else None
+        # 경로가 안 보이기 시작한 시각(bb.route_hidden_since_ns, mission_marker 가드의 route_hidden). mission.marker가 있을 때만
+        self.route_hidden = RouteHidden() if 'marker' in (card.mission() or {}) else None
         self.tick_actuator = (StealthFilter(self.actuator, self.bb, blocked_keys(card))
                               if self.stealth is not None else self.actuator)
         self.slm = SlmBridge(advisor, card, emit, subtree_ok=self.subtrees.ok)
@@ -417,6 +419,8 @@ class Agent:
             self.death_streak.update(snap, now, self.bb)
         if self.stealth is not None:                  # DeathStreak 뒤: 같은 틱의 bb.breakaway.deaths를 본다
             self.stealth.update(snap, now, self.bb)
+        if self.route_hidden is not None:
+            self.route_hidden.update(snap, now, self.bb)
         # heading을 먼저 돌린다: 같은 틱에 낸 유효한 heading 편향을 DistBias가 보고 양보한다(버려질 dist 편향·사건을 안 낸다)
         if self.loop_heading is not None:
             self.loop_heading.update(snap, now, self.bb, last_look_ns=getattr(self.actuator, 'last_look_ns', None))

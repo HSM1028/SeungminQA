@@ -20,7 +20,8 @@ task_mission: 과제 가지(bb.goal.type == 'mission')의 본문. 할 일이 없
     이 가지가 이기면 이동·시점 회전이 멎어 마주 볼 때만 뜨는 안내가 화면에 남는다.
   - 카드 mission.talk_hold가 있으면 대화 유지(bb.talk_hold.active, mission_talk.TalkHold) 동안 제자리에 선다(noop: 이동·시점 회전 없음).
     안내 가지보다 뒤라 유지 중에 뜬 안내는 누르고, 마커·route·탐색보다 앞이라 걸어 나가 대화를 끊지 않는다.
-  - 미니맵 경로가 안 보이고 목표 마커가 보이면 마커 쪽으로 걷는다(steer_to_marker). 경로가 보이면 route 가지가 맡는다.
+  - 미니맵 경로가 ROUTE_HIDDEN_MS(1초) 넘게 안 보이고 목표 마커가 보이면 마커 쪽으로 걷는다(steer_to_marker, 조건 route_hidden).
+    경로가 보이면 route 가지가 맡는다(한 관측 깜빡임으로 경로 잎을 끊지 않는다: 12-05 Head B).
     카드 mission.marker.near_m이 있으면 목표가 가까울 때(marker_near)만 걷는다(멀면 마커 방향이 건물을 뚫고 가리킨다).
 mission_dialog: dialog 부류의 기본 행동(카드 default_actions.dialog). 강조된 선택지를 고르고, 막힌 안내면 비켜선다.
 
@@ -81,8 +82,7 @@ def mission_library(card) -> dict[str, dict]:
     if 'talk_hold' in spec:
         branches.append(guard('mission_talk_hold', cond('bb_true', path='talk_hold.active'), act('noop')))
     if 'marker' in spec:
-        guards = [{'type': 'Inverter', 'child': cond('bb_true', path='obs.signals.route_visible')},
-                  cond('bb_true', path='obs.signals.marker_seen')]
+        guards = [cond('route_hidden'), cond('bb_true', path='obs.signals.marker_seen')]
         if 'near_m' in spec['marker']:
             guards.append(cond('marker_near'))
         no_route_marker = seq('no_route_marker', *guards)

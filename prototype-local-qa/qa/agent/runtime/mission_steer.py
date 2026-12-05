@@ -7,6 +7,13 @@
 |bearing| > align_deg면 전진 키를 떼고 시점을 한 번 돌린다(새 관측당 최대 한 번, 돌린 각 = bearing * turn_gain).
 |bearing| <= align_deg면 전진 키를 forward_ms 동안 누른 상태로 둔다(새 정렬 관측이 오면 그때부터 다시 센다).
 halt면 누른 키를 모두 뗀다.
+
+경로가 안 보인 지 오래됐나(route_hidden, 감시자 RouteHidden): mission_marker 가드가 쓴다. 감시자가 게임 화면에서 경로(route_visible)가
+안 보이기 시작한 관측 시각을 bb['route_hidden_since_ns']에 쓰고(보이거나 게임 화면이 아니면 None), 조건은 지금 관측도 안 보이고
+ROUTE_HIDDEN_MS 넘게 이어졌을 때 참이다. 12-05 Head(B): 37차 20261205-160311 은신 목숨에서 route_visible이 한 관측만 거짓이 돼도
+마커 가지가 경로 잎을 끊고 가장자리 마커 쪽으로 −72도를 한 번에 돌았다(우회 회전 도중 흐린 프레임 등). 저장 프레임 재생(열린 고리,
+런타임과 같은 신호): 가드 진입 37차 22 → 15·시점 회전(30도 넘음) 6 → 3, 36차 24 → 16·8 → 6. 남는 것은 경로가 실제로 1초 넘게
+안 보인 구간이고, 서서 걸은 목숨의 마커 걷기(경로 없는 구간)는 최대 1초 늦게 그대로 시작한다.
 """
 from __future__ import annotations
 
@@ -25,6 +32,37 @@ DEFAULT_TURN_GAIN = 0.8
 DEFAULT_FORWARD_MS = 700
 LOOK_SETTLE_MS = 100
 """시점 이동 뒤 이만큼 안에 찍힌 프레임은 아직 돌기 전 화면일 수 있어 돌기 판단에 쓰지 않는다(입력 → 화면 지연)."""
+ROUTE_HIDDEN_MS = 1000
+"""경로가 이만큼 이어서 안 보여야 마커 가지가 경로 잎을 끊는다(모듈 설명)."""
+
+
+def _ns(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+class RouteHidden:
+    """감시자. 게임 화면에서 경로가 안 보이기 시작한 관측 시각을 bb['route_hidden_since_ns']에 쓴다(모듈 설명)."""
+
+    def update(self, snap, now_ns: int, bb) -> None:
+        obs = snap.get('obs')
+        signals = getattr(obs, 'signals', None)
+        since = bb.get('route_hidden_since_ns')
+        if (not isinstance(signals, dict) or signals.get('route_visible') is True
+                or getattr(snap.get('belief'), 'state_class', None) != 'gameplay'):
+            since = None
+        elif not _ns(since):
+            t_ns = getattr(obs, 't_ns', None)
+            since = min(t_ns, now_ns) if _ns(t_ns) else now_ns
+        bb.set('route_hidden_since_ns', since)
+
+
+def route_hidden(ctx) -> bool:
+    """지금 관측에서 경로가 안 보이고, 안 보인 지 ROUTE_HIDDEN_MS가 지났다."""
+    signals = getattr(ctx.snap.get('obs'), 'signals', None)
+    if not isinstance(signals, dict) or signals.get('route_visible') is True:
+        return False
+    since = ctx.snap.get('route_hidden_since_ns')
+    return _ns(since) and (ctx.now_ns - since) / 1e6 >= ROUTE_HIDDEN_MS
 
 
 class SteerToMarker:
@@ -121,3 +159,4 @@ class SteerToMarker:
 
 def register_marker_leaves(registry: Registry) -> None:
     registry.register_action('steer_to_marker', SteerToMarker)
+    registry.register_condition('route_hidden', route_hidden)
