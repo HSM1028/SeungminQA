@@ -563,6 +563,7 @@ DEFAULT_MISSION = {
     'talk_hold': {'idle_ms': 20000, 'max_ms': 180000, 'confirm_ms': 10000, 'block_ms': [60000, 120000, 300000]},
     'damage': {'back_ms': 1500, 'forward_ms': 2500, 'refractory_ms': 6000},
     'retreat': {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000},
+    'stealth': {'deaths': 2, 'tap_ms': 150, 'settle_ms': 1000, 'block': ['sprint']},
 }
 """mission 절에서 적지 않은 값. 절이 카드에 있을 때만 채운다."""
 
@@ -766,14 +767,14 @@ def _check_enemy_marker(spec: Any, out: list[str]) -> None:
 
 
 def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: list[str]) -> None:
-    """mission 섹션(선택). prompt·quest·choice·marker·combat·dist_bias·loop_heading·talk_hold·damage·retreat 중 하나 이상. roi는 screen.text_rois에, control은 controls의 null 아닌 조작에 있어야 한다."""
+    """mission 섹션(선택). prompt·quest·choice·marker·combat·dist_bias·loop_heading·talk_hold·damage·retreat·stealth 중 하나 이상. roi는 screen.text_rois에, control은 controls의 null 아닌 조작에 있어야 한다."""
     w = 'mission'
     if not isinstance(spec, dict):
         out.append(f'{w}: 객체가 아님')
         return
     sections = [k for k in DEFAULT_MISSION if spec.get(k) is not None]
     if not sections:
-        out.append(f'{w}: prompt·quest·choice·marker·combat·dist_bias·loop_heading·talk_hold·damage·retreat 중 하나 이상 있어야 함')
+        out.append(f'{w}: prompt·quest·choice·marker·combat·dist_bias·loop_heading·talk_hold·damage·retreat·stealth 중 하나 이상 있어야 함')
         return
     rois = screen.get('text_rois') if isinstance(screen, dict) else None
     ctl = controls if isinstance(controls, dict) else {}
@@ -875,6 +876,19 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                     for k in ('run_ms', 'reset_ms', 'death_ms'):
                         if k in ba:
                             pos('retreat.breakaway', ba, k, False)
+        elif name == 'stealth':
+            key = sec.get('key')
+            if not _text(key) or key in MOUSE_KEYS or key.lower() in ('enter', 'return'):
+                out.append(f'{w}.stealth.key: 마우스 키·enter가 아닌 비어 있지 않은 문자열이어야 함(필수)')
+            pos(name, sec, 'deaths', True)
+            for k in ('tap_ms', 'settle_ms'):
+                pos(name, sec, k, False)
+            block = sec.get('block')
+            if 'block' in sec and (not isinstance(block, list) or not all(_text(b) and ctl.get(b) is not None for b in block)):
+                out.append(f'{w}.stealth.block: controls에 있고 null이 아닌 조작 이름의 목록이어야 함')
+            names = block if isinstance(block, list) else DEFAULT_MISSION['stealth']['block']
+            if _text(key) and any(isinstance(ctl.get(b), dict) and ctl[b].get('key') == key for b in names if _text(b)):
+                out.append(f'{w}.stealth.key: block 조작의 키와 같으면 안 됨(막기가 웅크리기 탭을 버린다)')
         elif name == 'loop_heading':
             offsets = sec.get('offsets_deg')
             if 'offsets_deg' in sec and (not isinstance(offsets, list) or not offsets
@@ -908,6 +922,12 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
             out.append(f'{w}.damage: perception.combat이 필요함')
         if not isinstance(perception, dict) or (perception.get('hp_bar') is None and perception.get('burn_cue') is None):
             out.append(f'{w}.damage: perception.hp_bar·burn_cue 중 하나 이상이 필요함')
+    if spec.get('stealth') is not None:
+        # 전투 신호가 없으면 진 전투(DeathStreak)를 셀 수 없고 전투 밖 달리기 막기를 풀 때를 모른다
+        if not isinstance(perception, dict) or perception.get('combat') is None:
+            out.append(f'{w}.stealth: perception.combat이 필요함')
+        if spec.get('quest') is None:                       # 목표 id(bb.objective)가 없으면 은신이 풀리지 않는다
+            out.append(f'{w}.stealth: mission.quest가 필요함')
     if spec.get('loop_heading') is not None:
         for k in ('marker_dist', 'quest_marker'):
             if not isinstance(perception, dict) or perception.get(k) is None:
@@ -1177,7 +1197,7 @@ class GameCard:
         return out
 
     def mission(self) -> Optional[dict]:
-        """미션 행동 설정. 카드의 mission 깊은 사본에서 있는 절(prompt·quest·choice·marker·combat·dist_bias·loop_heading·talk_hold·damage·retreat)만 남기고
+        """미션 행동 설정. 카드의 mission 깊은 사본에서 있는 절(prompt·quest·choice·marker·combat·dist_bias·loop_heading·talk_hold·damage·retreat·stealth)만 남기고
         적지 않은 값을 DEFAULT_MISSION으로 채운다(prompt의 deny·allow는 기본값이 없어 적었을 때만 있다: allow가 없으면 제한 없음).
         없거나 null이면 None(미션 행동을 끈다)."""
         spec = self.data.get('mission')

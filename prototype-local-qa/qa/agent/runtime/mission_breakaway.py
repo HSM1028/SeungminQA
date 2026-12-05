@@ -68,9 +68,10 @@ def breakaway_enabled(card) -> bool:
 
 
 def death_streak_enabled(card) -> bool:
-    """카드에 mission.retreat이 있다: breakaway 절이 없어도 DeathStreak가 combat_death 사건을 낸다(켜기만 안 한다)."""
+    """카드에 mission.retreat이나 mission.stealth가 있다: breakaway 절이 없어도 DeathStreak가 combat_death 사건을 낸다(켜기만 안 한다).
+    stealth(StealthMode)는 DeathStreak가 쓰는 bb.breakaway.deaths를 읽는다."""
     mission = card.mission() if hasattr(card, 'mission') else None
-    return isinstance(mission, dict) and isinstance(mission.get('retreat'), dict)
+    return isinstance(mission, dict) and (isinstance(mission.get('retreat'), dict) or isinstance(mission.get('stealth'), dict))
 
 
 class DeathStreak:

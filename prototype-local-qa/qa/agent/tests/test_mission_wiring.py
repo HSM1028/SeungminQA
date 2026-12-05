@@ -110,10 +110,12 @@ class CyberpunkWiringTest(unittest.TestCase):
         # 12-05: 회복(mission_heal)은 전투 시작 뒤 at_ms에 탭하고 늘 FAILURE라 뒤 가지를 끊지 않는다
         # 12-05 Head(G): 빠져나가기(mission_breakaway)는 교전 앞이다(달리는 동안 해골이 보여도 서지 않는다)
         # 12-05 Head: 35차 생존 0으로 카드에서 breakaway를 뺐다. 감시자는 mission.retreat으로 만들어 combat_death만 낸다
+        # 12-05 Head(H): 웅크리기(mission_crouch)는 맨 앞 곁가지다(늘 FAILURE). mission.stealth도 DeathStreak를 쓴다
         self.assertIsNotNone(self.agent.death_streak)
-        self.assertEqual(names(self.agent.library['task_mission']['children'])[:6],
-                         ['mission_pitch', 'mission_draw', 'mission_heal', 'mission_combat', 'mission_retreat',
-                          'mission_combat_hold'])
+        self.assertIsNotNone(self.agent.stealth)
+        self.assertEqual(names(self.agent.library['task_mission']['children'])[:7],
+                         ['mission_crouch', 'mission_pitch', 'mission_draw', 'mission_heal', 'mission_combat',
+                          'mission_retreat', 'mission_combat_hold'])
 
     def test_no_control_uses_a_mouse_key(self):
         # 발사 키는 mission.combat.fire_key에만 둔다. controls에 있으면 SLM 행동 목록과 이름으로 누르는 잎에 샌다
@@ -323,6 +325,47 @@ class RetreatAgentLoopTest(unittest.TestCase):
         sent = [i for tick in per_tick for i in tick]
         self.assertEqual([i for i in sent if i.kind == 'tap'], [])
         self.assertTrue(any(i.kind == 'hold' and i.key == 'w' and i.tag != 'retreat' for i in sent))
+
+
+class StealthAgentLoopTest(unittest.TestCase):
+    """Agent.tick 전체로 돈다(전투 없음, 경로가 정면). 12-05 Head(H): 은신 중이면 목숨마다 C를 한 번 탭하고 달리기 없이 걷는다."""
+
+    def run_agent(self, stealthy, ticks=60):
+        def fake(image):
+            return {'combat': False, 'enemy_seen': False, 'enemy_count': 0, 'route_visible': True, 'route_bearing': 0.0,
+                    'marker_seen': True, 'marker_bearing': 0.0, 'marker_edge': 'none', 'marker_x': 0.5, 'marker_y': 0.4}
+        self.events = []
+        agent = build_agent('cyberpunk2077', extra_signals=[fake], emit=lambda src, kind, data: self.events.append((src, kind, data)))
+        if stealthy:                                    # 같은 목표에서 진 전투 2번 뒤 첫 목숨(StealthMode 규칙은 test_mission_stealth)
+            agent.stealth._active, agent.stealth._in_life, agent.stealth._life = True, True, 1
+        game, clock = agent.source, agent.clock
+        sent = []
+        for _ in range(ticks):
+            n = len(game.intents)
+            agent.tick()
+            clock.advance(100)
+            game.step()
+            sent += game.intents[n:]
+        return agent, sent
+
+    def test_no_stealth_section_no_crouch_branch(self):
+        spec = {k: v for k, v in GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json').mission().items() if k != 'stealth'}
+        self.assertNotIn('mission_crouch', names(mission_library(FakeCard(spec))['task_mission']['children']))
+
+    def test_baseline_sprints_along_the_route(self):
+        agent, sent = self.run_agent(False)
+        self.assertTrue(any(i.kind == 'hold' and i.key == 'shift' for i in sent))
+        self.assertEqual([i for i in sent if i.kind == 'tap'], [])
+
+    def test_stealth_taps_crouch_once_and_walks_without_sprint(self):
+        agent, sent = self.run_agent(True)
+        self.assertEqual([(i.key, i.ms, i.tag) for i in sent if i.kind == 'tap'], [('c', 150, 'crouch')])
+        self.assertEqual([d['life'] for s, k, d in self.events if k == 'crouch_tap'], [1])
+        self.assertFalse(any(i.kind in ('hold', 'tap') and i.key == 'shift' for i in sent))
+        self.assertTrue(any(i.kind == 'hold' and i.key == 'w' and i.tag == 'forward' for i in sent))   # 경로 따라가기는 그대로
+        stats = agent.report()['stealth']
+        self.assertGreater(stats['dropped'], 0)
+        self.assertTrue(stats['active'])
 
 
 class OtherCardsTest(unittest.TestCase):
