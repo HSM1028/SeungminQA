@@ -199,11 +199,17 @@ class TrackTest(unittest.TestCase):
     def test_red_drops_a_seek_and_starts_none(self):
         core = ThreatCore(Params())
         core.step(make(0, hit_deg=150.0, hit_behind=True))
-        cmd = core.step(make(100, reticle='red'))
+        cmd = core.step(make(100, reticle='red', red_streak=2))
         self.assertEqual((cmd.mode, cmd.dyaw_deg), ('idle', 0.0))
         self.assertEqual(core.step(make(600)).dyaw_deg, 0.0)           # 낡은 방향으로 다시 돌지 않는다
         cmd = ThreatCore(Params()).step(make(0, reticle='red', hit_deg=150.0, hit_behind=True))
         self.assertEqual((cmd.mode, kinds(cmd)), ('idle', []))
+
+    def test_one_red_observation_only_pauses_a_seek(self):
+        core = ThreatCore(Params())
+        core.step(make(0, hit_deg=150.0, hit_behind=True))
+        self.assertEqual(core.step(make(100, reticle='red', red_streak=1)).dyaw_deg, 0.0)
+        self.assertGreater(core.step(make(500)).dyaw_deg, 100.0)       # 빨강이 지나가면 맞은 쪽으로 마저 돈다
 
     def test_a_seek_against_the_last_turn_waits_for_the_window(self):
         core = ThreatCore(Params())

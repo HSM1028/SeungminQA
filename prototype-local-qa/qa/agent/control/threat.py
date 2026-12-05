@@ -10,7 +10,8 @@ pitch는 수평이 0이다.
   조준선 빨강이 이어지는 것이다(뒤의 것은 tap 근거가 아니다). 마름모(occluded)는 트랙이 아니고 찾아 돌기만 한다.
 시점: 새 관측(frame_id)마다 많아야 한 번 돈다. 우선순위는 보이는 새 적대 표적 > 약속한 찾기 > 피격 찾기 > 기억한 적대 표적 >
   마름모 찾기 > 적대가 아닌 표적. 찾기(피격·기억·마름모)를 시작하면 한 번에 크게 돌고 seek_hold_ms 동안 다른 찾기를 받지 않는다.
-  조준선 빨강이 이어지는 관측에서는 FIRE_TURN_DEG보다 큰 회전을 하지 않는다.
+  조준선 빨강인 관측과 그 뒤 RED_KEEP_MS 동안은 FIRE_TURN_DEG보다 큰 회전을 하지 않고 새 찾기도 시작하지 않는다. 빨강이 red_streak
+  이어지면 하던 찾기를 버린다.
 발사: 근거는 조준선 빨강 연속(hold)과, 이번 프레임의 해골이 붙은 정렬된 트랙(tap)뿐이다. 탐지기·갈매기표·마름모만으로는 쏘지 않는다.
   hold_ok·tap_ok(화면·생존·탄약·안전 문·청록 잠금·간격·누름 중)는 어댑터가 계산해 넘긴다. 둘 다 새 관측에서 회전이 FIRE_TURN_DEG 이하일 때만 낸다.
 
@@ -303,7 +304,9 @@ class ThreatCore:
         if new:
             self._frame = inp.frame_id
             if inp.reticle == 'red':
-                self._red_ns, self._seek = now, None   # 적 위에 있다: 하던 찾기도 그만둔다
+                self._red_ns = now
+                if inp.red_streak >= self.params.red_streak:
+                    self._seek = None                  # 연속 빨강: 적 위에 있다. 하던 찾기도 그만둔다(한 관측 깜박임은 남긴다)
             self._observe(inp, events)
             self._confirm_by_red(inp)
         self._limit_unconfirmed(inp, events)
