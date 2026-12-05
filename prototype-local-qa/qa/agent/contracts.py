@@ -372,7 +372,7 @@ CARD_KEYS = {
         'perception.marker_dist가 있어야 한다)} 경로가 안 보이면 목표 마커 쪽으로 걷는다, '
         '"combat"?: {"fire_key": MOUSE_KEYS 중 하나(controls에 넣지 않는다), "fire_ms"?: 20..6000 기본 80, "fire_interval_ms"?: 기본 250, '
         '"align_deg"?: 기본 2.0, "turn_gain"?: 기본 0.7, "pitch_scale"?: 0이 아닌 수 기본 1.0, "max_pitch_deg"?: 기본 20, '
-        '"engage_ms"?: 기본 1500, "yield_ms"?: 기본 2500, "lost_ms"?: 기본 500, "cyan_grace_ms"?: 기본 2500(조준선 빨강·명중 뒤 이 안이면 청록이라도 쏜다, '
+        '"engage_ms"?: 기본 1500, "yield_ms"?: 기본 2500, "lost_ms"?: 기본 500, "cyan_grace_ms"?: 기본 2500(조준선 청록이면 늘 쏘지 않는다. 청록으로 교전이 끝난 뒤 이 안이면 조준선 밖 표적도 다시 겨누지 않는다, '
         'perception.enemy_marker.crosshair가 있을 때)} 전투 신호가 켜진 동안 적 표시 쪽으로 돌아 쏜다, '
         '"dist_bias"?: {"step_m"?: 기본 25, "worse_hold_ms"?: 기본 3000, "turn_until_ms"?: 기본 8000, "keep_until_ms"?: 기본 20000, '
         '"turn_cooldown_ms"?: 기본 15000, "fresh_ms"?: 기본 5000} 확정 거리(objective_dist.stable_m)가 step_m 줄면 지금 방향을 유지하라는, '

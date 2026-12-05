@@ -45,19 +45,21 @@ CHEVRON_STREAK 관측 이어졌다(bb.chevron_track). 교전 중에는 갈매기
 위 조건을 다시 채워야 하고(연속 관측), 쏠 때마다 사건 fire_chevron{x, y, w, h, ring, yaw, pitch}을 낸다. 본 시각은
 bb.combat_engage.chevron_seen_ns(해골의 last_seen_ns와 따로)에 쓴다.
 조준선 청록 문(Head 12-05 U5): 카드에 perception.enemy_marker.crosshair가 있으면 지각이 조준선 색 reticle_state('red'|'cyan'|'unknown')와
-명중 X hit_confirm을 내고, MissionMonitor가 전투 중 빨강·명중을 본 시각을 bb.aim_good_ns에 쓴다. 40~42차 갈매기표 발사 303발 중 222발이
-조준선 청록(밴 문·방벽·차체, 엄폐물)이었고, 42차는 86~266초 같은 차 앞에서 34발을 모두 차체에 쐈다. 조준선이 청록이고 aim_good_ns 뒤
-cyan_grace_ms(카드 mission.combat, 기본 CYAN_GRACE_MS)가 지났으면(본 적 없으면 바로) _cyan_blocked다: 그때 표적이 조준선 안이면
-enemy_engageable·chevron_engageable이 거짓이고, 교전 중 겨눈 관측이 그러면 쏘지 않고 끝낸다(engage_end reason cyan). 그래서 같은
-엄폐물에 서서 쏘지 않고 뒤 가지(마름모 돌기·물러나기·자리 옮기기 mission_relocate)로 넘어간다. 'unknown'은 지금처럼 쏜다. 표적이 조준선
+명중 X hit_confirm을 내고, MissionMonitor가 전투 중 빨강·명중을 본 시각을 bb.aim_good_ns에 쓴다(자리 옮기기의 진척 시각. 발사 문은 이 값을 보지
+않는다). 40~42차 갈매기표 발사 303발 중 222발이 조준선 청록(밴 문·방벽·차체, 엄폐물)이었고, 42차는 86~266초 같은 차 앞에서 34발을 모두 차체에
+쐈다. 조준선이 청록이면(reticle_state 'cyan') _cyan_blocked다: 그때 표적이 조준선 안이면 enemy_engageable·chevron_engageable이 거짓이고,
+교전 중 겨눈 관측이 그러면 쏘지 않고 끝낸다(engage_end reason cyan). 그래서 같은 엄폐물에 서서 쏘지 않고 뒤 가지(마름모 돌기·물러나기·자리
+옮기기 mission_relocate)로 넘어간다. 'unknown'은 지금처럼 쏜다(청록 확정일 때만 막는다). 표적이 조준선
 밖이거나 표적이 안 보이는 프레임이어도(게임은 조준선이 적 위가 아니면 늘 청록이고 해골 검출률은 30~37%라 한 프레임
 빠지는 일이 흔하다. 안 보이는 것만으로 막으면 lost_ms 이어 가기가 죽는다) 청록에 막혔으면 거짓인 때가 둘 있다: 이 전투에서 cyan으로 끝난 뒤 cyan_grace_ms 안(bb.combat_cyan_end_ns. 세로로 어긋난 표적은
 돌아 겨누고 cyan으로 끝나며 세로 회전을 되돌려 다시 어긋나므로, 막지 않으면 교전 시작·cyan 끝이 몇 프레임마다 되풀이되고 자리 옮기기가
 굶는다), 자리 옮기기가 도는 중(bb.combat_relocate.running, 옆걸음이 표적을 조준선 밖으로 밀어도 끊지 않는다. 마름모 돌기도 같다).
-유예를 두는 까닭:
-41차 178.3·179.4초 근접 적 HEADSHOT은 조준선이 청록인 채 맞았고 그 앞 176.05초에 빨강이었다. 재생(열린 고리, 40~42차 청록 발사 222발):
-유예 2.5초면 162발을 막고, 막히는 명중은 밴 너머 운 좋은 CRITICAL(41차 74.7초, 그 앞 40발이 밴 문) 하나다. 발사 문은 넓히지 않는다
-(빨강은 근거가 아니다). 쏠 때마다 bb.combat_fire_ns에 시각을 쓴다(자리 옮기기의 진척 시각).
+cyan_grace_ms(카드 mission.combat, 기본 CYAN_GRACE_MS)는 이제 앞의 cyan 끝 재진입 억제 창(_cyan_ended_recently)에만 쓴다.
+빨강·명중 뒤 청록 유예는 없앴다(Head 12-05 "청록 확정이면 어떤 발사 잎도 쏘지 않는다"): 이전에는 aim_good_ns 뒤 cyan_grace_ms 안이면 청록이라도
+쐈다(41차 178.3·179.4초 근접 적 HEADSHOT이 176.05초 빨강 뒤 청록에서 맞은 사례). 48차 20261205-204831 230~237초: 231.45초 빨강 뒤 밴 차체에
+맞은 불꽃이 233.63·234.17초 명중 X로 오인되어(조준선은 청록) aim_good_ns가 갱신되고 유예가 236초대까지 늘어, 갈매기표 잎이 청록에서 밴에 16발을
+쐈다. 명중 X 오검출이 발사 문을 열지 못하게 청록은 시간 조건 없이 막고, 빨강은 U5c(fire_reticle_red)가 쏜다. 이 41차 사례 같은 청록 명중은 포기한다.
+쏠 때마다 bb.combat_fire_ns에 시각을 쓴다(자리 옮기기의 진척 시각).
 가드가 먼저 닫히는 길(독립 리뷰 P1): 트리의 guard('mission_combat', enemy_engageable)는 ReactiveSequence라 매 틱 조건을 다시 본다. 겨눈 표적이
 조준선 안에서 청록이면 enemy_engageable(_at_cover)이 잎의 _judge보다 먼저 거짓이 되어 잎은 cyan이 아니라 halt(halted)로 끝났고
 bb.combat_cyan_end_ns가 안 쓰였다. 그러면 _undo_pitch가 세로를 되돌려 표적이 다시 조준선 밖으로 나가 교전 시작·halt가 3틱마다 되풀이됐다.
@@ -110,7 +112,7 @@ DEFAULT_LOST_MS = 500
 COVER_ALIGN_DEG = 5.0                                 # 마름모가 이 안이면 돌지 않고 선다(물러나기는 막힌다)
 CHEVRON_HIT_MS = 3000                                 # 고립 갈매기표로 쏘려면 이 안에 피격(체력 감소)이 있어야 한다
 CHEVRON_STREAK = 2                                    # 고립 갈매기표가 같은 자리에서 이어져야 하는 관측 수
-CYAN_GRACE_MS = 2500                                  # 빨강·명중 뒤 이 안이면 청록 조준선으로도 쏜다(U5)
+CYAN_GRACE_MS = 2500                                  # cyan으로 끝난 뒤 이 안이면 조준선 밖 표적도 다시 겨누지 않는다(U5, _cyan_ended_recently)
 RETICLE_STREAK = 2                                    # 조준선 빨강이 이어져야 쏘는 관측 수의 기본값(U5c, 카드 mission.combat.reticle_red.streak)
 MIN_TAP_MS, MAX_TAP_MS = 20, 6000
 FRAME_FRESH_MS = 200                                  # 루트 blind 가지(trees.py frame_stale ms=200)와 같은 기준
@@ -229,11 +231,10 @@ def _set_pending(ctx, units: int) -> None:
 
 
 def _cyan_blocked(ctx, cfg: dict) -> bool:
-    """조준선이 청록(reticle_state 'cyan')이고 빨강·명중(bb.aim_good_ns) 뒤 cyan_grace_ms가 지났다(본 적 없으면 지난 것). 'unknown'은 거짓."""
-    if _signals(ctx).get('reticle_state') != 'cyan':
-        return False
-    good = ctx.bb.get('aim_good_ns') if getattr(ctx, 'bb', None) is not None else None
-    return not (_finite(good) and 0 <= (ctx.now_ns - good) / 1e6 <= cfg['cyan_grace_ms'])
+    """조준선이 청록(reticle_state 'cyan')이다. 빨강·명중 시각(bb.aim_good_ns)이나 유예와 상관없이 참이고, 'cyan'이 아니면('unknown' 포함) 거짓.
+    48차 20261205-204831 233.63·234.17초 밴 차체의 불꽃이 명중 X로 오인되어 aim_good_ns가 갱신되고 유예가 236초대까지 늘어 청록에서 16발을
+    쐈으므로 유예를 두지 않는다. cfg는 호출부와 같은 모양을 지키려고 받는다."""
+    return _signals(ctx).get('reticle_state') == 'cyan'
 
 
 def _ammo_empty(ctx) -> bool:
