@@ -3,13 +3,19 @@ import math
 import subprocess
 import sys
 import time
+import types
 import unittest
 from pathlib import Path
 
 import numpy as np
 
 from agent.contracts import Blackboard, Frame
-from agent.perception.detector import (DetectorParams, DetectorPerception, DetectorUnavailable, check, make_signals,
+try:
+    import torch
+except ImportError:
+    torch = None
+
+from agent.perception.detector import (DetectorModel, DetectorParams, DetectorPerception, DetectorUnavailable, check, make_signals,
                                        targets_from)
 
 H, W = 720, 1280
@@ -183,7 +189,9 @@ class SignalsTest(unittest.TestCase):
         self.assertAlmostEqual(s['target_x'], 0.5)
         self.assertEqual(s['target_yaw'], 0.0)
         self.assertEqual(len(s['targets']['items']), 2)
-        self.assertNotIn('enemy_seen', s)                        # 옛 발사 근거 이름으로 새지 않는다
+        self.assertEqual(set(s), {'target_seen', 'target_count', 'target_x', 'target_y', 'target_yaw', 'target_pitch',
+                                  'targets'})                      # 옛 발사 근거 이름(enemy_*)으로 새지 않는다
+        self.assertAlmostEqual(s['target_y'], 400 / H)           # 박스 중심
 
     def test_empty_result_is_whole_bundle(self):
         fn, image = self.make(FakeModel([]))
@@ -208,9 +216,35 @@ class SignalsTest(unittest.TestCase):
     def test_check_and_hfov_from_card(self):
         self.assertEqual(check({'model_dir': 'm', 'max_age_ms': 300}), [])
         self.assertTrue(check({'max_age_ms': 0}))
+        self.assertTrue(check({'model_dir': '${SQA_NO_SUCH_VAR}/m'}))
         card = type('C', (), {'camera': lambda self: {'hfov_deg': 70}})()
         fn = make_signals({'model_dir': 'm'}, card, model=FakeModel(), start=False)
         self.assertEqual(fn.perception.params.hfov_deg, 70)
+
+
+@unittest.skipIf(torch is None, 'torch 없음')
+class ModelPostTest(unittest.TestCase):
+    """가짜 순전파를 CPU에서 돌려 클래스 고르기와 (중심, 크기) -> 프레임 px 변환을 본다."""
+
+    def test_infer_selects_class_and_converts_boxes(self):
+        model = DetectorModel(DetectorParams.from_spec({**SPEC, 'fp16': False, 'cuda_graph': False}))
+        logits = torch.full((1, 3, 4), -10.0)
+        logits[0, 0, 2] = 3.0        # 고른 클래스(2)
+        logits[0, 1, 1] = 3.0        # 다른 클래스
+        boxes = torch.tensor([[[0.5, 0.5, 0.25, 0.5], [0.1, 0.1, 0.1, 0.1], [0.2, 0.2, 0.1, 0.1]]])
+        seen = {}
+
+        def forward(pixel_values):
+            seen['shape'] = tuple(pixel_values.shape)
+            return types.SimpleNamespace(logits=logits, pred_boxes=boxes)
+
+        model._torch, model._device, model._model = torch, 'cpu', forward
+        model._ids, model._labels = torch.tensor([2]), ['person']
+        ((score, x1, y1, x2, y2, label),) = model.infer(np.zeros((H, W, 3), dtype=np.uint8))
+        self.assertEqual(seen['shape'], (1, 3, 640, 640))
+        self.assertAlmostEqual(score, 1 / (1 + math.exp(-3)), places=5)
+        self.assertEqual([round(v, 3) for v in (x1, y1, x2, y2)], [480.0, 180.0, 800.0, 540.0])
+        self.assertEqual(label, 'person')
 
 
 class ImportTest(unittest.TestCase):

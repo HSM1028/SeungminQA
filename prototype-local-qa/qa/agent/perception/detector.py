@@ -170,6 +170,7 @@ class DetectorModel:
         self._labels: list[str] = []
         self._norm: Any = None
         self.load_ms = 0.0
+        self._device = 'cuda'                      # 시험은 'cpu'(fp16·cuda_graph 끔)로 후처리를 본다
 
     @property
     def graph_active(self) -> Optional[bool]:
@@ -218,7 +219,7 @@ class DetectorModel:
         if img.dtype != np.uint8 or img.ndim != 3 or img.shape[2] < 3:
             raise ValueError(f'uint8 RGB 프레임이어야 한다: {img.dtype} {img.shape}')
         img = np.array(img[:, :, :3], dtype=np.uint8, order='C')
-        x = torch.from_numpy(img).cuda().permute(2, 0, 1).unsqueeze(0).float()
+        x = torch.from_numpy(img).to(self._device).permute(2, 0, 1).unsqueeze(0).float()
         x = torch.nn.functional.interpolate(x, size=self.params.input, mode='bilinear', align_corners=False) / 255.0
         if self._norm is not None:
             x = (x - self._norm[0]) / self._norm[1]
@@ -397,19 +398,23 @@ def check(spec: Mapping) -> list[str]:
     if isinstance(age, bool) or not isinstance(age, (int, float)) or age <= 0:
         problems.append(f'max_age_ms: 0보다 큰 수여야 함: {age!r}')
     try:
-        DetectorParams.from_spec({'hfov_deg': 80, **rest})
+        params = DetectorParams.from_spec({'hfov_deg': 80, **rest})
     except ValueError as ex:
-        problems.append(f'rtdetr: {ex}')
+        problems.append(str(ex))
+    else:
+        if '$' in params.model_dir or '%' in params.model_dir:
+            problems.append(f'model_dir: 풀리지 않은 환경 변수가 있음: {params.model_dir!r}')
     return problems
 
 
 def target_signals(value: Mapping) -> dict:
     """targets 값을 표준 대상 묶음(agent.perception.vocab의 target_*, 통째로)과 'targets'로 만든다.
-    대상은 조준점이 화면 중심에 가장 가까운 것(yaw^2 + pitch^2 최소)이다. 발사 근거가 아니다(조준 전용, 민간인 포함)."""
+    대상은 조준점이 화면 중심에 가장 가까운 것(yaw^2 + pitch^2 최소)이다. target_x·y는 박스 중심, target_yaw·pitch는 조준점 방위다. 발사 근거가 아니다(조준 전용, 민간인 포함)."""
     items = value['items']
     best = min(items, key=lambda t: t['yaw_deg'] ** 2 + t['pitch_deg'] ** 2) if items else None
     return {'target_seen': best is not None, 'target_count': len(items),
-            'target_x': best['aim'][0] if best else -1.0, 'target_y': best['aim'][1] if best else -1.0,
+            'target_x': (best['box'][0] + best['box'][2]) / 2.0 if best else -1.0,
+            'target_y': (best['box'][1] + best['box'][3]) / 2.0 if best else -1.0,
             'target_yaw': best['yaw_deg'] if best else 0.0, 'target_pitch': best['pitch_deg'] if best else 0.0,
             'targets': dict(value)}
 
@@ -434,7 +439,8 @@ def make_signals(spec: Mapping, card: Any = None, model: Any = None, clock: Cloc
     """image -> 신호 dict. 추론은 따로 도는 DetectorPerception 스레드가 하고, 함수는 영상을 건넨 뒤 마지막 결과를 낸다(막히지 않는다).
 
     결과가 아직 없거나 max_age_ms보다 낡았으면 {}. 탐지기를 쓸 수 없으면(GPU·가중치) {'detector_error': 이유}.
-    신호의 t_ns·frame_id는 이 함수가 영상을 받은 시각과 차례다. 함수의 perception 속성이 DetectorPerception이다.
+    신호의 t_ns·frame_id는 이 함수가 영상을 받은 시각과 차례다. 함수의 perception 속성이 DetectorPerception이고
+    close()는 스레드를 멈춘다(부르는 쪽이 끝낼 때 부른다. 부르지 않으면 데몬 스레드는 프로세스와 함께 끝난다).
     """
     rest = dict(spec)
     max_age_ns = float(rest.pop('max_age_ms', MAX_AGE_MS)) * 1e6
@@ -457,4 +463,5 @@ def make_signals(spec: Mapping, card: Any = None, model: Any = None, clock: Cloc
         return target_signals(value)
 
     signals.perception = perception
+    signals.close = perception.stop
     return signals

@@ -77,9 +77,13 @@ def main(argv=None) -> int:
         elif kind in ('perf_missing', 'capture_error', 'capture_stale'):
             missing.append((kind, dict(data)))
 
+    ident = RealWinBackend().identity(hwnd)
+    if not ident:
+        print('창의 프로세스를 읽지 못함')
+        return 1
+    pid = ident[0]
     backend = cap.make_backend('wgc', hwnd=hwnd)
     capture = cap.CaptureThread(backend, emit=emit)
-    pid = RealWinBackend().identity(hwnd)[0]
     present = PresentMonSource(pid, emit, default_clock, session_name=f'sqa-smoke-{pid}')
     result = {'started_utc': datetime.now(timezone.utc).isoformat(), 'args': vars(args), 'phases': {}}
     depth = detector = None
@@ -99,6 +103,10 @@ def main(argv=None) -> int:
                                                             'threshold': args.threshold,
                                                             'input': [args.input, args.input]})
                 detector.start()
+            for part in (depth, detector):               # 적재·그래프 잡기가 끝난 뒤부터 잰다(최대 90초)
+                waited = time.monotonic()
+                while part is not None and part.available and part.stats()['processed'] == 0 and time.monotonic() - waited < 90:
+                    time.sleep(0.5)
             began, began_utc = time.monotonic(), datetime.now(timezone.utc).isoformat()
             vram, counts = [], []
             while time.monotonic() - began < SETTLE_S + args.seconds:
