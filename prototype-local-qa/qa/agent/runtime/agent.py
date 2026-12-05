@@ -90,7 +90,7 @@ class Agent:
                  world_model: bool = True, goal: Optional[Mapping[str, Any]] = None,
                  ocr: Any = None, depth: Any = None, place: Any = None, marker_ocr: Any = None,
                  prior: Optional[Mapping[str, Any]] = None) -> None:
-        """depth: 화면 탐색(map.explorer가 visual)일 때의 깊이 지각. None이면 카드로 스스로 만들고,
+        """depth: 화면 탐색(map.explorer가 visual)이거나 월드모델을 켜고 카드에 perception.depth 절이 있을 때의 깊이 지각. None이면 카드로 스스로 만들고,
         False면 만들지 않고, 객체면 그것을 쓴다(start·stop·stats·available을 가진 것). 그 밖의 구성에서는 쓰지 않는다.
         place: 돌아온 곳 확인(map.loop)을 켠 카드일 때의 장소 지각. depth와 같은 규약이고,
         지도나 map.loop가 없으면 객체를 받아도 쓰지 않는다.
@@ -225,12 +225,16 @@ class Agent:
         if visual:
             from agent.perception import freespace
             extra_signals = [*(extra_signals or []), freespace.make_signals(card.data)]
+        # 깊이 지각은 화면 탐색이 아니어도 카드에 perception.depth 절이 있으면 켠다(지도·explorer 없이. 월드모델은 켜져 있어야 한다)
+        depth_card = (card.data.get('perception') or {}).get('depth') is not None
+        if visual or (world_model and depth_card):
             if depth is None:
-                from agent.perception.depth import DepthPerception
+                from agent.perception.depth import GRID, DepthPerception
                 cfg = card.depth()
                 self.depth = DepthPerception(
                     source, self.bb, clock=clock, emit=emit, hz=cfg['hz'], strips=cfg['strips'],
-                    hfov_deg=card.camera()['hfov_deg'], model_name=cfg['model'], short_side=cfg['short_side'])
+                    hfov_deg=cfg.get('hfov_deg', card.camera()['hfov_deg']), model_name=cfg['model'],
+                    short_side=cfg['short_side'], grid=cfg.get('grid', GRID), fp16=cfg.get('fp16', True))   # 틀린 값은 생성자가 ValueError
             elif depth is not False:
                 self.depth = depth
         # 돌아온 곳 확인: 따로 도는 장소 지각이 블랙보드 place_vec를 채운다. 생성만으로는 인코더를 올리지 않는다
