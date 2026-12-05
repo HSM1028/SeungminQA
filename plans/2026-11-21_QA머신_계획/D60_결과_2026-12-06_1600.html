@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>D60 결과 — 2026-12-06 16:00 (초안)</title>
+<style>
+  :root {
+    --bg: #fbfaf7; --fg: #1f2328; --muted: #5f6670; --line: #e3e0d8; --card: #ffffff;
+    --ok: #1f7a4d; --ok-bg: #e8f4ed; --warn: #9a6200; --warn-bg: #fdf3e1;
+    --bad: #b42318; --bad-bg: #fdecea; --accent: #2f5bb7; --accent-bg: #eaf0fb;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #16181c; --fg: #e6e6e3; --muted: #a0a5ad; --line: #2e3238; --card: #1e2126;
+      --ok: #6fcf97; --ok-bg: #1d2e25; --warn: #f2c063; --warn-bg: #2f2817;
+      --bad: #f28b82; --bad-bg: #33201f; --accent: #8ab4f8; --accent-bg: #1e2a3d;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 15px/1.65 "Pretendard", "Malgun Gothic", system-ui, sans-serif; }
+  main { max-width: 1080px; margin: 0 auto; padding: 40px 24px 80px; }
+  h1 { font-size: 26px; margin: 0 0 6px; }
+  h2 { font-size: 19px; margin: 44px 0 12px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+  h3 { font-size: 16px; margin: 20px 0 8px; }
+  .meta { color: var(--muted); font-size: 13px; }
+  .lead { background: var(--accent-bg); border-left: 4px solid var(--accent); padding: 16px 20px; border-radius: 6px; margin: 24px 0; }
+  .lead p { margin: 4px 0; }
+  .quote { background: var(--card); border-left: 4px solid var(--warn); padding: 10px 16px; border-radius: 6px; margin: 10px 0; }
+  .wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; margin: 10px 0 6px; font-size: 14px; background: var(--card); }
+  th, td { border: 1px solid var(--line); padding: 8px 10px; vertical-align: top; text-align: left; }
+  th { background: var(--bg); font-weight: 600; }
+  code { font-family: "Cascadia Code", Consolas, monospace; font-size: 12.5px; background: var(--bg);
+         border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
+  .tag { display: inline-block; font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 10px; white-space: nowrap; }
+  .ok { color: var(--ok); background: var(--ok-bg); }
+  .warn { color: var(--warn); background: var(--warn-bg); }
+  .bad { color: var(--bad); background: var(--bad-bg); }
+  .acc { color: var(--accent); background: var(--accent-bg); }
+  .pend { border: 1px dashed var(--warn); color: var(--warn); background: var(--warn-bg); border-radius: 4px; padding: 0 6px; }
+  .src { color: var(--muted); font-size: 12.5px; }
+  ol li, ul li { margin: 3px 0; }
+</style>
+</head>
+<body>
+<main>
+
+<h1>D60 결과: 12-06 04:00~16:00, 사용자 무개입 실행</h1>
+<div class="meta">초안(작성 12-06 오전). <span class="pend">확인 중</span> 자리는 15:00 뒤 최종 수치로 채운다. 계획: <code>D60_검토_2026-12-06.html</code>(v2). 기준선 main <code>67b1769</code>(전체 시험 5159 OK). 모든 병합은 로컬이며 원격 push는 없다.</div>
+
+<div class="lead">
+  <p><b>1.</b> 범위는 사이버펑크 2077 + 공통 코어 개선. 30분 무인 실행 2회(사람 입력 0)가 끝까지 돌았다(두 번째는 같은 모서리에 갇힌 채).</p>
+  <p><b>2.</b> 지각 게이트 G1은 사전 기준으로 <b>미달</b>(비전투·민간인 오탐 31.9% &gt; 5%). 측정 뒤 정한 운영 정의로는 통과(보조 판정).</p>
+  <p><b>3.</b> 교전 게이트 G2는 <b>미측정</b>: 교전이 난 실행이 없고, 교전 앞 세이브가 필요하다.</p>
+  <p><b>4.</b> 위협 대응 제어기·탐지기는 main에 들어갔으나 기본 꺼짐. 진행은 "Find the van"에서 막혔고 사용자가 본 ▲ 위층 맴돎은 풀지 못했다 <span class="pend">확인 중: d60unstick30</span>.</p>
+</div>
+
+<h2>1. 범위 정정</h2>
+<div class="quote">“잠깐, 언로드와 L4D2는 이번범위가 아니다. 이번 범위는 사이버펑크 2077과 대대적인 개선이다.” — 사용자, 12-06 04:05</div>
+<div class="wrap"><table>
+  <tr><th>항목</th><th>이번 실행</th></tr>
+  <tr><td>사이버펑크 2077, 공통 코어 개선</td><td><span class="tag acc">범위</span></td></tr>
+  <tr><td>언로드·L4D2 실행, 카드, 분류기, 탐침 (G4, G5)</td><td><span class="tag warn">범위 밖</span></td></tr>
+  <tr><td>C5 새 게임 비용(세 게임 지표)</td><td><span class="tag warn">범위 밖</span></td></tr>
+  <tr><td>세이브 지점별 시험 (G3)</td><td>계획만(<code>live_savepoints_plan_1206.md</code>). 세이브는 사용자가 만든다</td></tr>
+</table></div>
+
+<h2>2. 게이트와 지표</h2>
+<div class="wrap"><table>
+  <tr><th>항목</th><th>판정</th><th>근거</th></tr>
+  <tr><td>G1 지각 (공식, 사전 기준)</td><td><span class="tag bad">미달</span></td><td>비전투·민간인 원시 오탐 31.9% (기준 ≤ 5%). 나머지 항목은 통과(§3)</td></tr>
+  <tr><td>G1 보조 판정 (측정 뒤 정한 운영 정의)</td><td><span class="tag warn">보조 통과</span></td><td>전투 신호가 켜진 때만 조준 후보: 민간인 조준 0/137, 사람 아닌 곳 조준 6/137(4.4%). 공식 판정을 바꾸지 않는다</td></tr>
+  <tr><td>G2 이긴 교전 5회 중 3회</td><td><span class="tag warn">미측정</span></td><td>실게임에서 교전이 난 실행 0(§8)</td></tr>
+  <tr><td>G3 세이브 지점 3곳 30분</td><td><span class="tag warn">미측정</span></td><td>계획만. 사용자 세이브 필요</td></tr>
+  <tr><td>C1 무인 플레이</td><td><span class="tag ok">30분 2회</span></td><td>d60base1(main <code>67b1769</code>), d60upper30(<code>fb49f15</code>). 두 실행의 코드는 서로 다르다. <span class="pend">확인 중: d60unstick30</span></td></tr>
+  <tr><td>C2 발견</td><td><span class="tag warn">확인된 새 게임 버그 기록 없음</span></td><td>d60base1 freeze S2 2건은 정탐 미확인. R0가 30분 끼임을 잡지 못한 공백 확인(§8)</td></tr>
+  <tr><td>C3 검토 비용</td><td><span class="tag warn">미측정</span></td><td>검토 페이지 생성기와 표본 40건(사건 214건 중) 준비. 사람 검토는 12-10 예정. 실제 Edge·Chrome 동작은 미확인</td></tr>
+  <tr><td>C4 진행 범위</td><td><span class="tag warn">목표 1개 통과</span></td><td>"Enter the mall." 155.7초(d60base1). "Find the van in the lobby." 미완</td></tr>
+  <tr><td>G4, G5, C5</td><td><span class="tag acc">범위 밖</span></td><td>§1</td></tr>
+</table></div>
+
+<h2>3. G1 지각 측정</h2>
+<p>RT-DETRv2-r18, 입력 640, 문턱 0.4, 플레이어 손 제외. 저장 프레임 200장. <b>라벨은 서브에이전트(모델)가 붙였고 사람이 검수하지 않았다.</b></p>
+<div class="wrap"><table>
+  <tr><th>항목</th><th>기준</th><th>측정</th><th>판정</th></tr>
+  <tr><td>적 재현율(적 있는 69장)</td><td>≥ 75%</td><td>76.8% (HSV 방식 60.9%, 둘 중 하나 87.0%)</td><td><span class="tag ok">통과</span></td></tr>
+  <tr><td>비전투·민간인 프레임 오탐률</td><td>≤ 5%</td><td>31.9% (대부분 민간인. 사람 아닌 것 4.3%)</td><td><span class="tag bad">미달</span></td></tr>
+  <tr><td>탐지 p95, 게임·깊이 동시</td><td>≤ 15 ms</td><td>10.0 ms (2차, CUDA 그래프). 1차는 그래프 없이 24.3 ms 미달</td><td><span class="tag ok">통과</span></td></tr>
+  <tr><td>게임 프레임 p95 악화</td><td>≤ 15%</td><td>−0.2% (2차). 1차 +3.5%</td><td><span class="tag ok">통과</span></td></tr>
+  <tr><td>총 VRAM</td><td>≤ 14.5 GB</td><td>최대 5.75 GB</td><td><span class="tag ok">통과</span></td></tr>
+</table></div>
+<ul>
+  <li>보조 판정의 한계: 전투 신호가 켜진 137장에 민간인 라벨이 하나도 없다. 시가지 전투의 민간인은 재지 못했다. 비전투 오탐 0도 표본 구성 때문에 거의 정해진 값이다. 소비자(제어기)가 전투 신호가 참일 때만 조준에 써야 성립한다.</li>
+  <li>동시 측정은 사람이 거의 없는 정지 장면 1회씩이다. <b>전투 장면의 게임 영향은 미측정.</b></li>
+  <li>놓친 적 16/69: 원거리 작은 적 5, 사망·글리치 화면 3, 근접 가림·자세·가장자리 6, 중거리 부분 가림 2.</li>
+  <li>적 표시와 연관된 박스만 쓰는 필터(<code>link</code>, 기본 꺼짐)는 오탐 0이지만 재현율이 약 49~65%로 떨어진다.</li>
+  <li>백본 비교(0.4, 프레임 재현율 / 원시 오탐 / 단독 p95): r18 76.8 / 31.9 / 7.4, r34 73.9 / 31.9 / 9.2, r50 78.3 / 34.0 / 12.5, r101 73.9 / 29.8 / 17.7, r50 coco+o365 78.3 / 34.0 / 12.5. r18 유지. 어느 백본도 원시 오탐 5%에 가깝지 않다. 같은 200장으로 고르고 평가했다.</li>
+</ul>
+
+<h2>4. 위협 대응 제어기 (재생만, 실게임 미검증)</h2>
+<p>72·73·74차 전투 창의 열린 고리 재생. 카드 <code>mission.threat</code>는 기본 꺼짐이고 <code>QA_THREAT=1</code>로 켠다. 발사는 게임의 적대 신호만 근거로 한다.</p>
+<div class="wrap"><table>
+  <tr><th>지표 (기준선 → 제어기)</th><th>72차</th><th>73차</th><th>74차</th></tr>
+  <tr><td>좌우 반전(전투)</td><td>7 → 1</td><td>11 → 4 (설계 목표 ≤ 2 <span class="tag bad">미달</span>)</td><td>7 → 0</td></tr>
+  <tr><td>발사 문 위반(제어기)</td><td>0 / 28</td><td>0 / 3</td><td>0 / 4</td></tr>
+  <tr><td>발사 의도</td><td>hold 27·tap 4 → hold 28</td><td>hold 19·tap 3 → hold 2·tap 1</td><td>hold 6 → hold 2·tap 2</td></tr>
+  <tr><td>표적 끊김/분(정의가 달라 기준선 lost와 직접 비교 불가)</td><td>2.07</td><td>2.43</td><td>1.02</td></tr>
+</table></div>
+<ul>
+  <li>발사 의도 감소는 재생 입력 손실로 본다: 저장 JPEG이 조준선 빨강을 잃는다. 빨강을 덮어쓴 반사실 재생에서 실게임 누름 순간 52/52에 제어기도 눌렀다.</li>
+  <li>열린 고리라 반전 수는 하한이고, 조준을 돌린 뒤에도 빨강이 유지되는지는 보지 못한다.</li>
+  <li>해골 표시와 탐지 박스의 결합율은 8/24, 22/43, 0/17로 낮고 주원인은 탐지 누락이다.</li>
+</ul>
+
+<h2>5. 실게임 기록</h2>
+<div class="wrap"><table>
+  <tr><th>실행(시각, main)</th><th>길이</th><th>결과</th><th>오염</th></tr>
+  <tr><td>d60base1 (03:47~04:17, <code>67b1769</code>)</td><td>30분</td><td>감시기 위반 0, "Enter the mall." 155.7초 통과 뒤 로비에서 약 27분 배회. 전투 0, 사망 0. 사건: handle_growth S3 1, freeze S2 2(정탐 미확인)</td><td><span class="tag ok">사람 입력 0</span></td></tr>
+  <tr><td>탐지기 스모크 2회 (04:32, 04:43)</td><td>짧음</td><td>1차 탐지 p95 24.3 ms 미달 → 2차 10.0 ms 통과</td><td>1차는 다른 작업과 겹침 가능성(확인 안 함)</td></tr>
+  <tr><td>d60lobby1 (05:08~, <code>6b2380e</code>)</td><td>약 3분(유효 155초)</td><td>고리 마커 인식 ≈100%, 거리 글자가 없어 시점 이동 0 → <code>bb6655e</code>로 수정</td><td><span class="tag bad">전경 상실</span> 다른 프로젝트(MyDGS unity-2)의 Unity 시험 시작</td></tr>
+  <tr><td>d60g2_1 (05:53~05:59, <code>8d6952f</code>, 제어기 켬)</td><td>5분</td><td>교전 0. 고리=가까움 효과 확인(objective_close 약 70%, 시점 이동 route 411·look 107, 앞 실행 6). "Find the van" 미완. 끝난 뒤 일시정지 도구가 6/6 거부</td><td><span class="tag warn">약 6% 오염</span> 사람 입력 32.2~40.5초·54.1~59.6초(Alt+Tab 가능성 큼)</td></tr>
+  <tr><td>d60run30_2 (06:00~06:06, <code>8d6952f</code>, 제어기 켬)</td><td>계획 30분, 실제 337초</td><td>교전 0, 사망 0. 위층 ▲ 아래 같은 모서리 맴돎</td><td><span class="tag bad">사람 개입 중단</span> 306.8초부터 사람 입력. <b>C1에 세지 않는다</b></td></tr>
+  <tr><td>d60upper30 (06:35~07:05, <code>fb49f15</code>, 제어기 켬)</td><td>30분 완주</td><td>▲ 벗어나기 10회, 위층·van 진척 없음. 30분 내내 같은 모서리에 갇힘. 교전 0, 사망 0. 사건 handle_growth S3 1. 끝 일시정지 확인</td><td><span class="tag ok">오염 0%, Unity 0</span></td></tr>
+  <tr><td>d60unstick10 (07:18~, <code>ab5ee00</code>)</td><td>600초</td><td>갇힘 부분 개선(300~325초·520초에 구석 탈출). 위층·van 진척 없음. 교전 0</td><td><span class="tag ok">오염 0</span></td></tr>
+  <tr><td>d60unstick30 (07:37~08:07)</td><td>30분</td><td><span class="pend">확인 중</span></td><td><span class="pend">확인 중</span></td></tr>
+</table></div>
+
+<h3>사용자가 직접 본 문제</h3>
+<div class="quote">“현재 미니맵에 위로 올라가야한다는 표시가 있음에도 지속적으로 한 공간(아랫공간)만 멤돈다.” — 사용자, 06:10경</div>
+<ul>
+  <li>분석(추정, 계단은 확인하지 않음): 화면 목표 고리가 위 끝에 붙은 채 방위만 보고 아이콘 아래로 곧게 걷고, 미니맵 경로는 아이콘 반대쪽 꺾임점을 거친다. 두 가지가 번갈아 서로를 되돌린다.</li>
+  <li>대응: <code>mission.upper_escape</code>(목표 ▲ 대리 신호 + 60초 정체 → 안 가 본 몸 방향 탐색, <code>fb49f15</code>), 갇힘 빠져나오기(<code>ab5ee00</code>). 한계: ▲를 직접 읽지 않고, 계단 단서가 없고, 방문 구역이 아니라 방향만 기억한다.</li>
+  <li>결과: 위층에 올라간 실행은 아직 없다 <span class="pend">확인 중: d60unstick30</span>.</li>
+</ul>
+
+<h3>사람 개입 오염</h3>
+<div class="quote">“현재 진행은 내 개입(Claude에 명령하기 위해 알트탭을 누름)으로 인해 끊겼다.” — 사용자, 06:10경</div>
+<p>d60run30_2는 사람 개입 중단·오염으로 C1에서 뺐다. d60g2_1의 사람 입력(32~40초, 54~60초)도 같은 원인일 가능성이 크다(54~58초에 무기가 칼에서 쌍권총으로 바뀜). 05:24~05:53에는 다른 프로젝트의 Unity 반복 실행(05:24~05:46)과 잠금 대기로 실게임을 시작하지 못했다.</p>
+
+<h2>6. main에 들어간 것</h2>
+<div class="wrap"><table>
+  <tr><th>main</th><th>시각</th><th>내용</th><th>시험 기록</th></tr>
+  <tr><td><code>72ab652</code></td><td>04:25</td><td>사망 2번 뒤 전략 전환의 GPU 없는 부분(미배선)</td><td>test_strategy 14 OK</td></tr>
+  <tr><td><code>15462ad</code></td><td>04:32</td><td>표준 신호 이름, 카드 <code>perception.concepts</code>·탐지기 등록표, <code>mission.threat</code> 절, 사건 검토 페이지</td><td>main 전체 5206 OK</td></tr>
+  <tr><td><code>e4624c6</code></td><td>04:49</td><td>탐지기 지각 모듈(기본 꺼짐)</td><td>main 전체 5240 OK</td></tr>
+  <tr><td><code>32c9bc3</code></td><td>04:51</td><td>탐지기 <code>link</code> 카드 교차 검사</td><td>main 전체 5242 OK</td></tr>
+  <tr><td><code>6b2380e</code></td><td>05:04</td><td>목표 고리 아이콘 템플릿</td><td>브랜치 전체 5248 OK</td></tr>
+  <tr><td><code>bb6655e</code></td><td>05:24</td><td>고리 아이콘=가까움(<code>objective_close</code>)</td><td>브랜치 전체 5253 OK</td></tr>
+  <tr><td><code>5681300</code></td><td>05:29</td><td>위협 대응 제어기(기본 꺼짐)</td><td>브랜치 전체 5392 OK</td></tr>
+  <tr><td><code>8d6952f</code></td><td>05:46</td><td>제어기 갈매기표 발사 근거(U3 조건)</td><td>브랜치 전체 5398 OK</td></tr>
+  <tr><td><code>fb49f15</code></td><td>06:35</td><td>위층 목표 맴돎 대응 + 일시정지 거부 보정</td><td>브랜치 전체 5414 OK</td></tr>
+  <tr><td><code>51a2f96</code></td><td>07:09</td><td>일시정지 거부 보정 후속(새 허용 경로는 실게임 미확인)</td><td>브랜치 전체 5425 OK</td></tr>
+  <tr><td><code>ab5ee00</code></td><td>07:17</td><td>갇힘 빠져나오기</td><td>브랜치 전체 5427 OK</td></tr>
+  <tr><td><span class="pend">확인 중</span></td><td></td><td>R0 끼임 탐지 <code>position_stuck</code> S2(브랜치 <code>db649fc</code>, 병합 대기)</td><td>파일별 OK, <span class="pend">확인 중</span></td></tr>
+  <tr><td>최종 main</td><td></td><td><span class="pend">확인 중</span></td><td>최종 전체 시험 <span class="pend">확인 중</span></td></tr>
+</table></div>
+<p class="src">"브랜치 전체"는 병합 전 작업 브랜치에서 돈 전체 시험이다.</p>
+
+<h2>7. 사용자 없이 내린 결정</h2>
+<div class="wrap"><table>
+  <tr><th>결정</th><th>이유</th></tr>
+  <tr><td>AP 창(10~19시) 안의 병합은 관련 시험 파일 + 리뷰로 확인하고 전체 시험은 19시 뒤로</td><td>AP 창 규칙을 지키고, 되돌릴 수 있음</td></tr>
+  <tr><td>계획표가 19시에 둔 실게임·GPU 작업을 04~10시로 당김</td><td>과제 지시(16:00까지의 실행)</td></tr>
+  <tr><td>위협 대응 제어기 배선 승인, 단 카드 기본 꺼짐</td><td>실게임에서 검증하지 않은 동작이 main 기준선을 바꾸지 않게</td></tr>
+  <tr><td>탐지기 모듈도 main 카드에 넣지 않음(꺼짐), 조준에만 쓰고 발사 근거로 쓰지 않음</td><td>사람 탐지기는 민간인과 적을 가르지 못함. 발사는 게임 적대 신호가 정함(승인 범위)</td></tr>
+  <tr><td>G1 판정 표기: 처음의 "부분 통과"를 고쳐 공식 미달 + 보조 통과</td><td>시작 세션의 요청. 사전 등록 원칙. 운영 정의는 측정 뒤에 정한 기준</td></tr>
+  <tr><td>탐지기 백본 r18 유지, r50 coco+o365는 19시 뒤 동시 측정 후보</td><td>r18이 가장 빠르고, 큰 백본도 오탐을 줄이지 못함</td></tr>
+  <tr><td>06:30까지는 Unity가 없을 때만, 그 뒤에는 Unity가 있어도 실게임 시작, 오염 구간은 빼고 기록(그 뒤 사용자 지시 "유니티는 이미 닫혀있다. 그냥 이어서 작업해라."로 G2 1회차를 바로 시작)</td><td>AP 창 전의 G2 기회를 잃지 않기. 오염은 감시기가 잡음</td></tr>
+  <tr><td>제어기를 19시 전 실게임에서 <code>QA_THREAT=1</code>로 켬(배선 승인 때는 19시 뒤 G2에서 켜기로 했음. 카드 기본값은 꺼짐 그대로)</td><td>AP 창 전의 G2 기회를 잃지 않기</td></tr>
+  <tr><td>d60g2_1 뒤 제어기를 켠 30분 실행으로 이어감</td><td>진행·교전 기회·C1 2회차</td></tr>
+  <tr><td>갇힘 빠져나오기를 만들어 10분 재확인, 09:05까지 안 되면 실게임 종료</td><td>d60upper30에서 30분 내내 같은 모서리에 갇힘</td></tr>
+  <tr><td>R0 끼임 탐지를 새 단위로 배정</td><td>R0가 30분 끼임을 사건으로 잡지 못함</td></tr>
+  <tr><td>미병합 R20·A2-1·U8d는 손대지 않음</td><td>BT 전투 가지 동결</td></tr>
+</table></div>
+
+<h2>8. 실패와 원인</h2>
+<div class="wrap"><table>
+  <tr><th>실패</th><th>원인(확인/추정)</th><th>상태</th></tr>
+  <tr><td>G2 미측정</td><td>실게임이 교전 위치에 닿지 못함. 로비에는 교전이 거의 없음. 하역장 교전 앞 세이브(SP3-dock)가 필요</td><td>사용자 세이브 필요. 없으면 계속 미측정</td></tr>
+  <tr><td>G1 공식 미달</td><td>사람 클래스 탐지기가 민간인을 적과 가르지 못함</td><td>운영 조건: 제어기가 전투 신호가 참일 때만 조준 후보로 써야 함. 실게임 확인은 G2에서</td></tr>
+  <tr><td>로비에서 27분 멈춤(d60base1)</td><td>미니맵 경로선 조각이 최소 크기(14px) 미만, 얇은 고리형 목표 아이콘을 채운 원 검출기가 버림, 거리 없음</td><td>고리 아이콘 대응 병합. 짧은 경로선은 고치지 않음</td></tr>
+  <tr><td>▲ 위층 목표 맴돎(사용자 확인)</td><td>방위만 보고 아이콘 아래로 걸음(추정). 올라가는 수단 없음</td><td>미해결 <span class="pend">확인 중</span></td></tr>
+  <tr><td>같은 모서리에 갇힘(d60upper30)</td><td>좁은 틈에 물리적으로 갇힌 것으로 추정. 잦은 시점 회전이 막힘 판정 시계를 계속 풀어 기존 막힘 대응 사다리가 첫 단계에서 끊김</td><td>부분 개선(d60unstick10) <span class="pend">확인 중</span></td></tr>
+  <tr><td>R0가 끼임을 못 잡음</td><td>30분 끼임에 handle_growth 1건뿐. 위치 정체를 보는 탐지기가 없었던 탓으로 추정. d60base1의 27분 목표 정체에도 목표 막힘 사건 없음(판정 조건 미확인)</td><td><code>position_stuck</code> 추가(병합 <span class="pend">확인 중</span>). 재생 95개 중 11개 발화(프레임상 모두 끼임·맴돎), 문턱은 이 기록에 맞춘 사후 값</td></tr>
+  <tr><td>일시정지 도구 거부</td><td>HOSTILE 띠 글자에 미니맵 시야 원뿔이 겹쳐 점수 0.674 &lt; 0.70</td><td>보정 병합. 새 경로의 실게임 확인 없음</td></tr>
+  <tr><td>첫 실행의 감시기 표준출력 유실</td><td>실행 스크립트가 출력을 넘기지 않음</td><td>판정은 타임라인 재생으로 대신</td></tr>
+  <tr><td>규칙 이탈</td><td>시스템 python 사용(live 1회, control의 Main·worker·reviewer 몇 차례), control architect가 heavy.lock 확인 전 .venv python 1회</td><td>노트에 기록</td></tr>
+</table></div>
+
+<h2>9. 19:00 뒤 실게임 창에서 할 일</h2>
+<ol>
+  <li>main HEAD 전체 단위 시험(CPU 16–31).</li>
+  <li><b>G2</b>: 사용자가 만든 SP3-dock 세이브에서 교전 5회. 첫 교전에서 <code>ctrl_start</code> 확인, 탐지기 없이 1~2교전 뒤 켜서 비교. 제어기가 전투 신호가 참일 때만 탐지 박스를 조준에 쓰는지 확인. 비적대·민간인 발사가 한 번이라도 나오면 끈다.</li>
+  <li>전투 장면·사람이 많은 장면의 게임 동시 측정(게임 프레임 p95, 탐지 p95, VRAM). r50 coco+o365도 함께.</li>
+  <li>민간인이 섞인 전투 프레임 새 표본의 라벨과 사람 검수(기존 200장 포함).</li>
+  <li>▲ 위층 대응과 끼임 탈출의 실게임 확인, <code>position_stuck</code> 문턱 확인, 새 일시정지 경로 확인.</li>
+  <li>전략 전환 LM Studio 실측(사망 요약 10건 × 3회, 규칙 대안과 비교). 런타임 배선은 별도 단위.</li>
+  <li>세이브 지점 SP1~SP5(사용자, 12-07 20시 전 권장)로 지점별 30분.</li>
+  <li>12-10 사람 검토 1시간(C3) 전에 <code>review.html</code>을 실제 브라우저에서 확인.</li>
+</ol>
+
+<h2>10. 근거 자료</h2>
+<p class="src">main checkout <code>prototype-local-qa/artifacts/scratch-20261206/</code>: <code>head_handoff_d60_1.md</code>, <code>d60/head_d60_log.md</code>, <code>d60/perceive_g1_1206.md</code>, <code>d60/perceive_stuck_1206.md</code>, <code>d60/control_handoff_1206.md</code>, <code>d60/control_replay_ctrl.md</code>, <code>d60/control_replay_baseline.md</code>, <code>d60/control_fire_intents_1206.md</code>, <code>d60/perceive_handoff_1206.md</code>, <code>d60/live_handoff_1206.md</code>, <code>d60/RULES_D60.md</code>, <code>d60/live_cp_1206.md</code>, <code>d60/live_strategy_design_1206.md</code>, <code>d60/live_savepoints_plan_1206.md</code>, <code>d60/layer_handoff_1206.md</code>. 이 폴더는 git에 들어가지 않는다. 마지막 두 실행(d60unstick10 이후)은 Head 기록 기준이다.</p>
+
+</main>
+</body>
+</html>
