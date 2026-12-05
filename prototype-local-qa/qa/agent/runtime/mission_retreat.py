@@ -35,6 +35,13 @@
   탭 하나가 칸 하나 이상을 쓴다(체력으로 누른 직후 못 읽게 되어도 바로 다음 칸 시각에 또 누르지 않는다). 체력을 읽는 동안 지난 칸도
   쓴 것으로 친다(가득 찬 HP를 읽다가 못 읽게 돼도 가득 찬 채 누르지 않는다). 체력 탭 뒤 시각 탭도 min_gap_ms를 띄운다. HP 0은 누르지 않는다.
   12-05 Head(F): 33차 20261205-110337 시각 기준 탭이 HP 200에서 1번 낭비됐고 두 탭이 3초 안에 다 쓰였다. 한 번에 약 +66.
+  heal.confirm_reads(정수 >= 1)가 있으면(12-06 U15) 위 두 문단의 누를 때 판단을 바꾼다: 시각 기준 탭은 없고(못 읽으면 누르지 않는다),
+  새 관측(frame_id)의 원시 읽기 신호 hp_read(perception.hp_number)를 센다. 0 < hp_read <= hp_frac x max_hp면 낮은 읽기 +1(앞 낮은
+  읽기에서 read_gap_ms 기본 5000을 넘었으면 1부터), 문턱 위면 0으로 되돌리고 앞 탭이 있으면 다음 탭을 무장, 0이면 0으로 되돌리고,
+  못 읽으면(None) 그대로 둔다. 낮은 읽기가 confirm_reads 이상이고 마지막 낮은 읽기가 read_gap_ms 안이며 그 값이 위의 min_gap_ms·
+  무장(또는 앞 탭 때보다 낮음) 조건을 지나면 누른다(by 'read', hp는 그 읽기 값). 누른 뒤 낮은 읽기 수는 0이다. 확정 hp가 0 이하면
+  누르지 않는다. 20261206-025539 77.6·79.2초(앞 읽기 0 뒤 못 읽음)와 20261206-023956 25.59초(전투 1.6초)처럼 시각 기준 탭이
+  전투를 시작하자마자 두 충전을 썼고, 확정 전 읽기 한 번(143, 앞뒤 못 읽음)으로도 눌렸다.
   한 전투에서 max_taps번까지(사이버펑크 X 칸 회복 주사기는 충전 2개). 늦게 돌아 여러 시각이 한꺼번에 지났으면 한 번만 누르고
   지난 칸은 건너뛴다(연달아 두 번 눌러 충전을 버리지 않게). 안전 조건은 무기 꺼내기와 같다(전투 신호 + 게임 화면).
   12-05 Head: 물러나기 시작 때 누르던 32차 4번은 HP 200(가득)과 HP 0·6(이미 죽는 중)에서만 눌려 중간 HP 회복이 한 번도
@@ -53,7 +60,8 @@ retreat_open이 RETREAT_OPEN_MIN(0.4)보다 크면 고정 180도 대신 그 각�
 
 전투 한 번은 MissionMonitor가 쓰는 bb['combat_since_ns'](전투 신호가 켜진 시각, 꺼지면 None)로 가른다.
 블랙보드(이 잎들만 쓴다): bb['combat_retreat'] {'episode': int, 'retreats': int, 'drawn': bool, 'running': bool, 'heals': int}. episode가
-지금 전투와 다르면 새 전투로 보고 0부터 센다. running은 물러나기가 도는 중이라는 표시다: 그동안 retreat_ready는 상한·프레임
+지금 전투와 다르면 새 전투로 보고 0부터 센다. heal.confirm_reads가 있으면 tap_heal이 heal_frame(마지막으로 센 frame_id)·heal_low_n·
+heal_low_ns·heal_low_hp(낮은 읽기 수, 마지막 낮은 읽기의 시각·값)도 쓴다. running은 물러나기가 도는 중이라는 표시다: 그동안 retreat_ready는 상한·프레임
 신선도를 다시 보지 않는다(세 번째 물러나기가 시작 틱에 수를 3으로 올리자 다음 틱 가드가 끊어 180도 돈 채로 서는 일을 막는다).
 안전 규칙: 무기 꺼내기 탭은 mission_combat과 같은 조건(신호 combat이 True 그 자체이고 게임 화면)일 때만 보낸다.
 차량 확정(mission_gate.trigger_block 'in_vehicle', 12-06 Head U12) 중에는 보내지 않고 꺼낸 것으로 치지도 않는다(내린 뒤 꺼낸다).
@@ -86,6 +94,8 @@ HEAL_MAX_TAPS = 2
 HEAL_AT_MS = (1500, 3000)
 HEAL_HP_FRAC = 0.6
 HEAL_GAP_MS = 2000
+HEAL_READ_GAP_MS = 5000
+MISREAD_RATIO = 5                                          # 앞 읽기의 1/5 아래이면서 자릿수가 적으면 자리 빠짐 오독
 RETREAT_SEEN_MS = 4000
 
 
@@ -200,15 +210,21 @@ def _heal_slot(ctx, heal: dict, episode: int) -> int:
     return sum(1 for t in heal.get('at_ms', HEAL_AT_MS) if elapsed >= t)
 
 
-def _hp(ctx) -> tuple[Optional[int], Optional[int]]:
-    """(확정 체력 신호 hp, 카드 perception.hp_number.max_hp). 카드에 그 절이 없거나 못 읽었으면 (None, None)."""
+def _max_hp(ctx) -> Optional[int]:
+    """카드 perception.hp_number.max_hp. 카드에 그 절이 없으면 None."""
     card = ctx.services.get('card')
     fn = getattr(card, 'hp_number', None)
     spec = fn() if callable(fn) else None
+    return int(spec['max_hp']) if isinstance(spec, dict) else None
+
+
+def _hp(ctx) -> tuple[Optional[int], Optional[int]]:
+    """(확정 체력 신호 hp, 카드 perception.hp_number.max_hp). 카드에 그 절이 없거나 못 읽었으면 (None, None)."""
+    max_hp = _max_hp(ctx)
     v = _signals(ctx).get('hp')
-    if not isinstance(spec, dict) or not isinstance(v, (int, float)) or isinstance(v, bool):
+    if max_hp is None or not isinstance(v, (int, float)) or isinstance(v, bool):
         return None, None
-    return int(v), int(spec['max_hp'])
+    return int(v), max_hp
 
 
 def heal_ready(ctx) -> bool:
@@ -244,24 +260,85 @@ def _gap_passed(ctx, heal: dict, state: dict) -> bool:
     return (ctx.now_ns - last) / 1e6 >= heal.get('min_gap_ms', HEAL_GAP_MS)
 
 
+def _count_read(ctx, heal: dict, state: dict, max_hp: int) -> None:
+    """새 관측(frame_id)의 원시 읽기 hp_read를 한 번 센다(state를 고친다). 낮은 읽기는 수를 올리고(앞 낮은 읽기에서 read_gap_ms를
+    넘었으면 1부터), 문턱 위는 0으로 되돌리고 앞 탭이 있으면 무장, 0 읽기는 0으로 되돌리고, 못 읽으면 그대로다. 자리 빠짐 오독
+    (_digit_drop)은 못 읽음과 같다."""
+    frame = getattr(ctx.snap.get('obs'), 'frame_id', None)
+    if frame is None or frame == state.get('heal_frame'):
+        return
+    state['heal_frame'] = frame
+    read = _signals(ctx).get('hp_read')
+    if not isinstance(read, int) or isinstance(read, bool) or _digit_drop(ctx, heal, state, read):
+        return
+    state['heal_good'] = (read, ctx.now_ns) if read > 0 else None
+    if read > heal.get('hp_frac', HEAL_HP_FRAC) * max_hp:
+        state['heal_low_n'] = 0
+        if state.get('heal_last_ns') is not None:
+            state['heal_armed'] = True
+    elif read <= 0:
+        state['heal_low_n'] = 0
+    else:
+        state['heal_low_n'] = state.get('heal_low_n', 0) + 1 if _low_fresh(ctx, heal, state) else 1
+        state['heal_low_ns'] = ctx.now_ns
+        state['heal_low_hp'] = read
+
+
+def _digit_drop(ctx, heal: dict, state: dict, read: int) -> bool:
+    """read_gap_ms 안의 앞 읽기보다 자릿수가 적고 1/MISREAD_RATIO 아래인 양수 읽기(20261206-003127: 165 뒤 16이 2.5초 이어지고 170).
+    버린 읽기는 앞 읽기를 갱신하지 않아, read_gap_ms 넘게 이어지면 진짜 값으로 센다."""
+    good = state.get('heal_good')
+    if good is None or read <= 0 or (ctx.now_ns - good[1]) / 1e6 > heal.get('read_gap_ms', HEAL_READ_GAP_MS):
+        return False
+    return len(str(read)) < len(str(good[0])) and read * MISREAD_RATIO < good[0]
+
+
+def _low_fresh(ctx, heal: dict, state: dict) -> bool:
+    """마지막 낮은 읽기가 read_gap_ms 안이다."""
+    last = state.get('heal_low_ns')
+    return last is not None and (ctx.now_ns - last) / 1e6 <= heal.get('read_gap_ms', HEAL_READ_GAP_MS)
+
+
+def _read_due(ctx, heal: dict, state: dict) -> Optional[int]:
+    """confirm_reads 방식에서 지금 누를 때면 마지막 낮은 읽기 값, 아니면 None(state를 고친다)."""
+    max_hp = _max_hp(ctx)
+    if max_hp is None:
+        return None
+    _count_read(ctx, heal, state, max_hp)
+    hp, _ = _hp(ctx)
+    if hp is not None and hp <= 0:                          # 확정 0은 죽는 중이다
+        return None
+    if state.get('heal_low_n', 0) < heal['confirm_reads'] or not _low_fresh(ctx, heal, state):
+        return None
+    low = state['heal_low_hp']
+    return low if _hp_due(ctx, heal, state, low, max_hp) else None
+
+
 def tap_heal(ctx) -> Status:
-    """누를 때면(_hp_due, 체력을 못 읽으면 새 at_ms 칸) heal.key를 tap_ms 한 번 탭한다. 지난 at_ms 칸은 모두 쓴 것으로 친다.
+    """누를 때면 heal.key를 tap_ms 한 번 탭한다. confirm_reads가 있으면 원시 읽기만 본다(_read_due). 없으면
+    누를 때는 _hp_due, 체력을 못 읽으면 새 at_ms 칸이다. 지난 at_ms 칸은 모두 쓴 것으로 친다.
     체력을 읽는 동안 지난 칸도 쓴 것으로 친다(못 읽게 되면 그 뒤 칸만 쓴다). 체력 탭 뒤의 시각 탭도 min_gap_ms를 띄운다.
     거절돼도 되풀이하지 않는다. 늘 FAILURE다(곁가지: task_mission이 같은 틱에 뒤 가지로 넘어가 도는 중인 물러나기·교전을 끊지 않는다)."""
     if not heal_ready(ctx):
         return FAILURE
     heal, episode = _heal_spec(ctx), _episode(ctx)
     state = _state(ctx, episode)
-    hp, max_hp = _hp(ctx)
-    if hp is not None:
-        state['heal_slot'] = max(state.get('heal_slot', 0), _heal_slot(ctx, heal, episode))   # 읽는 동안 지난 칸은 쓴 것으로 친다
-        by = 'hp' if _hp_due(ctx, heal, state, hp, max_hp) else None
+    if heal.get('confirm_reads') is not None:
+        hp = _read_due(ctx, heal, state)
+        by = 'read' if hp is not None else None
     else:
-        due = state.get('heal_slot', 0) < _heal_slot(ctx, heal, episode) and _gap_passed(ctx, heal, state)
-        by = 'time' if due else None
+        hp, max_hp = _hp(ctx)
+        if hp is not None:
+            state['heal_slot'] = max(state.get('heal_slot', 0), _heal_slot(ctx, heal, episode))   # 읽는 동안 지난 칸은 쓴 것으로 친다
+            by = 'hp' if _hp_due(ctx, heal, state, hp, max_hp) else None
+        else:
+            due = state.get('heal_slot', 0) < _heal_slot(ctx, heal, episode) and _gap_passed(ctx, heal, state)
+            by = 'time' if due else None
     if by is None:
-        ctx.bb.set('combat_retreat', state)             # 무장 표시를 남긴다
+        ctx.bb.set('combat_retreat', state)             # 무장 표시·읽기 수를 남긴다
         return FAILURE
+    if by == 'read':
+        state['heal_low_n'] = 0
     state['heals'] = state.get('heals', 0) + 1
     state['heal_slot'] = max(_heal_slot(ctx, heal, episode), state.get('heal_slot', 0) + 1)   # 탭마다 칸 하나 이상을 쓴다
     state['heal_last_ns'] = ctx.now_ns

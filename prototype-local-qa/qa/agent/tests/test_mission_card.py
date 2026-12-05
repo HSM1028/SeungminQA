@@ -645,6 +645,14 @@ class MarkerDistCardTest(unittest.TestCase):
             with self.subTest(tap_ms=bad):
                 self.assertProblem(card({**base, 'retreat': {'heal': {'key': 'x', 'tap_ms': bad}}}, combat=COMBAT,
                                         enemy_marker=ENEMY_MARKER), 'mission.retreat.heal.tap_ms')
+        ok = card({**base, 'retreat': {'heal': {'key': 'x', 'confirm_reads': 1, 'read_gap_ms': 5000}}}, combat=COMBAT,
+                  enemy_marker=ENEMY_MARKER)
+        self.assertEqual(validate_card(ok), [])
+        for k, bad in (('confirm_reads', 0), ('confirm_reads', 1.5), ('confirm_reads', True), ('confirm_reads', 'x'),
+                       ('confirm_reads', None), ('read_gap_ms', 0), ('read_gap_ms', -1), ('read_gap_ms', 'x')):
+            with self.subTest(k=k, bad=bad):
+                self.assertProblem(card({**base, 'retreat': {'heal': {'key': 'x', k: bad}}}, combat=COMBAT,
+                                        enemy_marker=ENEMY_MARKER), f'mission.retreat.heal.{k}')
 
     def test_breakaway_values_are_checked(self):
         base = {'combat': {'fire_key': 'mouse_left'}}
@@ -728,7 +736,8 @@ class MarkerDistCardTest(unittest.TestCase):
                                      'close_max': 3, 'close_gap_ms': 3000, 'close_strafes_ms': [800, 1600, 2400]})   # R19
         self.assertEqual(retreat, {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000})
         self.assertEqual((heal['key'], heal['max_taps'], heal['at_ms'], heal['tap_ms']), ('x', 2, [1500, 3000], 150))
-        self.assertEqual((heal['hp_frac'], heal['min_gap_ms']), (0.75, 2000))        # 12-05 Head WU-1 0.6→0.75: 확정이 늦다
+        self.assertEqual((heal['hp_frac'], heal['min_gap_ms']), (0.75, 8000))        # 12-05 Head WU-1 0.6→0.75: 확정이 늦다
+        self.assertEqual((heal['confirm_reads'], heal['read_gap_ms']), (2, 5000))    # 12-06 U15: 못 읽으면 누르지 않는다
         hpn = c.hp_number()
         self.assertEqual((hpn['max_hp'], hpn['rect'], hpn['template']), (200, [0.192, 0.045, 0.24, 0.085], 'templates/hp_digits.png'))
         self.assertTrue((GAMES / 'cyberpunk2077' / hpn['template']).is_file())
