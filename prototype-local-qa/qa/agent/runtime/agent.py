@@ -328,6 +328,10 @@ class Agent:
         if ammo_spec is not None:
             from agent.perception import ammo_hud
             extra_signals = [ammo_hud.make_signals(ammo_spec, card.base_dir), *(extra_signals or [])]
+        prompt_hud_spec = card.prompt_hud() if hasattr(card, 'prompt_hud') else None
+        if prompt_hud_spec is not None:
+            from agent.perception import prompt_hud
+            extra_signals = [prompt_hud.make_signals(prompt_hud_spec, card.base_dir), *(extra_signals or [])]
         self.perception = FastPerception(
             source, classifier or build_classifier(card), self._on_observation,
             clock=clock, emit=emit, hz=hz, extra_signals=extra_signals,
