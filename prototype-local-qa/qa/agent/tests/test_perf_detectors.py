@@ -93,6 +93,22 @@ class FrameHitchTest(unittest.TestCase):
         feed_all(det, [belief(2, 'loading'), pf(3, mx=300), belief(4, 'gameplay')])
         self.assertEqual(len(det.feed(pf(5, mx=300))), 1)
 
+    def test_window_starting_before_the_return_to_gameplay_is_not_judged(self):
+        # 32차(20261205-103036): 리스폰 로딩 끝 창(로딩 -> gameplay 0.48초 앞에서 시작, ft_max 125)이 1.6초 늦게 도착해
+        # 믿음이 이미 gameplay일 때 판정됐다. 32~37차 frame_hitch 48건이 모두 이 꼴이었다
+        det = pd.FrameHitchDetector(warmup_ms=0)
+        feed_all(det, [belief(0, 'gameplay'), pf(1), belief(2, 'loading'), pf(3, mx=20), belief(10, 'gameplay')])
+        self.assertEqual(det.feed(pf_at(11.6, 9.52, 10.02, mx=125)), [])
+        self.assertEqual(det.feed(pf_at(12.1, 10.02, 10.52, mx=25)), [])
+        out = det.feed(pf_at(13.0, 12.0, 12.5, mx=125))          # 바뀜 뒤에 시작한 창은 그대로 판정한다
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]['t0_ns'], 12 * NS)
+
+    def test_judged_to_judged_change_keeps_the_entry_time(self):
+        det = pd.FrameHitchDetector(warmup_ms=0)
+        feed_all(det, [belief(0, 'gameplay'), belief(5, 'dead', to='death')])   # 판정 부류 사이 바뀜은 들어온 시각을 다시 잡지 않는다
+        self.assertEqual(len(det.feed(pf_at(5.2, 4.7, 5.2, mx=150))), 1)
+
     def test_ignores_other_events_and_missing_values(self):
         det = pd.FrameHitchDetector(warmup_ms=0)
         det.feed(belief(0, 'gameplay'))

@@ -8,6 +8,7 @@ plans/2026-11-21_QA머신_계획/70_성능_계측과_탐지.md §4의 시작값�
 창의 시각은 perf_frame data의 t0_ns·t1_ns(프레임 시계)를 쓰고, 없으면 사건의 t_ns를 쓴다
 (수집이 늦게 도착해도 후보의 시각은 실제 프레임 시각이다).
 FrameHitch와 StutterDetector는 시작 직후 warmup_ms 동안의 창을 판정하지 않는다(게임이 뜨는 중).
+FrameHitch는 판정 부류에 들어오기 전에 시작한 창(늦게 도착한 로딩 끝 창)도 판정하지 않는다.
 """
 from __future__ import annotations
 
@@ -68,6 +69,12 @@ class FrameHitchDetector(Detector):
 
     최근 중앙값은 직전 60개 창의 ft_p50의 중앙값이다(표본이 10개 미만이면 min_ms만 쓴다).
     ft_max >= s2_ms면 S2, 아니면 S3. 연속한 창에서 계속 걸리면 하나로 묶고, 안 걸린 창이 오면 다시 낼 수 있다.
+    창의 시작이 믿음이 판정 부류(_NOT_JUDGED 밖: 믿음 없음·unknown·loading·menu·cutscene이 아님)에 들어온 시각보다 앞이면
+    판정하지 않는다(짧은 unknown·menu 깜박임 앞에서 시작한 창도 같다). perf_frame은
+    창이 끝난 뒤 0.4~2초 늦게 도착해 믿음이 이미 gameplay일 때 로딩 끝 창이 판정됐다. 사이버펑크 32~37차
+    (20261205-103036·110337·113256·114609·155347·160311)의 frame_hitch 48건이 모두 로딩 -> gameplay 바뀜 121~665 ms 앞에서
+    시작한 창(ft_max 120~137 ms, 리스폰 로딩 끝)이었다. 그 52번의 복귀에서 바뀜 뒤 3초 안에 시작한 창 312개의 ft_max는 29 ms
+    이하였다.
     """
 
     INPUT_KINDS: tuple[str, ...] = ('session_start', 'belief_change', 'perf_frame')
@@ -82,19 +89,23 @@ class FrameHitchDetector(Detector):
         self._belief = _BeliefClass()
         self._p50s: deque = deque(maxlen=60)
         self._active = False
+        self._since: Optional[int] = None    # 믿음이 판정 부류에 들어온 시각
 
     def feed(self, event: dict) -> list[dict]:
         self._warmup.note(event)
+        before = self._belief.state_class
         if self._belief.update(event):
             if self._belief.state_class in _NOT_JUDGED:
                 self._active = False
+            elif before in _NOT_JUDGED:
+                self._since = event['t_ns']
             return []
         if event.get('kind') != 'perf_frame':
             return []
         if self._belief.state_class in _NOT_JUDGED:
             self._active = False
             return []
-        if self._warmup.skip(event):
+        if self._warmup.skip(event) or _window_span(event)[0] < self._since:
             return []
         data = _data(event)
         ft_max = _num(data.get('ft_max'))
