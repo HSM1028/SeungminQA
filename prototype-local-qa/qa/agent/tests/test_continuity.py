@@ -1,4 +1,5 @@
 """metrics.continuity 시험. 합성 사건 목록으로 M1~M8, B1~B3를 검증한다. 시각은 초 단위로 적는다."""
+import hashlib
 import json
 import unittest
 
@@ -34,6 +35,77 @@ def prog(t):
 def probe(t0, t1, pid, kind='wall', place='A', returned=True):
     return [E(t0, 'probe_start', {'id': pid, 'kind': kind, 'place': place, 'budget_ms': 1000}),
             E(t1, 'probe_end', {'id': pid, 'kind': kind, 'ms': (t1 - t0) * 1000, 'returned': returned, 'reason': 'ok'})]
+
+
+def scene(t, i):
+    """장면 번호 i의 관측(번호가 다르면 해시가 10비트 넘게 다르다)."""
+    return E(t, 'observation', {'signals': {'place': hashlib.sha256(str(i).encode()).hexdigest()[:16]}})
+
+
+def w(t, down=True):
+    return E(t, 'input_sent', {'key': 'w', 'down': down, 'dx': 0, 'dy': 0})
+
+
+def look(t, dx=300):
+    return E(t, 'input_sent', {'key': None, 'down': None, 'dx': dx, 'dy': 0})
+
+
+def run(*parts, length=400):
+    ev = [start(), play(0)] + [e for p in parts for e in p] + [end(length)]
+    return sorted(ev, key=lambda e: e['t_ns'])
+
+
+class ProgressV2Test(unittest.TestCase):
+    def times(self, ev, **kw):
+        return [t / NS for t in c.progress_v2_times(ev, **kw)]
+
+    def test_needs_enough_new_scenes_in_window(self):
+        ev = run([w(0.5)], [scene(10 * k, k) for k in range(1, 8)])
+        self.assertEqual(self.times(ev), [50.0, 60.0, 70.0])           # 다섯째 새 장면부터
+        ev = run([w(0.5)], [scene(20 * k, k) for k in range(1, 8)])     # 60초에 넷뿐
+        self.assertEqual(self.times(ev), [])
+
+    def test_seen_scenes_do_not_count_even_if_unqualified(self):
+        first = [scene(k, k) for k in range(1, 6)]                     # 이동 전에 본 장면
+        again = [scene(10 + k, k) for k in range(1, 6)]
+        self.assertEqual(self.times(run(first, [w(8)], again)), [])
+
+    def test_look_gap_and_movement_filter(self):
+        obs = [scene(k, k) for k in range(1, 8)]
+        self.assertEqual(self.times(run(obs)), [])                     # 이동 키 없음
+        looks = [look(k - 0.1) for k in range(1, 8)]
+        self.assertEqual(self.times(run([w(0.5)], obs, looks)), [])    # 시점 입력 직후
+        old = [look(k - 0.5) for k in range(1, 8)]
+        self.assertEqual(self.times(run([w(0.5)], obs, old)), [5.0, 6.0, 7.0])
+        rel = [E(0.6, 'input_released', {'keys': ['w'], 'reason': 'release'})]
+        self.assertEqual(self.times(run([w(0.5)], rel, obs)), [])
+
+    def test_keeps_objective_progress_and_drops_motion(self):
+        ev = run([prog(5), E(6, 'progress', {'signal': 'self_motion', 'value': 1}),
+                  E(7, 'progress', {'signal': 'route_remaining', 'value': 0.5})])
+        self.assertEqual(self.times(ev), [5.0, 7.0])
+
+    def test_drought_differs_from_v1_when_only_screen_moves(self):
+        # 같은 장면 셋을 맴돌며 v1 progress가 계속 난다
+        ev = run([w(0.5)], [scene(k, k % 3) for k in range(1, 400)],
+                 [E(k, 'progress', {'signal': 'self_motion', 'value': 1}) for k in range(1, 400, 5)])
+        reasons = lambda p: [s['reason'] for s in c.uninterrupted_segments(ev, progress=p)]  # noqa: E731
+        self.assertEqual(reasons('v1'), ['session_end'])
+        self.assertEqual(reasons('v2'), ['drought'] * 3 + ['session_end'])
+        self.assertEqual(c.summarize(ev)['m2'], {'stall_ratio': 0.0})
+        self.assertEqual(c.summarize(ev, progress='v2')['m2'], {'stall_ratio': 1.0})
+
+    def test_flag_in_summary(self):
+        ev = run([w(0.5)], [scene(k, k) for k in range(1, 400)])
+        self.assertNotIn('progress_def', c.summarize(ev))
+        out = c.summarize(ev, progress='v2')
+        self.assertEqual((out['progress_def']['version'], out['progress_def']['new_scenes']), ('v2', 5))
+        self.assertEqual(out['m1']['terminations'], 0)
+        with self.assertRaises(ValueError):
+            c.summarize(run([prog(5)]), progress='v2')                 # 장면 해시가 없다
+        with self.assertRaises(ValueError):
+            c.uninterrupted_segments(ev, progress='v3')
+        self.assertEqual(set(c.summarize([], progress='v2')) - {'progress_def'}, set(c.summarize([])))
 
 
 class MathTest(unittest.TestCase):
