@@ -7,11 +7,14 @@
 않았고, 이미 돌던 경로 우회·달리기가 무기를 넣은 채 적 쪽으로 달렸다(체력 200→107). 256.2초 첫 교전의 첫 탭은 무기를 꺼내는
 데 쓰였고, 교전 뒤 양보(yield_ms) 동안 경로 달리기가 되살아나 적에게 돌진했다(257.9~260.3초, 체력 11→0). 그래서
 - 전투가 시작되면 그 전투에서 한 번 fire_key를 탭해 무기를 꺼낸다(draw_weapon, 사건 weapon_draw).
-- 전투 신호가 켜졌고 겨눌 적이 없으면(enemy_engageable 거짓) 180도 돌아 온 쪽으로 run_ms 달린 뒤 다시 180도 돌아 적 쪽을
+- 전투 신호가 켜졌고 해골이 안 보이면(enemy_seen 거짓, enemy_engageable 거짓) 180도 돌아 온 쪽으로 run_ms 달린 뒤 다시 180도 돌아 적 쪽을
   보고 settle_ms 선다(combat_retreat, 사건 retreat_start·retreat_end). 그때 해골이 보이면 앞선 전투 가지가 교전한다.
   한 전투에서 max_retreats번까지만 한다(끝없이 도망만 가지 않게).
+  해골이 보이는데 교전 뒤 양보(yield_ms) 중이면 물러나지 않고 적을 본 채 선다(Head 12-05: 원거리 적에게 등을 보이면 피해는
+  그대로이고 쏘는 시간만 준다, 상한은 27차처럼 안 보이는 적에게 맞을 때 쓴다).
 - 전투 신호가 켜져 있는 동안 위 둘이 아니면 제자리에 선다(combat_on → noop). task_mission이 이기니 route의 follow_route·우회·
-  달리기가 돌지 않는다.
+  달리기가 돌지 않는다. 해골을 못 본 채 hold_max_ms가 지나면(bb.combat_seen_ns, MissionMonitor가 쓴다) 서기를 풀어 경로·대화·
+  마커 가지가 다시 돈다(전투 신호가 붙어 버리면 영영 서 있지 않게). 해골이 다시 보이면 서기로 돌아간다.
 180도는 지금 바라보는 쪽 기준이다. 전투가 시작될 때 대개 경로 방향(적 쪽)을 보고 달리던 중이라 그 반대가 온 쪽이다.
 
 전투 한 번은 MissionMonitor가 쓰는 bb['combat_since_ns'](전투 신호가 켜진 시각, 꺼지면 None)로 가른다.
@@ -28,7 +31,7 @@ from typing import Any, Optional
 
 from agent.contracts import Intent, Status
 from agent.runtime.leaves import _key, _send_look, look_units
-from agent.runtime.mission_combat import _can_fire, _config, _finite, _frame_fresh, enemy_engageable
+from agent.runtime.mission_combat import _can_fire, _config, _finite, _frame_fresh, _signals, enemy_engageable
 
 SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
 
@@ -61,8 +64,12 @@ def _state(ctx, episode: int) -> dict:
 
 
 def combat_on(ctx) -> bool:
-    """카드에 mission.retreat이 있고 전투 중이다(combat is True, 게임 화면)."""
-    return _spec(ctx) is not None and _can_fire(ctx)
+    """카드에 mission.retreat이 있고 전투 중이고(combat is True, 게임 화면), 해골을 못 본 시간이 hold_max_ms 안이다."""
+    spec = _spec(ctx)
+    if spec is None or not _can_fire(ctx):
+        return False
+    seen = ctx.bb.get('combat_seen_ns') if getattr(ctx, 'bb', None) is not None else None
+    return not _finite(seen) or (ctx.now_ns - seen) / 1e6 < spec['hold_max_ms']
 
 
 def weapon_draw_pending(ctx) -> bool:
@@ -87,11 +94,13 @@ def draw_weapon(ctx) -> Status:
 
 
 def retreat_ready(ctx) -> bool:
-    """전투 중이고 겨눌 적이 없고(enemy_engageable 거짓), 물러나기가 도는 중이거나 프레임이 신선하고 이 전투의 물러나기가
-    max_retreats번 남았다."""
+    """전투 유지 중이고(combat_on) 해골이 안 보이고(enemy_seen 거짓, enemy_engageable 거짓), 물러나기가 도는 중이거나
+    프레임이 신선하고 이 전투의 물러나기가 max_retreats번 남았다."""
     spec = _spec(ctx)
     episode = _episode(ctx)
-    if spec is None or episode is None or not _can_fire(ctx) or enemy_engageable(ctx):
+    if spec is None or episode is None or not combat_on(ctx) or enemy_engageable(ctx):
+        return False
+    if _signals(ctx).get('enemy_seen') is True:                # 보이는 적에게는 등을 돌리지 않는다(양보 중이면 선다)
         return False
     state = _state(ctx, episode)
     return bool(state.get('running')) or (_frame_fresh(ctx) and state['retreats'] < spec['max_retreats'])

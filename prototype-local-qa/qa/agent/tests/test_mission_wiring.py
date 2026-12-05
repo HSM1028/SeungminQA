@@ -263,6 +263,18 @@ class RetreatAgentLoopTest(unittest.TestCase):
         self.assertFalse(any(x.kind == 'hold' for tick in per_tick[holds[-1] + 1:] for x in tick))   # 상한 뒤에는 선다
         self.assertLess(holds[-1], 160)
 
+    def test_hold_ends_after_45_seconds_without_the_skull_and_the_route_runs(self):
+        # 전투 신호가 붙어 버려도 영영 서 있지 않는다(Head 12-05 상한)
+        agent, per_tick = self.run_agent(True, 520)
+        timeouts = [(i, d) for i, (s, k, d) in enumerate(self.events) if k == 'combat_hold_timeout']
+        self.assertEqual(len(timeouts), 1)
+        self.assertGreaterEqual(timeouts[0][1]['ms'], 45000)
+        stood = per_tick[200:440]
+        self.assertFalse(any(x.kind == 'hold' for tick in stood for x in tick))          # 상한 전에는 선다
+        after = [i for tick in per_tick[460:] for i in tick]
+        self.assertTrue(any(i.kind == 'hold' and i.key == 'w' and i.tag != 'retreat' for i in after))
+        self.assertEqual([i for i in after if i.kind == 'tap'], [])                   # 풀린 뒤 무기를 다시 꺼내지 않는다
+
     def test_without_combat_the_route_runs_as_before(self):
         agent, per_tick = self.run_agent(False, 60)
         sent = [i for tick in per_tick for i in tick]
@@ -616,22 +628,23 @@ class CombatAgentLoopTest(unittest.TestCase):
             self.assertEqual([i for i in sent if i.key in MOUSE_KEYS], [], combat)
             self.assertTrue(any(i.key == 'w' for i in sent), combat)          # 쏘지 않고 걷는다
 
-    def test_engagements_yield_to_movement(self):
+    def test_engagements_yield_by_standing_facing_the_enemy(self):
+        # Head 12-05: 해골이 보이는 양보(yield_ms 800) 동안 물러나거나 걷지 않고 적을 본 채 선다(mission_combat_hold)
         per_tick = self.run_agent(True)
         fired = [any(i.tag == 'fire' and i.kind == 'tap' for i in tick) for tick in per_tick]
-        walked = [any(i.key == 'w' and i.kind == 'hold' for i in tick) for tick in per_tick]
         self.assertTrue(all(i.key == 'mouse_left' for tick in per_tick for i in tick if i.key in MOUSE_KEYS))
-        # 10초(100틱) 안에 교전과 이동이 번갈아 온다: 쏜 틱 뒤에 걷는 틱이 오고, 그 뒤에 다시 쏜다
-        first_fire = fired.index(True)
-        first_walk = walked.index(True, first_fire)
-        self.assertIn(True, fired[first_walk:])
-        # 교전은 한 번에 engage_ms(1.5초) + Timeout 여유(0.5초)를 넘지 않는다: 쏘는 틱이 20틱 넘게 이어지지 않는다
-        run = longest = 0
-        for f, w in zip(fired, walked):
-            run = 0 if w else run + f
-            longest = max(longest, run)
-        self.assertLessEqual(longest, 20)
-        self.assertGreaterEqual(sum(walked), 40)                                 # 걷는 시간이 절반 가까이 남는다
+        self.assertFalse(any(i.kind == 'hold' for tick in per_tick for i in tick))    # 걷기·달리기·물러나기 없음
+        self.assertFalse(any(i.tag == 'look' for tick in per_tick for i in tick))     # 180도 돌지 않는다
+        # 교전은 한 번에 engage_ms(1.5초) + Timeout 여유(0.5초)를 넘지 않고, 양보 뒤에 다시 쏜다
+        runs, run = [], 0
+        for f in fired + [False]:
+            if f:
+                run += 1
+            elif run:
+                runs.append(run)
+                run = 0
+        self.assertGreaterEqual(len(runs), 3)
+        self.assertLessEqual(max(runs), 20)
 
 if __name__ == '__main__':
     unittest.main()

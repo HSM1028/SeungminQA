@@ -32,7 +32,9 @@
 
 전투: 카드에 perception.combat가 있으면 obs.signals['combat']의 상승에서 combat_start(frac=combat_frac), 하강에서
 combat_end(ms=지속 ms)를 낸다. 전투 중에는 bb.combat_since_ns에 시작 시각을, 끝나면 None을 쓴다(전투 한 번을 가르는 값:
-mission_retreat가 전투마다 무기 꺼내기·물러나기 수를 센다).
+mission_retreat가 전투마다 무기 꺼내기·물러나기 수를 센다). 전투 중 bb.combat_seen_ns에는 해골(enemy_seen)을 마지막으로 본
+시각(전투 시작 때는 시작 시각)을 쓴다. 카드에 mission.retreat이 있고 해골을 못 본 채 hold_max_ms가 지나면 combat_hold_timeout(ms)을
+한 번 낸다(해골을 다시 보면 다시 셀 수 있다). mission_retreat의 combat_on이 같은 값으로 전투 유지를 푼다.
 """
 from __future__ import annotations
 
@@ -108,6 +110,10 @@ class MissionMonitor:
                 'min_chars': int(_num(quest.get('min_chars'), _DEFAULT_MIN_CHARS, 0)),
             }
         self._combat = self._section(card, 'combat_hud') is not None
+        retreat = mission.get('retreat') if isinstance(mission, Mapping) else None
+        self._hold_max_ms = _num(retreat.get('hold_max_ms'), 0.0, 0.0) if isinstance(retreat, Mapping) else 0.0
+        self._seen_ns = 0
+        self._hold_out = False
         self._last_t: Optional[int] = None          # 마지막으로 센 글자 기록의 t_ns
         self._cand = ''                             # 후보 글자(정규화)
         self._run = 0
@@ -226,6 +232,8 @@ class MissionMonitor:
             self._combat_t_ns = now_ns
             self._combat_episodes += 1
             self._emit(SRC, 'combat_start', {'frac': _num(signals.get('combat_frac'), 0.0, 0.0)})
+            self._seen_ns = now_ns
+            self._hold_out = False
             if bb is not None:
                 bb.set('combat_since_ns', now_ns)
         elif not on and self._in_combat:
@@ -235,6 +243,18 @@ class MissionMonitor:
             self._emit(SRC, 'combat_end', {'ms': ms})
             if bb is not None:
                 bb.set('combat_since_ns', None)
+                bb.set('combat_seen_ns', None)
+            return
+        if not self._in_combat:
+            return
+        if signals.get('enemy_seen') is True:
+            self._seen_ns = now_ns
+            self._hold_out = False
+        elif self._hold_max_ms > 0 and not self._hold_out and (now_ns - self._seen_ns) / 1e6 >= self._hold_max_ms:
+            self._hold_out = True
+            self._emit(SRC, 'combat_hold_timeout', {'ms': round((now_ns - self._seen_ns) / 1e6)})
+        if bb is not None:
+            bb.set('combat_seen_ns', self._seen_ns)
 
     def stats(self) -> dict:
         return {'objectives': self._n, 'last_objective': self._last_text,

@@ -543,7 +543,7 @@ DEFAULT_MISSION = {
                      'stall_ms': 75000, 'stall_near_m': 100},
     'talk_hold': {'idle_ms': 20000, 'max_ms': 180000},
     'damage': {'back_ms': 1500, 'forward_ms': 2500, 'refractory_ms': 6000},
-    'retreat': {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3},
+    'retreat': {'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000},
 }
 """mission 절에서 적지 않은 값. 절이 카드에 있을 때만 채운다."""
 
@@ -791,7 +791,7 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                 pos(name, sec, k, False)
         elif name == 'retreat':
             pos(name, sec, 'max_retreats', True)
-            for k in ('run_ms', 'settle_ms'):
+            for k in ('run_ms', 'settle_ms', 'hold_max_ms'):
                 pos(name, sec, k, False)
             if spec.get('combat') is None:
                 out.append(f'{w}.retreat: mission.combat이 필요함')

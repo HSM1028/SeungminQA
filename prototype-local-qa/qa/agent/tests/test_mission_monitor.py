@@ -10,12 +10,14 @@ B = 'Escape through the north door'
 
 
 class FakeCard:
-    def __init__(self, quest=None, combat=None):
+    def __init__(self, quest=None, combat=None, retreat=None):
         self._quest = quest
         self._combat = combat
+        self._retreat = retreat
 
     def mission(self):
-        return {'quest': self._quest} if self._quest is not None else None
+        out = {k: v for k, v in (('quest', self._quest), ('retreat', self._retreat)) if v is not None}
+        return out or None
 
     def combat_hud(self):
         return self._combat
@@ -37,9 +39,12 @@ class Rig:
             snap['belief'] = Belief(cls, cls, since_ns, 1, 1.0)
         self.mon.update(snap, self.t, self.bb)
 
-    def combat(self, on, frac=0.5):
+    def combat(self, on, frac=0.5, seen=None):
         self.t += 100 * MS
-        obs = Observation(self.t, 1, 's', 1.0, {'combat': on, 'combat_frac': frac})
+        signals = {'combat': on, 'combat_frac': frac}
+        if seen is not None:
+            signals['enemy_seen'] = seen
+        obs = Observation(self.t, 1, 's', 1.0, signals)
         self.mon.update({'obs': obs}, self.t, self.bb)
 
     def kinds(self):
@@ -412,6 +417,32 @@ class CombatTest(unittest.TestCase):
         self.assertEqual(r.bb.get('combat_since_ns'), start)
         r.combat(False)
         self.assertIsNone(r.bb.get('combat_since_ns'))
+
+    def test_hold_timeout_once_after_hold_max_ms_without_the_skull(self):
+        # mission_retreat의 combat_on이 combat_seen_ns로 전투 중 서기를 푼다
+        r = Rig(FakeCard(combat={'checks': []}, retreat={'hold_max_ms': 1000}))
+        r.combat(True, seen=False)
+        start = r.t
+        for _ in range(9):
+            r.combat(True, seen=False)
+        self.assertEqual(r.bb.get('combat_seen_ns'), start)
+        self.assertNotIn('combat_hold_timeout', r.kinds())
+        r.combat(True, seen=False)
+        r.combat(True, seen=False)
+        self.assertEqual([e[2] for e in r.events if e[1] == 'combat_hold_timeout'], [{'ms': 1000}])
+        r.combat(True, seen=True)                                     # 해골을 다시 보면 다시 센다
+        self.assertEqual(r.bb.get('combat_seen_ns'), r.t)
+        for _ in range(10):
+            r.combat(True)                                            # enemy_seen이 없으면 못 본 것이다
+        self.assertEqual(r.kinds().count('combat_hold_timeout'), 2)
+        r.combat(False)
+        self.assertIsNone(r.bb.get('combat_seen_ns'))
+
+    def test_no_hold_timeout_without_the_retreat_section(self):
+        r = self.rig()
+        for _ in range(500):
+            r.combat(True, seen=False)
+        self.assertNotIn('combat_hold_timeout', r.kinds())
 
     def test_two_episodes_sum_ms(self):
         r = self.rig()
