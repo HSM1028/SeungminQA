@@ -265,7 +265,7 @@ class DepthWithoutMapTest(unittest.TestCase):
         cfg = card.depth()
         self.assertIsNone(card.map_config())
         self.assertEqual((cfg['hz'], cfg['fp16'], cfg['short_side'], cfg['strips'], cfg['grid'], cfg['hfov_deg']),
-                         (4, True, 308, 16, [16, 9], 80))
+                         (3, True, 308, 16, [16, 9], 80))
         self.assertIn('depth', card.data['perception'])          # 절이 있어야 켜진다(기본값만으로는 켜지지 않는다)
         self.assertEqual(validate_card(card.data), [])
 
