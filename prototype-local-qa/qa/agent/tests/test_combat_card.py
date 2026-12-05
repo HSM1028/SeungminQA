@@ -21,7 +21,7 @@ CROSSHAIR = {'tick_half_px': 5, 'tick_dx_px': [6, 44], 'min_px': 5, 'mark_d_px':
              'red': [60, 45, 40], 'cyan': [90, 90, 40, 70]}
 ENEMY_XH = dict(ENEMY, crosshair=CROSSHAIR)
 HIT_DIRECTION = {'edge_r': [128, 132], 'ring_r': [128, 140], 'window_r': [112, 156]}
-AMMO = {'template': 'ammo_digits.png', 'rect': [0.8, 0.9, 0.95, 0.97]}
+AMMO = {'template': 'ammo_digits.png', 'red_template': 'ammo_digits_red.png', 'rect': [0.8, 0.9, 0.95, 0.97]}
 
 
 def card(mission=None, **perception):
