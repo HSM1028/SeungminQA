@@ -69,6 +69,7 @@ MARKER_MS = 20_000
 UNSTICK_MS = 25_000
 """빠져나오기 걸음(약 12.5초)의 상한."""
 UPPER_MS = 600_000
+FLOOR_WALK_MS = 3000
 """위층 벗어나기 가지의 Repeat를 감싸는 안전 상한. 카드 escape_ms(생산자가 끄는 시간)보다 훨씬 길다: 먼저 터지면 그 틱에 마커 가지가 끼어든다."""
 DENIED_BACKOFF_MS = 3000
 COMBAT_ENGAGE_MS = 1500
@@ -172,9 +173,14 @@ def mission_library(card) -> dict[str, dict]:
         # 위층 아이콘 아래 맴돌이를 벗어나는 동안(mission_upper): 경로가 안 보이면 새 방향으로 돌고 탐색한다. QA_FLOOR_EXPLORE=1이면 경로 조건 없음. 마커 걷기보다 앞이다
         from agent.runtime.mission_upper import floor_explore_enabled   # QA_FLOOR_EXPLORE=1이면 벗어나기는 경로가 보여도 걷는다(경로선은 위층 목표의 수직 투영점까지의 갈고리일 수 있다)
         gate = [] if floor_explore_enabled() else [cond('route_hidden')]
+        walk = subtree('explore_roam')
+        if floor_explore_enabled():            # 열린 방향을 골라 가 본 방위를 피하며 걷는다(mission_floor)
+            walk = seq('floor_step', act('floor_aim'), timeout(FLOOR_WALK_MS, {'type': 'ReactiveFallback', 'name': 'floor_walk', 'children': [
+                guard('bump_turn', cond('bb_true', path='blocked'), act('turn_away', min_deg=50, max_deg=130)),
+                act('hold_control', name='forward', ms=FLOOR_WALK_MS)]}))
         branches.append(guard('mission_upper', seq('upper_escaping', cond('upper_escape_active'), *gate), timeout(
             UPPER_MS, {'type': 'ReactiveSequence', 'name': 'upper_walk',
-                       'children': [act('upper_turn'), {'type': 'Repeat', 'child': subtree('explore_roam')}]})))
+                       'children': [act('upper_turn'), {'type': 'Repeat', 'child': walk}]})))
     if 'marker' in spec:
         guards = [cond('route_hidden'), cond('bb_true', path='obs.signals.marker_seen')]
         if 'near_m' in spec['marker']:

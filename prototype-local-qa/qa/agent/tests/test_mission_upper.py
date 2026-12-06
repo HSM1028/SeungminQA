@@ -43,10 +43,7 @@ class Actuator:
         return True
 
 
-class UpperEscapeTest(unittest.TestCase):
-    def setUp(self) -> None:
-        self.make({})
-
+class Harness:
     def make(self, section) -> None:
         self.events = []
         self.bb = Blackboard({'belief': Belief('gameplay', 'gameplay', 0, 1, 1.0)})
@@ -77,6 +74,11 @@ class UpperEscapeTest(unittest.TestCase):
 
     def kinds(self):
         return [k for k, _ in self.events]
+
+
+class UpperEscapeTest(Harness, unittest.TestCase):
+    def setUp(self) -> None:
+        self.make({})
 
     def test_stalled_under_overhead_icon_starts_escape(self):
         self.hold(59_000)
@@ -270,14 +272,14 @@ class CardTest(unittest.TestCase):
                     GameCard.from_dict(data, CARD_DIR)
 
 
-class RouteLoopTest(UpperEscapeTest):
+class RouteLoopTest(Harness, unittest.TestCase):
     """QA_FLOOR_EXPLORE=1: 경로 끝(bb route_end n)이 30초 안에 6번 늘면 벗어나기를 켠다(경로가 보여도 걷는다). 기본은 꺼짐."""
 
     def setUp(self) -> None:
         patcher = mock.patch.dict(os.environ, {'QA_FLOOR_EXPLORE': '1'})
         patcher.start()
         self.addCleanup(patcher.stop)
-        super().setUp()
+        self.make({})
         self.n = 0
 
     def end(self, count=1) -> None:
@@ -316,7 +318,7 @@ class RouteLoopTest(UpperEscapeTest):
         self.end(0)
         self.tick(over=False)
         self.loop(6, 3000)
-        self.hold(91_000, over=False)
+        self.hold(241_000, over=False)                 # 플래그를 켜면 벗어나기는 240초
         self.assertFalse(self.state()['active'])
 
     def test_ends_during_combat_or_death_do_not_count(self):

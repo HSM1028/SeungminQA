@@ -49,6 +49,7 @@ MEMORY = 8
 MAX_STEP_MS = 1000
 """한 틱에 더하는 시간 상한(끊긴 동안은 세지 않는다)."""
 ENV_FLOOR_EXPLORE = 'QA_FLOOR_EXPLORE'
+FLOOR_ESCAPE_MS = 240_000
 LOOP_ENDS = 6
 LOOP_WINDOW_MS = 30000
 LOOP_MAX_M = 100
@@ -85,6 +86,8 @@ class UpperEscape:
         section = section if isinstance(section, dict) else {}
         self._p = {k: float(section[k]) if _finite(section.get(k)) and section[k] > 0 else float(d)
                    for k, d in UPPER_DEFAULTS.items() if k != 'offsets_deg'}
+        if floor_explore_enabled():
+            self._p['escape_ms'] = max(self._p['escape_ms'], FLOOR_ESCAPE_MS)   # 층 탐색은 90초로는 방 몇 개를 못 본다
         offsets = section.get('offsets_deg')
         if not (isinstance(offsets, list) and offsets and all(_finite(o) for o in offsets)):
             offsets = UPPER_DEFAULTS['offsets_deg']
@@ -288,6 +291,8 @@ class UpperTurn:
 
 
 def register_upper_leaves(registry: Registry) -> None:
+    from agent.runtime.mission_floor import register_floor_leaves
+    register_floor_leaves(registry)
     registry.register_condition('upper_escape_active', upper_escape_active)
     registry.register_action('upper_turn', UpperTurn)
     registry.register_condition('upper_unstick_pending', upper_unstick_pending)
