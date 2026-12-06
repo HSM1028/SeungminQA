@@ -2970,14 +2970,6 @@ class ScrollSafetyStepsTest(unittest.TestCase):
         self.assertEqual([i for i in r.intents if i['kind'] == 'point' and i['x'] == 0.5], [])     # 행 호버 0
         self.assert_idle_after_the_end(r, res)
 
-    def test_the_thirty_first_down_never_goes_out_even_if_the_screen_keeps_changing(self):
-        r = Run(spec=make_spec(max_down=30), script=scroll_script(99))
-        r.run(n=3000)
-        for _ in range(50):
-            r.tick()
-        self.assertEqual(r.keys(), ['down'] * 30)
-        self.assertEqual(r.steps.counts['down'], 30)
-
     # ---- (라) 키보드 선택 강조와 마우스 호버 강조가 어긋나면 행 클릭은 나가지 않는다
 
     def test_highlight_not_on_the_hovered_target_row_blocks_the_row_click(self):
@@ -2998,6 +2990,57 @@ class ScrollSafetyStepsTest(unittest.TestCase):
                 res = r.run(n=2000)
                 self.assertEqual((res.result, res.reason), ('loaded', 'loading_seen'))
                 self.assertEqual(r.n_kind('mouse_left'), 2)    # 메뉴 칸 + 행
+
+
+class ScrollSlowLimitsTest(unittest.TestCase):
+    """느린 OCR(표본 간격 550ms): down 한 번에 표본 3개 = 1650ms가 걸린다. p3 40초·list_dwell 45초 한도에 down 수 x 2000ms를 얹는 것(U3e)을
+    잰다. down 30번이면 50초 넘게 걸려 옛 한도(p3 40초·list_dwell 45초)로는 끝까지 못 간다. 시계는 가짜(틱 간격)라 결정적이다."""
+
+    SLOW_MS = 550
+
+    def drive(self, r, n=3000):
+        """끝날 때까지 틱을 돌리며 단계 진입 시각(p3)과 LOAD GAME 클릭 시각을 적는다."""
+        self.p3_at = self.click_at = None
+        while r.result is None and r.n < n:
+            r.tick()
+            if self.p3_at is None and r.steps.phase == 'p3':
+                self.p3_at = r.t
+            if self.click_at is None and r.n_kind('mouse_left') >= 1:
+                self.click_at = r.t
+        return r.result
+
+    def test_thirty_downs_at_slow_reads_take_over_50_seconds_and_still_end_with_row_not_found(self):
+        r = Run(spec=make_spec(max_down=30), script=scroll_script(99), step_ms=self.SLOW_MS)
+        res = self.drive(r)
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'row_not_found', 'p3'))
+        self.assertEqual(r.keys(), ['down'] * 30)              # 정확히 30회, 시간 한도에 걸려 중간에 끝나지 않았다
+        self.assertEqual(res.counts, {'mouse_left': 1, 'down': 30, 'point': 2, 'move': 4, 'escape': 0})
+        self.assertGreater(r.t - self.p3_at, 50000)            # 옛 p3 한도(40초)를 한참 넘겼고
+        self.assertGreater(r.t - self.click_at, 50000)         # 옛 list_dwell 한도(45초)도 넘겼다
+        self.assertLess(r.t - self.p3_at, DEFAULT_LIMITS_MS['p3'] + 2000 * 30)
+
+    def test_target_appearing_after_the_25th_down_at_slow_reads_still_loads(self):
+        r = Run(spec=make_spec(max_down=30), script=scroll_script(25), step_ms=self.SLOW_MS)
+        res = self.drive(r)
+        self.assertEqual((res.result, res.reason, res.phase), ('loaded', 'loading_seen', 'p5'))
+        self.assertEqual(r.keys(), ['down'] * 25)              # 25번째 down 뒤 대상이 나타나 멈췄다
+        self.assertEqual(res.counts['mouse_left'], 2)          # 메뉴 칸 + 행
+        self.assertGreater(r.t - self.p3_at, DEFAULT_LIMITS_MS['p3'])           # P3를 40초 넘게 지나 P4로 갔고
+        self.assertGreater(r.t - self.click_at, DEFAULT_LIMITS_MS['list_dwell'])    # LOAD GAME 클릭 뒤 45초도 넘겨 로딩을 봤다
+
+    def test_without_any_down_the_old_p3_limit_still_applies(self):
+        # 대상 줄 y가 계속 흔들려 안정이 안 되면 down은 한 번도 나가지 않는다 -> 얹히는 시간이 0이라 40초 근처에서 끝나야 한다
+        def jitter(steps, run, kw):
+            run.j = getattr(run, 'j', 0) + (1 if steps.wants(run.t) else 0)
+            return {**kw, 'rows': [row(y=0.40 if run.j % 2 else 0.45)]}
+        r = Run(spec=make_spec(max_down=30), script=script_with(p3=jitter), step_ms=self.SLOW_MS)
+        res = self.drive(r)
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'row_unstable', 'p3'))
+        self.assertEqual(r.keys(), [])
+        self.assertEqual(res.counts['down'], 0)
+        spent = r.t - self.p3_at
+        self.assertGreater(spent, DEFAULT_LIMITS_MS['p3'])
+        self.assertLessEqual(spent, DEFAULT_LIMITS_MS['p3'] + self.SLOW_MS)
 
 
 class ScrollSafetyLoopTest(unittest.TestCase):
