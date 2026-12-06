@@ -11,6 +11,7 @@
 | `..\.venv\Scripts\python -m agent doctor` | 환경 점검(패키지, 캡처 백엔드, LM Studio, GPU, 디스크) |
 | `..\.venv\Scripts\python -m agent run --game arena --seconds 60 --exe <Arena.exe 경로>` | 게임을 띄워 에이전트를 돌린다 |
 | `..\.venv\Scripts\python -m agent run --game arena --dry-input` | 이미 떠 있는 창에 붙되 입력은 보내지 않는다 |
+| `..\.venv\Scripts\python -m agent run --game cyberpunk2077 --load-save ManualSave-3 --load-save-time "2026-12-06 14:05"` | 에이전트 앞에서 메뉴로 그 수동 세이브를 불러온다(시작 화면은 일시정지·메인 메뉴. `--load-save-verify-only`는 행을 클릭하지 않고 확인만, `--dry-input`은 입력 없이 시작 화면·칸 글자만 확인. 실패하면 에이전트를 돌리지 않고 종료 코드 1) |
 | `..\.venv\Scripts\python -m agent summarize <세션 폴더>` | 타임라인으로 지표를 다시 계산한다 |
 | `..\.venv\Scripts\python -m unittest discover -s agent/tests -t .` | 시험 |
 

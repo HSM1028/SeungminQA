@@ -8,7 +8,7 @@ import numpy as np
 from PIL import Image
 
 from agent.perception import ocr as O
-from agent.perception.ocr import OcrUnavailable, TesseractOcr, fuzzy, matches, normalize, prepare
+from agent.perception.ocr import OcrUnavailable, TesseractOcr, Word, fuzzy, matches, normalize, prepare
 
 
 class FakeRun:
@@ -87,6 +87,80 @@ class TestTesseractOcr(unittest.TestCase):
         run = FakeRun()
         TesseractOcr(exe='t', run=run).read(img())
         self.assertEqual(run.calls[0][1]['creationflags'], getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+
+
+TSV_HEAD = 'level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext'
+
+
+def tsv(*words, eol='\n'):
+    """words = (left, top, width, height, conf, text). 구조 행(conf -1)을 앞뒤에 끼운 Tesseract TSV 바이트."""
+    lines = [TSV_HEAD, '1\t1\t0\t0\t0\t0\t0\t0\t200\t100\t-1\t', '4\t1\t1\t1\t1\t0\t5\t5\t90\t20\t-1\t']
+    for i, (left, top, width, height, conf, text) in enumerate(words, 1):
+        lines.append(f'5\t1\t1\t1\t1\t{i}\t{left}\t{top}\t{width}\t{height}\t{conf}\t{text}')
+    return (eol.join(lines) + eol).encode('utf-8')
+
+
+class TestReadWords(unittest.TestCase):
+    def test_words_with_positions_and_conf(self):
+        run = FakeRun(stdout=tsv((10, 20, 30, 15, 96.5, 'AutoSave-9'), (50, 22, 12, 14, 80, 'AM')))
+        words = TesseractOcr(exe='t', run=run).read_words(img())
+        self.assertEqual(words, [Word('AutoSave-9', 96.5, 10, 20, 40, 35), Word('AM', 80.0, 50, 22, 62, 36)])
+
+    def test_structure_rows_empty_text_and_bad_rows_are_dropped(self):
+        out = tsv((1, 2, 3, 4, -1, 'neg'), (1, 2, 3, 4, 90, ''), (1, 2, 3, 4, 90, '   '), (1, 2, 3, 4, 'x', 'bad'),
+                  (1, 2, 3, 4, 0, 'zero'), (5, 6, 7, 8, 91, ' ok '))
+        out += b'short\tline\n'
+        words = TesseractOcr(exe='t', run=FakeRun(stdout=out)).read_words(img())
+        self.assertEqual([w.text for w in words], ['zero', 'ok'])           # conf 0은 유효, -1만 구조 행
+
+    def test_crlf_output(self):
+        run = FakeRun(stdout=tsv((1, 2, 3, 4, 90, 'a'), (5, 6, 7, 8, 91, 'b'), eol='\r\n'))
+        self.assertEqual([w.text for w in TesseractOcr(exe='t', run=run).read_words(img())], ['a', 'b'])
+
+    def test_command_line_has_tsv_last_and_psm(self):
+        run = FakeRun(stdout=tsv())
+        TesseractOcr(exe='tess.exe', lang='eng', psm=7, timeout_s=2.5, run=run,
+                     config=['-c', 'x=1']).read_words(img(), psm=6)
+        cmd, kw = run.calls[0]
+        self.assertEqual(cmd, ['tess.exe', 'stdin', 'stdout', '--psm', '6', '-l', 'eng', '-c', 'x=1', 'tsv'])
+        self.assertEqual(kw['timeout'], 2.5)
+        self.assertTrue(kw['capture_output'])
+        self.assertEqual(kw['input'][:8], b'\x89PNG\r\n\x1a\n')
+        self.assertEqual(kw['creationflags'], getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+
+    def test_default_psm_is_6_and_read_is_unchanged(self):
+        run = FakeRun(stdout=tsv())
+        ocr = TesseractOcr(exe='t', psm=7, run=run)
+        ocr.read_words(img())
+        self.assertEqual(run.calls[0][0][3:5], ['--psm', '6'])
+        ocr.read(img())
+        self.assertEqual(run.calls[1][0], ['t', 'stdin', 'stdout', '--psm', '7', '-l', 'eng'])
+
+    def test_empty_output_is_empty_list_without_error(self):
+        for out in (b'', b'\x0c', TSV_HEAD.encode()):
+            with self.subTest(out=out):
+                ocr = TesseractOcr(exe='t', run=FakeRun(stdout=out))
+                self.assertEqual(ocr.read_words(img()), [])
+                self.assertEqual(ocr.errors, 0)
+
+    def test_timeout_nonzero_exit_and_os_error_give_empty_and_count_error(self):
+        for run in (FakeRun(raises=subprocess.TimeoutExpired('t', 3)), FakeRun(returncode=1, stdout=tsv((1, 2, 3, 4, 9, 'a'))),
+                    FakeRun(raises=OSError('boom'))):
+            with self.subTest(run=run.raises or run.returncode):
+                ocr = TesseractOcr(exe='t', run=run)
+                self.assertEqual(ocr.read_words(img()), [])
+                self.assertEqual(ocr.errors, 1)
+                self.assertTrue(ocr.last_error)
+
+    def test_preprocess_positions_are_in_original_pixels(self):
+        run = FakeRun(stdout=tsv((20, 40, 60, 20, 90, 'a')))
+        words = TesseractOcr(exe='t', run=run, preprocess=True).read_words(img(10, 20))
+        self.assertEqual(Image.open(io.BytesIO(run.calls[0][1]['input'])).size, (40, 20))
+        self.assertEqual(words, [Word('a', 90.0, 10, 20, 40, 30)])
+
+    def test_word_is_frozen(self):
+        with self.assertRaises(Exception):
+            Word('a', 1.0, 0, 0, 1, 1).text = 'b'
 
 
 class TestFindExecutable(unittest.TestCase):

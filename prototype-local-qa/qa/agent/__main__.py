@@ -51,6 +51,13 @@ def main(argv=None) -> int:
     run.add_argument('--map-key', help='같은 맵임을 가리는 운영자 키(예: arena-seed3)')
     run.add_argument('--nav-in', help='지난 실행의 길 찾기 선택 기억 파일(QA_NAV=1일 때만, --map-key 필요)')
     run.add_argument('--nav-out', help='이번 실행의 선택 기억을 끝날 때 쓸 파일(깨끗한 정상 종료일 때만, --map-key 필요)')
+    run.add_argument('--load-save', metavar='NAME',
+                     help='에이전트를 돌리기 전에 메뉴에서 이 수동 세이브(카드 save_load.name_pattern에 맞는 이름)를 불러온다'
+                          '(--load-save-time 필요. 시작 화면은 일시정지 메뉴나 메인 메뉴여야 한다)')
+    run.add_argument('--load-save-time', metavar='T',
+                     help="그 세이브의 시각. 'YYYY-MM-DD HH:MM'(24시간) 또는 화면 표기 'M/D/YY, h:mm AM|PM'(--load-save 필요)")
+    run.add_argument('--load-save-verify-only', action='store_true',
+                     help='세이브 행을 클릭하지 않고 찾아 확인만 한다(끝에서 Esc 한 번. --load-save, --load-save-time 필요)')
 
     sub.add_parser('doctor', help='환경 점검')
 
@@ -117,6 +124,15 @@ def main(argv=None) -> int:
         slm_controls[name] = key
     if (args.objective or args.slm_control) and args.driver not in ('slm_only', 'route_slm'):
         parser.error('--objective, --slm-control은 --driver slm_only 또는 route_slm과 함께만 쓸 수 있습니다')
+    if args.load_save is not None or args.load_save_time is not None or args.load_save_verify_only:
+        from agent.runtime.load_save_reader import build_request
+        from agent.runtime.session import QA_DIR
+        from agent.world.gamecard import GameCard
+        try:                                      # 세션 시작 전에 이름·시각·카드 절을 검사한다
+            card = GameCard.load(QA_DIR / 'games' / args.game / 'gamecard.json')
+            build_request(card.save_load(), args.load_save, args.load_save_time, args.load_save_verify_only)
+        except (ValueError, OSError) as exc:
+            parser.error(f'--load-save: {exc}')
     from agent.runtime.session import SessionOptions, run_session
     summary = run_session(SessionOptions(
         game=args.game, seconds=args.seconds, exe=args.exe, exe_args=args.exe_args, launch=args.launch,
@@ -126,11 +142,13 @@ def main(argv=None) -> int:
         input=args.input, input_port=args.input_port,
         input_token=args.input_token,
         map_in=args.map_in, map_out=args.map_out, map_key=args.map_key, nav_in=args.nav_in, nav_out=args.nav_out,
-        driver=args.driver, objective=args.objective, slm_controls=slm_controls))
+        driver=args.driver, objective=args.objective, slm_controls=slm_controls,
+        load_save=args.load_save, load_save_time=args.load_save_time,
+        load_save_verify_only=args.load_save_verify_only))
     brief = {k: summary[k] for k in ('session', 'out', 'end_reason', 'notes', 'events', 'incidents')}
     print(json.dumps(brief, ensure_ascii=False, indent=2))
-    # crash, hang, forbidden, error는 1을 돌려준다
-    return 0 if summary['end_reason'] in ('done', 'stopped', 'game_exit', 'interrupted') else 1
+    # crash, hang, forbidden, load_save_failed, error는 1을 돌려준다
+    return 0 if summary['end_reason'] in ('done', 'stopped', 'game_exit', 'interrupted', 'load_save_verified') else 1
 
 
 if __name__ == '__main__':
