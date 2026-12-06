@@ -365,6 +365,10 @@ def _check_perception(spec: Any, out: list[str], screen: Any = None, states: Any
         for concept, section in (spec.get('concepts') or {}).items():
             if any(e.get('detector') == 'rtdetr' and e.get('link') is True for e in section['detectors']):
                 out.append(f'perception.concepts.{concept}: rtdetr의 link는 enemy_marker가 필요함')
+    if spec.get('minimap_route') is None:       # minimap_openings는 화살표·경로 색·ROI를 minimap_route에서 가져온다
+        for concept, section in (spec.get('concepts') or {}).items():
+            if any(e.get('detector') == 'minimap_openings' for e in section['detectors']):
+                out.append(f'perception.concepts.{concept}: minimap_openings는 minimap_route가 필요함')
     if spec.get('prompt_cue') is not None:
         _check_prompt_cue(spec['prompt_cue'], out)
     if spec.get('talk_cue') is not None:
