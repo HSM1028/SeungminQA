@@ -47,6 +47,15 @@ class StrategyWiringTest(unittest.TestCase):
         branches = lambda c: names(mission_library(c)['task_mission']['children'])
         self.assertEqual(branches(card), branches(GameCard.from_dict(without, card.base_dir)))
 
+    def test_env_switch_enables_a_checked_clause_for_live_trials(self):
+        card = GameCard.load(CARD)
+        with mock.patch.dict('os.environ', {'QA_STRATEGY': '1'}):
+            self.assertIsNotNone(strategy_clause(card))
+            with mock.patch('agent.runtime.mission_strategy.strategy.check', return_value=['x']):
+                self.assertIsNone(strategy_clause(card))
+        with mock.patch.dict('os.environ', {'QA_STRATEGY': '0'}):
+            self.assertIsNone(strategy_clause(card))
+
     def test_enabled_card_builds_a_runner_with_and_without_a_model(self):
         card = card_with(enabled=True)
         for slm in (False, True):
