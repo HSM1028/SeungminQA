@@ -19,6 +19,7 @@ explore_memory는 시작 자세 기준 추정 좌표 칸이라 사이버펑크(�
 DINOv2 tau 0.82 재방문 0.79·합쳐짐 0.26, 축소 썸네일 재방문 0.25). 그래서 키는 PlaceKeyer로 갈아 끼울 수 있게 두었고, 이 구현은 "미통과 기본값"이다.
 중심 = 들어온 단위 벡터들의 합(sum)을 정규화한 것이다(place_key_eval.cluster_online과 같은 규칙, 시험으로 id 열이 같음을 확인).
 불투명 키: HUD 신호 서명 같은 문자열은 locate_key(key)로 장소 id 'k:<key>'를 얻는다(군집 id 'p<N>'과 섞이지 않는다).
+런타임 기본 경로는 불투명 키(locate_key)다. 겉모습 키(CosineKeyer)는 실험 ① 미통과, 런타임 기본 아님이며 keyer를 주입할 때만 쓴다.
 키 갈아 끼우기: PlaceStore.load는 지금 CosineKeyer 문서만 읽는다(다른 키 구현이 생기면 load에 키 복원 인자를 추가해야 한다).
 형식과 오류 처리는 world/explore_memory.py를 따른다(임시 파일에 쓰고 바꿔 넣기, 틀리면 ValueError).
 """
@@ -193,7 +194,7 @@ class CosineKeyer:
 class PlaceStore:
     """PlaceMemory의 구현. 키(PlaceKeyer)와 보상 가중치는 주입한다. 이어 쌓기는 load()로 이전 문서를 읽어 시작한다."""
 
-    def __init__(self, game: str, map_key: str, keyer: PlaceKeyer, weights: RewardWeights, *, source: str = 'run',
+    def __init__(self, game: str, map_key: str, keyer: Optional[PlaceKeyer], weights: RewardWeights, *, source: str = 'run',
                  places: Optional[Mapping[str, Mapping]] = None) -> None:
         if not game:
             raise ValueError('place_memory: game이 비어 있다')
@@ -209,6 +210,8 @@ class PlaceStore:
         return self._places[pid]
 
     def locate(self, vec: Sequence[float], *, create: bool = True) -> Optional[str]:
+        if self.keyer is None:
+            raise ValueError('place_memory: keyer가 없다(불투명 키는 locate_key를 쓴다)')
         pid = self.keyer.locate(vec, create=create)
         if pid is not None and pid not in self._places:
             self._places[pid] = {'visits': 0, 'choices': {}}
@@ -257,7 +260,7 @@ class PlaceStore:
 
     def to_doc(self) -> dict:
         return {'version': PLACE_VERSION, 'game': self._game, 'map_key': self._map_key, 'source': self._source,
-                'keyer': self.keyer.export(),
+                'keyer': None if self.keyer is None else self.keyer.export(),
                 'places': {k: {'visits': v['visits'], 'choices': {n: dict(c) for n, c in v['choices'].items()}}
                            for k, v in self._places.items()}}
 
@@ -283,6 +286,11 @@ class PlaceStore:
         if doc.get('map_key') != map_key:
             raise ValueError(f"place_memory: 다른 맵의 문서({doc.get('map_key')!r})")
         k = doc.get('keyer')
+        if k is None:
+            places = doc.get('places')
+            if not isinstance(places, dict) or any(not str(pid).startswith(_OPAQUE) for pid in places):
+                raise ValueError('place_memory: keyer 없는 문서에 불투명 키가 아닌 장소가 있다')
+            return cls(game, map_key, None, weights, source=source, places=places)
         if not isinstance(k, dict) or k.get('name') != CosineKeyer.name or not isinstance(k.get('params'), dict) \
                 or not isinstance(k.get('centroids'), dict):
             raise ValueError('place_memory: keyer 항목이 틀리다')

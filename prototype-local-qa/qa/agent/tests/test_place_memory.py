@@ -96,6 +96,27 @@ class KeyDetailTest(unittest.TestCase):
             s.locate_key('')
 
 
+class OpaqueOnlyTest(unittest.TestCase):
+    def test_no_keyer_round_trip(self):
+        s = PlaceStore('cyberpunk2077', 'lobby', None, W)
+        k = s.locate_key('sig')
+        s.visit(k)
+        s.record(k, 'x', Outcome(floor_delta=1))
+        with self.assertRaises(ValueError):
+            s.locate(A)
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'm.json'
+            s.save(p)
+            t = PlaceStore.load(p, 'cyberpunk2077', 'lobby', W)
+            self.assertEqual(t.to_doc(), s.to_doc())
+            self.assertEqual((t.visits(k), t.choice_stats(k)['x'].floor_changed), (1, 1))
+            doc = json.loads(p.read_text(encoding='utf-8'))
+            doc['places']['p0'] = {'visits': 0, 'choices': {}}
+            p.write_text(json.dumps(doc), encoding='utf-8')
+            with self.assertRaises(ValueError):
+                PlaceStore.load(p, 'cyberpunk2077', 'lobby', W)
+
+
 class RecordTest(unittest.TestCase):
     def test_stats_accumulate(self):
         s = store()
