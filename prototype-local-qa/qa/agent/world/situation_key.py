@@ -15,7 +15,9 @@ Navigator가 넘기는 직전 선택 기록만 읽는다. 파일·시계·모델
   nav.last_goal_delta / nav.last / nav.last_ok
       Navigator가 약속 시작 때 snap['nav'] dict로 공급한다(이 파일은 읽기만).
 
-키 형식: 고른 필드를 순서대로 '|'로 이은 문자열. 예 r1|vhi|dna|t-|s0|pfollow_route-. 필드가 비면 전역 상수 'g'.
+키 형식: 고른 필드를 순서대로 '|'로 이은 문자열. 예 r1|vhi|dna|s0(기본 필드 r v d s). 필드가 비면 전역 상수 'g'.
+  기본에서 t(추세)·p(직전 선택)를 뺐다: 두 필드는 직전 약속의 결과로 정해져 실패 직후 키가 바뀌므로, 키가 같을 때만 걸리는
+  금기·같은 실패 반복 지표가 꺼진다. 카드 mission.nav.key.fields로 켤 수는 있다(예 ["r","v","d","t","s","p"]).
   r 경로선        r1(보임) r0(안 보임) rna(신호 없음)
   v 높이          vup vdown vsame(objective_floor) | vnone(마커 없음) voff(화면 가장자리) vhi vmid vlo(marker_y)
   d 거리 구간     dna(없음·낡음) d0..dN(dist_bins_m 경계로 나눈 구간. 기본 d0 <25, d1 <100, d2 <300, d3 이상)
@@ -30,6 +32,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
 _ALL_FIELDS = ('r', 'v', 'd', 't', 's', 'p')
+_DEFAULT_FIELDS = ('r', 'v', 'd', 's')
 _SPEC_KEYS = ('top_y', 'low_y', 'dist_bins_m', 'stale_ms', 'fields')
 
 
@@ -47,7 +50,7 @@ class KeyParams:
     low_y: float = 0.65                 # marker_y가 이보다 크면 vlo
     dist_bins_m: tuple = (25, 100, 300)  # 거리 구간 경계(오름차순)
     stale_ms: float = 5000              # 확정 거리가 이보다 낡으면 dna
-    fields: tuple = _ALL_FIELDS         # 키에 넣을 필드와 순서
+    fields: tuple = _DEFAULT_FIELDS     # 키에 넣을 필드와 순서(t·p는 기본에서 뺐다: 모듈 설명 참고)
 
     @classmethod
     def from_spec(cls, spec: Optional[Mapping]) -> 'KeyParams':
