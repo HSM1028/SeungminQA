@@ -789,7 +789,7 @@ def run_load_save(spec, req, *, source, classify, reader, actuator, input_events
             o.menu_nb_hl = reader.menu_neighbors(frame.image, state)
         if 'title' in need and (state == LIST_STATE or steps.phase == 'p5'):      # P5는 loading이어도 제목이 아직 있는지 본다
             if steps.phase == 'p5':
-                try:                                     # P5의 제목 읽기 실패는 '모름'(None)이다: 세지도 끊지도 않는다
+                try:                                     # P5의 제목 읽기 실패는 '모름'(None)이다: 연속 카운트를 0으로 되돌린다(U3d)
                     o.title = reader.title(frame.image)
                     if o.title is not None:
                         o.title_diff = reader.title_diff(steps.title_ref, frame.image) if steps.title_ref is not None else None

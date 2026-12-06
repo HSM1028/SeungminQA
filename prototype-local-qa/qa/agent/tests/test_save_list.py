@@ -224,6 +224,16 @@ class TestParseRows(unittest.TestCase):
         words = [W('ManualSave-2', 90, 540, 10), W('1', 90, 625, 10)] + self.time_words()
         self.assertEqual(self.parse(words, pattern=self.MANUAL), [])
 
+    def test_a_split_name_with_misread_or_glued_pieces_is_rejected(self):
+        # 조각 '1'을 글자로 읽었거나, 구두점이 붙었거나, 시각 낱말에 붙은 경우(U3d 리뷰 P3-1)
+        for piece in ('l', 'I', '|', '-1', '.1', "'1"):
+            with self.subTest(piece=piece):
+                words = [W('ManualSave-2', 90, 540, 10), W(piece, 90, 625, 10)] + self.time_words()
+                self.assertEqual(self.parse(words, pattern=self.MANUAL), [])
+        glued = [W('ManualSave-2', 90, 540, 10), W('112/4/26,', 90, 625, 10),
+                 W('12:22', 90, 700, 10), W('PM', 90, 760, 10)]
+        self.assertEqual(self.parse(glued, pattern=self.MANUAL), [])
+
     def test_a_split_name_never_gives_a_unique_save(self):
         # 대상은 ManualSave-2(조각과 같은 이름·같은 시각): 조각을 행으로 쳤다면 unique가 나와 클릭했을 것이다
         words = [W('ManualSave-2', 90, 540, 10), W('1', 90, 625, 10)] + self.time_words()

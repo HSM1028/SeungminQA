@@ -203,9 +203,10 @@ def parse_rows(words: Sequence[Word], list_rect: Sequence[float], frame_shape: S
         # 이름이 쪼개진 줄: OCR이 'ManualSave-21'을 'ManualSave-2' + '1'로 나누면 앞 조각만으로 name_pattern이 맞는다.
         # 이름 바로 오른쪽 낱말이 숫자로 시작하는데 시각(time_regex 일치)의 일부가 아니면 그 줄 전체를 행으로 치지 않는다
         right = next((w for w in ordered if w.x0 > name_word.x0 and w is not name_word), None)
-        if right is not None and right.text.strip()[:1].isdigit():
+        # 조각이 숫자로 읽히지 않은 경우('1'→'l','I','|')와 앞에 구두점이 붙은 경우도 같이 거른다. 시각 낱말이면 일치 시작 위치에서 시작해야 한다
+        if right is not None and right.text.strip()[:1] in _SPLIT_HEADS:
             span = next(((s, e) for (s, e, w) in spans if w is right), None)
-            if m is None or span is None or not (span[0] < m.end() and span[1] > m.start()):
+            if m is None or span is None or span[0] != m.start():
                 continue
         if m is not None:
             when = _when_from_match(m)
@@ -218,6 +219,9 @@ def parse_rows(words: Sequence[Word], list_rect: Sequence[float], frame_shape: S
         rows.append(Row(name_word.text.strip(), float(name_word.conf), when, time_conf, float(y)))
     rows.sort(key=lambda r: r.y)
     return rows
+
+
+_SPLIT_HEADS = frozenset("0123456789lI|.-'")
 
 
 def _squash(text: str) -> str:
