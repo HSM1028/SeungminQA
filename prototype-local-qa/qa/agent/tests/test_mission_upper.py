@@ -1,8 +1,10 @@
 """UpperEscape(mission_upper) 시험: 위층 아이콘 아래 정체 판정, 벗어나기 구간·방향 기억, upper_turn, BT 가지, 카드 검사.
 카드·블랙보드는 가짜이고 시계는 직접 올린다. 시험: python -m unittest agent.tests.test_mission_upper"""
 import json
+import os
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from agent.bt import TickContext
 from agent.contracts import Belief, Blackboard, Observation, Status, null_emit
@@ -266,6 +268,85 @@ class CardTest(unittest.TestCase):
                 data['mission']['upper_escape'] = bad
                 with self.assertRaises(ValueError):
                     GameCard.from_dict(data, CARD_DIR)
+
+
+class RouteLoopTest(UpperEscapeTest):
+    """QA_FLOOR_EXPLORE=1: 경로 끝(bb route_end n)이 30초 안에 6번 늘면 벗어나기를 켠다(경로가 보여도 걷는다). 기본은 꺼짐."""
+
+    def setUp(self) -> None:
+        patcher = mock.patch.dict(os.environ, {'QA_FLOOR_EXPLORE': '1'})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        super().setUp()
+        self.n = 0
+
+    def end(self, count=1) -> None:
+        self.n += count
+        self.bb.set('route_end', {'t_ns': NOW, 'n': self.n})
+
+    def loop(self, ends, every_ms, **kw) -> None:
+        for _ in range(ends):
+            self.end()
+            for _ in range(every_ms // 500):
+                self.tick(over=False, **kw)
+
+    def test_repeated_route_ends_start_a_loop_escape(self):
+        self.end(0)
+        self.tick(over=False)                          # 처음 본 n은 기준
+        self.loop(5, 3000)
+        self.assertIsNone(self.state())
+        self.loop(1, 3000)
+        self.assertTrue(self.state()['active'])
+        self.assertEqual(self.kinds(), ['route_loop_start', 'upper_escape_seg'])
+        self.assertEqual(self.events[0][1], {'ends': 6, 'window_ms': 30000, 'm': None})
+
+    def test_slow_ends_and_far_distance_do_not_start(self):
+        self.end(0)
+        self.tick(over=False)
+        self.loop(12, 8000)                            # 30초에 4번
+        self.assertIsNone(self.state())
+        self.make({})
+        self.n = 0
+        self.end(0)
+        self.tick(over=False)
+        self.loop(8, 3000, m=250)                      # 멀다: LoopHeading 몫
+        self.assertIsNone(self.state())
+
+    def test_loop_flag_clears_when_the_escape_ends(self):
+        self.end(0)
+        self.tick(over=False)
+        self.loop(6, 3000)
+        self.hold(91_000, over=False)
+        self.assertFalse(self.state()['active'])
+
+    def test_ends_during_combat_or_death_do_not_count(self):
+        self.end(0)
+        self.tick(over=False)
+        self.end(3)
+        self.hold(10_000, over=False, combat=True)     # 전투 중 늘어난 끝은 세지 않는다
+        self.end(5)
+        self.tick(over=False)
+        self.assertIsNone(self.state())
+        self.end(4)
+        self.hold(2000, over=False, state='dead')      # 죽음 앞의 끝은 버린다
+        self.end(2)
+        self.hold(2000, over=False)
+        self.assertIsNone(self.state())
+
+    def test_off_by_default(self):
+        with mock.patch.dict(os.environ, {'QA_FLOOR_EXPLORE': '0'}):
+            self.make({})
+            self.tick(over=False)
+            self.loop(10, 3000)
+            self.assertIsNone(self.state())
+
+    def test_tree_gate_only_with_the_flag(self):
+        data = json.loads((CARD_DIR / 'gamecard.json').read_text(encoding='utf-8'))
+        card = GameCard.from_dict(data, CARD_DIR)
+        pick = lambda: next(c for c in mission_library(card)['task_mission']['children'] if c['name'] == 'mission_upper')
+        self.assertEqual(len(pick()['children'][0]['children']), 1)          # route_hidden 조건이 없다
+        with mock.patch.dict(os.environ, {'QA_FLOOR_EXPLORE': '0'}):
+            self.assertEqual(len(pick()['children'][0]['children']), 2)
 
 
 if __name__ == '__main__':
