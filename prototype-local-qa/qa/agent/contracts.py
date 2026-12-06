@@ -77,7 +77,7 @@ EVENT_KINDS = frozenset({
     'route_bias_set', 'loop_heading_set', 'loop_heading_result', 'loop_heading_retry', 'loop_heading_seek', 'loop_heading_unseen',
     'loop_heading_exhausted', 'loop_heading_rearm', 'loop_heading_stall',
     # 위층 목표 맴돌이 벗어나기(UpperEscape)
-    'upper_escape_start', 'upper_escape_seg', 'upper_escape_end', 'upper_unstick', 'route_loop_start',
+    'upper_escape_start', 'upper_escape_seg', 'upper_escape_end', 'upper_unstick', 'route_loop_start', 'floor_explore_start', 'floor_explore_switch',
     # 사망 뒤 전략 전환(agent.runtime.mission_strategy)
     'strategy_choice', 'strategy_reset',
     # 위협 대응 제어기(agent.runtime.threat_leaves, 코어 agent.control.threat)
@@ -160,8 +160,10 @@ EVENT_DATA = {
     'ctrl_seek': 'to, deg',                                # 화면 밖 찾기 회전을 시작했다. to memory|hit|occluded, deg는 돌 각도
     'upper_escape_start': 'n, stalled_ms, m, close',  # UpperEscape(src mission)가 벗어나기를 켰다. m은 정체 동안의 최저 확정 거리(못 읽었으면 null), close는 고리 아이콘 근거가 있었는지
     'upper_escape_seg': 'n, seg, offset',  # 벗어나기의 새 방향 구간. offset은 그때 시점 기준 각도(오른쪽 +)
-    'upper_escape_end': 'n, reason',  # 벗어나기 끝(reason timeout|reset: 죽음·로딩)
+    'upper_escape_end': 'n, reason',  # 벗어나기 끝(reason timeout|reset: 죽음·로딩|floor_changed: ^가 사라짐|objective_changed: 목표 id 바뀜)
     'route_loop_start': 'ends, window_ms, m',  # 등 뒤 경로 고리(경로 끝이 짧은 시간에 되풀이)로 벗어나기를 켰다(QA_FLOOR_EXPLORE=1일 때만). m은 신선한 확정 거리(없으면 null)
+    'floor_explore_start': 'why, m',  # objective_floor 'up'이 오래 이어져(why floor_up) 층 탐색 벗어나기를 켰다(QA_FLOOR_EXPLORE=1일 때만). m은 확정 거리(없으면 null)
+    'floor_explore_switch': 'reason, from, to',  # 상한(240초)이지만 ^가 떠 있어 route로 돌아가지 않고 탐색 손을 바꿨다(reason cap_up, from·to는 +1 오른쪽·-1 왼쪽)
     'upper_unstick': 'seg',  # 벗어나기 구간의 빠져나오기 걸음을 끝냈다
     'loop_heading_set': 'id, deg, offset, marker_bearing, m, start_m',  # LoopHeading(src mission)이 heading 편향을 보냈다(ack 전). deg는 마커 방위+offset, m은 확정 거리, start_m은 고리의 첫 끝 거리
     'loop_heading_result': 'id, ok, reason, m',            # ok True면 reason closer(에피소드 최저보다 step_m 작아짐). False면 end|farther|timeout|unacked(max_resend번 보내도 route 잎이 받아들이지 않음)|interrupted(max_interrupts번 넘게 중단)
