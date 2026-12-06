@@ -1443,6 +1443,17 @@
     "dist_bias": {},
     "upper_escape": {"top_y": 0.15, "stall_ms": 60000, "escape_ms": 90000, "segment_ms": 30000, "unstick": true, "require_close": false},
     "loop_heading": {"stall_ms": 75000, "stall_near_m": 100},
+    "nav": {
+      "priors": {
+        "follow_route": {"n": 2, "mean": 0.2},
+        "go_to_marker": {"n": 1, "mean": 0.1},
+        "find_way_up": {"n": 1, "mean": 0},
+        "explore_unvisited": {"n": 1, "mean": 0},
+        "turn_back": {"n": 1, "mean": -0.1},
+        "wait": {"n": 1, "mean": -0.3}
+      },
+      "note": "Navigator(agent/runtime/navigator.py) 길 찾기 선택지 사전값. 게임 일반 지식 수준(경로가 보이면 따라가기가 낫고 제자리 기다리기는 낮다)이며 가짜 시도 1~2회 무게라 실제 결과 몇 번이면 밀린다. 약속 시간·가중치·키 설정은 NavParams 기본값. 실게임 미측정"
+    },
     "strategy": {"enabled": false, "need": 2, "deadline_ms": 15000, "options": {
       "breakthrough": {"describe": "sprint along the route past the enemies", "overlay": {"retreat": {"max_retreats": 1, "breakaway": {"near_m": 150, "max_per_combat": 3, "gap_ms": 10000, "hp_hits": 1}}}},
       "stand_fight": {"describe": "back off at most once, do not sprint past, keep fighting where you are", "overlay": {"retreat": {"max_retreats": 1, "breakaway": null}}},

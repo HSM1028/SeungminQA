@@ -30,7 +30,7 @@ from agent.runtime.threat_leaves import register_threat_leaves
 from agent.runtime.mission_dist import DistBias, dist_bias_enabled, register_dist_leaves
 from agent.runtime.mission_heading import LoopHeading, loop_heading_enabled
 from agent.runtime.mission_input import input_feed
-from agent.runtime.mission_leaves import register_mission_leaves
+from agent.runtime.mission_leaves import prompt_cue_near, prompt_usable, register_mission_leaves
 from agent.runtime.mission_steer import RouteHidden, register_marker_leaves
 from agent.runtime.mission_upper import UpperEscape, register_upper_leaves, upper_escape_enabled
 from agent.runtime.mission_monitor import MissionMonitor
@@ -38,7 +38,8 @@ from agent.runtime.mission_breakaway import DeathStreak, death_streak_enabled
 from agent.runtime.mission_stealth import StealthFilter, StealthMode, blocked_keys, stealth_enabled
 from agent.runtime.mission_damage import DamageReflex, damage_reflex_enabled
 from agent.runtime.mission_talk import TalkHold, talk_hold_enabled
-from agent.runtime.mission_trees import mission_library
+from agent.runtime.mission_trees import mission_library, nav_branch
+from agent.runtime.nav_wiring import NavStep, nav_enabled
 from agent.runtime.monitors import (
     BumpMonitor, LandmarkMonitor, MapMonitor, ProgressMonitor, RecoveryMonitor, SlmBridge, StuckMonitor,
     TrackingActuator,
@@ -95,13 +96,14 @@ class Agent:
                  hz: float = 10.0, inline_perception: bool = False, seed: int = 0,
                  world_model: bool = True, goal: Optional[Mapping[str, Any]] = None,
                  ocr: Any = None, depth: Any = None, place: Any = None, marker_ocr: Any = None,
-                 prior: Optional[Mapping[str, Any]] = None, strategy: Any = None) -> None:
+                 prior: Optional[Mapping[str, Any]] = None, strategy: Any = None, nav_memory: Any = None) -> None:
         """depth: 화면 탐색(map.explorer가 visual)이거나 월드모델을 켜고 카드에 perception.depth 절이 있을 때의 깊이 지각. None이면 카드로 스스로 만들고,
         False면 만들지 않고, 객체면 그것을 쓴다(start·stop·stats·available을 가진 것). 그 밖의 구성에서는 쓰지 않는다.
         place: 돌아온 곳 확인(map.loop)을 켠 카드일 때의 장소 지각. depth와 같은 규약이고,
         지도나 map.loop가 없으면 객체를 받아도 쓰지 않는다.
         strategy: 사망 뒤 전략 전환(mission_strategy.StrategyRunner). 감시자 맨 뒤에서 부르고 services['card']를 바꿀 수 있다.
-        prior: prior.load가 돌려준 지난 실행의 표지 문서. 표지 기억이 만들어졌을 때만, 카드에 있는 종류만 미리 채운다."""
+        prior: prior.load가 돌려준 지난 실행의 표지 문서. 표지 기억이 만들어졌을 때만, 카드에 있는 종류만 미리 채운다.
+        nav_memory: 길 찾기 선택기(Navigator)의 실행 사이 기억(PlaceStore). QA_NAV=1이고 카드에 mission.nav가 있을 때만 쓴다."""
         self.card = card
         self.clock = clock
         self.emit = emit
@@ -159,13 +161,15 @@ class Agent:
                 probe_branch = make_probe_branch(card)
         if register is not None:
             register(registry)
-        library.update(mission_library(card))      # 카드에 mission 절이 없으면 빈 사전
+        self.nav_on = nav_enabled(card)             # QA_NAV=1 이고 카드에 mission.nav가 있을 때만(꺼지면 아래 모두 지금과 같다)
+        library.update(mission_library(card, nav=self.nav_on))      # 카드에 mission 절이 없으면 빈 사전
         library.update(extra_library or {})
         self.registry = registry
         self.library = library
         self.subtrees = SubtreeCache(registry, library)
         self.missing_defaults = trees.missing_defaults(card, library)
-        root_spec = trees.build_root(card, library, probe_branch, task_subtrees)
+        root_spec = trees.build_root(card, library, probe_branch, task_subtrees,
+                                     nav_branch=nav_branch(card) if self.nav_on else None)
         self.tree = BehaviorTree(load_tree(root_spec, registry, library))
 
         self.stuck = StuckMonitor(card)
@@ -177,11 +181,14 @@ class Agent:
             if (card.mission() or {}).get('quest') is not None or card.combat_hud() is not None else None
         self.input_feed = input_feed(emit) if self.mission is not None else None   # 입력 거절 되먹임(U8c)
         # 거리 변화로 route_bias를 내는 생산자. 카드에 mission.dist_bias와 perception.marker_dist가 모두 있을 때만 만든다
-        self.dist_bias = DistBias(card, emit) if dist_bias_enabled(card) else None
+        self.dist_bias = DistBias(card, emit) if dist_bias_enabled(card) and not self.nav_on else None
         # 경로 끝 고리가 같은 거리에서 되풀이되면 heading 편향을 내는 생산자. mission.loop_heading, perception.marker_dist, perception.quest_marker가 모두 있을 때만 만든다
-        self.loop_heading = LoopHeading(card, emit) if loop_heading_enabled(card) else None
+        self.loop_heading = LoopHeading(card, emit) if loop_heading_enabled(card) and not self.nav_on else None
         # 위층 목표 아이콘 아래 맴돌이를 재고 벗어나기 구간을 낸다. mission.upper_escape와 perception.quest_marker가 있을 때만
         self.upper_escape = UpperEscape(card, emit) if upper_escape_enabled(card) else None
+        # 이동 판단의 주인(Navigator). 켜지면 DistBias·LoopHeading은 끄고 UpperEscape는 신호만 낸다(행동 가지는 nav가 대신한다)
+        self.nav = NavStep(card, emit, nav_memory) if self.nav_on else None
+        self._nav_tick_ns: Optional[int] = None
         # 같은 목표의 사망이 쌓이면 사망·메뉴 화면에서 전략을 고른다(session이 카드 mission.strategy가 켜졌을 때만 만든다)
         self.strategy = strategy
         # 대화를 시작한 뒤(안내·선택 F, 대화 화면) 목표가 바뀌거나 대화 표시 없이 idle_ms가 지날 때까지 bb.talk_hold를 켠다. mission.talk_hold가 있을 때만
@@ -371,6 +378,8 @@ class Agent:
         except Exception as exc:                  # noqa: BLE001  감시자 하나가 틀려도 게임 진행은 이어 간다
             self.monitor_errors += 1
             self.last_monitor_error = f'{type(exc).__name__}: {exc}'
+            if self.nav is not None and self._nav_tick_ns != now:
+                self.bb.set('nav', None)          # 앞 감시자 예외로 선택기가 못 돌았으면 낡은 선택이 BT를 잡고 있지 않게 비운다
         if self.mapper is not None:
             try:                                  # 지도가 틀려도 다른 감시자와 게임 진행은 이어 간다
                 pose = self.mapper.update(snap, self.bb.get('blocked'), now)
@@ -438,8 +447,20 @@ class Agent:
             self.dist_bias.update(snap, now, self.bb)
         if self.upper_escape is not None:
             self.upper_escape.update(snap, now, self.bb, look_total=getattr(self.actuator, 'look_dx_total', None))
+        if self.nav is not None:                      # UpperEscape 뒤: 이 틱의 stuck·blocked·upper_escape·objective가 bb에 있다. BT가 같은 틱에 새 선택을 본다
+            self._nav_tick(now)
         if self.strategy is not None:                 # 맨 뒤: 예외가 나도 앞 감시자는 돈다
             self.strategy.update(snap, now, self.bb, self.services)
+
+    def _nav_tick(self, now: int) -> None:
+        self._nav_tick_ns = now
+        nav_snap = self.bb.snapshot()                 # 감시자가 이 틱에 쓴 값을 보려면 다시 찍는다(비용은 얕은 복사)
+        try:
+            ctx = TickContext(self.bb, nav_snap, now, self.actuator, self.emit, self.services)
+            ready = bool(prompt_usable(ctx) or prompt_cue_near(ctx))
+        except Exception:                             # noqa: BLE001  안내 판정이 틀려도 선택기는 돈다
+            ready = False
+        self.nav.step(nav_snap, self.bb, self.actuator, self.tree, now, prompt_ready=ready)
 
     # ------------------------------------------------------------ 실행
 
@@ -477,6 +498,8 @@ class Agent:
     def shutdown(self) -> None:
         ctx = TickContext(self.bb, self.bb.snapshot(), self.clock(), self.actuator, self.emit, self.services)
         self.tree.halt(ctx)
+        if self.nav is not None:
+            self.nav.halt(self.clock(), self.actuator)
         self.actuator.release_all()
         if not self.inline_perception:
             self.perception.stop()
@@ -535,4 +558,5 @@ class Agent:
             'loop_heading': self.loop_heading.stats() if self.loop_heading is not None else None,
             'upper_escape': self.upper_escape.stats() if self.upper_escape is not None else None,
             'strategy': self.strategy.stats() if self.strategy is not None else None,
+            **({'nav': self.nav.summary()} if self.nav is not None else {}),   # 꺼지면 키 자체가 없다(summary가 지금과 같다)
         }

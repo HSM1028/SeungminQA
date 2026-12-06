@@ -1,0 +1,919 @@
+{
+ "library": {
+  "task_mission": {
+   "children": [
+    {
+     "children": [
+      {
+       "args": {},
+       "condition": "fire_hold_enabled",
+       "type": "Condition"
+      },
+      {
+       "action": "fire_hold_guard",
+       "args": {},
+       "type": "Action"
+      }
+     ],
+     "name": "mission_fire_hold",
+     "type": "ReactiveSequence"
+    },
+    {
+     "children": [
+      {
+       "args": {},
+       "condition": "crouch_due",
+       "type": "Condition"
+      },
+      {
+       "action": "tap_crouch",
+       "args": {},
+       "type": "Action"
+      }
+     ],
+     "name": "mission_crouch",
+     "type": "ReactiveSequence"
+    },
+    {
+     "children": [
+      {
+       "args": {},
+       "condition": "pitch_restore_pending",
+       "type": "Condition"
+      },
+      {
+       "action": "restore_pitch",
+       "args": {},
+       "type": "Action"
+      }
+     ],
+     "name": "mission_pitch",
+     "type": "ReactiveSequence"
+    },
+    {
+     "children": [
+      {
+       "args": {},
+       "condition": "weapon_draw_pending",
+       "type": "Condition"
+      },
+      {
+       "action": "draw_weapon",
+       "args": {},
+       "type": "Action"
+      }
+     ],
+     "name": "mission_draw",
+     "type": "ReactiveSequence"
+    },
+    {
+     "children": [
+      {
+       "args": {},
+       "condition": "weapon_switch_ready",
+       "type": "Condition"
+      },
+      {
+       "action": "switch_weapon",
+       "args": {},
+       "type": "Action"
+      }
+     ],
+     "name": "mission_weapon_switch",
+     "type": "ReactiveSequence"
+    },
+    {
+     "children": [
+      {
+       "args": {},
+       "condition": "reload_ready",
+       "type": "Condition"
+      },
+      {
+       "action": "tap_reload",
+       "args": {},
+       "type": "Action"
+      }
+     ],
+     "name": "mission_reload",
+     "type": "ReactiveSequence"
+    },
+    {
+     "children": [
+      {
+       "args": {},
+       "condition": "combat_posture_enabled",
+       "type": "Condition"
+      },
+      {
+       "action": "combat_posture",
+       "args": {},
+       "type": "Action"
+      }
+     ],
+     "name": "mission_combat_posture",
+     "type": "ReactiveSequence"
+    },
+    {
+     "children": [
+      {
+       "args": {},
+       "condition": "combat_skill_enabled",
+       "type": "Condition"
+      },
+      {
+       "action": "combat_skill",
+       "args": {},
+       "type": "Action"
+      }
+     ],
+     "name": "mission_skill",
+     "type": "ReactiveSequence"
+    },
+    {
+     "children": [
+      {
+       "args": {},
+       "condition": "heal_ready",
+       "type": "Condition"
+      },
+      {
+       "action": "tap_heal",
+       "args": {},
+       "type": "Action"
+      }
+     ],
+     "name": "mission_heal",
+     "type": "ReactiveSequence"
+    },
+    {
+     "children": [
+      {
+       "args": {},
+       "condition": "breakaway_ready",
+       "type": "Condition"
+      },
+      {
+       "child": {
+        "action": "combat_breakaway",
+        "args": {},
+        "type": "Action"
+       },
+       "ms": 16000.0,
+       "type": "Timeout"
+      }
+     ],
+     "name": "mission_breakaway",
+     "type": "ReactiveSequence"
+    },
+    {
+     "children": [
+      {
+       "args": {},
+       "condition": "enemy_engageable",
+       "type": "Condition"
+      },
+      {
+       "child": {
+        "action": "engage_enemy",
+        "args": {},
+        "type": "Action"
+       },
+       "ms": 6500,
+       "type": "Timeout"
+      }
+     ],
+     "name": "mission_combat",
+     "type": "ReactiveSequence"
+    },
+    {
+     "children": [
+      {
+       "args": {},
+       "condition": "chevron_engageable",
+       "type": "Condition"
+      },
+      {
+       "child": {
+        "action": "engage_chevron",
+        "args": {},
+        "type": "Action"
+       },
+       "ms": 6500,
+       "type": "Timeout"
+      }
+     ],
+     "name": "mission_chevron",
+     "type": "ReactiveSequence"
+    },
+    {
+     "children": [
+      {
+       "args": {},
+       "condition": "reticle_red_ready",
+       "type": "Condition"
+      },
+      {
+       "action": "fire_reticle_red",
+       "args": {},
+       "type": "Action"
+      }
+     ],
+     "name": "mission_reticle_red",
+     "type": "ReactiveSequence"
+    },
+    {
+     "children": [
+      {
+       "args": {},
+       "condition": "hit_turn_ready",
+       "type": "Condition"
+      },
+      {
+       "action": "turn_to_hit",
+       "args": {},
+       "type": "Action"
+      }
+     ],
+     "name": "mission_hit_turn",
+     "type": "ReactiveSequence"
+    },
+    {
+     "children": [
+      {
+       "args": {},
+       "condition": "hit_turn_holding",
+       "type": "Condition"
+      },
+      {
+       "action": "noop",
+       "args": {},
+       "type": "Action"
+      }
+     ],
+     "name": "mission_hit_hold",
+     "type": "ReactiveSequence"
+    },
+    {
+     "children": [
+      {
+       "children": [
+        {
+         "args": {},
+         "condition": "combat_on",
+         "type": "Condition"
+        },
+        {
+         "args": {},
+         "condition": "cover_turn_ready",
+         "type": "Condition"
+        }
+       ],
+       "name": "cover_turn_guard",
+       "type": "Sequence"
+      },
+      {
+       "action": "turn_to_cover",
+       "args": {},
+       "type": "Action"
+      }
+     ],
+     "name": "mission_cover",
+     "type": "ReactiveSequence"
+    },
+    {
+     "children": [
+      {
+       "args": {},
+       "condition": "retreat_ready",
+       "type": "Condition"
+      },
+      {
+       "child": {
+        "action": "combat_retreat",
+        "args": {},
+        "type": "Action"
+       },
+       "ms": 5500,
+       "type": "Timeout"
+      }
+     ],
+     "name": "mission_retreat",
+     "type": "ReactiveSequence"
+    },
+    {
+     "children": [
+      {
+       "args": {},
+       "condition": "relocate_ready",
+       "type": "Condition"
+      },
+      {
+       "child": {
+        "action": "combat_relocate",
+        "args": {},
+        "type": "Action"
+       },
+       "ms": 3000,
+       "type": "Timeout"
+      }
+     ],
+     "name": "mission_relocate",
+     "type": "ReactiveSequence"
+    },
+    {
+     "children": [
+      {
+       "args": {},
+       "condition": "combat_hold_ready",
+       "type": "Condition"
+      },
+      {
+       "action": "noop",
+       "args": {},
+       "type": "Action"
+      }
+     ],
+     "name": "mission_combat_hold",
+     "type": "ReactiveSequence"
+    },
+    {
+     "children": [
+      {
+       "args": {
+        "path": "damage_reflex.active"
+       },
+       "condition": "bb_true",
+       "type": "Condition"
+      },
+      {
+       "child": {
+        "children": [
+         {
+          "action": "hold_control",
+          "args": {
+           "ms": 1500,
+           "name": "back"
+          },
+          "type": "Action"
+         },
+         {
+          "action": "turn_away",
+          "args": {
+           "max_deg": 180,
+           "min_deg": 150
+          },
+          "type": "Action"
+         },
+         {
+          "action": "wait",
+          "args": {
+           "ms": 1000
+          },
+          "type": "Action"
+         },
+         {
+          "action": "hold_control",
+          "args": {
+           "ms": 2500,
+           "name": "forward"
+          },
+          "type": "Action"
+         }
+        ],
+        "name": "damage_reflex",
+        "type": "Sequence"
+       },
+       "ms": 5500,
+       "type": "Timeout"
+      }
+     ],
+     "name": "mission_damage",
+     "type": "ReactiveSequence"
+    },
+    {
+     "children": [
+      {
+       "args": {},
+       "condition": "prompt_usable",
+       "type": "Condition"
+      },
+      {
+       "child": {
+        "action": "press_prompt",
+        "args": {},
+        "type": "Action"
+       },
+       "ms": 5000,
+       "type": "Timeout"
+      }
+     ],
+     "name": "mission_prompt",
+     "type": "ReactiveSequence"
+    },
+    {
+     "children": [
+      {
+       "args": {},
+       "condition": "prompt_cue_near",
+       "type": "Condition"
+      },
+      {
+       "child": {
+        "action": "press_prompt_cue",
+        "args": {},
+        "type": "Action"
+       },
+       "ms": 5000,
+       "type": "Timeout"
+      }
+     ],
+     "name": "mission_prompt_cue",
+     "type": "ReactiveSequence"
+    },
+    {
+     "children": [
+      {
+       "args": {
+        "path": "talk_hold.active"
+       },
+       "condition": "bb_true",
+       "type": "Condition"
+      },
+      {
+       "action": "noop",
+       "args": {},
+       "type": "Action"
+      }
+     ],
+     "name": "mission_talk_hold",
+     "type": "ReactiveSequence"
+    },
+    {
+     "children": [
+      {
+       "args": {},
+       "condition": "upper_unstick_pending",
+       "type": "Condition"
+      },
+      {
+       "children": [
+        {
+         "child": {
+          "children": [
+           {
+            "action": "hold_control",
+            "args": {
+             "ms": 2500,
+             "name": "back"
+            },
+            "type": "Action"
+           },
+           {
+            "action": "hold_control",
+            "args": {
+             "ms": 1500,
+             "name": "left"
+            },
+            "type": "Action"
+           },
+           {
+            "action": "hold_control",
+            "args": {
+             "ms": 1500,
+             "name": "back"
+            },
+            "type": "Action"
+           },
+           {
+            "action": "hold_control",
+            "args": {
+             "ms": 2500,
+             "name": "right"
+            },
+            "type": "Action"
+           },
+           {
+            "action": "control",
+            "args": {
+             "name": "jump"
+            },
+            "type": "Action"
+           },
+           {
+            "action": "hold_control",
+            "args": {
+             "ms": 800,
+             "name": "forward"
+            },
+            "type": "Action"
+           },
+           {
+            "action": "turn_away",
+            "args": {
+             "max_deg": 110,
+             "min_deg": 80
+            },
+            "type": "Action"
+           },
+           {
+            "action": "hold_control",
+            "args": {
+             "ms": 1500,
+             "name": "back"
+            },
+            "type": "Action"
+           },
+           {
+            "action": "control",
+            "args": {
+             "name": "jump"
+            },
+            "type": "Action"
+           },
+           {
+            "action": "hold_control",
+            "args": {
+             "ms": 2000,
+             "name": "forward"
+            },
+            "type": "Action"
+           },
+           {
+            "action": "upper_unstick_done",
+            "args": {},
+            "type": "Action"
+           }
+          ],
+          "name": "upper_unstick_steps",
+          "type": "Sequence"
+         },
+         "ms": 25000,
+         "type": "Timeout"
+        },
+        {
+         "action": "upper_unstick_done",
+         "args": {},
+         "type": "Action"
+        }
+       ],
+       "name": "upper_unstick_once",
+       "type": "Fallback"
+      }
+     ],
+     "name": "mission_upper_unstick",
+     "type": "ReactiveSequence"
+    },
+    {
+     "children": [
+      {
+       "children": [
+        {
+         "args": {},
+         "condition": "upper_escape_active",
+         "type": "Condition"
+        },
+        {
+         "args": {},
+         "condition": "route_hidden",
+         "type": "Condition"
+        }
+       ],
+       "name": "upper_escaping",
+       "type": "Sequence"
+      },
+      {
+       "child": {
+        "children": [
+         {
+          "action": "upper_turn",
+          "args": {},
+          "type": "Action"
+         },
+         {
+          "child": {
+           "ref": "explore_roam",
+           "type": "Subtree"
+          },
+          "type": "Repeat"
+         }
+        ],
+        "name": "upper_walk",
+        "type": "ReactiveSequence"
+       },
+       "ms": 600000,
+       "type": "Timeout"
+      }
+     ],
+     "name": "mission_upper",
+     "type": "ReactiveSequence"
+    },
+    {
+     "children": [
+      {
+       "children": [
+        {
+         "args": {},
+         "condition": "route_hidden",
+         "type": "Condition"
+        },
+        {
+         "args": {
+          "path": "obs.signals.marker_seen"
+         },
+         "condition": "bb_true",
+         "type": "Condition"
+        },
+        {
+         "args": {},
+         "condition": "marker_near",
+         "type": "Condition"
+        }
+       ],
+       "name": "no_route_marker",
+       "type": "Sequence"
+      },
+      {
+       "child": {
+        "children": [
+         {
+          "children": [
+           {
+            "args": {
+             "path": "blocked"
+            },
+            "condition": "bb_true",
+            "type": "Condition"
+           },
+           {
+            "child": {
+             "child": {
+              "ref": "explore_roam",
+              "type": "Subtree"
+             },
+             "type": "Repeat"
+            },
+            "ms": 4000,
+            "type": "Timeout"
+           }
+          ],
+          "name": "marker_detour",
+          "type": "Sequence"
+         },
+         {
+          "action": "steer_to_marker",
+          "args": {},
+          "type": "Action"
+         }
+        ],
+        "name": "steer_marker",
+        "type": "ReactiveFallback"
+       },
+       "ms": 20000,
+       "type": "Timeout"
+      }
+     ],
+     "name": "mission_marker",
+     "type": "ReactiveSequence"
+    }
+   ],
+   "name": "task_mission",
+   "type": "ReactiveFallback"
+  }
+ },
+ "root": {
+  "children": [
+   {
+    "children": [
+     {
+      "args": {},
+      "condition": "actuator_stopped",
+      "type": "Condition"
+     },
+     {
+      "action": "noop",
+      "args": {},
+      "type": "Action"
+     }
+    ],
+    "name": "safety_stop",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "ms": 200
+      },
+      "condition": "frame_stale",
+      "type": "Condition"
+     },
+     {
+      "action": "release_all",
+      "args": {},
+      "type": "Action"
+     }
+    ],
+    "name": "blind",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "path": "forbidden"
+      },
+      "condition": "bb_true",
+      "type": "Condition"
+     },
+     {
+      "ref": "recover_forbidden",
+      "type": "Subtree"
+     }
+    ],
+    "name": "forbidden",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "cls": "loading"
+      },
+      "condition": "state_class_is",
+      "type": "Condition"
+     },
+     {
+      "ref": "wait_idle",
+      "type": "Subtree"
+     }
+    ],
+    "name": "recover_loading_branch",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "cls": "cutscene"
+      },
+      "condition": "state_class_is",
+      "type": "Condition"
+     },
+     {
+      "ref": "wait_idle",
+      "type": "Subtree"
+     }
+    ],
+    "name": "recover_cutscene_branch",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "cls": "dialog"
+      },
+      "condition": "state_class_is",
+      "type": "Condition"
+     },
+     {
+      "ref": "wait_idle",
+      "type": "Subtree"
+     }
+    ],
+    "name": "recover_dialog_branch",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "cls": "menu"
+      },
+      "condition": "state_class_is",
+      "type": "Condition"
+     },
+     {
+      "ref": "wait_idle",
+      "type": "Subtree"
+     }
+    ],
+    "name": "recover_menu_branch",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "cls": "dead"
+      },
+      "condition": "state_class_is",
+      "type": "Condition"
+     },
+     {
+      "ref": "wait_idle",
+      "type": "Subtree"
+     }
+    ],
+    "name": "recover_dead_branch",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "cls": "unknown"
+      },
+      "condition": "state_class_is",
+      "type": "Condition"
+     },
+     {
+      "ref": "wait_idle",
+      "type": "Subtree"
+     }
+    ],
+    "name": "recover_unknown_branch",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {},
+      "condition": "stuck_outside_breakaway",
+      "type": "Condition"
+     },
+     {
+      "ref": "unstuck",
+      "type": "Subtree"
+     }
+    ],
+    "name": "stuck",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "path": "plan"
+      },
+      "condition": "bb_true",
+      "type": "Condition"
+     },
+     {
+      "child": {
+       "action": "run_plan",
+       "args": {},
+       "type": "Action"
+      },
+      "ms": 60000,
+      "type": "Timeout"
+     }
+    ],
+    "name": "plan",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "path": "goal.type",
+       "value": "mission"
+      },
+      "condition": "bb_equals",
+      "type": "Condition"
+     },
+     {
+      "ref": "task_mission",
+      "type": "Subtree"
+     }
+    ],
+    "name": "task_mission",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "path": "obs.signals.route_visible"
+      },
+      "condition": "bb_true",
+      "type": "Condition"
+     },
+     {
+      "ref": "follow_route",
+      "type": "Subtree"
+     }
+    ],
+    "name": "route",
+    "type": "ReactiveSequence"
+   },
+   {
+    "ref": "explore_forward",
+    "type": "Subtree"
+   }
+  ],
+  "name": "root",
+  "type": "ReactiveFallback"
+ }
+}

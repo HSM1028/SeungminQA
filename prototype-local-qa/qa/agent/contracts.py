@@ -82,6 +82,8 @@ EVENT_KINDS = frozenset({
     'strategy_choice', 'strategy_reset',
     # 위협 대응 제어기(agent.runtime.threat_leaves, 코어 agent.control.threat)
     'ctrl_start', 'ctrl_end', 'ctrl_fire', 'ctrl_track', 'ctrl_seek',
+    # 길 찾기 선택기(agent.runtime.navigator)
+    'nav_start', 'nav_end',
     # 길 찾기 자가 학습: 수직 이동 시도(QA_VERTICAL=1)와 실행 사이 탐색 기억
     'vault_try', 'vertical_result', 'explore_memory_save', 'explore_memory_load',
     # 컷신 건너뛰기 효과 없음: 분류 의심(gameplay 행동 트리에 제어를 넘긴다)
@@ -160,6 +162,8 @@ EVENT_DATA = {
     'ctrl_fire': 'mode, why, streak, yaw, pitch',          # 제어기의 발사 의도. mode hold|tap, why는 발사 근거, streak은 조준선 빨강 연속 관측 수. yaw·pitch는 조준 오차, 없으면 null
     'ctrl_track': 'id, kind, src, hostile, world_yaw',     # 지금 표적의 변화. kind new|switch|drop|reacquire, src는 표적을 낸 신호, hostile은 게임 적대 신호를 받았는지, world_yaw는 감지 않은 누적 방위
     'ctrl_seek': 'to, deg',                                # 화면 밖 찾기 회전을 시작했다. to memory|hit|occluded, deg는 돌 각도
+    'nav_start': 'seq, choice, key, why, score, n, mean, since_fail_ms',  # Navigator가 길 찾기 선택지 약속을 시작했다. choice는 follow_route|go_to_marker|find_way_up|explore_unvisited|turn_back|wait, key는 상황 키, why untried(안 해 본 것을 사전값 평균 순으로)|score(평균 + 탐색 보너스)|forced(모두 금지 중이라 금지 무시), score는 untried면 None, n·mean은 고를 때 유효 시도 수·평균(n이 0이면 mean None), since_fail_ms는 이 키에서 이 선택지가 마지막으로 실패한 뒤 시간(없으면 None)
+    'nav_end': 'seq, choice, key, reason, ms, own_ms, preempt_ms, reward, goal_delta, floor_delta, stuck, recorded',  # 약속이 끝났다. reason은 timeout|done|stuck|inapplicable|leaf_failed|objective_done(기록 사유), combat|not_gameplay|halt(외부 사유), preempted:*(선점). ms는 전체 시간, own_ms는 선점 구간을 뺀 이 선택지 시간, preempt_ms는 선점 시간, reward·goal_delta·floor_delta·stuck은 결과 값(모르면 None), recorded는 저장소에 실제로 남겼는가
     'vault_try': 'why, jumps, moved',                      # 막혀서 앞으로 점프를 시도했다(QA_VERTICAL=1일 때만). why는 시도 이유, jumps는 점프 수, moved는 시도 뒤 움직임
     'vertical_result': 'action, moved, floor',             # 수직 이동 시도의 결과. action은 시도한 동작, moved는 움직였는지, floor는 층 판단
     'explore_memory_save': 'cells, frontiers, path',       # 실행 사이 탐색 기억을 저장했다. cells·frontiers는 칸·경계 수, path는 파일 경로
@@ -523,6 +527,15 @@ CARD_KEYS = {
         'special은 near나 near_m 이하이고 표적이 align_deg 안(조준선 청록 아님)일 때 q, gadget은 신호 gadget_ready이고 대역 mid이고 거리(m)를 알고 '
         'dist_m 안이고 표적 조건이 같을 때 mouse_middle. 대기 시간은 스킬마다 실행 전체이고 거절돼도 건다(combat_skill, 사건 gadget_throw·dodge·special_q). '
         '하위 절을 지우면 그 스킬만, skill을 지우면 모두 꺼진다. 키는 controls에 두지 않는다 (mission())',
+    'mission.nav':
+        '{"commit_ms"?: {"<선택지>": 100..600000}, "commit_min_ms"?: 0..600000, "preempt_max_ms"?: 0..60000, "tabu_ms"?: 0..600000, "ucb_c"?: 0..5, '
+        '"fail_reward"?: -1..0, "motion_ok"?: 0..1, "move_min_frac"?: 0..1, "move_min_samples"?: 1..100 정수, "cross"?: {"weight"?: 0..10, "cap"?: 0..10}, '
+        '"reward"?: {"goal"?: 0..5, "floor"?: 0..5, "new_place"?: 0..5, "stuck"?: 0..5}, '
+        '"priors"?: {"<선택지>": {"n": 0..5 가짜 시도 수, "mean": -1..1 평균}}, "key"?: {"top_y"?, "low_y"?, "dist_bins_m"?, "stale_ms"?, "fields"?}(상황 키, agent.world.situation_key.KeyParams), "note"?: 근거 글} '
+        '길 찾기 선택기(Navigator, agent.runtime.navigator). 선택지 이름은 follow_route·go_to_marker·find_way_up·explore_unvisited·turn_back·wait만이다. '
+        '적지 않은 값은 NavParams 기본값이고 값 검사는 NavParams.check가 한다(commit_ms·priors 안의 선택지가 아닌 이름, 범위 밖 값, 틀린 key는 검증 오류. 모르는 최상위 키는 걸러지지 않는다). 절이 있고 환경 변수 QA_NAV=1이면 켠다(둘 중 하나라도 없으면 꺼짐). '
+        '앞으로 가는 선택지가 있으니 controls에 forward가 있어야 한다. 몸통이 쓰는 지각(미니맵 경로·마커)이 없으면 그 선택지는 noop으로 떨어진다. '
+        '사건 nav_start·nav_end (mission())',
     'perception.skill':
         '{"rect": 비율 사각형, "cyan"?: [G 하한, B 하한, G-R 하한] 기본 [110, 110, 40], "ready_gt"?: 0 이상 1 미만 기본 0.06} 전투 장비 칸(사이버펑크 '
         '왼쪽 아래 마우스 휠 가젯)의 청록 화소 비율이 ready_gt보다 크면 신호 gadget_ready True, 아니면 None(없음과 대기 중을 못 가르므로 False는 '

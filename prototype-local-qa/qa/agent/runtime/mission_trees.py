@@ -62,6 +62,7 @@ from agent.runtime.mission_breakaway import breakaway_ms
 from agent.runtime.mission_damage import TURN_MS, window_ms
 from agent.runtime.mission_relocate import relocate_ms
 from agent.runtime.mission_retreat import retreat_ms
+from agent.runtime.navigator import CHOICES
 from agent.runtime.trees import ROUTE_DETOUR_MS, act, cond, cooldown, fallback, guard, seq, subtree, timeout
 
 PROMPT_MS = 5000
@@ -74,6 +75,12 @@ FLOOR_WALK_MS = 3000
 """QA_FLOOR_EXPLORE 걷기 한 걸음 길이(floor_aim 뒤 앞으로 걷는 시간)."""
 DENIED_BACKOFF_MS = 3000
 COMBAT_ENGAGE_MS = 1500
+NAV_BRANCH = 'nav'
+"""Navigator 가지 이름(build_root의 nav_branch 자리). 켜졌을 때(nav=True)만 있다."""
+NAV_FAILED_KEY = 'nav_body_failed'
+"""선택지 몸통이 구조적으로 실패(잎이 FAILURE)했을 때 bb에 적는 선택지 이름. Repeat는 안쪽 FAILURE를 삼키므로 Repeat 밖의 FAILURE에서만 선다."""
+NAV_BODY_MS = 600_000
+"""선택지 몸통 하나를 감싸는 안전 상한. 실제 약속 시간은 Navigator가 정한다(DEFAULT_COMMIT_MS)."""
 
 
 def _never() -> dict:
@@ -93,7 +100,75 @@ def _weapon_branches(spec: dict) -> list[dict]:
     return out
 
 
-def mission_library(card) -> dict[str, dict]:
+def unstick_steps(done: bool = True) -> list[dict]:
+    """위층 빠져나오기 걸음(약 12.5초)의 잎들. done이면 맨 끝에 upper_unstick_done을 적는 잎이 붙는다."""
+    steps = [
+        act('hold_control', name='back', ms=2500), act('hold_control', name='left', ms=1500),
+        act('hold_control', name='back', ms=1500), act('hold_control', name='right', ms=2500), act('control', name='jump'),
+        act('hold_control', name='forward', ms=800), act('turn_away', min_deg=80, max_deg=110),
+        act('hold_control', name='back', ms=1500), act('control', name='jump'),
+        act('hold_control', name='forward', ms=2000)]
+    if done:
+        steps.append(act('upper_unstick_done'))
+    return steps
+
+
+def unstick_branch() -> dict:
+    """구간마다 한 번 빠져나오는 걸음(upper_unstick_pending일 때만, 끝나거나 실패·Timeout이어도 done을 적는다). 꺼짐의 mission_upper_unstick 가지이고
+    nav의 find_way_up이 그대로 재사용한다."""
+    return guard('mission_upper_unstick', cond('upper_unstick_pending'), fallback(
+        'upper_unstick_once', timeout(UNSTICK_MS, seq('upper_unstick_steps', *unstick_steps())),
+        act('upper_unstick_done')))
+
+
+def floor_step() -> dict:
+    """열린 방향을 골라 가 본 방위를 피하며 한 걸음 걷는다(mission_floor). QA_FLOOR_EXPLORE 환경과 무관하게 늘 floor_aim 판이다."""
+    return seq('floor_step', act('floor_aim'), timeout(FLOOR_WALK_MS, {'type': 'ReactiveFallback', 'name': 'floor_walk', 'children': [
+        guard('bump_turn', cond('bb_true', path='blocked'), act('turn_away', min_deg=50, max_deg=130)),
+        act('hold_control', name='forward', ms=FLOOR_WALK_MS)]}))
+
+
+def marker_steer() -> dict:
+    """마커 쪽으로 걷는 몸통. 앞이 막히면(bb.blocked) follow_route처럼 ROUTE_DETOUR_MS 동안 explore_roam으로 돌아가고 다시 마커를 본다.
+    마커는 직선 방향이라 벽을 모른다. 막힌 채 마커만 보면 같은 벽으로 되돌아간다"""
+    return {'type': 'ReactiveFallback', 'name': 'steer_marker', 'children': [
+        seq('marker_detour', cond('bb_true', path='blocked'),
+            timeout(ROUTE_DETOUR_MS, {'type': 'Repeat', 'child': subtree('explore_roam')})),
+        act('steer_to_marker'),
+    ]}
+
+
+def nav_branch(card) -> dict:
+    """Navigator 가지(nav=True일 때 build_root의 task_* 뒤·route 앞). 빠진 이동 가지(mission_upper_unstick·mission_upper·mission_marker)의
+    몸통을 선택지(bb.nav.choice)마다 하나씩 쓴다. 선택지는 navigator.CHOICES 여섯 개다. 카드에 그 몸통의 재료가 없으면 noop이다.
+
+    몸통이 구조적으로 실패하면(잎이 FAILURE, Repeat 밖) bb[NAV_FAILED_KEY]에 선택지 이름을 적고 가지가 성공해 다음 틱에 Navigator가 읽는다.
+    Repeat는 자식의 SUCCESS·FAILURE를 모두 삼키고 RUNNING을 내므로 Repeat 안쪽 잎의 FAILURE는 이 플래그를 세우지 않는다.
+    NAV_BODY_MS Timeout은 몸통 바깥이라 시간 초과도 플래그를 세우지 않는다(Navigator의 약속 시간이 정한다)."""
+    spec = (card.mission() if hasattr(card, 'mission') else None) or {}
+    unstick = isinstance(spec.get('upper_escape'), dict) and spec['upper_escape'].get('unstick')
+    # 빠져나오기는 꺼짐 때처럼 구간마다 한 번(upper_unstick_pending일 때만, 끝나면 done을 적어 upper_unstick 사건도 남는다). 대기 중이 아니면 건너뛴다
+    way_up = ([fallback('nav_unstick_if_pending', unstick_branch(), act('noop'))] if unstick else []) + [
+        {'type': 'Repeat', 'child': floor_step()}]
+    bodies = {
+        'follow_route': ({'type': 'Repeat', 'child': subtree('follow_route')} if card.minimap_route() is not None
+                         else act('noop')),
+        'go_to_marker': marker_steer() if 'marker' in spec else act('noop'),
+        'find_way_up': seq('nav_find_way_up_steps', *way_up),
+        'explore_unvisited': {'type': 'Repeat', 'child': floor_step()},
+        'turn_back': seq('nav_turn_back_steps', act('turn_away', min_deg=150, max_deg=180),
+                         {'type': 'Repeat', 'child': act('hold_control', name='forward', ms=5000)}),
+        'wait': act('noop'),
+    }
+    choices = [guard(f'nav_{c}', cond('bb_equals', path='nav.choice', value=c),
+                     timeout(NAV_BODY_MS, fallback(f'nav_{c}_try', bodies[c], act('set_bb', key=NAV_FAILED_KEY, value=c))))
+               for c in CHOICES]
+    return guard(NAV_BRANCH, cond('bb_true', path='nav.choice'),
+                 {'type': 'ReactiveFallback', 'name': 'nav_choices', 'children': choices})
+
+
+def mission_library(card, nav: bool = False) -> dict[str, dict]:
+    """nav=True면 task_mission에서 이동 가지 셋(mission_upper_unstick·mission_upper·mission_marker)을 뺀다. nav_branch가 대신한다."""
     spec = card.mission() if hasattr(card, 'mission') else None
     if not spec:
         return {}
@@ -159,42 +234,26 @@ def mission_library(card) -> dict[str, dict]:
                                   timeout(PROMPT_MS, act('press_prompt_cue'))))
     if 'talk_hold' in spec:
         branches.append(guard('mission_talk_hold', cond('bb_true', path='talk_hold.active'), act('noop')))
-    if 'upper_escape' in spec and spec['upper_escape'].get('unstick'):
+    if not nav and 'upper_escape' in spec and spec['upper_escape'].get('unstick'):
         # 구간마다 좁은 틈에서 빠져나오는 걸음을 한 번 끝까지 간다(mission_upper). 끝나야 done을 적어 이 가지가 닫힌다
         # 잎이 실패하거나 Timeout이 터져도 done을 적는다(같은 구간에서 처음부터 되풀이하지 않는다)
-        branches.append(guard('mission_upper_unstick', cond('upper_unstick_pending'), fallback(
-            'upper_unstick_once', timeout(UNSTICK_MS, seq(
-                'upper_unstick_steps', act('hold_control', name='back', ms=2500), act('hold_control', name='left', ms=1500),
-                act('hold_control', name='back', ms=1500), act('hold_control', name='right', ms=2500), act('control', name='jump'),
-                act('hold_control', name='forward', ms=800), act('turn_away', min_deg=80, max_deg=110),
-                act('hold_control', name='back', ms=1500), act('control', name='jump'),
-                act('hold_control', name='forward', ms=2000), act('upper_unstick_done'))),
-            act('upper_unstick_done'))))
-    if 'upper_escape' in spec:
+        branches.append(unstick_branch())
+    if not nav and 'upper_escape' in spec:
         # 위층 아이콘 아래 맴돌이를 벗어나는 동안(mission_upper): 경로가 안 보이면 새 방향으로 돌고 탐색한다. QA_FLOOR_EXPLORE=1이면 경로 조건 없음. 마커 걷기보다 앞이다
         from agent.runtime.mission_upper import floor_explore_enabled   # QA_FLOOR_EXPLORE=1이면 벗어나기는 경로가 보여도 걷는다(경로선은 위층 목표의 수직 투영점까지의 갈고리일 수 있다)
         gate = [] if floor_explore_enabled() else [cond('route_hidden')]
         walk = subtree('explore_roam')
         if floor_explore_enabled():            # 열린 방향을 골라 가 본 방위를 피하며 걷는다(mission_floor)
-            walk = seq('floor_step', act('floor_aim'), timeout(FLOOR_WALK_MS, {'type': 'ReactiveFallback', 'name': 'floor_walk', 'children': [
-                guard('bump_turn', cond('bb_true', path='blocked'), act('turn_away', min_deg=50, max_deg=130)),
-                act('hold_control', name='forward', ms=FLOOR_WALK_MS)]}))
+            walk = floor_step()
         branches.append(guard('mission_upper', seq('upper_escaping', cond('upper_escape_active'), *gate), timeout(
             UPPER_MS, {'type': 'ReactiveSequence', 'name': 'upper_walk',
                        'children': [act('upper_turn'), {'type': 'Repeat', 'child': walk}]})))
-    if 'marker' in spec:
+    if not nav and 'marker' in spec:
         guards = [cond('route_hidden'), cond('bb_true', path='obs.signals.marker_seen')]
         if 'near_m' in spec['marker']:
             guards.append(cond('marker_near'))
         no_route_marker = seq('no_route_marker', *guards)
-        # 앞이 막히면(bb.blocked) follow_route처럼 ROUTE_DETOUR_MS 동안 explore_roam으로 돌아가고 다시 마커를 본다.
-        # 마커는 직선 방향이라 벽을 모른다. 막힌 채 마커만 보면 같은 벽으로 되돌아간다
-        steer = {'type': 'ReactiveFallback', 'name': 'steer_marker', 'children': [
-            seq('marker_detour', cond('bb_true', path='blocked'),
-                timeout(ROUTE_DETOUR_MS, {'type': 'Repeat', 'child': subtree('explore_roam')})),
-            act('steer_to_marker'),
-        ]}
-        branches.append(guard('mission_marker', no_route_marker, timeout(MARKER_MS, steer)))
+        branches.append(guard('mission_marker', no_route_marker, timeout(MARKER_MS, marker_steer())))
     from agent.runtime.threat_leaves import threat_branches   # 늦게 가져온다(mission_combat 가져오기 사슬)
     branches = threat_branches(card, branches)                # 카드 mission.threat이 꺼져 있으면(기본) 같은 목록 그대로
     library = {

@@ -82,6 +82,8 @@ class SessionOptions:
     map_in: Optional[str] = None      # 지난 실행의 표지 파일. 주면 시작할 때 읽어 표지 기억을 미리 채운다
     map_out: Optional[str] = None     # 이번 실행이 본 표지를 끝날 때 쓸 파일
     map_key: Optional[str] = None     # 같은 맵임을 가리는 운영자 키(예: arena-seed3). map_in·map_out과 같이 준다
+    nav_in: Optional[str] = None      # 지난 실행의 길 찾기 선택 기억(PlaceStore 파일). QA_NAV=1이고 카드에 mission.nav가 있을 때만 쓴다(--map-key 필요)
+    nav_out: Optional[str] = None     # 이번 실행의 선택 기억을 끝날 때 쓸 파일(깨끗한 정상 종료일 때만 쓴다)
     extra: dict = field(default_factory=dict)
 
 
@@ -411,6 +413,70 @@ def _load_prior(map_in: Optional[str], map_key: Optional[str], game: str, notes:
         return None
 
 
+def _load_nav_memory(opt: 'SessionOptions', card: Any, notes: list) -> Any:
+    """길 찾기 선택기(Navigator)의 실행 사이 기억. QA_NAV가 꺼졌거나 구동기가 bt가 아니면 None.
+    map_key가 없으면 None(실행 안 학습만). nav_in 파일이 없으면 새로 만들고, 있는데 깨졌으면 ValueError를 그대로 올린다:
+    게임에 붙기 전에 세션 시작 실패(end_reason error)로 끝나, 깨진 기억으로 조용히 도는 일이 없다."""
+    from agent.runtime.nav_wiring import nav_enabled
+    if opt.driver != 'bt' or not nav_enabled(card):
+        if opt.nav_in or opt.nav_out:
+            notes.append('nav: QA_NAV가 꺼졌거나 카드에 mission.nav가 없어 --nav-in/--nav-out을 쓰지 않았습니다')
+        return None
+    if not opt.map_key:
+        notes.append('nav: map_key가 없어 실행 사이 기억 없이(실행 안 학습만) 돕니다')
+        return None
+    from agent.runtime.navigator import NavParams
+    from agent.world.place_memory import PlaceStore
+    weights = NavParams.from_spec(card.mission()['nav']).weights      # 카드 mission.nav.reward: 한 곳에서 정한다
+    if opt.nav_in and Path(opt.nav_in).exists():
+        store = PlaceStore.load(opt.nav_in, card.game, opt.map_key, weights)
+        store.nav_loaded = True
+        return store
+    if opt.nav_in:
+        notes.append(f'nav: {opt.nav_in} 파일이 없어 새 기억으로 시작합니다')
+    store = PlaceStore(card.game, opt.map_key, None, weights)
+    store.nav_loaded = False                          # 시작 때 파일에서 불러왔는가(저장 뒤 파일 유무로 판단하지 않는다)
+    return store
+
+
+_NAV_SAVE_REASONS = ('done',)      # 계획된 종료(시간 만료)만. stopped(F8 비상 정지·입력 프로세스 유실)·interrupted·game_exit는 저장하지 않는다
+
+
+def _save_nav(opt: 'SessionOptions', memory: Any, reason: str, events: list, capture_stats: dict, notes: list,
+              agent_report: Optional[dict]) -> None:
+    """계획된 종료(end_reason done)일 때만 선택 기억을 저장한다. 사람 입력(operator_input·intervention_mark)이 섞였거나,
+    done이 아닌 모든 끝 사유(stopped·interrupted·game_exit·error·crash 등)이거나, stop_latched 사건(F8·입력 프로세스 유실)이 있거나,
+    캡처가 무효(받은 프레임 0.9 미만)이면 저장하지 않고 notes와 summary.agent.nav.store.why_not_saved에 까닭을 남긴다."""
+    nav = (agent_report or {}).get('nav')
+    if nav is None:
+        return
+    why = None
+    if memory is None:
+        why = 'no_memory'
+    elif not opt.nav_out:
+        why = 'no_nav_out'
+    elif reason not in _NAV_SAVE_REASONS:
+        why = f'end_reason:{reason}'
+    elif capture_stats.get('frames') and capture_stats.get('grabbed', 0) / capture_stats['frames'] < 0.9:
+        why = 'capture_invalid'
+    elif any(ev.get('kind') == 'stop_latched' for ev in events):
+        why = 'stop_latched'                          # F8·입력 프로세스 유실은 끝 사유가 stopped라도 사건으로 한 번 더 막는다
+    elif any(ev.get('kind') in ('operator_input', 'intervention_mark') for ev in events):
+        why = 'operator_input'
+    saved = False
+    if why is None:
+        try:
+            Path(opt.nav_out).parent.mkdir(parents=True, exist_ok=True)
+            memory.save(opt.nav_out)
+            saved = True
+        except Exception as exc:                      # noqa: BLE001  저장이 틀려도 summary는 남긴다
+            why = f'save_failed:{type(exc).__name__}: {exc}'
+    if why is not None and memory is not None and opt.nav_out:
+        notes.append(f'nav: 선택 기억을 저장하지 않았습니다({why})')
+    nav['store'] = {'key': opt.map_key, 'in': opt.nav_in, 'out': opt.nav_out, 'loaded': bool(getattr(memory, 'nav_loaded', False)),
+                    'saved': saved, 'why_not_saved': why}
+
+
 def _note_unused_prior(doc: Optional[dict], agent_prior: Optional[dict], notes: list) -> None:
     """표지 파일을 읽었는데 에이전트가 채운 표지가 없으면 notes에 적는다."""
     if doc is not None and agent_prior is None:
@@ -505,7 +571,9 @@ def run_session(opt: SessionOptions) -> dict:
     reason = 'done'
     agent = None
     notes: list[str] = []
+    nav_memory_early = None
     try:
+        nav_memory_early = _load_nav_memory(opt, card, notes)     # 게임에 붙기 전: 깨진 기억이면 여기서 세션 시작 실패
         classifier = None
         if opt.driver != 'slm_only':
             # 카드가 kNN을 지정하면 규칙 → kNN 체인이다. 템플릿·kNN 자료가 틀리면 게임을 띄우기 전에 error로 끝낸다
@@ -617,7 +685,8 @@ def run_session(opt: SessionOptions) -> dict:
             agent = Agent(card, capture, actuator, clock=clock, emit=emit, advisor=advisor, classifier=classifier,
                           probe=opt.probe, hz=opt.hz, seed=opt.seed, world_model=opt.world_model,
                           extra_library=game_trees.get('library'), task_subtrees=game_trees.get('tasks'),
-                          goal=game_trees.get('default_goal'), prior=prior, strategy=strategy_runner)
+                          goal=game_trees.get('default_goal'), prior=prior, strategy=strategy_runner,
+                          nav_memory=nav_memory_early)
             _note_unused_prior(prior, agent.prior, notes)
 
         def watch() -> None:
@@ -721,6 +790,7 @@ def run_session(opt: SessionOptions) -> dict:
             except Exception as exc:              # noqa: BLE001
                 notes.append(f'bundle: {type(exc).__name__}: {exc}')
     agent_report = agent.report() if agent is not None else None
+    _save_nav(opt, nav_memory_early, reason, events, stats, notes, agent_report)
     saved = _save_prior(opt.map_out, opt.map_key, card.game, session_id, agent_report, stats, notes)
     summary = {
         'session': session_id,
