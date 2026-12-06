@@ -1410,6 +1410,7 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                 pos(name, sec, k, True)
             if 'min_change' in sec and (not _num(sec['min_change']) or not 0 < sec['min_change'] <= 1):
                 out.append(f'{w}.quest.min_change: 0 초과 1 이하여야 함')
+            pos(name, sec, 'blocked_ms', False)
         elif name == 'choice':
             pos(name, sec, 'repeat_max', True)
             pos(name, sec, 'cooldown_ms', False)

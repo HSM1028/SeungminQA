@@ -147,6 +147,7 @@ class MissionCardTest(unittest.TestCase):
             ('stable_reads float', {'stable_reads': 1.5}, 'quest.stable_reads'),
             ('min_change zero', {'min_change': 0}, 'quest.min_change'),
             ('min_change over 1', {'min_change': 1.5}, 'quest.min_change'),
+            ('blocked_ms zero', {'blocked_ms': 0}, 'quest.blocked_ms'),
             ('min_chars zero', {'min_chars': 0}, 'quest.min_chars'),
         ]
         for label, change, text in cases:
