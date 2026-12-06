@@ -20,6 +20,13 @@ import는 표준 라이브러리 일부와 world.place_memory·world.situation_k
   세기를 처음부터). 시작 때 id가 None이었다가 값이 생기는 것은 바뀐 것이 아니다. objective_done은 실제 진행 신호라 Outcome.extra=+1이다.
   선점: owner가 None·'nav'면 자기 틱, 'stuck'이면 자기 실패(stuck), 그 밖은 선점 구간이다. 한 구간이 preempt_max_ms 이하로 돌려주면
   그 시간을 약속 마감에 더해 이어 가고, 넘으면 preempted로 끝낸다. 약속이 있는 동안에만 owner로 선점을 센다.
+  선점이 마감에 더해 주는 누적 시간은 약속 시간(commit_ms)의 1배까지만이다(짧은 선점 반복으로 약속이 무한정 길어지지 않게):
+  넘으면 돌려받은 틱에 preempted:<owner>로 끝낸다(기록 없음).
+  선점 중에 quest: 형식(확정된) 목표 id가 시작 id와 달라진 것이 보이면 그 변화는 이 선택지의 성과가 아니므로 즉시 preempted:<owner>로
+  끝낸다(objective_done +1을 주지 않고 기록 없음). quest: 형식이 아닌 id는 위 OBJ_HOLD_MS 규칙을 그대로 따른다.
+  선점이 있었던 약속은 선점 때 이미 켜져 있던 stuck을 돌려받은 첫 틱에 이 선택지의 실패로 세지 않는다: 돌려받은 뒤 자기 틱에서
+  stuck이 새로 올라가거나(False -> True) 이어받은 stuck이 STUCK_HOLD_MS(1초) 이상 이어질 때만 실패다. 선점이 없었던 약속은 자기 틱의
+  stuck이 곧바로 실패다.
   소유 확인이 stuck 판정보다 먼저다: 남의 가지가 쥔 틱의 stuck은 이 선택지의 실패가 아니다(owner=='stuck'만 자기 실패). 선점 구간에는
   관측(_observe)도 멈춘다: 거리 d1·층 f1·바뀜 changed·moving 표본·turn_back 꼬리가 남의 행동으로 갱신되지 않는다.
   새 약속은 owner가 None·'nav'이고 gameplay·금지 화면 아님·전투 아님·stuck 아님일 때만 시작한다(약속이 끝난 같은 틱의 재시작도 같다).
@@ -99,6 +106,7 @@ FAIL_REASONS = ('stuck', 'leaf_failed')
 EXTERNAL_REASONS = ('combat', 'not_gameplay', 'halt', 'objective_done')   # preempted:*도 외부 사유(commit_kept_ratio_nav에서 뺀다)
 QUEST_ID_PREFIX = 'quest:'    # mission_monitor가 확정한 목표 id 형식
 OBJ_HOLD_MS = 2000            # quest: 형식이 아닌 id는 이만큼 연속 유지돼야 바뀐 것으로 본다
+STUCK_HOLD_MS = 1000          # 선점에서 돌려받은 뒤 이어받은 stuck이 이만큼 이어져야 이 선택지의 실패로 센다
 OBJ_DONE_EXTRA = 1.0          # objective_done의 Outcome.extra(실제 진행 신호)
 FLOORS_KNOWN = ('up', 'down', 'same')
 DIST_FRESH_MS = 5000          # 확정 거리가 이보다 낡으면 None(약속 끝의 확정값도 끝나기 전 이 안에 확정돼야 쓴다)
@@ -409,6 +417,10 @@ class _Active:
     sig0: tuple
     pre_total: int = 0
     pre_start: Optional[int] = None
+    pre_seen: bool = False                  # 남의 가지가 쥔 틱이 한 번이라도 있었다
+    pre_owner: Optional[str] = None         # 마지막으로 쥐었던 남의 가지 이름(preempted:<owner>에 쓴다)
+    stuck_prev: bool = False                # 직전 자기 틱의 stuck
+    stuck_since: Optional[int] = None       # 지금 이어지는 자기 틱 stuck 구간의 시작 시각
     inapp_since: Optional[int] = None
     f0: Optional[tuple] = None
     f1: Optional[tuple] = None
@@ -573,9 +585,10 @@ class Navigator:
     def _check(self, inp: NavInputs, owner: Optional[str], body_failed: bool, now: int) -> Optional[str]:
         p, cur = self._p, self._cur
         own = owner is None or owner == 'nav'
+        returned = own and cur.pre_start is not None    # 남의 가지가 막 돌려준 첫 자기 틱
         if own:
             self._observe(cur, inp, now)
-        if owner == 'stuck' or (own and inp.stuck):     # 남의 가지가 쥔 틱의 stuck은 이 선택지의 실패가 아니다
+        if owner == 'stuck' or (own and self._own_stuck(cur, inp, now, returned)):   # 남의 가지가 쥔 틱의 stuck은 이 선택지의 실패가 아니다
             return 'stuck'
         if not inp.gameplay or inp.forbidden:
             return 'not_gameplay'
@@ -584,7 +597,12 @@ class Navigator:
         if not own:
             if cur.pre_start is None:
                 cur.pre_start = self._last_ns if self._last_ns is not None else now
+            cur.pre_seen = True
+            cur.pre_owner = owner
             if now - cur.pre_start > p.preempt_max_ms * MS:
+                return f'preempted:{owner}'
+            if (cur.obj_id is not None and isinstance(inp.objective_id, str) and inp.objective_id.startswith(QUEST_ID_PREFIX)
+                    and inp.objective_id != cur.obj_id):    # 선점 중 확정 목표가 바뀌었다: 이 선택지의 성과가 아니다
                 return f'preempted:{owner}'
             return None
         if cur.pre_start is not None:               # 남의 가지가 돌려줬다: 마지막 선점 보고 시각까지를 마감에 더한다
@@ -594,6 +612,8 @@ class Navigator:
             cur.pre_start = None
             cur.inapp_since = None                  # 선점 동안 흐른 거짓 시간은 세지 않는다
             cur.obj_cand = None                     # 선점 동안 못 본 id의 유지 시간은 세지 않는다
+            if cur.pre_total > p.commit(cur.choice) * MS:   # 짧은 선점 반복으로 약속이 무한정 길어지지 않게: 연장은 약속 시간의 1배까지
+                return f'preempted:{cur.pre_owner}'
         if body_failed:
             return 'leaf_failed'
         if cur.obj_id is not None and inp.objective_id is not None and inp.objective_id != cur.obj_id:
@@ -613,6 +633,23 @@ class Navigator:
         if now >= cur.until_ns:
             return 'timeout'
         return None
+
+    @staticmethod
+    def _own_stuck(cur: _Active, inp: NavInputs, now: int, returned: bool) -> bool:
+        """자기 틱의 stuck이 이 선택지의 실패인가(매 자기 틱에 부른다). 선점이 없었던 약속은 stuck이면 곧바로 실패다.
+        선점이 있었던 약속은 선점 때 이미 켜져 있던 stuck을 이어받은 것을 실패로 세지 않는다: 돌려받은 뒤 새로 올라가거나
+        (False -> True) 이어받은 stuck이 STUCK_HOLD_MS 이상 이어질 때만 실패다."""
+        prev = cur.stuck_prev
+        cur.stuck_prev = inp.stuck
+        if not inp.stuck:
+            cur.stuck_since = None
+            return False
+        if not cur.pre_seen:
+            return True
+        if returned or not prev:                    # 돌려받은 첫 틱(이어받음) 또는 새로 올라감
+            cur.stuck_since = now
+            return not returned
+        return cur.stuck_since is not None and now - cur.stuck_since >= STUCK_HOLD_MS * MS
 
     @staticmethod
     def _objective_moved(cur: _Active, oid: Any, now: int) -> bool:

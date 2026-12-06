@@ -623,6 +623,90 @@ class PreemptTest(unittest.TestCase):
         end = h.ends('wait')[0]
         self.assertEqual((end['reason'], end['reward'], end['preempt_ms']), ('timeout', -1.0, 500.0))
 
+    def test_stuck_inherited_from_preempt_is_not_failure_on_first_own_tick(self):
+        """P2-1: 선점 중 켜진 stuck을 돌려받은 첫 틱에 이 선택지의 stuck 실패로 기록하지 않는다."""
+        mem = CountingMemory()
+        h = new(self.long_params(), memory=mem)
+        h.step(route_visible=True)
+        h.repeat(10, owner='mission_prompt', route_visible=True, stuck=True)    # 선점 1초, stuck이 켜진 채
+        c = h.step(route_visible=True, stuck=True)                              # 돌려받은 첫 자기 틱
+        self.assertEqual((c.choice, h.ends(), mem.calls['record']), ('follow_route', [], 0))
+
+    def test_stuck_rising_after_preempt_is_failure(self):
+        """P2-1: 돌려받은 뒤 자기 틱에서 stuck이 새로 올라가면(False -> True) 이 선택지의 실패다."""
+        mem = CountingMemory()
+        h = new(self.long_params(), memory=mem)
+        h.step(route_visible=True)
+        h.repeat(10, owner='mission_prompt', route_visible=True, stuck=True)
+        h.step(route_visible=True, stuck=True)                  # 이어받음: 실패 아님
+        h.step(route_visible=True)                              # stuck이 풀림
+        self.assertEqual(h.ends(), [])
+        h.step(route_visible=True, stuck=True)                  # 새로 올라감
+        end = h.ends()[0]
+        self.assertEqual((end['reason'], end['recorded'], end['stuck']), ('stuck', True, True))
+        self.assertEqual(mem.calls['record'], 1)
+
+    def test_stuck_held_one_second_after_preempt_is_failure(self):
+        """P2-1: 이어받은 stuck이 돌려받은 뒤 1초 이상 이어지면 이 선택지의 실패다."""
+        h = new(self.long_params())
+        h.step(route_visible=True)
+        h.repeat(10, owner='mission_prompt', route_visible=True, stuck=True)
+        h.step(route_visible=True, stuck=True)                  # t_r: 이어받음
+        for _ in range(9):                                      # t_r+100..t_r+900
+            h.step(route_visible=True, stuck=True)
+        self.assertEqual(h.ends(), [])
+        h.step(route_visible=True, stuck=True)                  # t_r+1000
+        self.assertEqual((h.ends()[0]['reason'], h.ends()[0]['recorded']), ('stuck', True))
+
+    def test_stuck_without_preempt_is_failure_immediately(self):
+        """P2-1: 선점이 없었던 약속은 기존대로 자기 틱 stuck이 곧바로 실패다."""
+        mem = CountingMemory()
+        h = new(self.long_params(), memory=mem)
+        h.step(route_visible=True)
+        h.step(route_visible=True, stuck=True)
+        end = h.ends()[0]
+        self.assertEqual((end['reason'], end['recorded']), ('stuck', True))
+        self.assertEqual(mem.calls['record'], 1)
+
+    def test_objective_changed_during_preempt_is_not_credited(self):
+        """P2-2: 선점 중 바뀐 확정 목표(quest:)는 이 선택지의 objective_done(+1)이 아니다: preempted로 끝나 기록하지 않는다."""
+        mem = CountingMemory()
+        h = new(self.long_params(), memory=mem)
+        h.step(objective_id='quest:1')
+        self.assertEqual(h.starts()[0]['choice'], 'explore_unvisited')
+        h.repeat(10, owner='mission_prompt', objective_id='quest:2', prompt_ready=True)     # 선점 1초 동안 목표가 바뀜
+        h.step(objective_id='quest:2')                          # 돌려받음
+        self.assertEqual([(e['choice'], e['reason'], e['recorded']) for e in h.ends()],
+                         [('explore_unvisited', 'preempted:mission_prompt', False)])
+        self.assertEqual(mem.calls['record'], 0)
+        self.assertEqual(h.nav.summary()['breaks'], {'preempted:mission_prompt': 1})
+
+    def test_short_preempts_total_extension_is_capped_at_commit(self):
+        """P2-5: 1초 약속에 '2.9초 선점 + 자기 틱 100ms'를 되풀이해도 연장이 약속 시간(1초)을 넘으면 preempted로 끝난다."""
+        mem = CountingMemory()
+        h = new(memory=mem)                                     # 모든 약속 1초
+        h.step(route_visible=True)
+        cycles = 0
+        while not h.ends() and cycles < 50:
+            h.repeat(29, owner='mission_prompt', route_visible=True)    # 선점 2.9초(3초 이하)
+            h.step(route_visible=True)                                  # 자기 틱
+            cycles += 1
+        end = h.ends()[0]
+        self.assertEqual((cycles, end['reason'], end['recorded'], end['preempt_ms']), (1, 'preempted:mission_prompt', False, 2900.0))
+        self.assertEqual(mem.calls['record'], 0)
+
+    def test_repeated_small_preempts_end_when_extension_exceeds_commit(self):
+        """P2-5: 0.5초 선점이 되풀이되면 누적 연장이 1초(약속 시간)까지는 이어 가고 넘는 3번째 돌려받음에 끝난다."""
+        h = new()                                               # 모든 약속 1초
+        h.step(route_visible=True)
+        cycles = 0
+        while not h.ends() and cycles < 50:
+            h.repeat(5, owner='mission_prompt', route_visible=True)     # 선점 0.5초
+            h.step(route_visible=True)
+            cycles += 1
+        end = h.ends()[0]
+        self.assertEqual((cycles, end['reason'], end['recorded'], end['preempt_ms']), (3, 'preempted:mission_prompt', False, 1500.0))
+
 
 class EarlyStopTest(unittest.TestCase):
     def p10(self):
@@ -1637,7 +1721,7 @@ class PurityTest(unittest.TestCase):
 
     def test_instances_independent(self):
         a, b = Navigator(params()), Navigator(params())
-        H(a).repeat(3, route_visible=True)   # 첫 약속 하나만(약속이 끝나면 직전 선택 필드 p 때문에 키가 바뀔 수 있다)
+        H(a).repeat(3, route_visible=True)   # 약속 하나 안에서만(기본 키 필드 r·v·d·s는 입력이 같으면 키도 같아 keys_seen이 1이다)
         self.assertEqual(b.summary()['keys_seen'], 0)
         self.assertEqual(a.summary()['keys_seen'], 1)
 
