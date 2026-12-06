@@ -108,6 +108,32 @@ class L3CardTest(unittest.TestCase):
                     self.assertFalse(any(t['from'] == name for t in data['transitions']),
                                      f'금지 상태 {name}에서 나가는 전이를 두지 않는다(세션을 멈춘다)')
 
+    def test_save_load_section_leaves_forbidden_rules_alone(self):
+        """save_load 절(세이브 불러오기 사전 단계)은 금지 상태·전이를 건드리지 않는다. 불러오기 목록은 여전히 금지 상태다."""
+        found = [(g, d) for g, d in self.cards() if d.get('save_load') is not None]
+        if not found:
+            self.skipTest('save_load 절이 있는 카드가 없다')
+        for game, data in found:
+            with self.subTest(game=game):
+                card = GameCard.from_dict(data)
+                spec = card.save_load()
+                forbidden = set(data['rules'].get('forbidden_states', []))
+                self.assertTrue({'new_game', 'load_list', 'quit_confirm'} <= forbidden)
+                self.assertEqual(card.state_class('load_list'), 'forbidden')
+                self.assertTrue(card.is_forbidden('load_list'))
+                for name in forbidden:      # 금지 상태에서 나가는 전이 0(위 시험)에 더해, 들어가는 전이도 없다
+                    self.assertFalse(any(t['to'] == name for t in data['transitions']), name)
+                for state in spec['start_states'] + spec['after_click_states']:
+                    self.assertFalse(card.is_forbidden(state), state)
+                    self.assertNotIn(state, ('death', 'dying', 'gameplay', 'load_list'))
+                mh = spec['menu_highlight']          # 메뉴 칸 호버 확인(노란색)은 필수: 없으면 사전 단계가 칸을 확인하지 못한다
+                self.assertTrue(all(lo <= hi for lo, hi in zip(mh['hsv_lo'], mh['hsv_hi'])))
+                self.assertTrue(0 < mh['min_frac'] <= 1)
+                self.assertEqual(spec['max_down'], 0, '사용자 답 전까지 0')
+                self.assertTrue(set(spec['keys']) <= {'mouse_left', 'down', 'escape'})
+                self.assertNotIn('down', _keys_used(data), '사전 단계 밖의 전이·조작에는 쓰지 않는다')
+                self.assertNotIn('enter', spec['keys'])
+
     def test_gta_specifics(self):
         data = _load('gta5')
         if data is None:

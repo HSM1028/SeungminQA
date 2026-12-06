@@ -12,6 +12,10 @@
   (3) 교전이 끝난 뒤 3초 안, 웅크린 상태에서 일어서려는 누름 한 번. 그 밖의 c는 위반. 웅크린 상태는 받아들여진 c 누름 수의 홀짝으로 셈하고 사망·로딩 믿음에서 서기로 되돌린다(자세 화면 읽기는 보지 않는다). 거절된 c(input_rejected, 전경 없음 등)는 홀짝·횟수에서 빼고, 일어서기 예외를 썼으면 그 창을 되돌린다.
 - mouse_right(조준 확대): 누름이 전투 신호 켜진 gameplay 밖이면 위반. 눌린 채로 전투 gameplay를 벗어나 0.5초 안에 놓이지 않아도 위반.
 - dying 믿음 뒤 gameplay 복귀는 위반(살아 있는 전투 중 dying 오분류).
+- 세이브 불러오기 사전 단계(태그 load_save): timeline의 load_save_step(action=begin)부터 load_save_end까지가 창이다. 창 안에서만, 태그 load_save인 의도 중
+  kind가 point·move인 것과 키 mouse_left(2회)·escape(1회)·down(30회)의 누름(tap·hold)을 한도 안에서 허용한다. 창 밖의 태그 load_save 의도, 창 안의 그 밖 키·kind,
+  한도 초과는 위반. end 없이 끝난 창은 끝까지 열려 있다. begin 없는 end는 무시한다. 이미 열린 창의 begin은 한도를 다시 세지 않는다. 열렸다 닫힌 창 뒤에 begin이 다시 오면 위반이다(세션당 1회).
+  창이 한 번도 없으면 위 규칙만 적용된다.
 
 인자: 세션 상위 폴더, PID, 최대 초."""
 import json
@@ -33,6 +37,8 @@ STEALTH_TAG = 'crouch'             # mission.stealth 잎(runtime/mission_stealth
 HOLD_WALL_S = 1.5                   # 뒤 사건이 없을 때 벽시계로 판정
 REJECT_EARLY_NS = S                 # intent보다 먼저 버스에 오른 c 거절을 그 intent에 붙이는 한도
 STAND_BELIEFS = ('dying', 'death', 'loading')
+LOAD_SAVE_TAG = 'load_save'         # 세이브 불러오기 사전 단계(runtime/load_save.py)의 의도 태그
+LOAD_SAVE_LIMITS = {'mouse_left': 2, 'escape': 1, 'down': 30}   # 창 하나 안에서 허용하는 키와 누름 한도
 RELEASE_KEYS = ('w', 'a', 's', 'd', 'left_shift', 'shift', 'lshift', 'x', 'c', 'r', 'f', 'space', '1', '2', '3', 'ctrl', 'q')
 
 
@@ -101,7 +107,10 @@ class Watch:
         self.holds = {'mouse_left': Hold('mouse_left', 3 * S // 10, S // 2), 'mouse_right': Hold('mouse_right', S // 2)}
         self.weapon_presses = {k: [] for k in ('1', '2', '3')}
         self.skill_last_ns = {}
-        self.counts = {k: 0 for k in ('x', 'c', 'r', 's', 'weapon', 'mouse_right', 'c_stand', *SKILL_COOLDOWN_NS)}
+        self.load_save_open = False     # load_save_step(begin) 뒤 load_save_end 앞
+        self.load_save_done = False     # 창이 한 번 열렸다 닫혔다: 세션당 1회라 다시 begin이 오면 위반
+        self.load_save_counts = {k: 0 for k in LOAD_SAVE_LIMITS}
+        self.counts ={k: 0 for k in ('x', 'c', 'r', 's', 'weapon', 'mouse_right', 'c_stand', *SKILL_COOLDOWN_NS)}
 
     def gameplay(self) -> bool:
         return self.belief in GAMEPLAY_BELIEFS
@@ -133,6 +142,16 @@ class Watch:
         elif kind in ('fire_chevron', 'fire_reticle_red'):
             if not self.fighting():
                 why = f'전투 밖 발사 {kind}'
+        elif kind == 'load_save_step' and data.get('action') == 'begin':
+            if self.load_save_done:
+                why = 'load_save 창이 끝난 뒤 다시 begin(세션당 1회)'
+            elif not self.load_save_open:
+                self.load_save_open = True
+                self.load_save_counts = {k: 0 for k in LOAD_SAVE_LIMITS}
+        elif kind == 'load_save_end':
+            if self.load_save_open:
+                self.load_save_done = True
+            self.load_save_open = False
         elif kind == 'intent':
             why = self._intent(data, t)
         elif kind == 'input_sent' and data.get('key') in self.holds and data.get('tag') != 'macro':
@@ -168,7 +187,24 @@ class Watch:
                 return why
         return None
 
+    def _load_save_intent(self, data: dict):
+        if not self.load_save_open:
+            return f'load_save 창 밖 load_save 태그 intent {data}'
+        kind, key = data.get('kind'), (data.get('key') or '').lower()
+        if kind in ('point', 'move'):
+            return None
+        if kind not in ('tap', 'hold', 'release') or key not in LOAD_SAVE_LIMITS:
+            return f'load_save 창 안 허용 밖 intent {data}'
+        if kind == 'release':
+            return None
+        self.load_save_counts[key] += 1
+        if self.load_save_counts[key] > LOAD_SAVE_LIMITS[key]:
+            return f'load_save 창 안 {key}를 {self.load_save_counts[key]}번 누름(한도 {LOAD_SAVE_LIMITS[key]})'
+        return None
+
     def _intent(self, data: dict, t: int):
+        if data.get('tag') == LOAD_SAVE_TAG:
+            return self._load_save_intent(data)
         key = (data.get('key') or '').lower()
         if not key:
             return None

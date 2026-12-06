@@ -86,6 +86,8 @@ EVENT_KINDS = frozenset({
     'nav_start', 'nav_end',
     # 길 찾기 자가 학습: 수직 이동 시도(QA_VERTICAL=1)와 실행 사이 탐색 기억
     'vault_try', 'vertical_result', 'explore_memory_save', 'explore_memory_load',
+    # 세이브 불러오기 사전 단계(agent.runtime.load_save)
+    'load_save_step', 'load_save_end',
     # 컷신 건너뛰기 효과 없음: 분류 의심(gameplay 행동 트리에 제어를 넘긴다)
     'cutscene_skip_ineffective',
     # 타임라인 자체
@@ -168,6 +170,8 @@ EVENT_DATA = {
     'vertical_result': 'action, moved, floor',             # 수직 이동 시도의 결과. action은 시도한 동작, moved는 움직였는지, floor는 층 판단
     'explore_memory_save': 'cells, frontiers, path',       # 실행 사이 탐색 기억을 저장했다. cells·frontiers는 칸·경계 수, path는 파일 경로
     'explore_memory_load': 'cells, frontiers, path',       # 이전 실행의 탐색 기억을 불러왔다(키는 save와 같다)
+    'load_save_step': 'phase, action, detail',             # 세이브 불러오기 사전 단계의 한 걸음. action begin이 입력 감시기의 허용 창을 연다
+    'load_save_end': 'result, reason, phase, matched, counts, elapsed_ms',  # 사전 단계가 끝났다. result loaded|verified|failed|stopped. 입력 감시기의 허용 창을 닫는다
     'upper_escape_start': 'n, stalled_ms, m, close',  # UpperEscape(src mission)가 벗어나기를 켰다. m은 정체 동안의 최저 확정 거리(못 읽었으면 null), close는 고리 아이콘 근거가 있었는지
     'upper_escape_seg': 'n, seg, offset',  # 벗어나기의 새 방향 구간. offset은 그때 시점 기준 각도(오른쪽 +)
     'upper_escape_end': 'n, reason',  # 벗어나기 끝(reason timeout|reset: 죽음·로딩|floor_changed: ^가 사라짐|objective_changed: 목표 id 바뀜)

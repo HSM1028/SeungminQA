@@ -8,9 +8,9 @@
     "입력은 OS 입력(SendInput)만. 메모리 읽기·주입·모드·게임 파일 수정 금지. 온라인 모드는 없다.",
     "detect에는 지금 RuleClassifier가 아는 키(dark_gt, letterbox, default 등)만 쓴다. 모르는 키를 넣으면 런타임 분류기가 예외를 던진다. 템플릿·HSV·OCR·kNN 단서는 detect_plan에 적어 두고, 코어 레인이 키 이름을 정하면 detect로 옮긴다. detect_plan은 검증기와 런타임이 읽지 않는다.",
     "지금 규칙만으로는 메인 메뉴·일시정지·허브(지도·저널·인벤토리)·대화·사망 화면을 가리지 못한다(전부 gameplay로 본다). 메인 메뉴에서 시작하는 자동 진입과 입력 실행은 K1(템플릿·HSV·kNN)이 카드에 반영된 뒤에 한다. 그 전에는 --dry-input 기록과 S0 확인만 한다.",
-    "진입 경로는 Continue 하나뿐이다. 메인 메뉴의 New Game(캐릭터 생성), Load Game, Settings, Exit는 누르지 않는다. Continue는 가장 최근 세이브를 불러오므로, 사람이 준비한 일반 세이브가 가장 최신이어야 한다. 엔딩 직전 세이브(PointOfNoReturn, EndGame)를 불러오는 경로는 만들지 않는다.",
-    "게임 안에서 마우스 왼쪽(mouse_left)은 공격이다. 전투 신호(perception.combat)가 꺼진 게임 화면에서는 mouse_left 금지다(안전 구역의 우호 NPC·시민을 쏘면 수배와 퀘스트 실패, 12-05 Head). 게임 화면에서는 mission.combat의 engage_enemy·engage_chevron·fire_reticle_red 잎만 쏜다: 전투 신호가 켜져 있고 적대 NPC 전용 HUD 표시(perception.enemy_marker)가 조준선에 맞을 때, 또는 전투 신호가 켜진 gameplay에서 조준선 빨강이 연속 2관측이면(해골·갈매기표 없이도, fire_reticle_red, 12-05 Head U5c) 쏜다. 조준선이 청록이면 쏘지 않고 탄약이 비면 쏘지 않는다(U5). engage_enemy는 해골(+갈매기표). engage_chevron은 해골 없는 고립 갈매기표(enemy_marker.lone_chevron)로, 거기에 더해 해골이 안 보이고, 확정 체력이 있고, 최근 3초 안에 체력이 읽기 흔들림(hp_number.tol)보다 크게 깎였고(피격) 같은 자리 갈매기표가 연속 2관측 보였을 때만 쏘며 쏠 때마다 사건 fire_chevron을 낸다(12-05 Head U3). 죽음 가드: 죽는 화면(dying)·사망 화면(death, FLATLINED)은 게임 화면이 아니라 어느 잎도 쏘지 않는다(1차). 2차로 확정 체력이 0 이하이면 어느 잎도 쏘지 않고(39차 살아서 0 확정은 hp_number 180b741이 없앴다: 32~39차 확정 0 구간 51개 모두 사망 앞), 확정이 끊겨도 체력 숫자가 3초 안에 tol보다 큰 값에서 떨어져 0으로 읽히고 그 0 읽기가 1초 넘게 이어졌으면(0 읽기 사이가 0.3초 넘게 벌어지거나 0보다 큰 읽기가 오면 다시 센다) 리스폰처럼 tol보다 큰 값을 읽을 때까지 쏘지 않는다. controls에는 넣지 않는다(SLM·이름으로 누르는 잎에 새지 않게). 메뉴 클릭은 그대로 transitions의 macro에서만 mouse_left로 한다. 무기 꺼내기·바꾸기·재장전, 퀵세이브(F5)·퀵로드(F9는 예약 키)는 묶지 않는다.",
-    "일시정지 메뉴의 Save, 저장 덮어쓰기, Exit to Main Menu, Exit to Desktop은 누르지 않는다. 일시정지 메뉴에서는 Esc로만 닫는다. Exit to Desktop 확인 창, New Game, Load Game 목록은 금지 상태로 두어 세션이 멈추게 한다.",
+    "진입 경로는 Continue 하나뿐이다. 메인 메뉴의 New Game(캐릭터 생성), Load Game, Settings, Exit는 누르지 않는다. Continue는 가장 최근 세이브를 불러오므로, 사람이 준비한 일반 세이브가 가장 최신이어야 한다. 엔딩 직전 세이브(PointOfNoReturn, EndGame)를 불러오는 경로는 만들지 않는다. 예외(save_load 절, 12-06): 사람이 --load-save로 시작한 사전 단계만 일시정지·메인 메뉴의 Load Game을 누르고, 이름이 name_pattern(ManualSave-숫자)에 맞고 이름·시각이 화면의 한 행과 정확히 같을 때만 그 행을 불러온다. 에이전트 실행 중에는 아무것도 달라지지 않는다.",
+    "게임 안에서 마우스 왼쪽(mouse_left)은 공격이다. 전투 신호(perception.combat)가 꺼진 게임 화면에서는 mouse_left 금지다(안전 구역의 우호 NPC·시민을 쏘면 수배와 퀘스트 실패, 12-05 Head). 게임 화면에서는 mission.combat의 engage_enemy·engage_chevron·fire_reticle_red 잎만 쏜다: 전투 신호가 켜져 있고 적대 NPC 전용 HUD 표시(perception.enemy_marker)가 조준선에 맞을 때, 또는 전투 신호가 켜진 gameplay에서 조준선 빨강이 연속 2관측이면(해골·갈매기표 없이도, fire_reticle_red, 12-05 Head U5c) 쏜다. 조준선이 청록이면 쏘지 않고 탄약이 비면 쏘지 않는다(U5). engage_enemy는 해골(+갈매기표). engage_chevron은 해골 없는 고립 갈매기표(enemy_marker.lone_chevron)로, 거기에 더해 해골이 안 보이고, 확정 체력이 있고, 최근 3초 안에 체력이 읽기 흔들림(hp_number.tol)보다 크게 깎였고(피격) 같은 자리 갈매기표가 연속 2관측 보였을 때만 쏘며 쏠 때마다 사건 fire_chevron을 낸다(12-05 Head U3). 죽음 가드: 죽는 화면(dying)·사망 화면(death, FLATLINED)은 게임 화면이 아니라 어느 잎도 쏘지 않는다(1차). 2차로 확정 체력이 0 이하이면 어느 잎도 쏘지 않고(39차 살아서 0 확정은 hp_number 180b741이 없앴다: 32~39차 확정 0 구간 51개 모두 사망 앞), 확정이 끊겨도 체력 숫자가 3초 안에 tol보다 큰 값에서 떨어져 0으로 읽히고 그 0 읽기가 1초 넘게 이어졌으면(0 읽기 사이가 0.3초 넘게 벌어지거나 0보다 큰 읽기가 오면 다시 센다) 리스폰처럼 tol보다 큰 값을 읽을 때까지 쏘지 않는다. controls에는 넣지 않는다(SLM·이름으로 누르는 잎에 새지 않게). 메뉴 클릭은 그대로 transitions의 macro에서만 mouse_left로 한다(예외: save_load 사전 단계, 태그 load_save, 확인된 메뉴 칸·행에서만 mouse_left 최대 2번). 무기 꺼내기·바꾸기·재장전, 퀵세이브(F5)·퀵로드(F9는 예약 키)는 묶지 않는다.",
+    "일시정지 메뉴의 Save, 저장 덮어쓰기, Exit to Main Menu, Exit to Desktop은 누르지 않는다. 일시정지 메뉴에서는 Esc로만 닫는다. Exit to Desktop 확인 창, New Game, Load Game 목록은 금지 상태로 두어 세션이 멈추게 한다. 금지 상태 목록·전이는 그대로이고, Load Game 목록은 save_load 사전 단계가 Load Game 칸을 직접 확인·클릭해 연 경우에만 그 단계 안에서 머문다(한 번, 최대 45초, 키는 mouse_left·down·escape만).",
     "Alt는 입력 프로세스가 예약 키로 막는다(harness/keys.py RESERVED). Enter는 어떤 조작·매크로에도 쓰지 않는다. 확인 대화상자에서 Enter는 '예'일 수 있다.",
     "대화 진행(advance)에 F를 쓴다(추정: F가 하이라이트된 선택지를 고른다). 대화 선택지는 이야기를 바꿀 수 있고, 시간 제한이 있는 선택이나 폭력 선택지가 있을 수 있다. F는 하이라이트된 칸(보통 첫 선택지)을 그대로 고르므로 에이전트는 선택을 가리지 못한다. 이 위험은 S0·프레임 수집 뒤 대화 비율을 보고 다시 판단한다."
   ],
@@ -81,7 +81,7 @@
       "note": "컷신 건너뛰기(추정: 건너뛸 수 있는 컷신에서 화면에 안내가 뜬다). 안 되면 비운다"
     }
   },
-  "controls_note": "interact를 비운 까닭: F는 자유 이동에서 줍기·문 열기·탈것 타기라 범위 밖의 행동으로 번진다. 대화 진행은 advance(F)가 맡고, 대화 상태일 때만 쓰인다. 게임 안 마우스 왼쪽·오른쪽(공격·조준), 무기·단축 키(1~4, R, Tab 휠), 퀵세이브·퀵로드는 일부러 묶지 않는다. 메뉴 클릭은 transitions의 macro에서만 mouse_left로 한다. 게임 화면의 발사는 mission.combat.fire_key(전투 신호가 켜졌을 때만, notes 참고)",
+  "controls_note": "interact를 비운 까닭: F는 자유 이동에서 줍기·문 열기·탈것 타기라 범위 밖의 행동으로 번진다. 대화 진행은 advance(F)가 맡고, 대화 상태일 때만 쓰인다. 게임 안 마우스 왼쪽·오른쪽(공격·조준), 무기·단축 키(1~4, R, Tab 휠), 퀵세이브·퀵로드는 일부러 묶지 않는다. 메뉴 클릭은 transitions의 macro에서만 mouse_left로 한다(예외: save_load 절의 사전 단계, notes 참고). 게임 화면의 발사는 mission.combat.fire_key(전투 신호가 켜졌을 때만, notes 참고)",
   "screen": {
     "hud_rois": {
       "minimap": [
@@ -1546,5 +1546,31 @@
       "max_ms": 20000,
       "cooldown_ms": 120000
     }
+  },
+  "save_load": {
+    "note": "12-06 U3(세이브 불러오기 사전 단계, 계약 save_load_contract.md). --load-save NAME --load-save-time으로 사람이 시작했을 때만 쓰는 값이고, 이 절은 transitions·rules.forbidden_states를 바꾸지 않는다(load_list는 그대로 금지 상태, 나가는 전이 없음). 좌표·사각형·HSV·min_frac은 모두 초기값, L0/L1 실게임 프레임으로 확인 전이다. 근거는 수집 세션 20261204-000857의 1280x720 프레임을 눈으로 본 것: 일시정지 25959(LOAD GAME 글자 x 129~206, y 364~378, 위 SAVE GAME y 330, 아래 MODS y 412), 메인 메뉴 26922·27306(LOAD GAME x 127~204, y 357~371, 위 NEW GAME y 326, 아래 SETTINGS y 400), 불러오기 목록 26979·27068·27277(제목 LOAD GAME x 610~702, y 22~38 앞에 아이콘 x 577~607, 목록 행 x 252~1018이고 행 상자 y 166~235·240~308·314~381 식으로 피치 약 73.5 px = 0.102, 한 화면에 6행과 잘린 7행, 행 이름·시각 줄은 행 상자 중심보다 약 18 px 아래라 highlight.y_offset -0.025). 불확실: ①highlight의 HSV는 색을 숫자로 재지 않고 눈으로 잡았다. 강조 행은 청록 테두리에 어두운 청록 채움이고 다른 행은 어두운 적갈색 채움이다. 청록 글자·테두리(밝음)는 빼려고 V 상한을 140으로 두고 어두운 청록 채움 비율(행 띠의 절반 이상일 것으로 봄)로 가려 min_frac 0.15로 뒀다. 강조된 행이 없을 때 청록 글자만으로 기준을 넘지 않게 한 값이다. ②메뉴 칸 강조는 노란 테두리·노란 글자(청록 아님)라 이 highlight가 아니라 menu_highlight(노란 HSV 비율)와 글자 OCR(entries.rect)로 확인한다. ③제목 rect는 아이콘(x 607까지)을 피해 x 0.473(605 px)부터 잡아 L이 잘릴 위험이 있다. ④긴 이름(ManualSave-숫자)은 프레임에 없다: AutoSave-9·QuickSave-1은 이름 줄 x 845~905, 시각은 x 915~1002라 긴 이름은 왼쪽으로 늘어날 것으로 보고 list.rect를 행 전체 폭으로 잡았다. ⑤list.click_x 0.5와 neutral_point (0.06, 0.5)는 프레임에서 빈 자리로 본 값이다. ⑥max_down은 0(첫 화면 6행 안에서만 찾는다, 사용자 답 전까지 올리지 않는다). limits_ms·stable_reads 등은 계획 3.3~3.4의 값 그대로.",
+    "name_pattern": "^ManualSave-\\d+$",
+    "time_regex": "(\\d{1,2})/(\\d{1,2})/(\\d{2}),?\\s+(\\d{1,2}):(\\d{2})\\s*([AaPp][Mm])",
+    "start_states": ["pause_menu", "main_menu"],
+    "start_min_conf": 0.9,
+    "start_stable_reads": 3,
+    "entries": {
+      "pause_menu": {"point": [0.13, 0.515], "rect": [0.097, 0.5, 0.166, 0.531], "text": "load game", "neighbors": ["save game"]},
+      "main_menu": {"point": [0.13, 0.506], "rect": [0.097, 0.49, 0.166, 0.521], "text": "load game", "neighbors": ["new game"]}
+    },
+    "highlight": {"hsv_lo": [80, 80, 30], "hsv_hi": [110, 255, 140], "min_frac": 0.15, "y_offset": -0.025},
+    "menu_highlight": {"hsv_lo": [15, 120, 150], "hsv_hi": [40, 255, 255], "min_frac": 0.08, "note": "초기값, 오프라인 프레임 26899~26957에서 노란 비율 0.25 대 0, 실게임 확인 전"},
+    "title": {"rect": [0.473, 0.024, 0.555, 0.066], "text": "load game", "forbid": ["save"]},
+    "list": {"rect": [0.197, 0.228, 0.797, 0.835], "row_h": 0.102, "click_x": 0.5, "neutral_point": [0.06, 0.5]},
+    "stable_reads": 3,
+    "stable_gap_ms": 100,
+    "y_tol": 0.006,
+    "min_conf": 80,
+    "max_down": 0,
+    "keys": ["mouse_left", "down", "escape"],
+    "max_mouse_left": 2,
+    "max_escape": 1,
+    "limits_ms": {"p0": 2000, "p1": 1500, "p2": 5000, "p3": 40000, "p4": 3000, "p5": 8000, "total": 90000, "list_dwell": 45000, "frame_age": 1000, "verify_escape": 3000},
+    "after_click_states": ["loading", "press_continue"]
   }
 }

@@ -8,6 +8,7 @@ import io
 import os
 import shutil
 import subprocess
+from dataclasses import dataclass
 from typing import Any, Callable, Optional, Sequence, Union
 
 import numpy as np
@@ -37,6 +38,36 @@ def _encode_png(image: np.ndarray) -> bytes:
     buf = io.BytesIO()
     Image.fromarray(np.ascontiguousarray(image, dtype=np.uint8)).save(buf, format='PNG')
     return buf.getvalue()
+
+
+@dataclass(frozen=True)
+class Word:
+    """read_words가 돌려주는 낱말 하나. conf는 Tesseract 신뢰도(0~100), 위치는 읽은 그림 안 픽셀."""
+    text: str
+    conf: float
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+
+
+def parse_tsv(text: str) -> list[Word]:
+    """`tesseract ... tsv` 출력을 Word 목록으로. 머리줄·구조 행(conf<0)·빈 글자·깨진 줄은 버린다."""
+    words: list[Word] = []
+    for line in str(text or '').splitlines():
+        cols = line.split('\t', 11)
+        if len(cols) < 12 or cols[0] == 'level':
+            continue
+        try:
+            conf = float(cols[10])
+            left, top, width, height = (float(c) for c in cols[6:10])
+        except ValueError:
+            continue
+        word = cols[11].strip()
+        if conf < 0 or not word:
+            continue
+        words.append(Word(word, conf, left, top, left + width, top + height))
+    return words
 
 
 class TesseractOcr:
@@ -83,6 +114,37 @@ class TesseractOcr:
         if isinstance(out, (bytes, bytearray)):
             out = bytes(out).decode('utf-8', errors='replace')
         return str(out or '').strip()
+
+    def read_words(self, image: np.ndarray, psm: int = 6) -> list[Word]:
+        """낱말·신뢰도·위치를 읽는다(`tesseract stdin stdout --psm N ... tsv`). 위치는 image 안 픽셀.
+
+        빈 결과·시간 초과·0이 아닌 종료 코드·실행 오류는 빈 목록을 주고 errors를 올린다(빈 결과는 오류 아님).
+        preprocess가 참이면 prepare()를 거쳐 읽고 위치는 원래 image 픽셀로 되돌린다.
+        """
+        try:
+            src = np.asarray(image)
+            sent = prepare(src) if self.preprocess else src
+            scale = (sent.shape[1] / src.shape[1]) if sent.shape[1] != src.shape[1] else 1.0
+            png = _encode_png(sent)
+            cmd = [self.exe, 'stdin', 'stdout', '--psm', str(psm), '-l', self.lang, *self.config, 'tsv']
+            done = self._run(cmd, input=png, capture_output=True,
+                             timeout=self.timeout_s, creationflags=_NO_WINDOW)
+        except subprocess.TimeoutExpired:
+            self._fail('timeout')
+            return []
+        except Exception as ex:
+            self._fail(f'{type(ex).__name__}: {ex}')
+            return []
+        if done.returncode != 0:
+            self._fail(f'exit code {done.returncode}')
+            return []
+        out = done.stdout
+        if isinstance(out, (bytes, bytearray)):
+            out = bytes(out).decode('utf-8', errors='replace')
+        words = parse_tsv(str(out or ''))
+        if scale != 1.0:
+            words = [Word(w.text, w.conf, w.x0 / scale, w.y0 / scale, w.x1 / scale, w.y1 / scale) for w in words]
+        return words
 
 
 def prepare(image: np.ndarray, scale: int = 2, invert: Union[bool, str] = 'auto') -> np.ndarray:

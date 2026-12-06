@@ -828,3 +828,214 @@ class LandmarksConfigTest(unittest.TestCase):
             with self.subTest(kind=kind):
                 self.assertIn(kind, EVENT_KINDS)
                 self.assertEqual([k.strip() for k in EVENT_DATA[kind].split(',')], keys)
+
+
+CYBERPUNK_CARD = Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json'
+
+
+class SaveLoadSectionTest(unittest.TestCase):
+    """save_load 절(세이브 불러오기 사전 단계, 계약 save_load_contract.md U3). 절이 없는 카드는 None이고 동작이 그대로다."""
+
+    REQUIRED = ('name_pattern', 'time_regex', 'start_states', 'start_min_conf', 'start_stable_reads', 'entries',
+                'highlight', 'menu_highlight', 'title', 'list', 'stable_reads', 'stable_gap_ms', 'y_tol', 'min_conf', 'max_down',
+                'keys', 'max_mouse_left', 'max_escape', 'limits_ms', 'after_click_states')
+
+    @staticmethod
+    def base():
+        return json.loads(CYBERPUNK_CARD.read_text(encoding='utf-8'))
+
+    def variant(self, mutate):
+        d = self.base()
+        mutate(d['save_load'])
+        return d
+
+    def assertProblem(self, data, text):
+        problems = validate_card(data)
+        self.assertTrue(any(text in p for p in problems), f'{text!r} not in {problems}')
+
+    def test_cyberpunk_card_passes_and_returns_section(self):
+        d = self.base()
+        self.assertEqual(validate_card(d), [])
+        spec = GameCard.from_dict(d).save_load()
+        self.assertEqual(spec['start_states'], ['pause_menu', 'main_menu'])
+        self.assertEqual(spec['keys'], ['mouse_left', 'down', 'escape'])
+        self.assertEqual(spec['max_down'], 0)                  # 사용자 답 전까지 0
+        self.assertEqual((spec['max_mouse_left'], spec['max_escape']), (2, 1))
+        self.assertEqual(spec['after_click_states'], ['loading', 'press_continue'])
+        self.assertIn('초기값', spec['note'])
+        self.assertEqual(spec['menu_highlight']['hsv_lo'], [15, 120, 150])      # 메뉴 칸 강조(노란색), 오프라인 프레임에서 잰 초기값
+        self.assertEqual(spec['menu_highlight']['hsv_hi'], [40, 255, 255])
+        self.assertEqual(spec['menu_highlight']['min_frac'], 0.08)
+        for state in spec['start_states']:
+            self.assertEqual(spec['entries'][state]['text'], 'load game')
+
+    def test_accessor_returns_a_deep_copy(self):
+        card = GameCard.from_dict(self.base())
+        want = card.save_load()
+        card.save_load()['keys'].append('enter')
+        card.save_load()['entries']['pause_menu']['point'][0] = 9
+        card.save_load()['limits_ms']['total'] = 1
+        self.assertEqual(card.save_load(), want)
+
+    def test_absent_section_gives_none(self):
+        self.assertIsNone(GameCard.load(ARENA_CARD).save_load())
+        self.assertIsNone(GameCard.from_dict(copy.deepcopy(VIRTUAL_CARD)).save_load())
+        d = self.base()
+        del d['save_load']
+        self.assertEqual(validate_card(d), [])                 # 절이 없어도 카드는 그대로 올바르다
+        self.assertIsNone(GameCard.from_dict(d).save_load())
+        d['save_load'] = None                                  # null은 없는 것과 같다
+        self.assertEqual(validate_card(d), [])
+        self.assertIsNone(GameCard.from_dict(d).save_load())
+
+    def test_forbidden_keys_are_rejected(self):
+        for key in ('enter', 'x', '3', '9', '0', 'f5', 'mouse_right', 'g', 'p', 'up', 'ctrl'):
+            with self.subTest(key=key):
+                self.assertProblem(self.variant(lambda s: s['keys'].append(key)), 'save_load.keys')
+        self.assertProblem(self.variant(lambda s: s.update(keys=['mouse_left', 'enter'])), 'save_load.keys')
+        self.assertProblem(self.variant(lambda s: s.update(keys=[])), 'save_load.keys')
+        self.assertProblem(self.variant(lambda s: s.update(keys='mouse_left')), 'save_load.keys')
+        self.assertProblem(self.variant(lambda s: s.update(keys=[['down']])), 'save_load.keys')
+        d = self.variant(lambda s: s.update(keys=['escape', 'mouse_left']))       # 부분집합이면 된다
+        self.assertEqual(validate_card(d), [])
+
+    def test_start_states_are_pause_and_main_menu_only(self):
+        for state in ('death', 'gameplay', 'load_list', 'dying', 'quit_confirm', 'loading', 'hub_menu'):
+            with self.subTest(state=state):
+                self.assertProblem(self.variant(lambda s: s['start_states'].append(state)), 'save_load.start_states')
+        self.assertProblem(self.variant(lambda s: s.update(start_states=['death'])), 'save_load.start_states')
+        self.assertProblem(self.variant(lambda s: s.update(start_states=[])), 'save_load.start_states')
+        self.assertProblem(self.variant(lambda s: s.update(start_states='pause_menu')), 'save_load.start_states')
+        for only in (['pause_menu'], ['main_menu']):
+            d = self.variant(lambda s: s.update(start_states=only))
+            self.assertEqual(validate_card(d), [], only)
+
+    def test_start_state_must_be_a_card_state(self):
+        d = self.base()
+        del d['states']['pause_menu']
+        self.assertProblem(d, "save_load.start_states: 'pause_menu'은 states에 없음")
+
+    def test_entry_rules(self):
+        self.assertProblem(self.variant(lambda s: s['entries'].pop('main_menu')), 'save_load.entries: 시작 상태')
+        self.assertProblem(self.variant(lambda s: s['entries'].update(death=dict(s['entries']['pause_menu']))),
+                           'save_load.entries.death')
+        for field in ('point', 'rect', 'text', 'neighbors'):
+            with self.subTest(field=field):
+                self.assertProblem(self.variant(lambda s: s['entries']['pause_menu'].pop(field)),
+                                   f'save_load.entries.pause_menu.{field}')
+
+    def test_max_down_range(self):
+        for bad in (31, 100, -1, 1.5, True, '0', None, [0]):
+            with self.subTest(max_down=bad):
+                self.assertProblem(self.variant(lambda s: s.update(max_down=bad)), 'save_load.max_down')
+        for ok in (0, 1, 30):
+            with self.subTest(max_down=ok):
+                self.assertEqual(validate_card(self.variant(lambda s: s.update(max_down=ok))), [])
+
+    def test_click_and_escape_caps(self):
+        for key, bad in (('max_mouse_left', 3), ('max_mouse_left', -1), ('max_mouse_left', 1.0),
+                         ('max_escape', 2), ('max_escape', -1), ('max_escape', True)):
+            with self.subTest(key=key, value=bad):
+                self.assertProblem(self.variant(lambda s: s.update({key: bad})), f'save_load.{key}')
+        for key, ok in (('max_mouse_left', 1), ('max_mouse_left', 0), ('max_escape', 0)):
+            with self.subTest(key=key, value=ok):
+                self.assertEqual(validate_card(self.variant(lambda s: s.update({key: ok}))), [])
+
+    def test_bad_regex_is_rejected(self):
+        for key in ('name_pattern', 'time_regex'):
+            for bad in ('(', '[a-', '*x', '(?P<n>x)(?P<n>y)'):
+                with self.subTest(key=key, pattern=bad):
+                    self.assertProblem(self.variant(lambda s: s.update({key: bad})), f'save_load.{key}: 정규식')
+            for bad in ('', None, 5, ['x']):
+                with self.subTest(key=key, value=bad):
+                    self.assertProblem(self.variant(lambda s: s.update({key: bad})), f'save_load.{key}')
+
+    def test_coordinates_must_be_ratios(self):
+        cases = (
+            ('save_load.entries.pause_menu.point', lambda s: s['entries']['pause_menu'].update(point=[1.2, 0.5])),
+            ('save_load.entries.main_menu.point', lambda s: s['entries']['main_menu'].update(point=[0.1, -0.01])),
+            ('save_load.entries.pause_menu.point', lambda s: s['entries']['pause_menu'].update(point=[0.1])),
+            ('save_load.entries.pause_menu.rect', lambda s: s['entries']['pause_menu'].update(rect=[0.1, 0.5, 0.17, 1.2])),
+            ('save_load.entries.main_menu.rect', lambda s: s['entries']['main_menu'].update(rect=[0.2, 0.5, 0.1, 0.6])),
+            ('save_load.title.rect', lambda s: s['title'].update(rect=[-0.1, 0.02, 0.5, 0.07])),
+            ('save_load.list.rect', lambda s: s['list'].update(rect=[0.2, 0.2, 1.01, 0.8])),
+            ('save_load.list.neutral_point', lambda s: s['list'].update(neutral_point=[0.06, 2])),
+            ('save_load.list.click_x', lambda s: s['list'].update(click_x=1.5)),
+            ('save_load.list.row_h', lambda s: s['list'].update(row_h=0)),
+            ('save_load.highlight.hsv_hi', lambda s: s['highlight'].update(hsv_hi=[200, 255, 255])),
+            ('save_load.highlight', lambda s: s['highlight'].update(hsv_lo=[100, 80, 30], hsv_hi=[90, 255, 140])),
+            ('save_load.highlight.min_frac', lambda s: s['highlight'].update(min_frac=1.5)),
+            ('save_load.menu_highlight.hsv_hi', lambda s: s['menu_highlight'].update(hsv_hi=[200, 255, 255])),
+            ('save_load.menu_highlight.hsv_lo', lambda s: s['menu_highlight'].update(hsv_lo=[15, 120])),
+            ('save_load.menu_highlight.hsv_lo', lambda s: s['menu_highlight'].update(hsv_lo=[15, 120, 300])),
+            ('save_load.menu_highlight', lambda s: s['menu_highlight'].update(hsv_lo=[50, 120, 150], hsv_hi=[40, 255, 255])),
+            ('save_load.menu_highlight.min_frac', lambda s: s['menu_highlight'].update(min_frac=1.5)),
+            ('save_load.menu_highlight.min_frac', lambda s: s['menu_highlight'].update(min_frac=0)),
+            ('save_load.menu_highlight.min_frac', lambda s: s['menu_highlight'].update(min_frac='0.08')),
+            ('save_load.menu_highlight: 객체', lambda s: s.update(menu_highlight=[15, 40])),
+        )
+        for text, mutate in cases:
+            with self.subTest(text=text):
+                self.assertProblem(self.variant(mutate), text)
+
+    def test_missing_required_keys_are_rejected(self):
+        for key in self.REQUIRED:
+            with self.subTest(key=key):
+                self.assertProblem(self.variant(lambda s: s.pop(key)), f'save_load.{key}')
+        d = self.variant(lambda s: s.pop('note'))              # note만 선택
+        self.assertEqual(validate_card(d), [])
+
+    def test_nested_required_keys_are_rejected(self):
+        cases = (
+            ('save_load.highlight.hsv_lo', lambda s: s['highlight'].pop('hsv_lo')),
+            ('save_load.highlight.min_frac', lambda s: s['highlight'].pop('min_frac')),
+            ('save_load.menu_highlight.hsv_lo', lambda s: s['menu_highlight'].pop('hsv_lo')),
+            ('save_load.menu_highlight.hsv_hi', lambda s: s['menu_highlight'].pop('hsv_hi')),
+            ('save_load.menu_highlight.min_frac', lambda s: s['menu_highlight'].pop('min_frac')),
+            ('save_load.title.rect', lambda s: s['title'].pop('rect')),
+            ('save_load.title.forbid', lambda s: s['title'].pop('forbid')),
+            ('save_load.list.row_h', lambda s: s['list'].pop('row_h')),
+            ('save_load.list.neutral_point', lambda s: s['list'].pop('neutral_point')),
+            ('save_load.limits_ms.frame_age', lambda s: s['limits_ms'].pop('frame_age')),
+            ('save_load.limits_ms.total', lambda s: s['limits_ms'].update(total=0)),
+            ('save_load.limits_ms.p3', lambda s: s['limits_ms'].update(p3=-5)),
+            ('save_load.limits_ms.p0', lambda s: s['limits_ms'].update(p0='2000')),
+        )
+        for text, mutate in cases:
+            with self.subTest(text=text):
+                self.assertProblem(self.variant(mutate), text)
+
+    def test_after_click_states_must_be_card_states(self):
+        self.assertProblem(self.variant(lambda s: s.update(after_click_states=['loading', 'nope'])),
+                           "save_load.after_click_states: 'nope'은 states에 없음")
+        self.assertProblem(self.variant(lambda s: s.update(after_click_states=[])), 'save_load.after_click_states')
+
+    def test_y_offset_is_optional_but_checked(self):
+        d = self.variant(lambda s: s['highlight'].pop('y_offset'))
+        self.assertEqual(validate_card(d), [])
+        self.assertProblem(self.variant(lambda s: s['highlight'].update(y_offset=0.9)), 'save_load.highlight.y_offset')
+
+    def test_garbage_does_not_raise(self):
+        for g in (1, 'x', [], {}, [[]], {'a': []}, True, 3.5):
+            with self.subTest(section=g):
+                d = self.base()
+                d['save_load'] = g
+                self.assertTrue(validate_card(d))
+        for key in self.REQUIRED + ('note',):
+            for g in (None, 1, 'x', [], {}, [[]], {'a': []}, [None], {1: {}}):
+                d = self.base()
+                d['save_load'][key] = g
+                validate_card(d)
+        d = self.base()
+        d['save_load']['entries'] = {'pause_menu': None, 'main_menu': 5, 'death': []}
+        d['save_load']['limits_ms'] = {1: None, 'p0': [], 'x': {}}
+        self.assertTrue(validate_card(d))
+
+    def test_section_does_not_touch_other_sections(self):
+        d = self.base()
+        with_section = validate_card(d)
+        without = copy.deepcopy(d)
+        del without['save_load']
+        self.assertEqual(with_section, validate_card(without))
+        self.assertEqual(GameCard.from_dict(d).transitions(), GameCard.from_dict(without).transitions())
+        self.assertEqual(GameCard.from_dict(d).data['rules'], GameCard.from_dict(without).data['rules'])

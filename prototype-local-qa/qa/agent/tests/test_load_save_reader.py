@@ -1,0 +1,290 @@
+"""세이브 불러오기 reader 래퍼·요청 검사·dry 확인 시험(U5). 게임·Tesseract 없이 가짜 OCR로 돈다.
+시험: python -m unittest agent.tests.test_load_save_reader"""
+import unittest
+
+import numpy as np
+
+from agent.contracts import Frame
+from agent.perception.ocr import Word
+from agent.runtime.load_save import LoadSaveRequest
+from agent.runtime.load_save_reader import SaveListReader, build_reader, build_request, dry_check
+from agent.runtime.session import QA_DIR
+from agent.world.gamecard import GameCard
+
+SPEC = {
+    'name_pattern': r'^ManualSave-\d+$',
+    'time_regex': r'(\d{1,2})/(\d{1,2})/(\d{2}),?\s+(\d{1,2}):(\d{2})\s*([AaPp][Mm])',
+    'start_states': ['pause_menu', 'main_menu'],
+    'start_min_conf': 0.9,
+    'start_stable_reads': 3,
+    'entries': {
+        'pause_menu': {'point': [0.13, 0.515], 'rect': [0.097, 0.5, 0.166, 0.531], 'text': 'load game',
+                       'neighbors': ['save game']},
+        'main_menu': {'point': [0.13, 0.506], 'rect': [0.097, 0.49, 0.166, 0.521], 'text': 'load game',
+                      'neighbors': ['new game']},
+    },
+    'highlight': {'hsv_lo': [80, 80, 30], 'hsv_hi': [110, 255, 140], 'min_frac': 0.15, 'y_offset': -0.025},
+    'menu_highlight': {'hsv_lo': [15, 120, 150], 'hsv_hi': [40, 255, 255], 'min_frac': 0.08},
+    'title': {'rect': [0.473, 0.024, 0.555, 0.066], 'text': 'load game', 'forbid': ['save']},
+    'list': {'rect': [0.197, 0.228, 0.797, 0.835], 'row_h': 0.102, 'click_x': 0.5, 'neutral_point': [0.06, 0.5]},
+}
+
+
+class FakeOcr:
+    """read(image) -> 정해진 글자, read_words(image, psm) -> 정해진 낱말. 받은 그림 크기를 남긴다."""
+
+    def __init__(self, text='', words=()):
+        self.text = text
+        self.words = list(words)
+        self.read_shapes = []
+        self.word_shapes = []
+
+    def read(self, image):
+        self.read_shapes.append(image.shape[:2])
+        return self.text
+
+    def read_words(self, image, psm=6):
+        self.word_shapes.append(image.shape[:2])
+        return list(self.words)
+
+
+def line(name, when, y0, conf=95.0):
+    """이름 낱말 하나와 시각 낱말 세 개가 한 줄(y0~y0+20)에 있는 낱말들(목록 잘라낸 그림 기준 픽셀)."""
+    x = 100
+    out = [Word(name, conf, x, y0, x + 100, y0 + 20)]
+    for i, text in enumerate(when.split()):
+        out.append(Word(text, 90.0, 300 + 70 * i, y0, 360 + 70 * i, y0 + 20))
+    return out
+
+
+def blank():
+    return np.zeros((720, 1280, 3), dtype=np.uint8)
+
+
+def paint_highlight(frame, y0, y1):
+    """청록 어두운 띠(카드 highlight 범위 안): RGB (0, 90, 90) = HSV (90, 255, 90)."""
+    frame[y0:y1, 252:1020] = (0, 90, 90)
+    return frame
+
+
+WORDS = (line('ManualSave-21', '12/4/26, 12:22 PM', 100) + line('ManualSave-27', '12/4/26, 12:30 PM', 200)
+         + line('AutoSave-7', '12/4/26, 12:16 PM', 300) + [Word('Latest', 90.0, 100, 20, 160, 40),
+                                                            Word('save', 90.0, 170, 20, 220, 40)])
+
+
+class ReaderRowsTest(unittest.TestCase):
+    def test_rows_are_parsed_from_the_list_crop_and_non_matching_lines_are_dropped(self):
+        ocr = FakeOcr(words=WORDS)
+        rows, hl = SaveListReader(SPEC, ocr).rows(blank())
+        self.assertEqual([r.name for r in rows], ['ManualSave-21', 'ManualSave-27'])   # AutoSave·그룹 머리는 name_pattern 밖
+        self.assertEqual(rows[0].when, (2026, 12, 4, 12, 22))
+        self.assertEqual(rows[1].when, (2026, 12, 4, 12, 30))
+        self.assertAlmostEqual(rows[1].y, (164 + 210) / 720, places=3)
+        self.assertEqual(ocr.word_shapes, [(437, 768)])        # list.rect 크기로 잘라 읽는다
+        self.assertIsNone(hl)                                  # 칠하지 않았으니 강조 행 없음
+
+    def test_highlighted_row_is_the_same_object_in_the_rows_list(self):
+        ocr = FakeOcr(words=WORDS)
+        frame = paint_highlight(blank(), 300, 420)             # 두 번째 행의 띠(y 319~393)를 덮는다
+        rows, hl = SaveListReader(SPEC, ocr).rows(frame)
+        self.assertEqual(len(rows), 2)
+        self.assertIs(hl, rows[1])                              # == 가 아니라 같은 객체여야 한다
+        self.assertEqual(hl.name, 'ManualSave-27')
+
+    def test_highlight_spec_takes_y_offset_from_the_card_highlight(self):
+        ocr = FakeOcr(words=WORDS)
+        # 첫 행의 띠는 y_offset -0.025를 반영하면 y 219~293이다(반영 안 하면 237~311). 윗부분 219~245만 칠한다:
+        # 반영하면 띠의 35%(기준 15% 이상), 반영 안 하면 11%(기준 미만)다
+        frame = paint_highlight(blank(), 219, 245)
+        rows, hl = SaveListReader(SPEC, ocr).rows(frame)
+        self.assertIs(hl, rows[0])
+        no_offset = {**SPEC, 'highlight': {**SPEC['highlight'], 'y_offset': 0.0}}
+        _rows, hl2 = SaveListReader(no_offset, FakeOcr(words=WORDS)).rows(frame)
+        self.assertIsNone(hl2)
+
+    def test_empty_ocr_gives_no_rows(self):
+        rows, hl = SaveListReader(SPEC, FakeOcr()).rows(blank())
+        self.assertEqual((rows, hl), ([], None))
+
+    def test_empty_list_rect_does_not_read(self):
+        spec = {**SPEC, 'list': {**SPEC['list'], 'rect': [0.5, 0.5, 0.5, 0.5]}}
+        ocr = FakeOcr(words=WORDS)
+        self.assertEqual(SaveListReader(spec, ocr).rows(blank()), ([], None))
+        self.assertEqual(ocr.word_shapes, [])
+
+
+class ReaderMenuTitleTest(unittest.TestCase):
+    def test_menu_reads_the_entry_rect_and_returns_the_highlight_ratio(self):
+        ocr = FakeOcr(text='LOAD GAME')
+        text, hl = SaveListReader(SPEC, ocr).menu(blank(), 'pause_menu')
+        self.assertEqual(text, 'LOAD GAME')
+        self.assertEqual(hl, 0.0)                              # 검은 그림: 노란 화소가 없다(None이 아니라 잰 값)
+        self.assertEqual(ocr.read_shapes, [(22, 88)])
+
+    def test_menu_highlight_ratio_is_high_for_a_yellow_cell_and_zero_for_a_black_one(self):
+        yellow = (255, 220, 0)                                 # RGB, HSV (26, 255, 255): menu_highlight 범위 안
+        lit = blank()
+        lit[360:382, 124:212] = yellow                         # pause_menu 칸 사각형(x 124~212, y 360~382) 전체
+        half = blank()
+        half[360:382, 124:168] = yellow                        # 칸의 왼쪽 절반
+        elsewhere = blank()
+        elsewhere[0:200, 600:900] = yellow                     # 칸 밖에만 노랗다
+        reader = SaveListReader(SPEC, FakeOcr(text='LOAD GAME'))
+        self.assertAlmostEqual(reader.menu(lit, 'pause_menu')[1], 1.0)
+        self.assertAlmostEqual(reader.menu(half, 'pause_menu')[1], 0.5)
+        self.assertEqual(reader.menu(blank(), 'pause_menu')[1], 0.0)
+        self.assertEqual(reader.menu(elsewhere, 'pause_menu')[1], 0.0)
+        self.assertGreaterEqual(reader.menu(half, 'pause_menu')[1], SPEC['menu_highlight']['min_frac'])
+
+    def test_menu_highlight_ignores_colors_outside_the_card_range(self):
+        cyan = blank()
+        cyan[360:382, 124:212] = (0, 90, 90)                   # 행 강조 색(청록)은 메뉴 칸 강조가 아니다
+        white = blank()
+        white[360:382, 124:212] = (255, 255, 255)              # 글자 흰색(S 0)도 아니다
+        reader = SaveListReader(SPEC, FakeOcr(text='LOAD GAME'))
+        self.assertEqual(reader.menu(cyan, 'pause_menu')[1], 0.0)
+        self.assertEqual(reader.menu(white, 'pause_menu')[1], 0.0)
+
+    def test_menu_highlight_uses_the_rect_of_the_given_state(self):
+        main = blank()
+        main[353:375, 124:212] = (255, 220, 0)                 # main_menu 칸(y 353~375)을 칠한다
+        main[360:375, 124:212] = (0, 0, 0)                     # pause_menu 칸(y 360~382)과 겹치는 부분은 지운다
+        reader = SaveListReader(SPEC, FakeOcr(text='LOAD GAME'))
+        self.assertGreater(reader.menu(main, 'main_menu')[1], 0.0)
+        self.assertEqual(reader.menu(main, 'pause_menu')[1], 0.0)
+
+    def test_menu_uses_the_entry_of_the_given_state(self):
+        ocr = FakeOcr(text='x')
+        SaveListReader(SPEC, ocr).menu(blank(), 'main_menu')
+        self.assertEqual(ocr.read_shapes, [(22, 88)])          # main_menu rect: y 0.49~0.521 = 352.8~375.1 -> 353~375
+
+    def test_menu_of_unknown_state_reads_nothing(self):
+        ocr = FakeOcr(text='LOAD GAME')
+        self.assertEqual(SaveListReader(SPEC, ocr).menu(blank(), 'gameplay'), ('', None))
+        self.assertEqual(ocr.read_shapes, [])
+
+    def test_title_reads_the_title_rect(self):
+        ocr = FakeOcr(text='LOAD GAME')
+        self.assertEqual(SaveListReader(SPEC, ocr).title(blank()), 'LOAD GAME')
+        self.assertEqual(ocr.read_shapes, [(31, 105)])
+
+    def test_real_card_spec_has_the_keys_the_reader_reads(self):
+        spec = GameCard.load(QA_DIR / 'games' / 'cyberpunk2077' / 'gamecard.json').save_load()
+        reader = SaveListReader(spec, FakeOcr(text='LOAD GAME', words=WORDS))
+        self.assertEqual(reader.rows(blank())[0][0].name, 'ManualSave-21')
+        self.assertEqual(reader.title(blank()), 'LOAD GAME')
+        for state in spec['start_states']:
+            self.assertEqual(reader.menu(blank(), state), ('LOAD GAME', 0.0))
+        self.assertEqual(spec['menu_highlight']['min_frac'], 0.08)
+
+    def test_build_reader_uses_the_injected_ocr(self):
+        ocr = FakeOcr(text='t')
+        reader = build_reader(None, SPEC, ocr)                 # ocr를 주면 카드는 안 본다
+        self.assertEqual(reader.title(blank()), 't')
+
+
+class BuildRequestTest(unittest.TestCase):
+    def test_valid_request_from_iso_and_screen_formats(self):
+        a = build_request(SPEC, 'ManualSave-3', '2026-12-06 14:05')
+        b = build_request(SPEC, 'ManualSave-3', '12/6/26, 2:05 PM', True)
+        self.assertEqual(a, LoadSaveRequest('ManualSave-3', (2026, 12, 6, 14, 5), False))
+        self.assertEqual(b, LoadSaveRequest('ManualSave-3', (2026, 12, 6, 14, 5), True))
+
+    def test_each_bad_input_is_a_value_error(self):
+        cases = [(SPEC, 'ManualSave-3', None), (SPEC, None, '2026-12-06 14:05'), (SPEC, '', '2026-12-06 14:05'),
+                 (SPEC, None, None), (SPEC, 'AutoSave-7', '2026-12-06 14:05'),
+                 (SPEC, 'ManualSave-3\n', '2026-12-06 14:05'), (SPEC, 'ManualSave-x', '2026-12-06 14:05'),
+                 (SPEC, 'ManualSave-3', 'tomorrow'), (SPEC, 'ManualSave-3', '2026-13-40 99:99'),
+                 (None, 'ManualSave-3', '2026-12-06 14:05')]
+        for spec, name, when in cases:
+            with self.subTest(name=name, when=when, spec=spec is not None):
+                with self.assertRaises(ValueError):
+                    build_request(spec, name, when)
+
+
+class FakeClock:
+    """부를 때마다 step_ns씩 흐르는 시계. 시험이 실제 시간을 기다리지 않는다."""
+
+    def __init__(self, step_ms=50):
+        self.t = 0
+        self.step = step_ms * 1_000_000
+
+    def __call__(self):
+        self.t += self.step
+        return self.t
+
+
+class FakeSource:
+    def __init__(self, clock, image=None, frames=True):
+        self.clock = clock
+        self.image = blank()[:72, :128] if image is None else image
+        self.frames = frames
+        self.n = 0
+
+    def latest(self):
+        if not self.frames:
+            return None
+        self.n += 1
+        return Frame(self.n, self.clock(), self.image)
+
+
+class MenuReader:
+    def __init__(self, text='LOAD GAME'):
+        self.text = text
+        self.calls = []
+
+    def menu(self, image, state):
+        self.calls.append(state)
+        return self.text, None
+
+
+class DryCheckTest(unittest.TestCase):
+    REQ = LoadSaveRequest('ManualSave-3', (2026, 12, 6, 14, 5))
+
+    def run_dry(self, classify, reader=None, frames=True, stop=lambda: False):
+        clock = FakeClock()
+        events = []
+        reader = reader or MenuReader()
+        result = dry_check(SPEC, self.REQ, source=FakeSource(clock, frames=frames), classify=classify,
+                           reader=reader, emit=lambda kind, data: events.append((kind, data)), clock=clock,
+                           sleep=lambda s: None, stop=stop)
+        return result, events, reader
+
+    def test_verified_with_no_input_when_start_state_and_entry_text_match(self):
+        result, events, reader = self.run_dry(lambda image: ('pause_menu', 0.95))
+        self.assertEqual((result.result, result.reason, result.phase), ('verified', 'dry_input', 'p1'))
+        self.assertEqual(result.start_state, 'pause_menu')
+        self.assertEqual(sum(result.counts.values()), 0)
+        self.assertEqual(result.read['menu_text'], 'LOAD GAME')
+        self.assertEqual(reader.calls, ['pause_menu'])
+        self.assertEqual([k for k, _ in events], ['load_save_step', 'load_save_end'])
+        self.assertEqual(events[0][1]['action'], 'begin')
+        self.assertTrue(events[0][1]['detail']['dry_input'])
+        self.assertEqual(events[1][1]['counts'], result.counts)
+
+    def test_start_state_outside_the_card_list_fails_without_reading_the_menu(self):
+        result, _, reader = self.run_dry(lambda image: ('gameplay', 0.99))
+        self.assertEqual((result.result, result.reason), ('failed', 'start_state_not_allowed'))
+        self.assertEqual(reader.calls, [])
+        self.assertEqual(sum(result.counts.values()), 0)
+
+    def test_wrong_entry_text_fails(self):
+        result, _, _ = self.run_dry(lambda image: ('pause_menu', 0.95), MenuReader('SAVE GAME'))
+        self.assertEqual((result.result, result.reason), ('failed', 'menu_entry_not_confirmed'))
+
+    def test_low_confidence_never_stabilizes(self):
+        result, _, reader = self.run_dry(lambda image: ('pause_menu', 0.5))
+        self.assertEqual((result.result, result.reason), ('failed', 'start_state_unstable'))
+        self.assertEqual(reader.calls, [])
+
+    def test_no_frames_is_frame_stale(self):
+        result, _, _ = self.run_dry(lambda image: ('pause_menu', 0.95), frames=False)
+        self.assertEqual((result.result, result.reason), ('failed', 'frame_stale'))
+
+    def test_stop_is_stopped(self):
+        result, _, _ = self.run_dry(lambda image: ('pause_menu', 0.95), stop=lambda: True)
+        self.assertEqual((result.result, result.reason), ('stopped', 'stop'))
+
+
+if __name__ == '__main__':
+    unittest.main()

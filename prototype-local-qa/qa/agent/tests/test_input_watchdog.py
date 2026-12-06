@@ -2,6 +2,7 @@ import json
 import unittest
 from pathlib import Path
 
+from agent.contracts import EVENT_DATA, EVENT_KINDS
 from agent.spikes.input_watchdog import GAMEPLAY_BELIEFS, Watch
 
 
@@ -320,6 +321,194 @@ class HolocallTest(unittest.TestCase):
         card = json.loads((Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json')
                           .read_text(encoding='utf-8'))
         self.assertEqual(set(GAMEPLAY_BELIEFS), {k for k, v in card['states'].items() if v.get('class') == 'gameplay'})
+
+
+def ls_begin(sec):
+    return ev(sec, 'load_save_step', phase='P0', action='begin', detail='')
+
+
+def ls_end(sec, result='loaded'):
+    return ev(sec, 'load_save_end', result=result, reason='', phase='P5', matched=None, counts={}, elapsed_ms=1)
+
+
+def ls(sec, key, kind='tap'):
+    return intent(sec, key, kind, 'load_save')
+
+
+def ls_point(sec, kind='point'):
+    return ev(sec, 'intent', kind=kind, key=None, x=0.13, y=0.5, dx=0, dy=0, ms=0, tag='load_save')
+
+
+def opened(watch=None):
+    w = watch or Watch()
+    assert feed(w, ls_begin(0.1)) is None
+    return w
+
+
+class LoadSaveContractTest(unittest.TestCase):
+    def test_events_registered_in_both_tables(self):
+        for kind, keys in (('load_save_step', 'phase, action, detail'),
+                           ('load_save_end', 'result, reason, phase, matched, counts, elapsed_ms')):
+            self.assertIn(kind, EVENT_KINDS)
+            self.assertEqual(EVENT_DATA[kind], keys)
+        self.assertEqual(set(EVENT_DATA), set(EVENT_KINDS))
+
+
+class LoadSaveWindowTest(unittest.TestCase):
+    def test_allowed_sequence_inside_window(self):
+        w = opened()
+        self.assertIsNone(feed(w, ls_point(1), ls_point(1.1, 'move'), ls_point(1.5, 'move'), ls(2, 'mouse_left'),
+                               ls_point(3), ls(4, 'down'), ls(4.2, 'down'), ls(5, 'mouse_left'), ls(6, 'escape'),
+                               ls_end(7)))
+        self.assertFalse(w.load_save_open)
+
+    def test_not_in_combat_needed(self):
+        self.assertIsNone(feed(opened(), ls(1, 'mouse_left')))
+        self.assertIsNone(feed(opened(fighting()), ls(2, 'mouse_left')))
+
+    def test_release_of_allowed_key_is_not_counted(self):
+        self.assertIsNone(feed(opened(), ls(1, 'mouse_left'), ls(1.1, 'mouse_left', 'release'), ls(2, 'mouse_left'),
+                               ls(2.1, 'mouse_left', 'release')))
+
+    def test_click_input_sent_inside_window_passes(self):
+        self.assertIsNone(feed(opened(), ls(1, 'mouse_left'), lmb(1, True, 'load_save'), lmb(1.08, False, 'load_save'),
+                               ev(5, 'frame')))
+
+    def test_intent_before_begin_violates(self):
+        for e in (ls(1, 'mouse_left'), ls(1, 'escape'), ls(1, 'down'), ls_point(1), ls_point(1, 'move')):
+            self.assertIsNotNone(feed(Watch(), e), e)
+            self.assertIsNotNone(feed(fighting(), e), e)
+
+    def test_intent_after_end_violates(self):
+        w = opened()
+        self.assertIsNone(feed(w, ls(1, 'mouse_left'), ls_end(2)))
+        self.assertIsNotNone(feed(w, ls(3, 'mouse_left')))
+        self.assertIsNotNone(feed(w, ls_point(4)))
+
+    def test_keys_outside_the_closed_list_violate(self):
+        for key in ('x', '3', '9', '0', 'enter', 'f5', '1', 'c', 'q', 'ctrl', 'mouse_right', 'w'):
+            self.assertIsNotNone(feed(opened(), ls(1, key)), key)
+            self.assertIsNotNone(feed(opened(fighting()), ls(1, key)), key)
+            self.assertIsNotNone(feed(opened(), ls(1, key, 'release')), key)
+
+    def test_other_kinds_violate(self):
+        self.assertIsNotNone(feed(opened(), ev(1, 'intent', kind='release_all', key=None, tag='load_save')))
+
+    def test_limit_mouse_left_two(self):
+        w = opened()
+        self.assertIsNone(feed(w, ls(1, 'mouse_left'), ls(2, 'mouse_left')))
+        self.assertIsNotNone(feed(w, ls(3, 'mouse_left')))
+
+    def test_limit_escape_one(self):
+        w = opened()
+        self.assertIsNone(feed(w, ls(1, 'escape')))
+        self.assertIsNotNone(feed(w, ls(2, 'escape')))
+
+    def test_limit_down_thirty(self):
+        w = opened()
+        self.assertIsNone(feed(w, *[ls(1 + i * 0.1, 'down') for i in range(30)]))
+        self.assertIsNotNone(feed(w, ls(5, 'down')))
+
+    def test_limits_are_per_key_and_hold_counts(self):
+        self.assertIsNone(feed(opened(), ls(1, 'mouse_left'), ls(2, 'mouse_left'), ls(3, 'escape'), ls(4, 'down')))
+        self.assertIsNotNone(feed(opened(), ls(1, 'mouse_left', 'hold'), ls(2, 'mouse_left', 'tap'), ls(3, 'mouse_left')))
+
+    def test_second_window_after_end_violates_once_per_session(self):
+        w = opened()
+        self.assertIsNone(feed(w, ls(1, 'mouse_left'), ls(2, 'mouse_left'), ls_end(3)))
+        self.assertIn('세션당 1회', feed(w, ls_begin(4)))
+        self.assertFalse(w.load_save_open)                                        # 두 번째 창은 열리지 않는다
+        self.assertIsNotNone(feed(w, ls(5, 'mouse_left')))
+
+    def test_second_window_violates_even_after_a_window_with_no_inputs(self):
+        w = opened()
+        self.assertIsNone(feed(w, ls_end(1)))
+        self.assertIsNotNone(feed(w, ls_begin(2)))
+
+    def test_end_without_begin_does_not_use_up_the_one_window(self):
+        w = Watch()
+        self.assertIsNone(feed(w, ls_end(0.5), ls_begin(1), ls(2, 'mouse_left'), ls_end(3)))
+        self.assertIsNotNone(feed(w, ls_begin(4)))
+
+    def test_second_begin_in_open_window_does_not_reset_counts(self):
+        w = opened()
+        self.assertIsNone(feed(w, ls(1, 'mouse_left'), ls(2, 'mouse_left'), ls_begin(3)))
+        self.assertIsNotNone(feed(w, ls(4, 'mouse_left')))
+
+    def test_non_begin_step_does_not_open(self):
+        w = Watch()
+        self.assertIsNone(feed(w, ev(1, 'load_save_step', phase='P1', action='click', detail='')))
+        self.assertIsNotNone(feed(w, ls(2, 'mouse_left')))
+
+    def test_end_without_begin_is_ignored(self):
+        w = Watch()
+        self.assertIsNone(feed(w, ls_end(1)))
+        self.assertFalse(w.load_save_open)
+        self.assertIsNotNone(feed(w, ls(2, 'mouse_left')))
+
+    def test_window_left_open_stays_valid_until_the_end(self):
+        w = opened()
+        self.assertIsNone(feed(w, ls(1, 'mouse_left'), ev(60, 'frame'), ls(100, 'mouse_left')))
+        self.assertTrue(w.load_save_open)
+        self.assertIsNotNone(feed(w, ls(101, 'mouse_left')))
+        self.assertIsNone(feed(opened(), ev(5, 'session_end')))
+
+    def test_window_does_not_loosen_other_tags(self):
+        w = opened()
+        self.assertIsNotNone(feed(w, intent(1, 'down')))                          # 태그 없는 down
+        self.assertIsNotNone(feed(opened(), intent(1, 'down', tag='macro')))
+        self.assertIsNotNone(feed(opened(), intent(1, 'x')))
+        self.assertIsNotNone(feed(opened(), intent(1, 'mouse_left', tag='fire')))      # 전투 밖 발사
+        self.assertIsNotNone(feed(opened(), intent(1, 'enter', tag='macro')))
+
+
+class NoWindowUnchangedTest(unittest.TestCase):
+    """창이 한 번도 없으면 변경 전과 같은 입력이 같은 결과를 낸다(load_save_end만 있는 timeline도 같다)."""
+
+    def timelines(self):
+        return [
+            [intent(1, 'down')],
+            [intent(1, 'down', tag='macro')],
+            [intent(1, 'escape', tag='macro'), intent(2, 'mouse_left', tag='macro')],
+            [intent(1, 'enter', tag='macro')],
+            [intent(1, 'mouse_left', tag='fire')],
+            [intent(1, 'x')],
+            [ev(0, 'belief_change', **{'from': 'unknown', 'to': 'gameplay'}), ev(1, 'combat_start'), intent(2, 'x'),
+             intent(3, 'c'), intent(4, 'mouse_left', tag='fire'), intent(5, 'w', 'hold')],
+            [ev(0, 'belief_change', **{'from': 'unknown', 'to': 'gameplay'}), intent(1, 'c', tag='crouch')],
+            [ev(1, 'belief_change', **{'from': 'dying', 'to': 'gameplay'})],
+            [ev(1, 'intent', kind='point', key=None, x=0.1, y=0.1, tag='macro'), intent(2, 'escape')],
+        ]
+
+    def run_all(self, prefix):
+        out = []
+        for events in self.timelines():
+            w = Watch()
+            why = feed(w, *prefix, *events)
+            out.append((why, w.summary(), w.combat, w.belief))
+        return out
+
+    def test_same_results_with_and_without_a_stray_end(self):
+        self.assertEqual(self.run_all([]), self.run_all([ls_end(0.01)]))
+
+    def test_pinned_results(self):
+        results = [r[0] for r in self.run_all([])]
+        self.assertEqual(results[0], "허용 목록에 없는 키 intent {'key': 'down', 'kind': 'tap', 'tag': ''}")
+        self.assertEqual(results[1], "허용 목록에 없는 키 intent {'key': 'down', 'kind': 'tap', 'tag': 'macro'}")
+        self.assertIsNone(results[2])
+        self.assertIsNotNone(results[3])
+        self.assertIsNotNone(results[4])
+        self.assertIsNotNone(results[5])
+        self.assertIsNone(results[6])           # 전투 중 x·c·발사·w는 모두 허용
+        self.assertIsNone(results[7])
+        self.assertIsNotNone(results[8])
+        self.assertIsNone(results[9])
+
+    def test_state_untouched_without_window(self):
+        w = fighting()
+        feed(w, intent(2, 'x'))
+        self.assertFalse(w.load_save_open)
+        self.assertEqual(w.load_save_counts, {'mouse_left': 0, 'escape': 0, 'down': 0})
 
 
 if __name__ == '__main__':

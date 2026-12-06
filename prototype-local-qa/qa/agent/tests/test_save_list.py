@@ -1,0 +1,330 @@
+"""perception.save_list 단위 시험. 합성 그림과 가짜 OCR 대역만 쓴다(실제 프레임·Tesseract 없음).
+시험: python -m unittest agent.tests.test_save_list"""
+import unittest
+
+import numpy as np
+
+from agent.perception import save_list as S
+from agent.perception.ocr import Word
+from agent.perception.save_list import Row
+
+TEAL = (0, 200, 200)          # RGB -> HSV (90, 255, 200)
+HSV_LO = [80, 100, 100]
+HSV_HI = [100, 255, 255]
+TIME_RE = r'(\d{1,2})/(\d{1,2})/(\d{2}),?\s+(\d{1,2}):(\d{2})\s*([AaPp][Mm])'
+NAME_PAT = r'^(AutoSave|ManualSave|QuickSave)-\d+$'
+
+
+class FakeOcr:
+    """read(image)가 정해진 글자를 돌려주는 대역. 받은 그림 모양을 적어 둔다."""
+
+    def __init__(self, text=''):
+        self.text = text
+        self.shapes = []
+
+    def read(self, image):
+        self.shapes.append(image.shape)
+        return self.text
+
+
+def frame(h=100, w=200):
+    return np.zeros((h, w, 3), dtype=np.uint8)
+
+
+def W(text, conf, x0, y0, x1=None, y1=None):
+    return Word(text, conf, x0, y0, x0 + 40 if x1 is None else x1, y0 + 14 if y1 is None else y1)
+
+
+class TestCropAndRead(unittest.TestCase):
+    def test_crop_uses_ratios(self):
+        img = frame()
+        img[25, 25] = (7, 7, 7)
+        part = S.crop(img, [0.1, 0.2, 0.5, 0.6])
+        self.assertEqual(part.shape, (40, 80, 3))
+        self.assertEqual(int(part[5, 5, 0]), 7)
+
+    def test_crop_clamps_and_empty(self):
+        img = frame()
+        self.assertEqual(S.crop(img, [-0.5, -0.5, 2.0, 2.0]).shape, (100, 200, 3))
+        self.assertEqual(S.crop(img, [0.5, 0.5, 0.5, 0.9]).size, 0)
+        self.assertEqual(S.crop(img, [0.6, 0.1, 0.4, 0.9]).size, 0)
+        self.assertEqual(S.crop(img, [1.2, 1.2, 1.5, 1.5]).size, 0)
+
+    def test_title_text_reads_cropped_region(self):
+        ocr = FakeOcr('LOAD GAME')
+        self.assertEqual(S.title_text(frame(), [0.25, 0.0, 0.75, 0.1], ocr), 'LOAD GAME')
+        self.assertEqual(ocr.shapes, [(10, 100, 3)])
+
+    def test_title_text_empty_region_does_not_read(self):
+        ocr = FakeOcr('x')
+        self.assertEqual(S.title_text(frame(), [0.5, 0.5, 0.5, 0.5], ocr), '')
+        self.assertEqual(ocr.shapes, [])
+
+    def test_item_text_centers_on_point(self):
+        ocr = FakeOcr('load game')
+        self.assertEqual(S.item_text(frame(), [0.5, 0.5], [0.2, 0.1], ocr), 'load game')
+        self.assertEqual(ocr.shapes, [(10, 40, 3)])
+
+    def test_item_text_near_edge_is_clipped(self):
+        ocr = FakeOcr('a')
+        S.item_text(frame(), [0.0, 0.5], [0.2, 0.1], ocr)
+        self.assertEqual(ocr.shapes, [(10, 20, 3)])
+
+
+class TestHsvFrac(unittest.TestCase):
+    def setUp(self):
+        self.img = frame(100, 100)
+        self.img[20:40, :] = TEAL
+
+    def test_fraction_of_rect(self):
+        self.assertAlmostEqual(S.hsv_frac(self.img, [0, 0, 1, 1], HSV_LO, HSV_HI), 0.2)
+        self.assertAlmostEqual(S.hsv_frac(self.img, [0, 0.2, 1, 0.4], HSV_LO, HSV_HI), 1.0)
+        self.assertAlmostEqual(S.hsv_frac(self.img, [0, 0.5, 1, 1.0], HSV_LO, HSV_HI), 0.0)
+
+    def test_other_hue_is_not_counted(self):
+        red = frame(100, 100)
+        red[:, :] = (200, 0, 0)
+        self.assertEqual(S.hsv_frac(red, [0, 0, 1, 1], HSV_LO, HSV_HI), 0.0)
+
+    def test_empty_rect_is_zero(self):
+        self.assertEqual(S.hsv_frac(self.img, [0.5, 0.5, 0.5, 0.5], HSV_LO, HSV_HI), 0.0)
+
+
+class TestParseWhen(unittest.TestCase):
+    def test_pm_screen_format(self):
+        self.assertEqual(S.parse_when('12/4/26, 12:22 PM', TIME_RE), (2026, 12, 4, 12, 22))
+
+    def test_noon_and_midnight(self):
+        self.assertEqual(S.parse_when('12/4/26, 12:05 AM', TIME_RE), (2026, 12, 4, 0, 5))
+        self.assertEqual(S.parse_when('12/4/26, 12:00 PM', TIME_RE), (2026, 12, 4, 12, 0))
+
+    def test_afternoon_hour_is_24h(self):
+        self.assertEqual(S.parse_when('12/3/26, 6:04 PM', TIME_RE), (2026, 12, 3, 18, 4))
+        self.assertEqual(S.parse_when('1/9/27, 1:07 AM', TIME_RE), (2027, 1, 9, 1, 7))
+
+    def test_found_inside_longer_text(self):
+        self.assertEqual(S.parse_when('Latest save 12/4/26, 12:22 AM', TIME_RE), (2026, 12, 4, 0, 22))
+
+    def test_unreadable_is_none(self):
+        self.assertIsNone(S.parse_when('', TIME_RE))
+        self.assertIsNone(S.parse_when('garbled', TIME_RE))
+        self.assertIsNone(S.parse_when('12/4/26', TIME_RE))
+        self.assertIsNone(S.parse_when(None, TIME_RE))
+
+    def test_impossible_values_are_none(self):
+        self.assertIsNone(S.parse_when('13/4/26, 12:22 PM', TIME_RE))
+        self.assertIsNone(S.parse_when('2/30/26, 12:22 PM', TIME_RE))
+        self.assertIsNone(S.parse_when('12/4/26, 13:22 PM', TIME_RE))
+        self.assertIsNone(S.parse_when('12/4/26, 0:22 PM', TIME_RE))
+        self.assertIsNone(S.parse_when('12/4/26, 12:60 PM', TIME_RE))
+
+    def test_regex_without_enough_groups_is_none(self):
+        self.assertIsNone(S.parse_when('12/4/26', r'\d+/\d+/\d+'))
+
+
+class TestParseCliWhen(unittest.TestCase):
+    def test_iso_24h(self):
+        self.assertEqual(S.parse_cli_when('2026-12-04 12:22'), (2026, 12, 4, 12, 22))
+        self.assertEqual(S.parse_cli_when('2026-12-04 00:05'), (2026, 12, 4, 0, 5))
+        self.assertEqual(S.parse_cli_when('  2026-12-04 18:04 '), (2026, 12, 4, 18, 4))
+
+    def test_screen_format(self):
+        self.assertEqual(S.parse_cli_when('12/4/26, 12:22 PM'), (2026, 12, 4, 12, 22))
+        self.assertEqual(S.parse_cli_when('12/4/26, 12:22 AM'), (2026, 12, 4, 0, 22))
+        self.assertEqual(S.parse_cli_when('12/3/26, 6:04 PM'), (2026, 12, 3, 18, 4))
+
+    def test_errors(self):
+        for bad in ['', 'garbled', '2026-12-04', '2026-12-04 24:00', '2026-13-01 10:00', '2026-02-30 10:00',
+                    '2026-12-04 10:60', '12/4/26, 13:00 PM', '12/4/26', 'x 12/4/26, 12:22 PM', None]:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    S.parse_cli_when(bad)
+
+
+class TestParseRows(unittest.TestCase):
+    SHAPE = (720, 1280, 3)
+    RECT = [0.19, 0.2, 0.81, 0.87]          # 위쪽 y 144px
+
+    def words(self):
+        return [
+            # 그룹 머리: 이름 낱말이 없으니 제외
+            W('Latest', 90, 400, 0), W('save', 90, 450, 0), W('12/4/26,', 90, 500, 0),
+            W('12:22', 90, 560, 0), W('AM', 90, 620, 0),
+            # 행 1: 시각 낱말이 이름보다 1px 위에 있어도 같은 줄
+            W('Coastview', 80, 100, 71), W('Level', 30, 200, 71), W('19', 30, 250, 71),
+            W('AutoSave-9', 95, 560, 71), W('12/4/26,', 91, 640, 69), W('12:22', 85, 700, 69),
+            W('AM', 93, 760, 69),
+            # 행 2
+            W('AutoSave-8', 97, 560, 143), W('12/4/26,', 96, 640, 143), W('12:17', 94, 700, 143),
+            W('AM', 90, 760, 143),
+            # 행 3: 시각을 못 읽음
+            W('ManualSave-21', 88, 540, 216), W('xx', 40, 700, 216),
+        ]
+
+    def parse(self, words=None, pattern=NAME_PAT):
+        words = self.words() if words is None else words
+        return S.parse_rows(words, self.RECT, self.SHAPE, pattern, TIME_RE)
+
+    def test_rows_in_order_without_group_header(self):
+        rows = self.parse()
+        self.assertEqual([r.name for r in rows], ['AutoSave-9', 'AutoSave-8', 'ManualSave-21'])
+
+    def test_input_order_does_not_matter(self):
+        words = self.words()
+        rows = self.parse(list(reversed(words)))
+        self.assertEqual(rows, self.parse(words))
+
+    def test_when_and_conf(self):
+        a, b, c = self.parse()
+        self.assertEqual(a.when, (2026, 12, 4, 0, 22))
+        self.assertEqual(a.name_conf, 95)
+        self.assertEqual(a.time_conf, 85)           # 시각에 걸친 낱말(91·85·93)의 최솟값. Level·19(30)는 아님
+        self.assertEqual(b.when, (2026, 12, 4, 0, 17))
+        self.assertEqual(b.time_conf, 90)
+        self.assertEqual((c.when, c.time_conf, c.name_conf), (None, 0.0, 88))
+
+    def test_y_is_row_center_ratio_of_frame(self):
+        a, b, _c = self.parse()
+        self.assertAlmostEqual(a.y, (144 + (69 + 85) / 2) / 720)
+        self.assertAlmostEqual(b.y, (144 + (143 + 157) / 2) / 720)
+
+    def test_name_pattern_filters_tokens(self):
+        rows = self.parse(pattern=r'^ManualSave-\d+$')
+        self.assertEqual([r.name for r in rows], ['ManualSave-21'])
+
+    def test_name_token_is_stripped(self):
+        rows = self.parse([W(' ManualSave-21 ', 90, 540, 10), W('12/4/26,', 90, 640, 10),
+                           W('12:22', 90, 700, 10), W('PM', 90, 760, 10)], pattern=r'^ManualSave-\d+$')
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].name, 'ManualSave-21')
+        self.assertEqual(rows[0].when, (2026, 12, 4, 12, 22))
+
+    def test_no_words_no_rows(self):
+        self.assertEqual(self.parse([]), [])
+
+    def test_two_rows_with_close_y_stay_apart(self):
+        rows = self.parse([W('ManualSave-1', 90, 540, 10), W('ManualSave-2', 90, 540, 60)],
+                          pattern=r'^ManualSave-\d+$')
+        self.assertEqual([r.name for r in rows], ['ManualSave-1', 'ManualSave-2'])
+
+
+def row(name, when, name_conf=95.0, time_conf=90.0, y=0.3):
+    return Row(name, name_conf, when, time_conf, y)
+
+
+class TestFindSave(unittest.TestCase):
+    WHEN = (2026, 12, 4, 12, 22)
+
+    def rows(self):
+        return [row('ManualSave-27', self.WHEN, y=0.3), row('ManualSave-21', self.WHEN, y=0.4),
+                row('AutoSave-9', (2026, 12, 4, 0, 22), y=0.5)]
+
+    def test_unique(self):
+        status, r = S.find_save(self.rows(), 'ManualSave-21', self.WHEN, 80)
+        self.assertEqual(status, 'unique')
+        self.assertEqual(r.y, 0.4)
+
+    def test_none_when_name_absent(self):
+        self.assertEqual(S.find_save(self.rows(), 'ManualSave-22', self.WHEN, 80), ('none', None))
+        self.assertEqual(S.find_save([], 'ManualSave-21', self.WHEN, 80), ('none', None))
+
+    def test_one_digit_off_is_not_a_match(self):
+        rows = [row('ManualSave-27', self.WHEN)]
+        self.assertEqual(S.find_save(rows, 'ManualSave-21', self.WHEN, 80), ('none', None))
+        rows = [row('ManualSave-21', self.WHEN)]
+        self.assertEqual(S.find_save(rows, 'ManualSave-27', self.WHEN, 80), ('none', None))
+
+    def test_one_minute_difference_is_not_a_match(self):
+        for minute in (21, 23):
+            with self.subTest(minute=minute):
+                rows = [row('ManualSave-21', (2026, 12, 4, 12, minute))]
+                self.assertEqual(S.find_save(rows, 'ManualSave-21', self.WHEN, 80), ('none', None))
+
+    def test_unreadable_time_is_not_a_match(self):
+        rows = [row('ManualSave-21', None, time_conf=0.0)]
+        self.assertEqual(S.find_save(rows, 'ManualSave-21', self.WHEN, 80), ('none', None))
+
+    def test_name_normalized_for_case_and_spaces(self):
+        rows = [row('manualsave-21', self.WHEN)]
+        self.assertEqual(S.find_save(rows, 'Manual Save-21', self.WHEN, 80)[0], 'unique')
+
+    def test_ambiguous_when_two_lines_match(self):
+        rows = [row('ManualSave-21', self.WHEN, y=0.3), row('ManualSave-21', self.WHEN, y=0.5)]
+        self.assertEqual(S.find_save(rows, 'ManualSave-21', self.WHEN, 80), ('ambiguous', None))
+
+    def test_low_conf_uses_min_of_name_and_time(self):
+        rows = [row('ManualSave-21', self.WHEN, name_conf=95, time_conf=70)]
+        status, r = S.find_save(rows, 'ManualSave-21', self.WHEN, 80)
+        self.assertEqual(status, 'low_conf')
+        self.assertIs(r, rows[0])
+        rows = [row('ManualSave-21', self.WHEN, name_conf=60, time_conf=99)]
+        self.assertEqual(S.find_save(rows, 'ManualSave-21', self.WHEN, 80)[0], 'low_conf')
+        rows = [row('ManualSave-21', self.WHEN, name_conf=80, time_conf=80)]
+        self.assertEqual(S.find_save(rows, 'ManualSave-21', self.WHEN, 80)[0], 'unique')
+
+
+class TestHighlightedRow(unittest.TestCase):
+    RECT = [0.19, 0.2, 0.81, 0.87]
+
+    def spec(self, **kw):
+        s = {'rect': self.RECT, 'row_h': 0.1, 'hsv_lo': HSV_LO, 'hsv_hi': HSV_HI, 'min_frac': 0.04}
+        s.update(kw)
+        return s
+
+    def rows(self):
+        return [row('A', None, y=0.3), row('B', None, y=0.5), row('C', None, y=0.7)]
+
+    def painted(self, *bands):
+        img = np.zeros((720, 1280, 3), dtype=np.uint8)
+        for y0, y1 in bands:
+            img[y0:y1, 243:1037] = TEAL
+        return img
+
+    def test_returns_row_with_most_teal(self):
+        r = S.highlighted_row(self.painted((330, 390)), self.rows(), self.spec())
+        self.assertEqual(r.name, 'B')
+
+    def test_below_min_frac_is_none(self):
+        self.assertIsNone(S.highlighted_row(self.painted((356, 358)), self.rows(), self.spec()))
+        self.assertIsNone(S.highlighted_row(self.painted(), self.rows(), self.spec()))
+
+    def test_tie_is_none(self):
+        img = self.painted((180, 252), (468, 540))        # 행 A와 C 띠를 똑같이
+        self.assertIsNone(S.highlighted_row(img, [self.rows()[0], self.rows()[2]], self.spec()))
+
+    def test_no_rows_is_none(self):
+        self.assertIsNone(S.highlighted_row(self.painted((330, 390)), [], self.spec()))
+
+    def test_y_offset_moves_band(self):
+        img = self.painted((410, 470))                     # 행 B 중심(0.5=360px)보다 0.08 아래
+        self.assertIsNone(S.highlighted_row(img, [self.rows()[1]], self.spec(row_h=0.04)))
+        r = S.highlighted_row(img, [self.rows()[1]], self.spec(row_h=0.04, y_offset=0.08))
+        self.assertEqual(r.name, 'B')
+
+
+class TestTitleAndEntry(unittest.TestCase):
+    FORBID = ['save']
+
+    def test_load_title(self):
+        self.assertTrue(S.is_load_title('LOAD GAME', self.FORBID))
+        self.assertTrue(S.is_load_title('  Load  Game ', self.FORBID))
+        self.assertTrue(S.is_load_title('L0AD GAME', self.FORBID))        # 한 글자 오독
+
+    def test_other_titles_are_false(self):
+        for text in ['SAVE GAME', 'save game', 'NEW GAME', '', 'LOAD GAME SAVE', 'load game save', 'SETTINGS']:
+            with self.subTest(text=text):
+                self.assertFalse(S.is_load_title(text, self.FORBID))
+
+    def test_no_forbid_words(self):
+        self.assertTrue(S.is_load_title('load game save', []))
+
+    def test_menu_entry(self):
+        self.assertTrue(S.is_menu_entry('LOAD GAME', 'load game'))
+        self.assertTrue(S.is_menu_entry('LOAD GAMF', 'load game'))
+        self.assertFalse(S.is_menu_entry('SAVE GAME', 'load game'))
+        self.assertFalse(S.is_menu_entry('NEW GAME', 'load game'))
+        self.assertFalse(S.is_menu_entry('', 'load game'))
+
+
+if __name__ == '__main__':
+    unittest.main()
