@@ -117,6 +117,54 @@ class OpaqueOnlyTest(unittest.TestCase):
                 PlaceStore.load(p, 'cyberpunk2077', 'lobby', W)
 
 
+class RewardTest(unittest.TestCase):
+    def test_mean_reward_equals_reward_function(self):
+        s = store()
+        p = s.locate(A)
+        outs = [Outcome(goal_delta=-4.0, floor_delta=1, new_place=True, extra=0.5), Outcome(stuck=True, extra=-1.0),
+                Outcome(goal_delta=2.0, floor_delta=-1)]
+        for o in outs:
+            s.record(p, 'c', o)
+        self.assertAlmostEqual(s.choice_stats(p)['c'].mean_reward, sum(W.reward(o) for o in outs) / 3)
+        self.assertAlmostEqual(W.reward(outs[0]), 4 + 10 + 2 + 0.5)
+
+    def test_extra_round_trips_and_old_docs_load(self):
+        s = store()
+        p = s.locate(A)
+        s.record(p, 'c', Outcome(extra=1.5))
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / 'm.json'
+            s.save(f)
+            self.assertEqual(PlaceStore.load(f, 'cyberpunk2077', 'lobby', W).choice_stats(p)['c'].mean_reward, 1.5)
+            doc = json.loads(f.read_text(encoding='utf-8'))
+            del doc['places'][p]['choices']['c']['extra_sum']  # 옛 형식
+            f.write_text(json.dumps(doc), encoding='utf-8')
+            self.assertEqual(PlaceStore.load(f, 'cyberpunk2077', 'lobby', W).choice_stats(p)['c'].mean_reward, 0.0)
+            doc['places'][p]['choices']['c']['extra_sum'] = 'x'
+            f.write_text(json.dumps(doc), encoding='utf-8')
+            with self.assertRaises(ValueError):
+                PlaceStore.load(f, 'cyberpunk2077', 'lobby', W)
+
+    def test_bad_extra_raises(self):
+        s = store()
+        p = s.locate(A)
+        with self.assertRaises(ValueError):
+            s.record(p, 'c', Outcome(extra=float('nan')))
+        for bad in (Outcome(extra=float('nan')), Outcome(goal_delta=float('inf')), Outcome(extra='x')):
+            with self.assertRaises(ValueError):
+                W.reward(bad)
+            with self.assertRaises(ValueError):
+                s.record(p, 'c', bad)
+        self.assertEqual(dict(s.choice_stats(p)), {})  # 실패한 기록이 선택지를 만들지 않는다
+
+    def test_store_fits_protocol(self):
+        from agent.world.place_memory import PlaceMemory
+        names = [n for n in dir(PlaceMemory) if not n.startswith('_')]
+        self.assertIn('locate_key', names)
+        for n in names:
+            self.assertTrue(callable(getattr(PlaceStore, n)), n)
+
+
 class RecordTest(unittest.TestCase):
     def test_stats_accumulate(self):
         s = store()
