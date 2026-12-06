@@ -82,6 +82,8 @@ EVENT_KINDS = frozenset({
     'strategy_choice', 'strategy_reset',
     # 위협 대응 제어기(agent.runtime.threat_leaves, 코어 agent.control.threat)
     'ctrl_start', 'ctrl_end', 'ctrl_fire', 'ctrl_track', 'ctrl_seek',
+    # 길 찾기 자가 학습: 수직 이동 시도(QA_VERTICAL=1)와 실행 사이 탐색 기억
+    'vault_try', 'vertical_result', 'explore_memory_save', 'explore_memory_load',
     # 컷신 건너뛰기 효과 없음: 분류 의심(gameplay 행동 트리에 제어를 넘긴다)
     'cutscene_skip_ineffective',
     # 타임라인 자체
@@ -158,6 +160,10 @@ EVENT_DATA = {
     'ctrl_fire': 'mode, why, streak, yaw, pitch',          # 제어기의 발사 의도. mode hold|tap, why는 발사 근거, streak은 조준선 빨강 연속 관측 수. yaw·pitch는 조준 오차, 없으면 null
     'ctrl_track': 'id, kind, src, hostile, world_yaw',     # 지금 표적의 변화. kind new|switch|drop|reacquire, src는 표적을 낸 신호, hostile은 게임 적대 신호를 받았는지, world_yaw는 감지 않은 누적 방위
     'ctrl_seek': 'to, deg',                                # 화면 밖 찾기 회전을 시작했다. to memory|hit|occluded, deg는 돌 각도
+    'vault_try': 'why, jumps, moved',                      # 막혀서 앞으로 점프를 시도했다(QA_VERTICAL=1일 때만). why는 시도 이유, jumps는 점프 수, moved는 시도 뒤 움직임
+    'vertical_result': 'action, moved, floor',             # 수직 이동 시도의 결과. action은 시도한 동작, moved는 움직였는지, floor는 층 판단
+    'explore_memory_save': 'cells, frontiers, path',       # 실행 사이 탐색 기억을 저장했다. cells·frontiers는 칸·경계 수, path는 파일 경로
+    'explore_memory_load': 'cells, frontiers, path',       # 이전 실행의 탐색 기억을 불러왔다(키는 save와 같다)
     'upper_escape_start': 'n, stalled_ms, m, close',  # UpperEscape(src mission)가 벗어나기를 켰다. m은 정체 동안의 최저 확정 거리(못 읽었으면 null), close는 고리 아이콘 근거가 있었는지
     'upper_escape_seg': 'n, seg, offset',  # 벗어나기의 새 방향 구간. offset은 그때 시점 기준 각도(오른쪽 +)
     'upper_escape_end': 'n, reason',  # 벗어나기 끝(reason timeout|reset: 죽음·로딩|floor_changed: ^가 사라짐|objective_changed: 목표 id 바뀜)
