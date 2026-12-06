@@ -1808,7 +1808,7 @@ SAVE_LOAD_START_STATES = ('pause_menu', 'main_menu')
 SAVE_LOAD_KEYS = ('mouse_left', 'down', 'escape')
 """save_load.keys로 쓸 수 있는 키의 닫힌 목록. Enter·x·3·9·0·F5·mouse_right 등은 쓸 수 없다."""
 
-SAVE_LOAD_LIMITS = ('p0', 'p1', 'p2', 'p3', 'p4', 'p5', 'total', 'list_dwell', 'frame_age', 'verify_escape')
+SAVE_LOAD_LIMITS = ('p0', 'p1', 'p2', 'p3', 'p4', 'p5', 'total', 'list_dwell', 'frame_age', 'verify_escape', 'sample_age')
 """save_load.limits_ms에 있어야 하는 이름."""
 
 
@@ -1885,6 +1885,8 @@ def _check_save_load(spec: Any, states: Any, out: list[str]) -> None:
             out.append(f'{w}.highlight: hsv_lo가 hsv_hi보다 큰 채널이 있음')
         if not _num(hl.get('min_frac')) or not 0 < hl['min_frac'] <= 1:
             out.append(f'{w}.highlight.min_frac: 0 초과 1 이하 숫자여야 함(필수)')
+        if not _num(hl.get('margin')) or not 0 < hl['margin'] <= 1:
+            out.append(f'{w}.highlight.margin: 0 초과 1 이하 숫자여야 함(필수, 대상 행 점수와 2등 줄 점수가 이 비율 이상 벌어져야 강조로 인정)')
         if 'y_offset' in hl and (not _num(hl['y_offset']) or not -0.5 <= hl['y_offset'] <= 0.5):
             out.append(f'{w}.highlight.y_offset: -0.5..0.5 숫자여야 함(행 줄 y에서 행 상자 중심까지, 선택)')
     mh = spec.get('menu_highlight')
@@ -1951,6 +1953,36 @@ def _check_save_load(spec: Any, states: Any, out: list[str]) -> None:
         for k, v in limits.items():
             if not _num(v) or v <= 0:
                 out.append(f'{w}.limits_ms.{k}: 양수여야 함')
+    eyt = spec.get('entry_y_tol')
+    if not _num(eyt) or not 0 < eyt <= 0.03:
+        out.append(f'{w}.entry_y_tol: 0 초과 0.03 이하 숫자여야 함(필수, 칸 안 노란 화소의 세로 중심이 point.y·칸 사각형 중심과 맞아야 하는 허용 오차)')
+    nbr = spec.get('neighbor_rects')
+    if not isinstance(nbr, dict):
+        out.append(f'{w}.neighbor_rects: 객체여야 함(필수, 상태별 이웃(위·아래) 칸 사각형 목록)')
+    else:
+        for name in (entries if isinstance(entries, dict) else {}):
+            wn = f'{w}.neighbor_rects.{name}'
+            rects = nbr.get(name)
+            if not isinstance(rects, list) or not rects or not all(_rect(r) for r in rects):
+                out.append(f'{wn}: 0..1 범위 비율 사각형의 비어 있지 않은 목록이어야 함(필수)')
+                continue
+            own = entries[name].get('rect') if isinstance(entries[name], dict) else None
+            if _rect(own) and any(own[0] < r[2] and r[0] < own[2] and own[1] < r[3] and r[1] < own[3] for r in rects):
+                out.append(f'{wn}: 칸 자신의 rect와 겹치면 안 됨(이웃 칸만 가리켜야 함)')
+        for name in nbr:
+            if not isinstance(entries, dict) or name not in entries:
+                out.append(f'{w}.neighbor_rects.{name}: entries에 없는 상태')
+    fs = spec.get('frame_size')
+    if not isinstance(fs, dict):
+        out.append(f'{w}.frame_size: 객체 {{w, h, tol}}여야 함(필수, 카드 좌표를 잡은 기준 해상도)')
+    else:
+        for k in ('w', 'h'):
+            if not _int(fs.get(k)) or fs[k] <= 0:
+                out.append(f'{w}.frame_size.{k}: 양의 정수여야 함(필수)')
+        if not _num(fs.get('tol')) or not 0 < fs['tol'] <= 0.1:
+            out.append(f'{w}.frame_size.tol: 0 초과 0.1 이하 숫자여야 함(필수, 가로·세로 비율 허용 오차)')
+    if not _int(spec.get('after_click_reads')) or not 2 <= spec['after_click_reads'] <= 20:
+        out.append(f'{w}.after_click_reads: 2..20 정수여야 함(필수, loading 확인 뒤 제목이 안 보이는 연속 표본 수)')
     after = spec.get('after_click_states')
     if not isinstance(after, list) or not after or not all(isinstance(s, str) for s in after):
         out.append(f'{w}.after_click_states: 비어 있지 않은 문자열 목록이어야 함(필수)')

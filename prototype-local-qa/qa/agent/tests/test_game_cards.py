@@ -130,6 +130,13 @@ class L3CardTest(unittest.TestCase):
                 self.assertTrue(all(lo <= hi for lo, hi in zip(mh['hsv_lo'], mh['hsv_hi'])))
                 self.assertTrue(0 < mh['min_frac'] <= 1)
                 self.assertEqual(spec['max_down'], 0, '사용자 답 전까지 0')
+                # U3b 안전 강화 키: 클릭 직전 재확인·표본 나이·칸 위치·해상도·성공 판정이 카드에 있어야 한다
+                self.assertTrue(0 < spec['limits_ms']['sample_age'] <= 1000, '표본 나이 상한이 길면 낡은 프레임으로 클릭한다')
+                self.assertTrue(0 < spec['entry_y_tol'] <= 0.03)
+                self.assertEqual(set(spec['neighbor_rects']), set(spec['entries']))
+                self.assertTrue(0 < spec['highlight']['margin'] <= 1)
+                self.assertGreaterEqual(spec['after_click_reads'], 2)
+                self.assertEqual(sorted(spec['frame_size']), ['h', 'tol', 'w'])
                 self.assertTrue(set(spec['keys']) <= {'mouse_left', 'down', 'escape'})
                 self.assertNotIn('down', _keys_used(data), '사전 단계 밖의 전이·조작에는 쓰지 않는다')
                 self.assertNotIn('enter', spec['keys'])

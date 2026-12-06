@@ -8,10 +8,12 @@ import unittest
 from dataclasses import dataclass
 from typing import Optional
 
+import numpy as np
+
 from agent.contracts import Frame, Intent
 from agent.runtime.load_save import (ABORT_EVENTS, ALLOWED_KEYS, DEFAULT_LIMITS_MS, GuardedActuator,
                                      LoadSaveRequest, LoadSaveResult, LoadSaveSteps, Obs, ProgramError,
-                                     run_load_save)
+                                     frame_size_ok, run_load_save)
 
 WHEN = (2026, 12, 4, 12, 22)
 NAME = 'ManualSave-3'
@@ -56,7 +58,11 @@ BASE_SPEC = {
         'main_menu': {'point': [0.13, 0.506], 'rect': [0.1, 0.48, 0.3, 0.53], 'text': 'load game',
                       'neighbors': ['new game']},
     },
-    'highlight': {'hsv_lo': [80, 80, 80], 'hsv_hi': [100, 255, 255], 'min_frac': 0.04},
+    'neighbor_rects': {'pause_menu': [[0.1, 0.43, 0.3, 0.48], [0.1, 0.55, 0.3, 0.6]],
+                       'main_menu': [[0.1, 0.42, 0.3, 0.47], [0.1, 0.54, 0.3, 0.59]]},
+    'entry_y_tol': 0.012,
+    'frame_size': {'w': 1280, 'h': 720, 'tol': 0.03},
+    'highlight': {'hsv_lo': [80, 80, 80], 'hsv_hi': [100, 255, 255], 'min_frac': 0.04, 'margin': 0.5},
     'menu_highlight': {'hsv_lo': [15, 120, 150], 'hsv_hi': [40, 255, 255], 'min_frac': 0.08},
     'title': {'rect': [0.1, 0.05, 0.4, 0.12], 'text': 'load game', 'forbid': ['save']},
     'list': {'rect': [0.05, 0.2, 0.95, 0.9], 'row_h': 0.102, 'click_x': 0.5, 'neutral_point': [0.06, 0.5]},
@@ -66,6 +72,7 @@ BASE_SPEC = {
     'max_mouse_left': 2, 'max_escape': 1,
     'limits_ms': dict(DEFAULT_LIMITS_MS),
     'after_click_states': ['loading', 'press_continue'],
+    'after_click_reads': 3,
 }
 
 
@@ -83,14 +90,15 @@ def coop(steps, run):
     if ph == 'p0':
         return {'state': run.start}
     if ph == 'p1':
-        return {'state': steps.start_state, 'menu_text': 'LOAD GAME', 'menu_hl': 0.2}
+        return {'state': steps.start_state, 'menu_text': 'LOAD GAME', 'menu_hl': 0.2,
+                'menu_hl_y': BASE_SPEC['entries'][steps.start_state]['point'][1], 'menu_nb_hl': 0.0}
     if ph == 'p2':
         return {'state': 'load_list', 'title': 'LOAD GAME'}
     if ph in ('p3', 'p4'):
         return {'state': 'load_list', 'title': 'LOAD GAME', 'rows': screen_with(),
                 'row_hl': TARGET if ph == 'p4' else None}
     if ph == 'p5':
-        return {'state': 'loading'}
+        return {'state': 'loading', 'title': ''}        # 불러오기 목록 제목이 더는 안 보인다
     return {'state': steps.start_state}          # verify_escape
 
 
@@ -122,7 +130,8 @@ class Run:
     def tick(self, dt=None, **override):
         self.t += self.step_ms if dt is None else dt
         self.n += 1
-        kw = {'state_conf': 0.97, 'frame_age_ms': 0.0, 'events': [], **self.script(self.steps, self), **override}
+        kw = {'state_conf': 0.97, 'frame_age_ms': 0.0, 'events': [], 'frame_wh': (1280, 720), 'read_age_ms': 0.0,
+              **self.script(self.steps, self), **override}
         intents, res = self.steps.step(Obs(t_ms=self.t, **kw))
         self.intents.extend(intents)
         self.result = res
@@ -166,7 +175,8 @@ class NormalPathTest(unittest.TestCase):
         self.assertEqual(res.counts, {'mouse_left': 2, 'down': 0, 'point': 2, 'move': 4, 'escape': 0})
         self.assertEqual(res.start_state, 'pause_menu')
         self.assertEqual(res.matched, {'name': NAME, 'when': list(WHEN), 'conf': 95.0, 'y': 0.40})
-        self.assertEqual(res.read['title'], 'LOAD GAME')
+        self.assertEqual(res.read['title'], '')                 # P5에서 마지막으로 읽은 제목: 목록 제목이 안 보인다
+        self.assertEqual(res.read['after_states'][-3:], [['loading', False]] * 3)
         self.assertGreater(res.elapsed_ms, 0)
 
     def test_main_menu_uses_its_own_entry_point(self):
@@ -445,6 +455,225 @@ class AfterClickTest(unittest.TestCase):
             return {**kw, 'state': 'loading' if run.q == 1 else 'unknown'}
         res = Run(script=script_with(p5=seq)).run()
         self.assertEqual((res.result, res.reason), ('failed', 'unexpected_state'))
+
+    # ---- 성공 판정 강화: loading으로 보여도 불러오기 목록 제목이 보이면(어두운 확인 창) 성공이 아니다
+
+    def test_loading_with_the_load_list_title_still_visible_is_never_success_and_sends_nothing(self):
+        r = Run(script=script_with(p5={'state': 'loading', 'title': 'LOAD GAME'}))
+        res = r.run(n=1000)
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'confirm_dialog_suspected', 'p5'))
+        self.assertEqual(r.n_kind('mouse_left'), 2)            # 칸 1 + 행 1, 확인 창에 아무것도 안 누른다
+        self.assertEqual(r.n_kind('key'), 0)
+        self.assertEqual(res.counts['escape'], 0)
+        self.assertEqual(res.read['after_states'][-1], ['loading', True])
+
+    def test_after_state_with_unread_title_is_not_counted(self):
+        res = Run(script=script_with(p5={'state': 'loading', 'title': None})).run(n=1000)
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'load_not_started', 'p5'))
+
+    def test_a_visible_title_in_between_restarts_the_consecutive_count(self):
+        def seq(steps, run, kw):
+            run.q = getattr(run, 'q', 0) + (1 if steps.wants(run.t) else 0)
+            return {**kw, 'state': 'loading', 'title': 'LOAD GAME' if run.q == 2 else ''}
+        r = Run(script=script_with(p5=seq))
+        res = r.run()
+        self.assertEqual((res.result, res.reason), ('loaded', 'loading_seen'))
+        self.assertEqual(r.q, 5)                               # 1(ok) 2(제목 보임: 처음부터) 3 4 5(연속 3)
+
+    def test_after_click_reads_come_from_the_spec_and_default_to_three(self):
+        def count(steps, run, kw):
+            run.q = getattr(run, 'q', 0) + (1 if steps.wants(run.t) else 0)
+            return kw
+        for spec, want in ((make_spec(after_click_reads=5), 5), (make_spec(after_click_reads=2), 2),
+                           ({k: v for k, v in make_spec().items() if k != 'after_click_reads'}, 3)):
+            with self.subTest(want=want):
+                r = Run(spec=spec, script=script_with(p5=count))
+                res = r.run()
+                self.assertEqual(res.result, 'loaded')
+                self.assertEqual(r.q, want)
+
+    def test_press_continue_with_hidden_title_counts_like_loading(self):
+        res = Run(script=script_with(p5={'state': 'press_continue', 'title': ''})).run()
+        self.assertEqual((res.result, res.reason), ('loaded', 'loading_seen'))
+
+    def test_reentry_after_a_counted_loading_sample_still_fails(self):
+        def seq(steps, run, kw):
+            run.q = getattr(run, 'q', 0) + (1 if steps.wants(run.t) else 0)
+            if run.q <= 2:
+                return {**kw, 'state': 'loading', 'title': ''}
+            return {**kw, 'state': 'load_list', 'title': 'LOAD GAME'}
+        res = Run(script=script_with(p5=seq)).run()
+        self.assertEqual((res.result, res.reason), ('failed', 'load_list_reentry'))
+
+
+class SampleAgeTest(unittest.TestCase):
+    """읽기(OCR)가 끝난 시각 기준 표본 나이가 limits_ms.sample_age를 넘으면 그 표본은 안정 표본으로 세지 않는다."""
+
+    def test_default_limit_is_500_ms(self):
+        self.assertEqual(DEFAULT_LIMITS_MS['sample_age'], 500)
+
+    def test_stale_samples_in_p1_never_confirm_the_entry_and_no_click_goes_out(self):
+        r = Run(script=script_with(p1={'read_age_ms': 600.0}))
+        res = r.run()
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'phase_timeout', 'p1'))
+        self.assertEqual(r.n_kind('mouse_left'), 0)
+        self.assertGreaterEqual(res.read['stale_samples'], 1)
+
+    def test_age_at_the_limit_counts_and_just_above_does_not(self):
+        self.assertEqual(Run(script=script_with(p1={'read_age_ms': 500.0})).run().result, 'loaded')
+        res = Run(script=script_with(p1={'read_age_ms': 500.1})).run()
+        self.assertEqual((res.result, res.reason), ('failed', 'phase_timeout'))
+
+    def test_limit_comes_from_the_spec(self):
+        spec = make_spec(limits_ms={**DEFAULT_LIMITS_MS, 'sample_age': 1000})
+        self.assertEqual(Run(spec=spec, script=script_with(p1={'read_age_ms': 900.0})).run().result, 'loaded')
+        spec = make_spec(limits_ms={**DEFAULT_LIMITS_MS, 'sample_age': 100})
+        res = Run(spec=spec, script=script_with(p1={'read_age_ms': 150.0})).run()
+        self.assertEqual(res.reason, 'phase_timeout')
+
+    def test_stale_samples_are_skipped_without_breaking_the_run(self):
+        # 읽기가 느린 표본과 빠른 표본이 섞이면 빠른 것만 센다
+        def mixed(steps, run, kw):
+            return {**kw, 'read_age_ms': 900.0 if run.n % 2 else 0.0}
+        res = Run(script=script_with(p1=mixed)).run()
+        self.assertEqual((res.result, res.reason), ('loaded', 'loading_seen'))
+
+    def test_stale_row_samples_in_p4_do_not_confirm_the_highlight(self):
+        r = Run(script=script_with(p4={'read_age_ms': 700.0}))
+        res = r.run()
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'phase_timeout', 'p4'))
+        self.assertEqual(res.counts['mouse_left'], 1)          # 칸 클릭만, 행 클릭 없음
+
+    def test_stale_samples_in_p3_never_find_the_row(self):
+        res = Run(script=script_with(p3={'read_age_ms': 700.0})).run(n=1000)
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'row_unstable', 'p3'))
+        self.assertEqual(res.counts['mouse_left'], 1)
+
+    def test_stale_samples_in_p5_never_count_as_loaded(self):
+        res = Run(script=script_with(p5={'read_age_ms': 700.0})).run(n=1000)
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'load_not_started', 'p5'))
+        self.assertEqual(res.counts['mouse_left'], 2)
+
+    def test_unknown_read_age_is_not_checked(self):
+        self.assertEqual(Run(script=script_with(p1={'read_age_ms': None})).run().result, 'loaded')
+
+
+class MenuCellTest(unittest.TestCase):
+    """메뉴 칸 강조는 '커서가 올라간 그 칸'이어야 한다: 노란 중심 y가 point.y·칸 사각형 중심과 함께 맞고 이웃 칸은 노랗지 않다."""
+
+    def _failed(self, spec=None, **p1):
+        r = Run(spec=spec, script=script_with(p1=p1))
+        res = r.run()
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'menu_entry_not_confirmed', 'p1'))
+        self.assertEqual(r.n_kind('mouse_left'), 0)
+        self.assertEqual(res.counts['escape'], 0)
+        return res
+
+    def test_yellow_center_off_the_cell_fails_without_click(self):
+        # pause_menu point.y 0.515: 반 칸(칸 간격 0.057의 절반 ≈ 0.028) 밀린 강조는 중심 y가 크게 벗어난다
+        for y in (0.515 + 0.0285, 0.515 - 0.0285, 0.515 + 0.02, 0.515 - 0.0125):
+            with self.subTest(y=y):
+                self._failed(menu_hl_y=y)
+
+    def test_center_within_tolerance_passes(self):
+        for y in (0.515, 0.515 + 0.0119, 0.515 - 0.0119):
+            with self.subTest(y=y):
+                self.assertEqual(Run(script=script_with(p1={'menu_hl_y': y})).run().result, 'loaded')
+
+    def test_missing_center_fails(self):
+        self._failed(menu_hl_y=None)
+
+    def test_center_must_match_both_the_point_and_the_rect_center(self):
+        # 칸 사각형 중심을 0.53으로 옮긴다(point.y는 0.515): 둘 다 entry_y_tol(0.012) 안인 곳만 통과
+        entries = copy.deepcopy(BASE_SPEC['entries'])
+        entries['pause_menu']['rect'] = [0.1, 0.51, 0.3, 0.55]
+        spec = make_spec(entries=entries)
+        self._failed(spec=spec, menu_hl_y=0.515)               # point와는 맞지만 사각형 중심(0.53)과 0.015 차이
+        self._failed(spec=spec, menu_hl_y=0.535)               # 사각형 중심과는 맞지만 point와 0.02 차이
+        res = Run(spec=spec, script=script_with(p1={'menu_hl_y': 0.522})).run()      # 둘 다 0.008 이내
+        self.assertEqual(res.result, 'loaded')
+
+    def test_tolerance_comes_from_the_spec(self):
+        self._failed(spec=make_spec(entry_y_tol=0.005), menu_hl_y=0.515 + 0.008)
+        res = Run(spec=make_spec(entry_y_tol=0.02), script=script_with(p1={'menu_hl_y': 0.515 + 0.018})).run()
+        self.assertEqual(res.result, 'loaded')
+
+    def test_yellow_in_a_neighbor_cell_fails_without_click(self):
+        self._failed(menu_nb_hl=0.08)                          # min_frac(0.08) 이상이면 강조가 둘이거나 경계에 걸친 것
+        self._failed(menu_nb_hl=0.5)
+        self._failed(menu_nb_hl=None)                          # 이웃을 못 쟀으면 확인하지 못한 것
+        self.assertEqual(Run(script=script_with(p1={'menu_nb_hl': 0.0799})).run().result, 'loaded')
+
+    def test_spec_without_entry_y_tol_fails_before_any_input(self):
+        spec = {k: v for k, v in make_spec().items() if k != 'entry_y_tol'}
+        r = Run(spec=spec)
+        res = r.run()
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'no_entry_y_tol_spec', 'p0'))
+        self.assertEqual(r.intents, [])
+
+    def test_menu_click_leaves_a_pre_click_check_for_the_loop(self):
+        r = Run()
+        r.until_phase('p2')
+        self.assertEqual(r.steps.click_check, {'what': 'menu', 'state': 'pause_menu'})
+        self.assertEqual(r.kinds()[-1], 'mouse_left')
+
+
+class RowClickCheckTest(unittest.TestCase):
+    def test_row_click_leaves_a_pre_click_check_with_the_target_y(self):
+        r = Run()
+        r.until_phase('p5')
+        self.assertEqual(r.steps.click_check, {'what': 'row', 'y': 0.40})
+        self.assertEqual(r.n_kind('mouse_left'), 2)
+
+    def test_verify_only_never_leaves_a_row_check(self):
+        r = Run(req=VERIFY)
+        r.run()
+        self.assertEqual(r.steps.click_check, {'what': 'menu', 'state': 'pause_menu'})     # 칸 클릭 것 그대로(소비는 루프 몫)
+
+
+class FrameSizeTest(unittest.TestCase):
+    def test_frame_size_ok_is_a_ratio_within_tol_on_both_axes(self):
+        fs = {'w': 1280, 'h': 720, 'tol': 0.03}
+        for wh in ((1280, 720), (1280, 709), (1280, 700), (1300, 720), (1242, 720)):
+            with self.subTest(wh=wh):
+                self.assertTrue(frame_size_ok(wh, fs))
+        for wh in ((1280, 690), (1280, 750), (640, 360), (1920, 1080), (1380, 720), (1200, 720), None, (1280,)):
+            with self.subTest(wh=wh):
+                self.assertFalse(frame_size_ok(wh, fs))
+
+    def test_bad_card_values_are_false_not_exceptions(self):
+        for fs in (None, {}, {'w': 1280, 'h': 720}, {'w': 0, 'h': 720, 'tol': 0.03}, {'w': 'a', 'h': 720, 'tol': 0.03}, 5):
+            with self.subTest(fs=fs):
+                self.assertFalse(frame_size_ok((1280, 720), fs))
+
+    def test_mismatch_starts_nothing_and_sends_no_input(self):
+        for wh in ((640, 360), (1920, 1080), (1280, 690), None):
+            with self.subTest(wh=wh):
+                r = Run(script=script_with(p0={'frame_wh': wh}))
+                res = r.run()
+                self.assertEqual((res.result, res.reason, res.phase), ('failed', 'frame_size_mismatch', 'p0'))
+                self.assertEqual(r.intents, [])
+                self.assertEqual(sum(res.counts.values()), 0)
+
+    def test_offline_frame_size_709_is_allowed(self):
+        self.assertEqual(Run(script=script_with(p0={'frame_wh': (1280, 709)})).run().result, 'loaded')
+
+    def test_spec_without_frame_size_never_starts(self):
+        spec = {k: v for k, v in make_spec().items() if k != 'frame_size'}
+        r = Run(spec=spec)
+        res = r.run()
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'no_frame_size_spec', 'p0'))
+        self.assertEqual(r.intents, [])
+
+
+class ListDwellFromClickTest(unittest.TestCase):
+    def test_dwell_is_measured_from_the_load_game_click_not_from_the_first_list_frame(self):
+        # 목록이 한 번도 안 뜨는 채(클릭 뒤 p2에 머묾) list_dwell(1000)이 p2 상한(5000)보다 먼저 닿는다
+        spec = make_spec(limits_ms={**DEFAULT_LIMITS_MS, 'list_dwell': 1000})
+        r = Run(spec=spec, script=script_with(p2={'state': 'pause_menu'}))
+        res = r.run()
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'list_dwell_timeout', 'p2'))
+        self.assertEqual(res.counts['mouse_left'], 1)
 
 
 class AbortEventsTest(unittest.TestCase):
@@ -748,7 +977,7 @@ class RecordingInner:
 class GuardedActuatorTest(unittest.TestCase):
     def test_allowed_intents_become_tagged_intents(self):
         inner = RecordingInner()
-        g = GuardedActuator(inner, make_spec(max_down=2))
+        g = GuardedActuator(inner, make_spec(max_down=2), verify_only=True)
         for d in ({'kind': 'point', 'x': 0.13, 'y': 0.5}, {'kind': 'move', 'dx': 1, 'dy': 0},
                   {'kind': 'move', 'dx': -1, 'dy': 0}, {'kind': 'mouse_left', 'ms': 80},
                   {'kind': 'key', 'key': 'down', 'ms': 80}, {'kind': 'key', 'key': 'escape', 'ms': 80}):
@@ -808,7 +1037,7 @@ class GuardedActuatorTest(unittest.TestCase):
 
     def test_counts_are_enforced_from_spec(self):
         inner = RecordingInner()
-        g = GuardedActuator(inner, make_spec(max_down=2))
+        g = GuardedActuator(inner, make_spec(max_down=2), verify_only=True)
         click, esc, down = {'kind': 'mouse_left', 'ms': 80}, {'kind': 'key', 'key': 'escape', 'ms': 80}, \
             {'kind': 'key', 'key': 'down', 'ms': 80}
         g.send(click)
@@ -826,6 +1055,33 @@ class GuardedActuatorTest(unittest.TestCase):
         self.assertEqual(g.counts['escape'], 1)
         self.assertEqual(g.counts['down'], 2)
         self.assertEqual(len(inner.sent), 5)
+
+    def test_escape_is_closed_unless_the_request_is_verify_only(self):
+        for spec in (make_spec(), make_spec(max_escape=1), {k: v for k, v in make_spec().items() if k != 'max_escape'}):
+            inner = RecordingInner()
+            g = GuardedActuator(inner, spec)                      # verify_only 기본값은 False
+            with self.assertRaises(ProgramError) as cm:
+                g.send({'kind': 'key', 'key': 'escape', 'ms': 80})
+            self.assertTrue(cm.exception.reason.startswith('forbidden_intent'))
+            with self.assertRaises(ProgramError):
+                g.send(Intent('tap', key='escape', ms=80))
+            self.assertEqual(inner.sent, [])
+            self.assertEqual(g.counts['escape'], 0)
+
+    def test_verify_only_allows_one_escape_at_most_the_card_max_escape(self):
+        esc = {'kind': 'key', 'key': 'escape', 'ms': 80}
+        inner = RecordingInner()
+        g = GuardedActuator(inner, make_spec(max_escape=1), verify_only=True)
+        self.assertTrue(g.send(esc))
+        with self.assertRaises(ProgramError):
+            g.send(esc)
+        g = GuardedActuator(RecordingInner(), make_spec(max_escape=5), verify_only=True)      # 카드가 더 줘도 1회
+        g.send(esc)
+        with self.assertRaises(ProgramError):
+            g.send(esc)
+        g = GuardedActuator(RecordingInner(), make_spec(max_escape=0), verify_only=True)      # 카드가 0이면 verify여도 닫힘
+        with self.assertRaises(ProgramError):
+            g.send(esc)
 
     def test_down_is_closed_when_max_down_is_zero_or_missing(self):
         for spec in (make_spec(max_down=0), {k: v for k, v in make_spec().items() if k != 'max_down'}):
@@ -914,7 +1170,7 @@ class PropertyTest(unittest.TestCase):
             spec = make_spec(max_down=max_down)
             run = Run(spec=spec, req=req, script=lambda steps, r: random_kw(rng, steps, r, p))
             inner = RecordingInner()
-            guard = GuardedActuator(inner, spec)
+            guard = GuardedActuator(inner, spec, verify_only=req.verify_only)
             for _ in range(200):
                 if run.result is not None:
                     break
@@ -962,17 +1218,26 @@ class FakeClock:
         self.ns += int(round(s * 1e9))
 
 
+IMAGE = np.zeros((720, 1280, 3), dtype=np.uint8)       # 카드 기준 크기. 가짜 게임은 그림 내용을 안 보고 크기만 검사받는다
+
+
 class FakeSource:
-    def __init__(self, clock, none=False):
+    def __init__(self, clock, none=False, image=None):
         self.clock = clock
         self.none = none
+        self.image = IMAGE if image is None else image
         self.n = 0
+        self.frozen = False            # True면 새 프레임 없이 마지막 프레임만 준다(캡처가 멈춘 경우)
+        self.last = None
 
     def latest(self):
         if self.none:
             return None
+        if self.frozen and self.last is not None:
+            return self.last
         self.n += 1
-        return Frame(self.n, self.clock(), None)
+        self.last = Frame(self.n, self.clock(), self.image)
+        return self.last
 
 
 class LaggingSource(FakeSource):
@@ -988,7 +1253,7 @@ class LaggingSource(FakeSource):
             return None
         self.n += 1
         self.last_cap_ns = self.clock() - self.lag_ns
-        return Frame(self.n, self.last_cap_ns, None)
+        return Frame(self.n, self.last_cap_ns, self.image)
 
 
 def make_rows(target_index=2, n=10):
@@ -1068,10 +1333,18 @@ class FakeGame:
         return self.state, 0.97
 
     def menu_read(self, image, state):
-        return ('LOAD GAME', 0.2) if self._hover_entry() else ('', 0.0)
+        return ('LOAD GAME', 0.2, self.entry[1]) if self._hover_entry() else ('', 0.0, None)
+
+    def menu_light(self, image, state):
+        return (0.2, self.entry[1], 0.0) if self._hover_entry() else (0.0, None, 0.0)
+
+    def row_light(self, image, y):
+        hl = self._hl()
+        return hl is not None and abs(hl.y - y) < 0.01
 
     def title(self, image):
-        return 'LOAD GAME'
+        # 화면이 loading으로 바뀌면 불러오기 목록 제목은 더는 안 보인다
+        return 'LOAD GAME' if self.state == 'load_list' else ''
 
     def rows(self, image):
         return self.visible(), self._hl()
@@ -1083,6 +1356,15 @@ class ReaderAdapter:
 
     def menu(self, image, state):
         return self.game.menu_read(image, state)
+
+    def menu_neighbors(self, image, state):
+        return 0.0
+
+    def menu_light(self, image, state):
+        return self.game.menu_light(image, state)
+
+    def row_light(self, image, y):
+        return self.game.row_light(image, y)
 
     def title(self, image):
         return self.game.title(image)
@@ -1200,6 +1482,8 @@ class RunLoopTest(unittest.TestCase):
         self.assertNotIn('end', actions)
         begin = h.emitted[0][1]['detail']
         self.assertEqual((begin['name'], begin['when'], begin['verify_only']), (NAME, list(WHEN), False))
+        self.assertEqual(set(begin), {'name', 'when', 'verify_only', 'max_down'})      # session.py와의 계약: max_down은 카드 값
+        self.assertEqual(begin['max_down'], 0)
         # 모든 입력은 begin과 end 사이에 있다
         first, last = h.trace.index('load_save_step:begin'), h.trace.index('load_save_end:')
         for n, item in enumerate(h.trace):
@@ -1339,6 +1623,309 @@ class RunLoopTest(unittest.TestCase):
         self.assertEqual(res.counts['mouse_left'], 1)
         self.assertGreaterEqual(res.elapsed_ms, DEFAULT_LIMITS_MS['p3'])
         self.assertLess(res.elapsed_ms, DEFAULT_LIMITS_MS['p3'] + 1000 + 6000)
+
+    def test_begin_event_carries_max_down_from_the_card_and_verify_only(self):
+        for spec, req, want in ((make_spec(max_down=5), REQ, (5, False)), (make_spec(max_down=0), VERIFY, (0, True))):
+            with self.subTest(max_down=spec['max_down'], verify=req.verify_only):
+                h = Harness(spec=spec, req=req)
+                h.run()
+                begin = h.emitted[0][1]['detail']
+                self.assertEqual((begin['max_down'], begin['verify_only']), want)
+
+    def test_frame_size_mismatch_in_the_loop_sends_nothing_and_does_not_release(self):
+        for shape in ((360, 640, 3), (1080, 1920, 3), (690, 1280, 3)):
+            with self.subTest(shape=shape):
+                h = Harness()
+                h.source = FakeSource(h.clock, image=np.zeros(shape, dtype=np.uint8))
+                res = h.run()
+                self.assertEqual((res.result, res.reason, res.phase), ('failed', 'frame_size_mismatch', 'p0'))
+                self.assertEqual(h.game.sent, [])
+                self.assertEqual(h.game.released, 0)
+                self.assertEqual(sum(res.counts.values()), 0)
+                self.assertEqual([k for k, _ in h.emitted], ['load_save_step', 'load_save_end'])
+
+    def test_offline_frame_size_709_runs_normally(self):
+        h = Harness()
+        h.source = FakeSource(h.clock, image=np.zeros((709, 1280, 3), dtype=np.uint8))
+        self.assertEqual(h.run().result, 'loaded')
+
+
+# ---------------------------------------------------------------- 클릭 직전 재확인(P2-1)
+
+class SlowReader(ReaderAdapter):
+    """읽기가 느린 reader: 읽을 때마다 가짜 시계를 slow_ms만큼 진행한다. slow_after번째 호출부터 느리다."""
+
+    def __init__(self, game, clock, slow_ms=600, rows_slow_after=0, menu_slow_after=0):
+        super().__init__(game)
+        self.clock = clock
+        self.slow_ns = int(slow_ms * 1_000_000)
+        self.rows_slow_after, self.menu_slow_after = rows_slow_after, menu_slow_after
+        self.rows_calls = self.menu_calls = 0
+
+    def menu(self, image, state):
+        self.menu_calls += 1
+        out = super().menu(image, state)
+        if self.menu_calls > self.menu_slow_after:
+            self.clock.ns += self.slow_ns
+        return out
+
+    def rows(self, image):
+        self.rows_calls += 1
+        out = super().rows(image)
+        if self.rows_calls > self.rows_slow_after:
+            self.clock.ns += self.slow_ns
+        return out
+
+
+class PreClickTest(unittest.TestCase):
+    """클릭(mouse_left)은 보내기 직전의 새 프레임으로 화면 상태·강조를 다시 확인한 뒤에만 나간다."""
+
+    def taps(self, h):
+        return [i for i in h.game.sent if i.kind == 'tap']
+
+    def assert_blocked(self, h, res, phase, why, clicks):
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'pre_click_mismatch', phase))
+        self.assertEqual(res.read['pre_click']['why'], why)
+        self.assertEqual(len(self.taps(h)), clicks)
+        self.assertEqual(res.counts['mouse_left'], clicks)
+        self.assertEqual(h.game.released, 1)                   # 입력(호버·메뉴 클릭)은 보냈으니 release_all은 한 번
+        ends = [d for k, d in h.emitted if k == 'load_save_end']
+        self.assertEqual(len(ends), 1)
+        self.assertEqual(ends[0]['reason'], 'pre_click_mismatch')
+        blocked = [d for k, d in h.emitted if k == 'load_save_step' and d['action'] == 'pre_click_blocked']
+        self.assertEqual(len(blocked), 1)
+        self.assertEqual(blocked[0]['detail']['why'], why)
+
+    def test_a_slow_reader_makes_every_menu_sample_stale_so_no_click_goes_out(self):
+        h = Harness()
+        h.reader = SlowReader(h.game, h.clock, slow_ms=600)    # 읽기 600ms > sample_age 500
+        res = h.run()
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'phase_timeout', 'p1'))
+        self.assertEqual(self.taps(h), [])
+        self.assertGreaterEqual(res.read['stale_samples'], 1)
+
+    def test_a_slow_reader_makes_every_row_sample_stale_so_the_row_click_never_goes_out(self):
+        h = Harness()
+        # 메뉴 읽기는 빠르게 두고(menu_slow_after 크게), 행 읽기는 P3의 안정 표본 3장까지 빠르다가 P4부터 느리다
+        h.reader = SlowReader(h.game, h.clock, slow_ms=600, rows_slow_after=3, menu_slow_after=10 ** 9)
+        res = h.run()
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'phase_timeout', 'p4'))
+        self.assertEqual(len(self.taps(h)), 1)                 # 칸 클릭만
+        self.assertEqual(h.game.state, 'load_list')
+
+    def test_a_reader_just_under_the_limit_still_works(self):
+        h = Harness()
+        h.reader = SlowReader(h.game, h.clock, slow_ms=400)
+        self.assertEqual(h.run().result, 'loaded')
+
+    def test_menu_highlight_gone_in_the_fresh_frame_blocks_the_menu_click(self):
+        class Gone(ReaderAdapter):
+            def menu_light(self, image, state):
+                return 0.0, None, 0.0                          # 새 프레임에는 노란 강조가 없다
+        h = Harness()
+        h.reader = Gone(h.game)
+        res = h.run()
+        self.assert_blocked(h, res, 'p2', 'highlight', 0)
+        self.assertEqual(h.game.state, 'pause_menu')
+
+    def test_menu_highlight_moved_half_a_cell_in_the_fresh_frame_blocks_the_click(self):
+        class Moved(ReaderAdapter):
+            def menu_light(self, image, state):
+                return 0.2, 0.515 + 0.0285, 0.0                # 노란 중심이 반 칸 아래
+        h = Harness()
+        h.reader = Moved(h.game)
+        self.assert_blocked(h, h.run(), 'p2', 'highlight', 0)
+
+    def test_neighbor_cell_yellow_in_the_fresh_frame_blocks_the_click(self):
+        class Both(ReaderAdapter):
+            def menu_light(self, image, state):
+                return 0.2, 0.515, 0.2                         # 이웃 칸도 노랗다
+        h = Harness()
+        h.reader = Both(h.game)
+        self.assert_blocked(h, h.run(), 'p2', 'highlight', 0)
+
+    def test_row_highlight_gone_in_the_fresh_frame_blocks_the_row_click(self):
+        class Gone(ReaderAdapter):
+            def row_light(self, image, y):
+                return False                                   # 새 프레임에는 대상 줄만 강조된 상태가 아니다
+        h = Harness()
+        h.reader = Gone(h.game)
+        res = h.run()
+        self.assert_blocked(h, res, 'p5', 'highlight', 1)      # 칸 클릭 1회, 행 클릭은 0회
+        self.assertEqual(res.read['pre_click']['what'], 'row')
+        self.assertAlmostEqual(res.read['pre_click']['y'], 0.45)
+        self.assertEqual(h.game.state, 'load_list')
+
+    def test_the_row_click_is_checked_on_the_target_y(self):
+        seen = []
+
+        class Spy(ReaderAdapter):
+            def row_light(self, image, y):
+                seen.append(y)
+                return super().row_light(image, y)
+        h = Harness()
+        h.reader = Spy(h.game)
+        self.assertEqual(h.run().result, 'loaded')
+        self.assertEqual(len(seen), 1)
+        self.assertAlmostEqual(seen[0], 0.45)
+
+    def test_screen_changed_in_the_fresh_frame_blocks_the_click(self):
+        h = Harness()
+        orig = h.game.classify
+        flip = {'on': False}
+
+        class Flip(ReaderAdapter):
+            n = 0
+
+            def menu(self, image, state):
+                out = super().menu(image, state)
+                Flip.n += 1
+                if Flip.n >= 2:                                # P1 확인 표본 둘을 읽은 뒤의 프레임부터 화면이 바뀐다
+                    flip['on'] = True
+                return out
+        h.reader = Flip(h.game)
+        h.game.classify = lambda image: ('quit_confirm', 0.97) if flip['on'] else orig(image)
+        res = h.run()
+        self.assert_blocked(h, res, 'p2', 'state', 0)
+        self.assertEqual(res.read['pre_click']['state'], 'quit_confirm')
+
+    def test_no_new_frame_blocks_the_click(self):
+        h = Harness()
+
+        class Freeze(ReaderAdapter):
+            n = 0
+
+            def menu(self, image, state):
+                out = super().menu(image, state)
+                Freeze.n += 1
+                if Freeze.n >= 2:
+                    h.source.frozen = True                     # 캡처가 멈췄다: 확인 프레임 뒤로 새 프레임이 없다
+                return out
+        h.reader = Freeze(h.game)
+        res = h.run()
+        self.assert_blocked(h, res, 'p2', 'no_new_frame', 0)
+
+    def test_fresh_frame_too_old_blocks_the_click(self):
+        class Slow(ReaderAdapter):
+            def menu_light(self, image, state):
+                h.clock.ns += 700_000_000                      # 가벼운 확인이 700ms 걸려 프레임이 낡았다
+                return super().menu_light(image, state)
+        h = Harness()
+        h.reader = Slow(h.game)
+        res = h.run()
+        self.assert_blocked(h, res, 'p2', 'stale', 0)
+        self.assertGreater(res.read['pre_click']['age_ms'], 500)
+
+    def test_fresh_frame_size_off_blocks_the_click(self):
+        h = Harness()
+
+        class Shrink(ReaderAdapter):
+            n = 0
+
+            def menu(self, image, state):
+                out = super().menu(image, state)
+                Shrink.n += 1
+                if Shrink.n >= 2:
+                    h.source.image = np.zeros((360, 640, 3), dtype=np.uint8)   # 확인 뒤 창 크기가 바뀌었다
+                return out
+        h.reader = Shrink(h.game)
+        self.assert_blocked(h, h.run(), 'p2', 'frame_size', 0)
+
+    def test_pre_click_reader_error_is_a_read_error_without_click(self):
+        class Boom(ReaderAdapter):
+            def menu_light(self, image, state):
+                raise RuntimeError('light failed')
+        h = Harness()
+        h.reader = Boom(h.game)
+        res = h.run()
+        self.assertEqual((res.result, res.reason), ('failed', 'read_error: RuntimeError'))
+        self.assertEqual(self.taps(h), [])
+        self.assertEqual(h.game.released, 1)
+
+    def test_event_during_the_pre_click_wait_stops_before_the_click(self):
+        game = FakeGame([])
+        h = Harness(game=game)
+        calls = {'n': 0}
+
+        class Evt(ReaderAdapter):
+            def menu_light(self, image, state):
+                calls['n'] += 1
+                return super().menu_light(image, state)
+        h.reader = Evt(game)
+        h.events = lambda: ['operator_input'] if calls['n'] else []      # 재확인이 끝난 직후 사용자 입력이 보인다
+        res = h.run()
+        self.assertEqual((res.result, res.reason), ('stopped', 'operator_input'))
+        self.assertEqual([i for i in game.sent if i.kind == 'tap'], [])
+
+    def test_normal_run_has_no_blocked_event(self):
+        h = Harness()
+        h.run()
+        self.assertEqual([d for k, d in h.emitted if k == 'load_save_step' and d['action'] == 'pre_click_blocked'], [])
+
+    def test_verify_only_checks_the_menu_click_only(self):
+        seen = []
+
+        class Spy(ReaderAdapter):
+            def row_light(self, image, y):
+                seen.append(y)
+                return super().row_light(image, y)
+        h = Harness(req=VERIFY)
+        h.reader = Spy(h.game)
+        self.assertEqual(h.run().result, 'verified')
+        self.assertEqual(seen, [])                             # 행 클릭이 없으니 행 재확인도 없다
+
+
+class ErrorHandlingTest(unittest.TestCase):
+    def test_unexpected_exception_from_the_actuator_releases_and_ends_failed(self):
+        game = FakeGame([])
+        orig = game.send
+
+        def flaky(intent):
+            if len(game.sent) >= 3:
+                raise RuntimeError('boom')
+            return orig(intent)
+        game.send = flaky
+        h = Harness(game=game)
+        res = h.run()
+        self.assertEqual((res.result, res.reason), ('failed', 'error: RuntimeError'))
+        self.assertEqual(game.released, 1)                     # 입력을 보냈으니 release_all
+        ends = [d for k, d in h.emitted if k == 'load_save_end']
+        self.assertEqual(len(ends), 1)
+        self.assertEqual((ends[0]['result'], ends[0]['reason']), ('failed', 'error: RuntimeError'))
+        self.assertEqual(h.emitted[-1][0], 'load_save_end')
+
+    def test_exception_before_any_input_does_not_release_but_still_emits_the_end(self):
+        class BeginFails(Harness):
+            def emit(self, kind, data):
+                if data.get('action') == 'begin':
+                    raise ValueError('bus down')
+                super().emit(kind, data)
+        h = BeginFails()
+        res = h.run()
+        self.assertEqual((res.result, res.reason), ('failed', 'error: ValueError'))
+        self.assertEqual(h.game.sent, [])
+        self.assertEqual(h.game.released, 0)
+        self.assertEqual([k for k, _ in h.emitted], ['load_save_end'])
+
+    def test_exception_name_is_the_class_name(self):
+        game = FakeGame([])
+
+        def bad(intent):
+            raise KeyError('x')
+        game.send = bad
+        h = Harness(game=game)
+        self.assertEqual(h.run().reason, 'error: KeyError')
+
+    def test_program_error_keeps_its_own_reason(self):
+        h = Harness(spec=make_spec(max_mouse_left=1))
+        res = h.run()
+        self.assertTrue(res.reason.startswith('forbidden_intent'))
+
+    def test_normal_run_never_uses_escape_and_the_actuator_guard_rejects_it(self):
+        # run_load_save가 감싼 GuardedActuator는 verify_only가 아니면 escape를 막는다: 가짜 게임에 escape가 닿지 않는다
+        h = Harness()
+        h.run()
+        self.assertNotIn(('tap', 'escape'), h.intents())
 
 
 if __name__ == '__main__':

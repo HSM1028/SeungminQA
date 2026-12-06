@@ -575,7 +575,10 @@ def _load_save_stage(spec: dict, req: Any, reader: Any, *, capture: Any, classif
                                        emit=stage_emit, clock=clock, sleep=sleep, stop=stop.is_set)
     finally:
         if sub is not None:
-            sub._close()                          # 버스에 해제 API가 없어 구독의 닫는 메서드를 쓴다: 닫힌 구독은 사건을 더 받지 않는다
+            # timeline/bus.py에 구독 하나만 닫는 공개 경로가 없다(TimelineBus.close는 모든 구독을 닫고 Subscription에는 읽기 전용 closed뿐).
+            # 다른 구독(incidents 등)을 건드리지 않으려고 Subscription._close를 쓴다: 닫힌 구독은 사건을 더 받지 않는다(_put이 버린다).
+            # bus.py에 공개 close/unsubscribe가 생기면 그것으로 바꾼다.
+            sub._close()
 
 
 def _load_save_after(events: list) -> Optional[int]:
@@ -590,7 +593,8 @@ def _load_save_after(events: list) -> Optional[int]:
 
 
 def _load_save_block(opt: 'SessionOptions', req: Any, result: Any, events: list, watch_reason: Optional[str]) -> dict:
-    """summary.load_save. result가 None이면 사전 단계가 결과를 못 낸 것(중단·예외). loaded면 after에 load_save_end 뒤 첫 gameplay까지 ms."""
+    """summary.load_save. result가 None이면 사전 단계가 결과를 못 낸 것(중단·예외).
+    loaded면 after에 load_save_end 뒤 첫 gameplay까지 ms(못 정했으면 None)와 reached_gameplay(그 gameplay 확정이 있었는가)를 함께 남긴다."""
     block: dict = {'name': req.name, 'time': opt.load_save_time, 'when': list(req.when),
                    'verify_only': req.verify_only, 'dry_input': opt.dry_input}
     if result is None:
@@ -600,6 +604,7 @@ def _load_save_block(opt: 'SessionOptions', req: Any, result: Any, events: list,
                  matched=result.matched, counts=result.counts, read=result.read, elapsed_ms=result.elapsed_ms)
     if result.result == 'loaded':
         block['after'] = _load_save_after(events)
+        block['reached_gameplay'] = block['after'] is not None
     if watch_reason:
         block['watch_reason'] = watch_reason          # 감시 스레드가 먼저 정한 끝 사유(창 소실·최소화·멈춤 등)
     return block

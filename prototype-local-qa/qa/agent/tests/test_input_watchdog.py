@@ -323,8 +323,10 @@ class HolocallTest(unittest.TestCase):
         self.assertEqual(set(GAMEPLAY_BELIEFS), {k for k, v in card['states'].items() if v.get('class') == 'gameplay'})
 
 
-def ls_begin(sec):
-    return ev(sec, 'load_save_step', phase='P0', action='begin', detail='')
+def ls_begin(sec, detail=None):
+    """detail을 안 주면 넉넉한 창(max_down 30, verify_only 참). detail=''처럼 dict가 아닌 값도 그대로 보낸다."""
+    return ev(sec, 'load_save_step', phase='P0', action='begin',
+              detail={'max_down': 30, 'verify_only': True} if detail is None else detail)
 
 
 def ls_end(sec, result='loaded'):
@@ -339,9 +341,9 @@ def ls_point(sec, kind='point'):
     return ev(sec, 'intent', kind=kind, key=None, x=0.13, y=0.5, dx=0, dy=0, ms=0, tag='load_save')
 
 
-def opened(watch=None):
+def opened(watch=None, detail=None):
     w = watch or Watch()
-    assert feed(w, ls_begin(0.1)) is None
+    assert feed(w, ls_begin(0.1, detail)) is None
     return w
 
 
@@ -366,9 +368,9 @@ class LoadSaveWindowTest(unittest.TestCase):
         self.assertIsNone(feed(opened(), ls(1, 'mouse_left')))
         self.assertIsNone(feed(opened(fighting()), ls(2, 'mouse_left')))
 
-    def test_release_of_allowed_key_is_not_counted(self):
-        self.assertIsNone(feed(opened(), ls(1, 'mouse_left'), ls(1.1, 'mouse_left', 'release'), ls(2, 'mouse_left'),
-                               ls(2.1, 'mouse_left', 'release')))
+    def test_release_of_allowed_key_violates(self):
+        for key in ('mouse_left', 'escape', 'down'):
+            self.assertIsNotNone(feed(opened(), ls(1.1, key, 'release')), key)
 
     def test_click_input_sent_inside_window_passes(self):
         self.assertIsNone(feed(opened(), ls(1, 'mouse_left'), lmb(1, True, 'load_save'), lmb(1.08, False, 'load_save'),
@@ -394,6 +396,10 @@ class LoadSaveWindowTest(unittest.TestCase):
     def test_other_kinds_violate(self):
         self.assertIsNotNone(feed(opened(), ev(1, 'intent', kind='release_all', key=None, tag='load_save')))
 
+    def test_hold_violates_even_for_allowed_keys(self):
+        for key in ('mouse_left', 'escape', 'down'):
+            self.assertIsNotNone(feed(opened(), ls(1, key, 'hold')), key)
+
     def test_limit_mouse_left_two(self):
         w = opened()
         self.assertIsNone(feed(w, ls(1, 'mouse_left'), ls(2, 'mouse_left')))
@@ -409,9 +415,46 @@ class LoadSaveWindowTest(unittest.TestCase):
         self.assertIsNone(feed(w, *[ls(1 + i * 0.1, 'down') for i in range(30)]))
         self.assertIsNotNone(feed(w, ls(5, 'down')))
 
-    def test_limits_are_per_key_and_hold_counts(self):
+    def test_limits_are_per_key(self):
         self.assertIsNone(feed(opened(), ls(1, 'mouse_left'), ls(2, 'mouse_left'), ls(3, 'escape'), ls(4, 'down')))
-        self.assertIsNotNone(feed(opened(), ls(1, 'mouse_left', 'hold'), ls(2, 'mouse_left', 'tap'), ls(3, 'mouse_left')))
+        self.assertIsNotNone(feed(opened(), ls(1, 'mouse_left'), ls(2, 'mouse_left'), ls(3, 'mouse_left')))
+
+    def test_down_limit_comes_from_the_begin_detail(self):
+        w = opened(detail={'max_down': 0, 'verify_only': False})
+        self.assertIsNotNone(feed(w, ls(1, 'down')))
+        w = opened(detail={'max_down': 3, 'verify_only': False})
+        self.assertIsNone(feed(w, ls(1, 'down'), ls(1.1, 'down'), ls(1.2, 'down')))
+        self.assertIsNotNone(feed(w, ls(1.3, 'down')))
+        self.assertEqual(w.load_save_limits['down'], 3)
+
+    def test_bad_max_down_counts_as_zero(self):
+        for detail in ({'verify_only': True}, {'max_down': '3'}, {'max_down': 3.0}, {'max_down': None},
+                       {'max_down': True}, {'max_down': -1}, '', [], {}):
+            self.assertIsNotNone(feed(opened(detail=detail), ls(1, 'down')), detail)
+
+    def test_escape_only_when_verify_only(self):
+        w = opened(detail={'max_down': 3, 'verify_only': True})
+        self.assertIsNone(feed(w, ls(1, 'escape')))
+        self.assertIsNotNone(feed(w, ls(2, 'escape')))                            # verify_only여도 1회
+        for detail in ({'max_down': 3, 'verify_only': False}, {'max_down': 3}, {'max_down': 3, 'verify_only': 1},
+                       {'max_down': 3, 'verify_only': 'true'}, '', [], {}):
+            self.assertIsNotNone(feed(opened(detail=detail), ls(1, 'escape')), detail)
+
+    def test_begin_without_detail_blocks_down_and_escape_but_not_clicks(self):
+        w = Watch()
+        self.assertIsNone(feed(w, ev(0.1, 'load_save_step', phase='P0', action='begin')))
+        self.assertIsNone(feed(w, ls_point(1), ls(2, 'mouse_left'), ls(3, 'mouse_left')))
+        self.assertIsNotNone(feed(w, ls(4, 'mouse_left')))
+        for key in ('down', 'escape'):
+            w = Watch()
+            feed(w, ev(0.1, 'load_save_step', phase='P0', action='begin'))
+            self.assertIsNotNone(feed(w, ls(1, key)), key)
+
+    def test_limits_follow_the_first_begin_of_an_open_window(self):
+        w = opened(detail={'max_down': 0, 'verify_only': False})
+        self.assertIsNone(feed(w, ls_begin(2, {'max_down': 30, 'verify_only': True})))
+        self.assertIsNotNone(feed(w, ls(3, 'down')))
+        self.assertIsNotNone(feed(w, ls(4, 'escape')))
 
     def test_second_window_after_end_violates_once_per_session(self):
         w = opened()

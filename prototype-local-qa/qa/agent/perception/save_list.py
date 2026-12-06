@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -22,6 +23,7 @@ from agent.perception.ocr import Word, fuzzy, normalize
 # 카드 save_load.time_regex의 초기값과 같다. CLI가 화면 표기를 받을 때만 쓴다.
 DEFAULT_TIME_REGEX = r'(\d{1,2})/(\d{1,2})/(\d{2}),?\s+(\d{1,2}):(\d{2})\s*([AaPp][Mm])'
 _CLI_ISO = re.compile(r'(\d{4})-(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})')
+DEFAULT_MARGIN = 0.5      # 카드 save_load.highlight.margin의 초기값과 같다. 카드는 값을 필수로 두고 reader가 넘기니 이 기본값은 spec 없이 부르는 쪽(분석 도구)용이다
 
 
 @dataclass(frozen=True)
@@ -77,6 +79,22 @@ def hsv_frac(img: np.ndarray, rect: Sequence[float], lo: Sequence[int], hi: Sequ
     hsv = cv2.cvtColor(np.ascontiguousarray(part[..., :3], dtype=np.uint8), cv2.COLOR_RGB2HSV)
     mask = cv2.inRange(hsv, np.array(lo, dtype=np.uint8), np.array(hi, dtype=np.uint8))
     return float(cv2.countNonZero(mask)) / float(hsv.shape[0] * hsv.shape[1])
+
+
+def hsv_stats(img: np.ndarray, rect: Sequence[float], lo: Sequence[int], hi: Sequence[int]) -> tuple[float, Optional[float]]:
+    """(hsv_frac와 같은 비율, 그 화소들의 세로 중심 y). y는 프레임 높이 대비 비율(0~1)이고 화소가 없거나 영역이 비면 None."""
+    x0, y0, x1, y1 = _rect_px(img.shape, rect)
+    if x1 <= x0 or y1 <= y0:
+        return 0.0, None
+    part = img[y0:y1, x0:x1]
+    hsv = cv2.cvtColor(np.ascontiguousarray(part[..., :3], dtype=np.uint8), cv2.COLOR_RGB2HSV)
+    mask = cv2.inRange(hsv, np.array(lo, dtype=np.uint8), np.array(hi, dtype=np.uint8))
+    per_row = (mask > 0).sum(axis=1)
+    total = int(per_row.sum())
+    if total == 0:
+        return 0.0, None
+    cy = float((per_row * (np.arange(per_row.shape[0]) + 0.5)).sum()) / float(total)
+    return float(total) / float(mask.shape[0] * mask.shape[1]), (y0 + cy) / float(img.shape[0])
 
 
 # ---------------------------------------------------------------- 시각
@@ -217,28 +235,57 @@ def find_save(rows: Sequence[Row], name: str, when: tuple, min_conf: float) -> t
     return 'unique', row
 
 
-def highlighted_row(img: np.ndarray, rows: Sequence[Row], spec: Mapping[str, Any]) -> Optional[Row]:
-    """강조된(청록 띠) 행. spec = {'rect', 'row_h', 'hsv_lo', 'hsv_hi', 'min_frac', 'y_offset'?}.
-
-    각 행의 띠(목록 가로폭, 세로 y + y_offset ± row_h/2)에서 hsv_frac를 재 최대인 행이 min_frac 이상이면 그 행.
-    동률 최대·행 없음·기준 미달은 None. y_offset(선택, 기본 0)은 행 줄의 y와 행 상자 중심이 다를 때 맞춘다.
-    """
-    if not rows:
-        return None
+def _band_frac(img: np.ndarray, spec: Mapping[str, Any], line_y: float) -> float:
+    """줄 y(행 글자 줄의 중심) 하나의 띠(목록 가로폭, y + y_offset ± row_h/2)에서 잰 hsv_frac."""
     x0, _y0, x1, _y1 = spec['rect']
     half = float(spec['row_h']) / 2
+    c = line_y + float(spec.get('y_offset', 0.0))
+    return hsv_frac(img, [x0, c - half, x1, c + half], spec['hsv_lo'], spec['hsv_hi'])
+
+
+def row_band_scores(img: np.ndarray, spec: Mapping[str, Any], anchor: Optional[float] = None) -> list[tuple[float, float]]:
+    """목록 영역을 row_h 간격으로 나눈 모든 줄(이름 패턴에 안 맞는 줄·읽지 못한 줄 포함)의 [(줄 y, 강조 점수)].
+
+    spec = {'rect', 'row_h', 'hsv_lo', 'hsv_hi', 'y_offset'?}. 점수는 그 줄 띠의 hsv_frac다. 줄 y는 anchor + k*row_h(정수 k)이고
+    띠 중심(줄 y + y_offset)이 목록 사각형 세로 안에 있는 것만 낸다. anchor를 안 주면 첫 줄의 띠가 목록 맨 위에 붙는 격자다.
+    anchor를 대상 행의 y로 주면 대상 행의 띠가 격자에 정확히 놓인다(k=0).
+    """
+    _x0, y0, _x1, y1 = spec['rect']
+    rh = float(spec['row_h'])
     off = float(spec.get('y_offset', 0.0))
-    scored = []
+    if anchor is None:
+        anchor = y0 + rh / 2 - off
+    first = anchor + off
+    k_lo = math.ceil((y0 - first) / rh - 1e-9)
+    k_hi = math.floor((y1 - first) / rh + 1e-9)
+    return [(anchor + k * rh, _band_frac(img, spec, anchor + k * rh)) for k in range(k_lo, k_hi + 1)]
+
+
+def highlighted_target(img: np.ndarray, target_row: Any, spec: Mapping[str, Any]) -> bool:
+    """대상 행(.y를 가진 객체 또는 y 숫자)만 강조됐는가. spec = row_band_scores의 키 + 'min_frac', 'margin'(생략하면 0.5).
+
+    대상 줄 띠의 점수가 min_frac 이상이고, 다른 모든 줄(AutoSave·QuickSave·이름을 못 읽은 줄 포함)의 최고 점수와
+    margin 이상 벌어질 때만 참이다: (대상 - 2등) >= margin * 대상. 강조가 둘로 갈라졌거나 반 칸 밀려 이웃 줄에 걸치면 거짓이다.
+    """
+    y = float(getattr(target_row, 'y', target_row))
+    target = _band_frac(img, spec, y)
+    if target < float(spec['min_frac']):
+        return False
+    others = [s for ly, s in row_band_scores(img, spec, anchor=y) if abs(ly - y) > 1e-9]
+    second = max(others, default=0.0)
+    return second < target and (target - second) >= float(spec.get('margin', DEFAULT_MARGIN)) * target - 1e-12
+
+
+def highlighted_row(img: np.ndarray, rows: Sequence[Row], spec: Mapping[str, Any]) -> Optional[Row]:
+    """강조된(청록 띠) 행. spec = {'rect', 'row_h', 'hsv_lo', 'hsv_hi', 'min_frac', 'margin', 'y_offset'?}.
+
+    rows 중 highlighted_target이 참인 행(첫 번째)이다. 이름 패턴에 안 맞는 줄이 강조됐거나 강조가 둘로 갈라지면 어느 행도 아니라 None.
+    y_offset(선택, 기본 0)은 행 줄의 y와 행 상자 중심이 다를 때 맞춘다.
+    """
     for r in rows:
-        c = r.y + off
-        scored.append((hsv_frac(img, [x0, c - half, x1, c + half], spec['hsv_lo'], spec['hsv_hi']), r))
-    scored.sort(key=lambda s: s[0], reverse=True)
-    best = scored[0][0]
-    if best < float(spec['min_frac']):
-        return None
-    if len(scored) > 1 and abs(scored[1][0] - best) < 1e-9:
-        return None
-    return scored[0][1]
+        if highlighted_target(img, r, spec):
+            return r
+    return None
 
 
 # ---------------------------------------------------------------- 제목·메뉴 칸

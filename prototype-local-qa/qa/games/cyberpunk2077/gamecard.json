@@ -1548,7 +1548,7 @@
     }
   },
   "save_load": {
-    "note": "12-06 U3(세이브 불러오기 사전 단계, 계약 save_load_contract.md). --load-save NAME --load-save-time으로 사람이 시작했을 때만 쓰는 값이고, 이 절은 transitions·rules.forbidden_states를 바꾸지 않는다(load_list는 그대로 금지 상태, 나가는 전이 없음). 좌표·사각형·HSV·min_frac은 모두 초기값, L0/L1 실게임 프레임으로 확인 전이다. 근거는 수집 세션 20261204-000857의 1280x720 프레임을 눈으로 본 것: 일시정지 25959(LOAD GAME 글자 x 129~206, y 364~378, 위 SAVE GAME y 330, 아래 MODS y 412), 메인 메뉴 26922·27306(LOAD GAME x 127~204, y 357~371, 위 NEW GAME y 326, 아래 SETTINGS y 400), 불러오기 목록 26979·27068·27277(제목 LOAD GAME x 610~702, y 22~38 앞에 아이콘 x 577~607, 목록 행 x 252~1018이고 행 상자 y 166~235·240~308·314~381 식으로 피치 약 73.5 px = 0.102, 한 화면에 6행과 잘린 7행, 행 이름·시각 줄은 행 상자 중심보다 약 18 px 아래라 highlight.y_offset -0.025). 불확실: ①highlight의 HSV는 색을 숫자로 재지 않고 눈으로 잡았다. 강조 행은 청록 테두리에 어두운 청록 채움이고 다른 행은 어두운 적갈색 채움이다. 청록 글자·테두리(밝음)는 빼려고 V 상한을 140으로 두고 어두운 청록 채움 비율(행 띠의 절반 이상일 것으로 봄)로 가려 min_frac 0.15로 뒀다. 강조된 행이 없을 때 청록 글자만으로 기준을 넘지 않게 한 값이다. ②메뉴 칸 강조는 노란 테두리·노란 글자(청록 아님)라 이 highlight가 아니라 menu_highlight(노란 HSV 비율)와 글자 OCR(entries.rect)로 확인한다. ③제목 rect는 아이콘(x 607까지)을 피해 x 0.473(605 px)부터 잡아 L이 잘릴 위험이 있다. ④긴 이름(ManualSave-숫자)은 프레임에 없다: AutoSave-9·QuickSave-1은 이름 줄 x 845~905, 시각은 x 915~1002라 긴 이름은 왼쪽으로 늘어날 것으로 보고 list.rect를 행 전체 폭으로 잡았다. ⑤list.click_x 0.5와 neutral_point (0.06, 0.5)는 프레임에서 빈 자리로 본 값이다. ⑥max_down은 0(첫 화면 6행 안에서만 찾는다, 사용자 답 전까지 올리지 않는다). limits_ms·stable_reads 등은 계획 3.3~3.4의 값 그대로.",
+    "note": "12-06 U3(세이브 불러오기 사전 단계, 계약 save_load_contract.md). --load-save NAME --load-save-time으로 사람이 시작했을 때만 쓰는 값이고, 이 절은 transitions·rules.forbidden_states를 바꾸지 않는다(load_list는 그대로 금지 상태, 나가는 전이 없음). 좌표·사각형·HSV·min_frac은 모두 초기값, L0/L1 실게임 프레임으로 확인 전이다. 근거는 수집 세션 20261204-000857의 1280x720 프레임을 눈으로 본 것: 일시정지 25959(LOAD GAME 글자 x 129~206, y 364~378, 위 SAVE GAME y 330, 아래 MODS y 412), 메인 메뉴 26922·27306(LOAD GAME x 127~204, y 357~371, 위 NEW GAME y 326, 아래 SETTINGS y 400), 불러오기 목록 26979·27068·27277(제목 LOAD GAME x 610~702, y 22~38 앞에 아이콘 x 577~607, 목록 행 x 252~1018이고 행 상자 y 166~235·240~308·314~381 식으로 피치 약 73.5 px = 0.102, 한 화면에 6행과 잘린 7행, 행 이름·시각 줄은 행 상자 중심보다 약 18 px 아래라 highlight.y_offset -0.025). 불확실: ①highlight의 HSV는 색을 숫자로 재지 않고 눈으로 잡았다. 강조 행은 청록 테두리에 어두운 청록 채움이고 다른 행은 어두운 적갈색 채움이다. 청록 글자·테두리(밝음)는 빼려고 V 상한을 140으로 두고 어두운 청록 채움 비율(행 띠의 절반 이상일 것으로 봄)로 가려 min_frac 0.15로 뒀다. 강조된 행이 없을 때 청록 글자만으로 기준을 넘지 않게 한 값이다. ②메뉴 칸 강조는 노란 테두리·노란 글자(청록 아님)라 이 highlight가 아니라 menu_highlight(노란 HSV 비율)와 글자 OCR(entries.rect)로 확인한다. ③제목 rect는 아이콘(x 607까지)을 피해 x 0.473(605 px)부터 잡아 L이 잘릴 위험이 있다. ④긴 이름(ManualSave-숫자)은 프레임에 없다: AutoSave-9·QuickSave-1은 이름 줄 x 845~905, 시각은 x 915~1002라 긴 이름은 왼쪽으로 늘어날 것으로 보고 list.rect를 행 전체 폭으로 잡았다. ⑤list.click_x 0.5와 neutral_point (0.06, 0.5)는 프레임에서 빈 자리로 본 값이다. ⑥max_down은 0(첫 화면 6행 안에서만 찾는다, 사용자 답 전까지 올리지 않는다). limits_ms·stable_reads 등은 계획 3.3~3.4의 값 그대로. ⑦12-06 U3b 안전 강화로 새로 넣은 키도 모두 초기값, 실게임 확인 전이다: limits_ms.sample_age 500(읽기 끝 시각 - 프레임 캡처 시각 상한, 클릭 직전 새 프레임에도 적용), entry_y_tol 0.012(칸 안 노란 화소 세로 중심이 point.y·칸 사각형 중심과 맞아야 하는 허용 오차), neighbor_rects(칸 글자 중심 간격을 재서 잡은 위·아래 이웃 칸 사각형: 일시정지 SAVE GAME 330·MODS 412 px, 메인 NEW GAME 326·SETTINGS 400 px에 맞춰 칸 rect를 일시정지 ∓0.057, 메인 위 -0.053·아래 +0.050 옮김, 이웃도 노란색이면 클릭 안 함), frame_size 1280x720 tol 0.03(실행 프레임이 가로·세로 비율로 tol 넘게 다르면 시작 안 함, 오프라인 1280x709는 허용), highlight.margin 0.5(대상 줄 점수와 다른 모든 줄 최고 점수가 대상의 50% 이상 벌어져야 강조 인정), after_click_reads 3(loading·press_continue가 3표본 연속이고 load_list 제목이 안 보일 때만 성공).",
     "name_pattern": "^ManualSave-\\d+$",
     "time_regex": "(\\d{1,2})/(\\d{1,2})/(\\d{2}),?\\s+(\\d{1,2}):(\\d{2})\\s*([AaPp][Mm])",
     "start_states": ["pause_menu", "main_menu"],
@@ -1558,7 +1558,13 @@
       "pause_menu": {"point": [0.13, 0.515], "rect": [0.097, 0.5, 0.166, 0.531], "text": "load game", "neighbors": ["save game"]},
       "main_menu": {"point": [0.13, 0.506], "rect": [0.097, 0.49, 0.166, 0.521], "text": "load game", "neighbors": ["new game"]}
     },
-    "highlight": {"hsv_lo": [80, 80, 30], "hsv_hi": [110, 255, 140], "min_frac": 0.15, "y_offset": -0.025},
+    "neighbor_rects": {
+      "pause_menu": [[0.097, 0.443, 0.166, 0.474], [0.097, 0.557, 0.166, 0.588]],
+      "main_menu": [[0.097, 0.437, 0.166, 0.468], [0.097, 0.54, 0.166, 0.571]]
+    },
+    "entry_y_tol": 0.012,
+    "frame_size": {"w": 1280, "h": 720, "tol": 0.03},
+    "highlight": {"hsv_lo": [80, 80, 30], "hsv_hi": [110, 255, 140], "min_frac": 0.15, "margin": 0.5, "y_offset": -0.025},
     "menu_highlight": {"hsv_lo": [15, 120, 150], "hsv_hi": [40, 255, 255], "min_frac": 0.08, "note": "초기값, 오프라인 프레임 26899~26957에서 노란 비율 0.25 대 0, 실게임 확인 전"},
     "title": {"rect": [0.473, 0.024, 0.555, 0.066], "text": "load game", "forbid": ["save"]},
     "list": {"rect": [0.197, 0.228, 0.797, 0.835], "row_h": 0.102, "click_x": 0.5, "neutral_point": [0.06, 0.5]},
@@ -1570,7 +1576,8 @@
     "keys": ["mouse_left", "down", "escape"],
     "max_mouse_left": 2,
     "max_escape": 1,
-    "limits_ms": {"p0": 2000, "p1": 1500, "p2": 5000, "p3": 40000, "p4": 3000, "p5": 8000, "total": 90000, "list_dwell": 45000, "frame_age": 1000, "verify_escape": 3000},
-    "after_click_states": ["loading", "press_continue"]
+    "limits_ms": {"p0": 2000, "p1": 1500, "p2": 5000, "p3": 40000, "p4": 3000, "p5": 8000, "total": 90000, "list_dwell": 45000, "frame_age": 1000, "verify_escape": 3000, "sample_age": 500},
+    "after_click_states": ["loading", "press_continue"],
+    "after_click_reads": 3
   }
 }

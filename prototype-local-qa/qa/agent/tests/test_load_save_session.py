@@ -1,8 +1,10 @@
 """세이브 불러오기 사전 단계의 세션·CLI 배선 시험(U5). 게임 창·입력 프로세스·캡처·에이전트는 가짜고 run_session은 진짜로 돈다.
 시험: python -m unittest agent.tests.test_load_save_session
 
-가짜 reader의 menu는 강조 비율 1.0을 돌려준다: 진짜 reader(load_save_reader.SaveListReader)는 카드 menu_highlight 색의 칸 화소 비율을 주고,
-runtime/load_save.py의 _menu_ok는 None이거나 menu_highlight.min_frac 미만이면 확인 실패로 본다. 이 시험은 배선을 확인하는 것이라 그 값을 맞춰 준다."""
+가짜 reader의 menu는 (글자, 노란 비율 1.0, 노란 중심 y)를 돌려준다: 진짜 reader(load_save_reader.SaveListReader)는 카드 menu_highlight 색의
+칸 화소 비율·중심 y를 주고, runtime/load_save.py의 menu_cell_ok는 비율이 None이거나 min_frac 미만, 중심 y가 칸 point·사각형 중심과 entry_y_tol 안이
+아님, 이웃 칸이 노란색이면 확인 실패로 본다. 클릭 직전 재확인(menu_light·row_light)도 같은 값을 준다. 가짜 프레임은 카드 frame_size(1280x720)이고
+latest()마다 지금 시각으로 찍혀 표본 나이가 sample_age를 넘지 않는다. 이 시험은 배선을 확인하는 것이라 그 값을 맞춰 준다."""
 import contextlib
 import copy
 import io
@@ -22,13 +24,14 @@ from agent.contracts import Frame
 from agent.perception.save_list import Row
 from agent.runtime import session as sess
 from agent.runtime.session import SessionOptions, run_session
+from agent.spikes.input_watchdog import Watch
 from agent.timeline.bus import TimelineBus
 from agent.timeline.store import read_events
 from agent.world.gamecard import GameCard
 
 NAME, TIME = 'ManualSave-3', '2026-12-06 14:05'
 ROW = Row(NAME, 95.0, (2026, 12, 6, 14, 5), 95.0, 0.52)
-IMAGE = np.zeros((72, 128, 3), dtype=np.uint8)
+IMAGE = np.zeros((720, 1280, 3), dtype=np.uint8)      # 카드 save_load.frame_size(1280x720)와 같아야 사전 단계가 입력을 보낸다
 ALLOWED_KEYS = {'mouse_left', 'down', 'escape'}
 
 
@@ -151,22 +154,41 @@ class FakeClassifier:
 
 
 class FakeReader:
-    def __init__(self, found=True):
+    """reader 대역(runtime/load_save_reader.SaveListReader와 같은 메서드). 메뉴 칸은 커서가 올라간 그 칸처럼 읽힌다:
+    노란 비율 1.0, 노란 중심 y는 카드 entries[state].point의 y, 이웃 칸 노란 비율 0.0."""
+
+    def __init__(self, found=True, spec=None, game=None):
         self.found = found
+        self.spec = spec or {}
+        self.game = game
+
+    def _cell_y(self, state):
+        entry = (self.spec.get('entries') or {}).get(state)
+        return entry['point'][1] if entry else 0.5
 
     def menu(self, image, state):
-        return 'LOAD GAME', 1.0
+        return 'LOAD GAME', 1.0, self._cell_y(state)
 
-    def title(self, image):
-        return 'LOAD GAME'
+    def menu_neighbors(self, image, state):
+        return 0.0
+
+    def menu_light(self, image, state):
+        return 1.0, self._cell_y(state), 0.0
+
+    def title(self, image):      # 화면 제목은 load_list일 때만 보인다(loading 등에서는 안 보임: 성공 판정이 제목 사라짐을 요구한다)
+        return 'LOAD GAME' if self.game is None or self.game.state == 'load_list' else ''
 
     def rows(self, image):
         return ([ROW], ROW) if self.found else ([], None)
 
+    def row_light(self, image, y):
+        return True
+
 
 class FakeAgent:
-    """Agent 대역. run이 불린 횟수를 세고 gameplay 믿음 하나를 낸다."""
+    """Agent 대역. run이 불린 횟수를 세고 믿음 하나를 낸다: 기본은 gameplay, reaches_gameplay가 False면 loading에 머문다."""
     game = None
+    reaches_gameplay = True
 
     def __init__(self, card, source, actuator, **kw):
         self._emit = kw['emit']
@@ -175,7 +197,8 @@ class FakeAgent:
 
     def run(self, stop, seconds):
         self.game.agent_runs += 1
-        self._emit('agent', 'belief_change', {'from': 'loading', 'to': 'gameplay', 'state_class': 'gameplay',
+        to = 'gameplay' if self.reaches_gameplay else 'loading'
+        self._emit('agent', 'belief_change', {'from': 'unknown', 'to': to, 'state_class': to,
                                               'version': 1, 'confidence': 0.9})
 
     def report(self):
@@ -183,7 +206,8 @@ class FakeAgent:
 
 
 class SessionCase(unittest.TestCase):
-    def run_fake(self, start='pause_menu', found=True, f8_after_clicks=None, frames=True, argv=None, **opt):
+    def run_fake(self, start='pause_menu', found=True, f8_after_clicks=None, frames=True, argv=None,
+                 agent_reaches_gameplay=True, **opt):
         """run_session(argv가 있으면 CLI main)을 가짜로 돌린다. SimpleNamespace(summary, events, kinds, game, ...)를 돌려준다."""
         game = FakeGame(start, f8_after_clicks)
         spec = fast_spec()                                    # 패치 전에 진짜 카드에서 읽는다
@@ -201,7 +225,7 @@ class SessionCase(unittest.TestCase):
             enter(mock.patch.object(sess, '_nudge_window'))
             enter(mock.patch.object(sess, '_strategy_runner', return_value=None))
             enter(mock.patch.object(sess, 'FrameRecorder', FakeRecorder))
-            enter(mock.patch.object(sess, 'Agent', make(FakeAgent, game=game)))
+            enter(mock.patch.object(sess, 'Agent', make(FakeAgent, game=game, reaches_gameplay=agent_reaches_gameplay)))
             enter(mock.patch.object(sess, 'LOAD_SAVE_FIRST_FRAME_S', 0.1))
             stage = enter(mock.patch.object(sess, '_load_save_stage', wraps=sess._load_save_stage))
             enter(mock.patch('agent.harness.input_client.InputClient', make(FakeInputClient, game=game)))
@@ -209,7 +233,7 @@ class SessionCase(unittest.TestCase):
             win = enter(mock.patch('agent.harness.winapi.RealWinBackend'))
             enter(mock.patch('agent.perception.classifier.build_classifier', return_value=FakeClassifier(game)))
             build_reader = enter(mock.patch('agent.runtime.load_save_reader.build_reader',
-                                            return_value=FakeReader(found)))
+                                            return_value=FakeReader(found, spec, game)))
             enter(mock.patch.object(GameCard, 'save_load', lambda self: copy.deepcopy(spec)))
             enter(mock.patch.dict(sys.modules, {'agent.report': None}))
             code = None
@@ -264,7 +288,8 @@ class LoadedTest(SessionCase):
         self.assertEqual(block['matched']['name'], NAME)
         self.assertIsInstance(block['after'], int)            # load_save_end 뒤 첫 gameplay 확정까지 ms
         self.assertGreaterEqual(block['after'], 0)
-        idx = {k: [i for i, e in enumerate(r.events) if e['kind'] == k]
+        self.assertIs(block['reached_gameplay'], True)
+        idx ={k: [i for i, e in enumerate(r.events) if e['kind'] == k]
                for k in ('load_save_step', 'load_save_end', 'belief_change', 'intent')}
         self.assertEqual(len(idx['load_save_end']), 1)
         steps = [r.events[i]['data'] for i in idx['load_save_step']]
@@ -275,6 +300,42 @@ class LoadedTest(SessionCase):
         self.assertLess(idx['load_save_end'][0], idx['belief_change'][0])     # 에이전트 사건은 사전 단계가 끝난 뒤
         end = r.events[idx['load_save_end'][0]]['data']
         self.assertEqual((end['result'], end['reason']), ('loaded', 'loading_seen'))
+
+    def test_loaded_but_the_agent_never_confirms_gameplay_is_reached_gameplay_false(self):
+        r = self.run_fake(load_save=NAME, load_save_time=TIME, agent_reaches_gameplay=False)
+        block = r.summary['load_save']
+        self.assertEqual((block['result'], block['reason']), ('loaded', 'loading_seen'))
+        self.assertEqual([e['data']['state_class'] for e in r.events if e['kind'] == 'belief_change'], ['loading'])
+        self.assertIs(block['reached_gameplay'], False)
+        self.assertIsNone(block['after'])
+        self.assertEqual(r.summary['end_reason'], 'done')
+
+    def test_reached_gameplay_exists_only_on_loaded(self):
+        for r in (self.run_fake(start='gameplay', load_save=NAME, load_save_time=TIME),
+                  self.run_fake(argv=['--load-save', NAME, '--load-save-time', TIME, '--load-save-verify-only'])):
+            self.assertNotIn('reached_gameplay', r.summary['load_save'])
+
+    def test_begin_event_detail_carries_the_watchdog_limits(self):
+        """run_load_save(다른 worker가 고치는 runtime/load_save.py)가 낸 begin 사건 data.detail에 max_down(int)·verify_only(bool)가 있다.
+        input_watchdog은 이 값만 믿고 한도를 정한다."""
+        for opt, verify_only in (({}, False), ({'load_save_verify_only': True}, True)):
+            with self.subTest(verify_only=verify_only):
+                r = self.run_fake(load_save=NAME, load_save_time=TIME, **opt)
+                begin = [e['data'] for e in r.events if e['kind'] == 'load_save_step' and e['data']['action'] == 'begin']
+                self.assertEqual(len(begin), 1)
+                detail = begin[0]['detail']
+                self.assertIs(type(detail['max_down']), int)
+                self.assertIs(detail['verify_only'], verify_only)
+
+    def test_watchdog_accepts_the_real_pre_stage_timeline(self):
+        """실제 사전 단계가 낸 사건 전부를 감시기에 먹여도 위반이 없다(한도는 begin detail에서 온다)."""
+        for opt in ({}, {'load_save_verify_only': True}):
+            with self.subTest(opt=opt):
+                r = self.run_fake(load_save=NAME, load_save_time=TIME, **opt)
+                watch = Watch()
+                for event in r.events:
+                    self.assertIsNone(watch.feed(event), event)
+                self.assertTrue(watch.load_save_done)
 
     def test_pre_stage_emits_no_belief_change(self):
         r = self.run_fake(load_save=NAME, load_save_time=TIME)
@@ -417,7 +478,7 @@ class SessionOptionsTest(SessionCase):
 
 
 class SubscriptionClosedTest(unittest.TestCase):
-    """사전 단계가 어떻게 끝나든(결과·예외·dry) 'load_save' 버스 구독은 닫힌다(버스에 해제 API가 없어 구독의 _close를 쓴다)."""
+    """사전 단계가 어떻게 끝나든(결과·예외·dry) 'load_save' 버스 구독은 닫힌다(버스에 구독 하나만 닫는 공개 경로가 없어 구독의 _close를 쓴다)."""
 
     def stage(self, side_effect, dry=False):
         bus = TimelineBus('t')

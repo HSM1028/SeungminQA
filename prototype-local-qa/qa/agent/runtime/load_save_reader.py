@@ -1,13 +1,18 @@
 """세이브 불러오기 사전 단계의 화면 읽기 래퍼와 요청 검사(U5 배선).
 
 run_load_save가 요구하는 reader 모양을 카드 save_load 절(spec)과 perception.save_list·ocr로 만든다.
-  reader.menu(image, state) -> (칸 글자, 강조 비율)   강조 비율은 칸 사각형 안의 menu_highlight 색 화소 비율(0~1)이다(아래).
+  reader.menu(image, state) -> (칸 글자, 강조 비율, 노란 중심 y)   강조 비율은 칸 사각형 안의 menu_highlight 색 화소 비율(0~1),
+                                중심 y는 그 노란 화소들의 세로 중심(프레임 대비 비율, 없으면 None)이다(아래).
+  reader.menu_neighbors(image, state) -> 이웃 칸 사각형(카드 neighbor_rects[state])들의 노란 비율 최댓값(사각형이 없으면 None)
+  reader.menu_light(image, state)     -> (강조 비율, 노란 중심 y, 이웃 노란 비율)  OCR 없는 가벼운 계산. 클릭 직전 재확인용
   reader.title(image)       -> 제목 글자
   reader.rows(image)        -> (행 목록, 강조된 행|None)   강조된 행은 반드시 같은 목록 안의 같은 Row 객체다
+  reader.row_light(image, y) -> 줄 y만 강조됐는가(bool)    OCR 없음. 클릭 직전 재확인용
 
 메뉴 칸 강조: 메뉴 칸은 노란 테두리·글자라 행용 highlight(청록 HSV)가 아니라 카드의 menu_highlight(노란 HSV, min_frac)를 쓴다.
-menu는 그 상태 칸 사각형(entries[state].rect)의 노란 화소 비율을 칸 글자와 함께 돌려준다. runtime/load_save.py의 _menu_ok는
-menu_hl이 None이거나 menu_highlight.min_frac 미만이면 칸을 확인하지 못한 것으로 본다(알 수 없는 상태의 칸은 ('', None)).
+menu는 그 상태 칸 사각형(entries[state].rect)의 노란 화소 비율·중심 y를 칸 글자와 함께 돌려준다. runtime/load_save.py의 menu_cell_ok는
+비율이 None이거나 min_frac 미만, 중심 y가 point.y·칸 사각형 중심과 entry_y_tol 안으로 안 맞음, 이웃 칸도 노란색이면 칸을 확인하지
+못한 것으로 본다(알 수 없는 상태의 칸은 ('', None, None)).
 
 OCR 객체는 주입한다: read(image) -> str, read_words(image, psm=6) -> list[Word]. 느린 스레드에서만 부른다(OCR이 하위 프로세스다).
 """
@@ -18,7 +23,7 @@ from typing import Any, Callable, Optional
 
 from agent.perception import save_list
 from agent.perception.ocr import fuzzy
-from agent.runtime.load_save import LoadSaveRequest, LoadSaveResult
+from agent.runtime.load_save import LoadSaveRequest, LoadSaveResult, image_wh, frame_size_ok
 
 _NO_COUNTS = {'mouse_left': 0, 'down': 0, 'point': 0, 'move': 0, 'escape': 0}
 
@@ -30,16 +35,38 @@ class SaveListReader:
         self._spec = spec
         self._ocr = ocr
 
-    def menu(self, image, state: str) -> tuple[str, Optional[float]]:
+    def menu(self, image, state: str) -> tuple[str, Optional[float], Optional[float]]:
+        """(칸 글자, 칸 사각형 안 노란 비율, 그 노란 화소의 세로 중심 y). 노란 화소가 없으면 y는 None, 알 수 없는 상태는 ('', None, None)."""
         entry = (self._spec.get('entries') or {}).get(state)
         if not entry:
-            return '', None
+            return '', None, None
         mh = self._spec['menu_highlight']
         text = save_list.title_text(image, entry['rect'], self._ocr)
-        return text, save_list.hsv_frac(image, entry['rect'], mh['hsv_lo'], mh['hsv_hi'])
+        frac, cy = save_list.hsv_stats(image, entry['rect'], mh['hsv_lo'], mh['hsv_hi'])
+        return text, frac, cy
+
+    def menu_neighbors(self, image, state: str) -> Optional[float]:
+        """이웃 칸 사각형(카드 neighbor_rects[state])들의 노란 비율 최댓값. 사각형이 없으면 못 잰 것이라 None."""
+        rects = (self._spec.get('neighbor_rects') or {}).get(state)
+        if not rects:
+            return None
+        mh = self._spec['menu_highlight']
+        return max(save_list.hsv_frac(image, r, mh['hsv_lo'], mh['hsv_hi']) for r in rects)
+
+    def menu_light(self, image, state: str) -> tuple[Optional[float], Optional[float], Optional[float]]:
+        """클릭 직전 재확인용(OCR 없음): (칸 노란 비율, 노란 중심 y, 이웃 칸 노란 비율). 알 수 없는 상태는 (None, None, None)."""
+        entry = (self._spec.get('entries') or {}).get(state)
+        if not entry:
+            return None, None, None
+        mh = self._spec['menu_highlight']
+        frac, cy = save_list.hsv_stats(image, entry['rect'], mh['hsv_lo'], mh['hsv_hi'])
+        return frac, cy, self.menu_neighbors(image, state)
 
     def title(self, image) -> str:
         return save_list.title_text(image, self._spec['title']['rect'], self._ocr)
+
+    def _hl_spec(self) -> dict:
+        return {**self._spec['list'], **(self._spec.get('highlight') or {})}      # rect·row_h는 list, hsv·min_frac·margin·y_offset은 highlight
 
     def rows(self, image) -> tuple[list, Optional[Any]]:
         lst = self._spec['list']
@@ -49,8 +76,11 @@ class SaveListReader:
         words = self._ocr.read_words(part)
         rows = save_list.parse_rows(words, lst['rect'], image.shape, self._spec['name_pattern'],
                                     self._spec['time_regex'])
-        hl_spec = {**lst, **(self._spec.get('highlight') or {})}      # rect·row_h는 list, hsv·min_frac·y_offset은 highlight
-        return rows, save_list.highlighted_row(image, rows, hl_spec)
+        return rows, save_list.highlighted_row(image, rows, self._hl_spec())
+
+    def row_light(self, image, y: float) -> bool:
+        """클릭 직전 재확인용(OCR 없음): 줄 y의 띠만 강조됐는가(다른 모든 줄과 margin 이상 벌어질 때만 참)."""
+        return save_list.highlighted_target(image, float(y), self._hl_spec())
 
 
 def build_reader(card: Any, spec: dict, ocr: Any = None) -> SaveListReader:
@@ -86,7 +116,7 @@ def dry_check(spec: dict, req: LoadSaveRequest, *, source: Any, classify: Callab
 
     새 프레임 start_stable_reads장이 같은 허용 시작 상태이고 신뢰도가 start_min_conf 이상이면 그 상태의 칸 글자를 읽어
     카드 text와 맞고 neighbors와 안 맞으면 verified(reason 'dry_input'). 강조는 호버가 없어 볼 수 없고 보지 않는다.
-    시작 상태가 허용 밖이면 start_state_not_allowed, 시간(p0+p1) 안에 못 정하면 start_state_unstable(프레임이 없거나 낡았으면 frame_stale).
+    카드에 frame_size가 있고 프레임 크기가 그 tol을 넘게 다르면 frame_size_mismatch(실제 실행과 같은 판정). 시작 상태가 허용 밖이면 start_state_not_allowed, 시간(p0+p1) 안에 못 정하면 start_state_unstable(프레임이 없거나 낡았으면 frame_stale).
     emit(kind, data)로 load_save_step(begin)과 load_save_end를 낸다.
     """
     limits = {'p0': 2000, 'p1': 1500, 'frame_age': 1000, **(spec.get('limits_ms') or {})}
@@ -121,6 +151,10 @@ def dry_check(spec: dict, req: LoadSaveRequest, *, source: Any, classify: Callab
             run = 0
             continue
         fresh = True
+        fs = spec.get('frame_size')                              # 카드가 기준 크기를 가졌으면 다른 해상도에서는 시작하지 않는다
+        if fs is not None and not frame_size_ok(image_wh(frame.image), fs):
+            result = ('failed', 'frame_size_mismatch', 'p0')
+            break
         seen, conf = classify(frame.image)
         read['state'] = seen
         if seen not in start_states:
@@ -134,7 +168,7 @@ def dry_check(spec: dict, req: LoadSaveRequest, *, source: Any, classify: Callab
         if run < need:
             continue
         entry = (spec.get('entries') or {}).get(seen) or {}
-        text, _hl = reader.menu(frame.image, seen)
+        text, _hl, _hl_y = reader.menu(frame.image, seen)
         read['menu_text'] = text
         ok = (fuzzy(text, entry.get('text', 'load game'), 1)
               and not any(fuzzy(text, n, 1) for n in entry.get('neighbors') or ()))

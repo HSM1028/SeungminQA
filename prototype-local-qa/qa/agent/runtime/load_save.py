@@ -14,6 +14,10 @@ run_load_save   루프. 프레임·분류·글자 읽기·입력·시계를 주�
   {'kind': 'wait', 'ms'}               입력이 아니다. run_load_save가 sleep으로 처리한다(GuardedActuator는 거절한다)
 메뉴 클릭 관례는 카드 transitions의 macro와 같다: point → 1픽셀 왕복 move → 400ms 대기 → mouse_left(80ms 탭).
 모든 의도에는 태그 `load_save`가 붙는다.
+
+클릭 안전(U3b): 표본 나이(읽기가 끝난 시각 - 캡처 시각)가 limits_ms.sample_age를 넘으면 그 표본은 버린다. 클릭(mouse_left)은 보내기 직전에
+새 프레임 한 장으로 화면 상태와 강조(무거운 OCR 없이)를 다시 확인하고 그 프레임의 나이도 sample_age 이내일 때만 나간다.
+단계 기계가 클릭 의도를 내면서 `click_check`(무엇을 다시 볼지)를 남기고, run_load_save가 그것을 소비한다.
 """
 from __future__ import annotations
 
@@ -21,7 +25,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from agent.contracts import Intent
+from agent.contracts import Frame, Intent
 from agent.perception.ocr import fuzzy, normalize
 
 TAG = 'load_save'
@@ -33,7 +37,8 @@ ABORT_EVENTS = frozenset({'operator_input', 'input_rejected', 'stop_latched', 'h
 """하나라도 보이면 어느 단계에서든 재시도 없이 중단하는 사건 이름."""
 
 DEFAULT_LIMITS_MS = {'p0': 2000, 'p1': 1500, 'p2': 5000, 'p3': 40000, 'p4': 3000, 'p5': 8000, 'total': 90000,
-                     'list_dwell': 45000, 'frame_age': 1000, 'verify_escape': 3000}
+                     'list_dwell': 45000, 'frame_age': 1000, 'verify_escape': 3000, 'sample_age': 500}
+"""sample_age: 읽기(OCR)가 끝난 시각 - 프레임 캡처 시각. 넘는 표본은 버리고, 클릭 직전 새 프레임의 나이도 이 안이어야 한다."""
 
 _TAP_MS_MIN, _TAP_MS_MAX = 20, 200
 _MAX_POINT_DEFAULT = 6
@@ -88,6 +93,19 @@ class Obs:
     rows: Optional[list] = None              # P3~P4: 읽은 행(속성 name·name_conf·when·time_conf·y)
     row_hl: Any = None                       # P4: 강조된 행
     events: list = field(default_factory=list)   # 중단 사건. 이름(str) 또는 {'kind': 이름}
+    menu_hl_y: Optional[float] = None        # P1: 칸 사각형 안 노란 화소의 세로 중심(프레임 대비 비율)
+    menu_nb_hl: Optional[float] = None       # P1: 이웃 칸 사각형들의 노란 비율 최댓값(None이면 못 쟀다)
+    frame_wh: Optional[tuple] = None         # (가로 px, 세로 px). 모르면 None
+    read_age_ms: Optional[float] = None      # 읽기가 끝난 시각 - 프레임 캡처 시각. None이면 나이 검사를 하지 않는다
+
+
+def frame_size_ok(wh: Any, fs: Any) -> bool:
+    """실행 프레임 크기 wh=(w, h)가 카드 frame_size {'w','h','tol'}와 가로·세로 비율 모두 tol 안인가. 모르거나 카드가 틀리면 False."""
+    try:
+        w, h, tol = float(fs['w']), float(fs['h']), float(fs['tol'])
+        return w > 0 and h > 0 and abs(wh[0] / w - 1.0) <= tol and abs(wh[1] / h - 1.0) <= tol
+    except (KeyError, TypeError, ValueError, IndexError, ZeroDivisionError):
+        return False
 
 
 # ---------------------------------------------------------------- 입력 통로
@@ -118,16 +136,18 @@ class GuardedActuator:
     """입력 통로 화이트리스트. 허용 밖 의도·키·횟수 초과는 inner에 보내지 않고 ProgramError.
 
     허용: point(0..1), move(|dx|,|dy| <= 1), 키 mouse_left·down·escape의 탭(20..200 ms).
-    횟수 상한은 spec의 max_mouse_left(기본 2), max_escape(기본 1), max_down(기본 0)과 max_point(기본 6), max_move(기본 16)다.
+    횟수 상한은 spec의 max_mouse_left(기본 2), max_down(기본 0)과 max_point(기본 6), max_move(기본 16)다.
+    escape는 verify_only일 때만 spec의 max_escape(기본 1, 1 초과는 1)이고 verify_only가 아니면 0이다(escape 의도는 ProgramError).
     spec['keys']가 있으면 ALLOWED_KEYS와의 교집합만 허용한다. inner가 거절하면 False를 돌려주고 세지 않는다.
     """
 
-    def __init__(self, inner: Any, spec: dict, tag: str = TAG) -> None:
+    def __init__(self, inner: Any, spec: dict, tag: str = TAG, verify_only: bool = False) -> None:
         self._inner = inner
         self._tag = tag
         keys = spec.get('keys')
         self._keys = ALLOWED_KEYS if keys is None else ALLOWED_KEYS & frozenset(keys)
-        self._max = {'mouse_left': int(spec.get('max_mouse_left', 2)), 'escape': int(spec.get('max_escape', 1)),
+        max_escape = min(int(spec.get('max_escape', 1)), 1) if verify_only else 0
+        self._max = {'mouse_left': int(spec.get('max_mouse_left', 2)), 'escape': max_escape,
                      'down': int(spec.get('max_down', 0)), 'point': int(spec.get('max_point', _MAX_POINT_DEFAULT)),
                      'move': int(spec.get('max_move', _MAX_MOVE_DEFAULT))}
         self.counts = {'mouse_left': 0, 'down': 0, 'point': 0, 'move': 0, 'escape': 0}
@@ -231,7 +251,7 @@ class LoadSaveSteps:
         self._min_conf = float(spec.get('min_conf', 80))
         self._menu_reads = int(spec.get('menu_reads', 2))
         self._hl_reads = int(spec.get('hl_reads', 2))
-        self._after_reads = int(spec.get('after_click_reads', 2))
+        self._after_reads = int(spec.get('after_click_reads', 3))
         self._settle = int(spec.get('settle_ms', 100))
         self._hover_wait = int(spec.get('hover_wait_ms', 400))
         self._tap = int(spec.get('tap_ms', 80))
@@ -239,6 +259,9 @@ class LoadSaveSteps:
         self._max_down = int(spec.get('max_down', 0))
         mh = spec.get('menu_highlight')         # 메뉴 칸 강조(P1)의 임계. 행 강조(P4)는 reader가 정한 row_hl 객체로 본다
         self._hl_min: Optional[float] = None if not mh or 'min_frac' not in mh else float(mh['min_frac'])
+        eyt = spec.get('entry_y_tol')           # 노란 중심 y가 칸 point·칸 사각형 중심과 이 안으로 맞아야 한다. 없으면 입력 전에 끝낸다
+        self._entry_y_tol: Optional[float] = None if eyt is None else float(eyt)
+        self._frame_size = spec.get('frame_size')
         title = spec.get('title') or {}
         self._title_text = title.get('text', 'load game')
         self._title_forbid = list(title.get('forbid') or [])
@@ -271,6 +294,10 @@ class LoadSaveSteps:
         self._pending_sig: Optional[tuple] = None
         self._unchanged = 0
         self._hover_y = 0.0
+        self._stale_n = 0
+        self._dialog_suspect = False
+        self._after_log: list = []
+        self.click_check: Optional[dict] = None     # 방금 낸 클릭 의도를 보내기 직전에 새 프레임으로 다시 볼 것({'what': 'menu'|'row', ...})
 
     # ------------------------------------------------------------ 공개
 
@@ -330,18 +357,42 @@ class LoadSaveSteps:
     # ------------------------------------------------------------ 공통
 
     def _timeout_reason(self) -> str:
+        if self.phase == 'p5' and self._dialog_suspect:
+            return 'confirm_dialog_suspected'
         return {'p0': 'start_state_unstable', 'p3': 'row_unstable', 'p5': 'load_not_started'}.get(
             self.phase, 'phase_timeout')
+
+    def frame_ok(self, wh: Any) -> bool:
+        """프레임 크기가 카드 frame_size 안인가(클릭 직전 새 프레임 확인도 쓴다)."""
+        return frame_size_ok(wh, self._frame_size)
+
+    def menu_cell_ok(self, hl: Optional[float], hl_y: Optional[float], nb_hl: Optional[float]) -> bool:
+        """메뉴 칸 강조가 '커서가 올라간 그 칸'인가: 칸 안 노란 비율이 min_frac 이상, 노란 중심 y가 point.y와 칸 사각형 중심에
+        entry_y_tol 안으로 함께 맞고, 이웃 칸 사각형의 노란 비율은 min_frac 미만. 하나라도 못 쟀으면(None) 거짓이다."""
+        e = self._entry
+        if e is None or self._hl_min is None or self._entry_y_tol is None:
+            return False
+        if hl is None or hl < self._hl_min or hl_y is None or nb_hl is None or nb_hl >= self._hl_min:
+            return False
+        rect, point = e['rect'], e['point']
+        mid = (float(rect[1]) + float(rect[3])) / 2
+        return abs(hl_y - float(point[1])) <= self._entry_y_tol and abs(hl_y - mid) <= self._entry_y_tol
 
     def _accept(self, obs: Obs) -> bool:
         cap = obs.t_ms - obs.frame_age_ms
         if not self.wants(cap):
+            return False
+        if obs.read_age_ms is not None and obs.read_age_ms > self.limits['sample_age']:
+            self._stale_n += 1                      # 읽는 사이 화면이 바뀌었을 수 있다: 안정 표본으로 세지 않는다
+            self.read['stale_samples'] = self._stale_n
             return False
         self._last_cap = cap
         self.read['state'] = obs.state
         if obs.menu_text is not None:
             self.read['menu_text'] = obs.menu_text
             self.read['menu_hl'] = obs.menu_hl
+            self.read['menu_hl_y'] = obs.menu_hl_y
+            self.read['menu_nb_hl'] = obs.menu_nb_hl
         if obs.title is not None:
             self.read['title'] = obs.title
         if obs.rows is not None:
@@ -415,6 +466,10 @@ class LoadSaveSteps:
     def _p0(self, obs: Obs):
         t = obs.t_ms
         self.start_state = obs.state
+        if self._frame_size is None:                # 카드 기준 해상도를 모르면 좌표가 맞는지 알 수 없다
+            return self._end('failed', 'no_frame_size_spec', t)
+        if not self.frame_ok(obs.frame_wh):
+            return self._end('failed', 'frame_size_mismatch', t, {'size': list(obs.frame_wh) if obs.frame_wh else None})
         if obs.state not in self._start_states:
             return self._end('failed', 'start_state_not_allowed', t, {'state': obs.state})
         if obs.state_conf < self._start_min_conf:
@@ -431,6 +486,8 @@ class LoadSaveSteps:
             return self._end('failed', 'no_entry_spec', t, {'state': obs.state})
         if self._hl_min is None:                    # 메뉴 칸 강조 기준이 없으면 입력을 보내기 전에 끝낸다
             return self._end('failed', 'no_menu_highlight_spec', t)
+        if self._entry_y_tol is None:
+            return self._end('failed', 'no_entry_y_tol_spec', t)
         self._entry = entry
         self._enter('p1', t)
         self._attempt = 1
@@ -443,9 +500,8 @@ class LoadSaveSteps:
             return False
         if any(fuzzy(text, n, 1) for n in e.get('neighbors') or ()):
             return False
-        if obs.menu_hl is None:         # 강조를 못 쟀으면 칸에 커서가 올라갔는지 확인하지 못한 것이다
-            return False
-        return obs.menu_hl >= self._hl_min
+        # 강조를 못 쟀으면(None) 칸에 커서가 올라갔는지 확인하지 못한 것이다. 노란 중심 y·이웃 칸도 함께 본다
+        return self.menu_cell_ok(obs.menu_hl, obs.menu_hl_y, obs.menu_nb_hl)
 
     def _p1(self, obs: Obs):
         t = obs.t_ms
@@ -455,6 +511,8 @@ class LoadSaveSteps:
             self._ok_n += 1
             if self._ok_n >= self._menu_reads:
                 self._enter('p2', t)
+                self._list_since = t                # list_dwell은 LOAD GAME 클릭 시점부터 잰다
+                self.click_check = {'what': 'menu', 'state': self.start_state}
                 return self._click(t)
             return [], None
         self._ok_n = 0
@@ -470,7 +528,6 @@ class LoadSaveSteps:
         if obs.state == LIST_STATE:
             if not self._title_ok(obs.title):
                 return self._end('failed', 'title_mismatch', t, {'title': obs.title})
-            self._list_since = t
             self._enter('p3', t)
             return [], None
         if obs.state == self.start_state:
@@ -553,6 +610,7 @@ class LoadSaveSteps:
                 self._log('escape')
                 return self._out([{'kind': 'key', 'key': 'escape', 'ms': self._tap}], t)
             self._enter('p5', t)
+            self.click_check = {'what': 'row', 'y': row.y}
             return self._click(t)
         self._ok_n = 0
         if kind == 'unique':
@@ -565,7 +623,19 @@ class LoadSaveSteps:
 
     def _p5(self, obs: Obs):
         t = obs.t_ms
+        visible = None if obs.title is None else self._title_ok(obs.title)
+        self._after_log = (self._after_log + [[obs.state, visible]])[-_READ_ROWS_KEEP:]
+        self.read['after_states'] = [list(x) for x in self._after_log]
         if obs.state in self._after_states:
+            # loading·press_continue로 보여도 어두운 확인 창일 수 있다: load_list 제목이 더는 안 보이는 표본만 센다.
+            # 제목을 못 읽었거나 아직 보이면 아무것도 누르지 않고 기다리다 시간이 다 되면 실패한다
+            if visible is None:
+                self._ok_n = 0
+                return [], None
+            if visible:
+                self._ok_n = 0
+                self._dialog_suspect = True
+                return [], None
             self._left_list = True
             self._ok_n += 1
             if self._ok_n >= self._after_reads:
@@ -591,28 +661,38 @@ class LoadSaveSteps:
 
 # ---------------------------------------------------------------- 루프
 
+def image_wh(image: Any) -> Optional[tuple]:
+    shape = getattr(image, 'shape', None)
+    if shape is None or len(shape) < 2:
+        return None
+    return int(shape[1]), int(shape[0])
+
+
 def run_load_save(spec, req, *, source, classify, reader, actuator, input_events, emit, clock, sleep, stop) -> LoadSaveResult:
     """사전 단계를 끝까지 돌린다.
 
     source.latest()  Frame|None(contracts.Frame)
     classify(image)  (상태 이름, 신뢰도)
-    reader           menu(image, state) -> (글자, 강조 비율) / title(image) -> 글자 / rows(image) -> (행 목록, 강조된 행|None)
-    actuator         contracts.Actuator. GuardedActuator가 아니면 spec으로 감싼다
+    reader           menu(image, state) -> (글자, 강조 비율, 노란 중심 y) / menu_neighbors(image, state) -> 이웃 칸 노란 비율 최댓값|None /
+                     title(image) -> 글자 / rows(image) -> (행 목록, 강조된 행|None)
+                     클릭 직전 가벼운 재확인(OCR 없음): menu_light(image, state) -> (강조 비율, 노란 중심 y, 이웃 노란 비율) /
+                     row_light(image, y) -> 그 y의 행만 강조됐는가(bool)
+    actuator         contracts.Actuator. GuardedActuator가 아니면 spec으로 감싼다(escape는 verify_only일 때만 허용)
     input_events()   새 operator_input·input_rejected·stop_latched·heartbeat_lost 사건 목록(이름 str 또는 {'kind'})
     emit(kind, data) load_save_step·load_save_end
     clock()          단조 나노초. sleep(초). stop() 외부 중단 여부(F8·창 소실)
-    읽기·분류가 예외를 던지면 입력 없이 failed('read_error')다. 어떤 끝이든 입력을 보낸 뒤 failed·stopped면 release_all을 한 번 부른다.
+    읽기·분류가 예외를 던지면 입력 없이 failed('read_error')다. 그 밖의 예외는 failed('error: <예외 이름>')이다.
+    클릭 직전 재확인이 어긋나면 클릭 없이 failed('pre_click_mismatch')이고 어긋난 까닭은 result.read['pre_click']와
+    load_save_step(action 'pre_click_blocked')에 남는다. 어떤 끝이든 입력을 보낸 뒤 failed·stopped면 release_all을 한 번 부른다.
     """
-    guard = actuator if isinstance(actuator, GuardedActuator) else GuardedActuator(actuator, spec)
+    guard = actuator if isinstance(actuator, GuardedActuator) else GuardedActuator(actuator, spec, verify_only=req.verify_only)
 
     def now_ms() -> int:
         return int(clock() // 1_000_000)
 
     steps = LoadSaveSteps(spec, req, now_ms())
     poll_s = float(spec.get('poll_ms', 50)) / 1000.0
-    emit('load_save_step', {'phase': 'p0', 'action': 'begin',
-                            'detail': {'name': req.name, 'when': list(req.when), 'verify_only': req.verify_only,
-                                       'max_down': int(spec.get('max_down', 0))}})
+    seen: dict = {'id': None, 't_ns': -math.inf}      # 마지막으로 읽은 프레임(클릭 직전 새 프레임은 이보다 나중이어야 한다)
 
     def drain_events() -> list:
         ev = list(input_events() or [])
@@ -637,17 +717,56 @@ def run_load_save(spec, req, *, source, classify, reader, actuator, input_events
         age = frame.age_ms(ns)
         if not steps.wants(frame.t_ns / 1e6):
             return Obs(t, 'unknown', 0.0, age, None, events=ev)
+        seen['id'], seen['t_ns'] = frame.frame_id, frame.t_ns
         state, conf = classify(frame.image)
-        o = Obs(t, state, float(conf), age, frame.image, events=ev)
+        o = Obs(t, state, float(conf), age, frame.image, events=ev, frame_wh=image_wh(frame.image))
         need = steps.needs
         if 'menu' in need and state == steps.start_state:
-            o.menu_text, o.menu_hl = reader.menu(frame.image, state)
-        if state == LIST_STATE:
-            if 'title' in need:
-                o.title = reader.title(frame.image)
-            if 'rows' in need:
-                o.rows, o.row_hl = reader.rows(frame.image)
+            o.menu_text, o.menu_hl, o.menu_hl_y = reader.menu(frame.image, state)
+            o.menu_nb_hl = reader.menu_neighbors(frame.image, state)
+        if 'title' in need and (state == LIST_STATE or steps.phase == 'p5'):      # P5는 loading이어도 제목이 아직 있는지 본다
+            o.title = reader.title(frame.image)
+        if state == LIST_STATE and 'rows' in need:
+            o.rows, o.row_hl = reader.rows(frame.image)
+        o.read_age_ms = frame.age_ms(clock())               # 읽기(OCR)가 끝난 시각 기준 나이
         return o
+
+    def fresh_frame() -> Optional[Frame]:
+        """마지막으로 읽은 프레임보다 나중에 찍힌 새 프레임. sample_age 안에 못 받으면 None."""
+        limit_ms = float(steps.limits['sample_age'])
+        started = clock()
+        while True:
+            frame = source.latest()
+            if frame is not None and frame.frame_id != seen['id'] and frame.t_ns > seen['t_ns']:
+                return frame
+            if (clock() - started) / 1e6 >= limit_ms:
+                return None
+            sleep(poll_s)
+
+    def pre_click(chk: dict) -> Optional[dict]:
+        """클릭 직전 재확인. 새 프레임의 화면 상태·크기·강조(OCR 없음)가 맞고 나이가 sample_age 이내면 None, 아니면 어긋난 까닭."""
+        frame = fresh_frame()
+        if frame is None:
+            return {'why': 'no_new_frame'}
+        image = frame.image
+        state, _conf = classify(image)
+        menu = chk.get('what') == 'menu'
+        if state != (chk.get('state') if menu else LIST_STATE):
+            return {'why': 'state', 'state': state}
+        wh = image_wh(image)
+        if not steps.frame_ok(wh):
+            return {'why': 'frame_size', 'size': list(wh) if wh else None}
+        if menu:
+            hl, hl_y, nb_hl = reader.menu_light(image, state)
+            ok, info = steps.menu_cell_ok(hl, hl_y, nb_hl), {'hl': hl, 'hl_y': hl_y, 'nb_hl': nb_hl}
+        else:
+            ok, info = bool(reader.row_light(image, chk['y'])), {'y': chk.get('y')}
+        if not ok:
+            return {'why': 'highlight', 'what': chk.get('what'), **info}
+        age = frame.age_ms(clock())
+        if age > float(steps.limits['sample_age']):
+            return {'why': 'stale', 'age_ms': age}
+        return None
 
     def run_intents(intents: list[dict]) -> Optional[LoadSaveResult]:
         for it in intents:
@@ -665,6 +784,19 @@ def run_load_save(spec, req, *, source, classify, reader, actuator, input_events
                     if reason:
                         return steps.halt(reason, 'stopped', now_ms())
                 continue
+            if it['kind'] == 'mouse_left':
+                chk, steps.click_check = steps.click_check, None
+                try:
+                    bad = pre_click(chk) if chk else {'why': 'no_check'}
+                except Exception as e:
+                    return steps.halt(f'read_error: {type(e).__name__}', 'failed', now_ms())
+                if bad is not None:
+                    steps.read['pre_click'] = bad
+                    emit('load_save_step', {'phase': steps.phase, 'action': 'pre_click_blocked', 'detail': bad})
+                    return steps.halt('pre_click_mismatch', 'failed', now_ms(), bad)
+                reason = abort_in(drain_events())          # 재확인에 걸린 시간 동안 일어난 중단도 본다
+                if reason:
+                    return steps.halt(reason, 'stopped', now_ms())
             try:
                 ok = guard.send(it)
             except ProgramError as e:
@@ -679,22 +811,28 @@ def run_load_save(spec, req, *, source, classify, reader, actuator, input_events
                 emit('load_save_step', e)
 
     result: Optional[LoadSaveResult] = None
-    while result is None:
-        ev = drain_events()
-        try:
-            obs = observe(ev)
-        except Exception as e:                       # 읽기 실패는 입력 없이 끝낸다
-            result = steps.halt(f'read_error: {type(e).__name__}', 'failed', now_ms())
-            break
-        intents, result = steps.step(obs)
-        flush()
-        if result is None and intents:
-            result = run_intents(intents)
-            if result is None:
-                steps.sent(now_ms())                 # 의도를 실제로 다 보낸 시각이 표본 기준이다(보내는 데 걸린 시간 포함)
+    try:
+        emit('load_save_step', {'phase': 'p0', 'action': 'begin',
+                                'detail': {'name': req.name, 'when': list(req.when), 'verify_only': req.verify_only,
+                                           'max_down': int(spec.get('max_down', 0))}})
+        while result is None:
+            ev = drain_events()
+            try:
+                obs = observe(ev)
+            except Exception as e:                       # 읽기 실패는 입력 없이 끝낸다
+                result = steps.halt(f'read_error: {type(e).__name__}', 'failed', now_ms())
+                break
+            intents, result = steps.step(obs)
             flush()
-        if result is None:
-            sleep(poll_s)
+            if result is None and intents:
+                result = run_intents(intents)
+                if result is None:
+                    steps.sent(now_ms())                 # 의도를 실제로 다 보낸 시각이 표본 기준이다(보내는 데 걸린 시간 포함)
+                flush()
+            if result is None:
+                sleep(poll_s)
+    except Exception as e:                               # 어떤 예외든 release_all·load_save_end를 거쳐 실패로 끝낸다(감시 창이 안 남게)
+        result = steps.halt(f'error: {type(e).__name__}', 'failed', now_ms())
     flush()
     result.counts = dict(guard.counts)
     if result.result in ('failed', 'stopped') and guard.sent:

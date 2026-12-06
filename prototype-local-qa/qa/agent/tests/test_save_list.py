@@ -89,6 +89,18 @@ class TestHsvFrac(unittest.TestCase):
     def test_empty_rect_is_zero(self):
         self.assertEqual(S.hsv_frac(self.img, [0.5, 0.5, 0.5, 0.5], HSV_LO, HSV_HI), 0.0)
 
+    def test_stats_give_the_same_fraction_and_the_vertical_center(self):
+        frac, cy = S.hsv_stats(self.img, [0, 0, 1, 1], HSV_LO, HSV_HI)
+        self.assertAlmostEqual(frac, 0.2)
+        self.assertAlmostEqual(cy, 0.30)                       # 줄 20~39의 중심은 y 30 px = 0.30
+        frac, cy = S.hsv_stats(self.img, [0, 0, 1, 0.3], HSV_LO, HSV_HI)   # 잘린 영역 안의 화소만: 줄 20~29
+        self.assertAlmostEqual(frac, 10 / 30)
+        self.assertAlmostEqual(cy, 0.25)                       # 프레임 대비 비율이다(잘린 영역 기준이 아니다)
+
+    def test_stats_without_pixels_or_with_an_empty_rect_have_no_center(self):
+        self.assertEqual(S.hsv_stats(self.img, [0, 0.5, 1, 1.0], HSV_LO, HSV_HI), (0.0, None))
+        self.assertEqual(S.hsv_stats(self.img, [0.5, 0.5, 0.5, 0.5], HSV_LO, HSV_HI), (0.0, None))
+
 
 class TestParseWhen(unittest.TestCase):
     def test_pm_screen_format(self):
@@ -267,7 +279,7 @@ class TestHighlightedRow(unittest.TestCase):
     RECT = [0.19, 0.2, 0.81, 0.87]
 
     def spec(self, **kw):
-        s = {'rect': self.RECT, 'row_h': 0.1, 'hsv_lo': HSV_LO, 'hsv_hi': HSV_HI, 'min_frac': 0.04}
+        s = {'rect': self.RECT, 'row_h': 0.1, 'hsv_lo': HSV_LO, 'hsv_hi': HSV_HI, 'min_frac': 0.04, 'margin': 0.5}
         s.update(kw)
         return s
 
@@ -296,10 +308,71 @@ class TestHighlightedRow(unittest.TestCase):
         self.assertIsNone(S.highlighted_row(self.painted((330, 390)), [], self.spec()))
 
     def test_y_offset_moves_band(self):
-        img = self.painted((410, 470))                     # 행 B 중심(0.5=360px)보다 0.08 아래
+        img = self.painted((404, 432))                     # 행 B 중심(0.5=360px)보다 0.08(57.6 px) 아래의 띠 하나(row_h 0.04 = 28.8 px)
         self.assertIsNone(S.highlighted_row(img, [self.rows()[1]], self.spec(row_h=0.04)))
         r = S.highlighted_row(img, [self.rows()[1]], self.spec(row_h=0.04, y_offset=0.08))
         self.assertEqual(r.name, 'B')
+
+    # ---- 모든 줄(이름 패턴 밖·못 읽은 줄 포함)을 비교한다
+
+    def test_row_band_scores_cover_every_line_of_the_list(self):
+        img = self.painted((324, 396))                     # 대상 줄(y 0.5)의 띠 하나
+        scores = S.row_band_scores(img, self.spec(), anchor=0.5)
+        self.assertEqual(len(scores), 7)                   # 0.2 ~ 0.8, 간격 0.1(목록 사각형 세로 0.2~0.87 안의 줄 전부)
+        for (y, s), want_y in zip(scores, (0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8)):
+            self.assertAlmostEqual(y, want_y)
+        self.assertAlmostEqual(dict((round(y, 3), s) for y, s in scores)[0.5], 1.0)
+        self.assertEqual(sum(1 for _y, s in scores if s > 0), 1)
+
+    def test_row_band_scores_without_anchor_start_at_the_top_of_the_list(self):
+        scores = S.row_band_scores(self.painted(), self.spec())
+        self.assertEqual(len(scores), 7)
+        self.assertAlmostEqual(scores[0][0], 0.25)         # 첫 줄의 띠(0.2~0.3)가 목록 맨 위에 붙는다
+        self.assertAlmostEqual(scores[-1][0], 0.85)
+        off = S.row_band_scores(self.painted(), self.spec(y_offset=-0.025))
+        self.assertAlmostEqual(off[0][0], 0.275)           # 줄 y는 띠 중심 - y_offset
+
+    def test_target_alone_is_accepted(self):
+        img = self.painted((324, 396))
+        self.assertTrue(S.highlighted_target(img, self.rows()[1], self.spec()))
+        self.assertTrue(S.highlighted_target(img, 0.5, self.spec()))        # y 숫자도 받는다
+        self.assertEqual(S.highlighted_row(img, self.rows(), self.spec()).name, 'B')
+
+    def test_highlight_on_the_unread_line_below_the_target_is_not_the_target(self):
+        # 대상 B 바로 아래 줄(y 0.6, AutoSave 같은 줄이라 rows에 없다)만 강조됐다
+        img = self.painted((396, 468))
+        rows = [self.rows()[1]]
+        self.assertFalse(S.highlighted_target(img, rows[0], self.spec()))
+        self.assertIsNone(S.highlighted_row(img, rows, self.spec()))
+
+    def test_highlight_on_an_unnamed_line_is_not_accepted_for_any_row(self):
+        img = self.painted((252, 324))                     # y 0.4: A(0.3)·B(0.5) 사이 이름을 못 읽은 줄
+        self.assertIsNone(S.highlighted_row(img, self.rows(), self.spec()))
+
+    def test_target_plus_neighbour_with_similar_score_is_rejected(self):
+        img = self.painted((324, 396), (396, 468))         # 대상과 아래 줄이 똑같이 강조
+        self.assertFalse(S.highlighted_target(img, self.rows()[1], self.spec()))
+        img = self.painted((324, 396), (396, 450))         # 아래 줄 점수 0.75: 대상(1.0)과 차이 0.25 < margin 0.5
+        self.assertFalse(S.highlighted_target(img, self.rows()[1], self.spec()))
+        self.assertIsNone(S.highlighted_row(img, self.rows(), self.spec()))
+
+    def test_neighbour_far_below_the_target_is_tolerated(self):
+        img = self.painted((324, 396), (396, 417))         # 아래 줄 점수 약 0.29: 차이 0.71 >= 0.5
+        self.assertTrue(S.highlighted_target(img, self.rows()[1], self.spec()))
+
+    def test_margin_comes_from_the_spec(self):
+        img = self.painted((324, 396), (396, 450))         # 점수 1.0 대 0.75
+        self.assertTrue(S.highlighted_target(img, self.rows()[1], self.spec(margin=0.2)))
+        self.assertFalse(S.highlighted_target(img, self.rows()[1], self.spec(margin=0.3)))
+
+    def test_half_row_shifted_highlight_is_rejected(self):
+        img = self.painted((360, 432))                     # 대상 띠(324~396)와 아래 줄 띠(396~468)에 반씩 걸친 강조
+        self.assertFalse(S.highlighted_target(img, self.rows()[1], self.spec()))
+        self.assertIsNone(S.highlighted_row(img, self.rows(), self.spec()))
+
+    def test_target_below_min_frac_is_rejected_even_without_other_scores(self):
+        self.assertFalse(S.highlighted_target(self.painted((356, 358)), self.rows()[1], self.spec()))
+        self.assertFalse(S.highlighted_target(self.painted(), self.rows()[1], self.spec()))
 
 
 class TestTitleAndEntry(unittest.TestCase):

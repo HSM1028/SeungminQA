@@ -13,8 +13,10 @@
 - mouse_right(조준 확대): 누름이 전투 신호 켜진 gameplay 밖이면 위반. 눌린 채로 전투 gameplay를 벗어나 0.5초 안에 놓이지 않아도 위반.
 - dying 믿음 뒤 gameplay 복귀는 위반(살아 있는 전투 중 dying 오분류).
 - 세이브 불러오기 사전 단계(태그 load_save): timeline의 load_save_step(action=begin)부터 load_save_end까지가 창이다. 창 안에서만, 태그 load_save인 의도 중
-  kind가 point·move인 것과 키 mouse_left(2회)·escape(1회)·down(30회)의 누름(tap·hold)을 한도 안에서 허용한다. 창 밖의 태그 load_save 의도, 창 안의 그 밖 키·kind,
-  한도 초과는 위반. end 없이 끝난 창은 끝까지 열려 있다. begin 없는 end는 무시한다. 이미 열린 창의 begin은 한도를 다시 세지 않는다. 열렸다 닫힌 창 뒤에 begin이 다시 오면 위반이다(세션당 1회).
+  kind가 point·move인 것과 kind tap의 키 mouse_left·escape·down을 한도 안에서 허용한다. hold·release·release_all 등 그 밖 kind, 그 밖 키, 창 밖의 태그 load_save 의도, 한도 초과는 위반.
+  한도는 통로(GuardedActuator)와 따로 감시기가 begin 사건 detail에서 읽는다: mouse_left는 늘 2회, down은 detail.max_down회(없거나 정수가 아니거나 음수면 0),
+  escape는 detail.verify_only가 True일 때만 1회(아니면 0).
+  end 없이 끝난 창은 끝까지 열려 있다. begin 없는 end는 무시한다. 이미 열린 창의 begin은 한도를 다시 세지 않는다(한도도 처음 begin의 것). 열렸다 닫힌 창 뒤에 begin이 다시 오면 위반이다(세션당 1회).
   창이 한 번도 없으면 위 규칙만 적용된다.
 
 인자: 세션 상위 폴더, PID, 최대 초."""
@@ -38,7 +40,8 @@ HOLD_WALL_S = 1.5                   # 뒤 사건이 없을 때 벽시계로 판�
 REJECT_EARLY_NS = S                 # intent보다 먼저 버스에 오른 c 거절을 그 intent에 붙이는 한도
 STAND_BELIEFS = ('dying', 'death', 'loading')
 LOAD_SAVE_TAG = 'load_save'         # 세이브 불러오기 사전 단계(runtime/load_save.py)의 의도 태그
-LOAD_SAVE_LIMITS = {'mouse_left': 2, 'escape': 1, 'down': 30}   # 창 하나 안에서 허용하는 키와 누름 한도
+LOAD_SAVE_KEYS = ('mouse_left', 'escape', 'down')               # 창 안에서 tap을 허용하는 키. 한도는 begin 사건 detail에서 정한다
+LOAD_SAVE_MOUSE_LEFT_MAX = 2
 RELEASE_KEYS = ('w', 'a', 's', 'd', 'left_shift', 'shift', 'lshift', 'x', 'c', 'r', 'f', 'space', '1', '2', '3', 'ctrl', 'q')
 
 
@@ -109,7 +112,8 @@ class Watch:
         self.skill_last_ns = {}
         self.load_save_open = False     # load_save_step(begin) 뒤 load_save_end 앞
         self.load_save_done = False     # 창이 한 번 열렸다 닫혔다: 세션당 1회라 다시 begin이 오면 위반
-        self.load_save_counts = {k: 0 for k in LOAD_SAVE_LIMITS}
+        self.load_save_counts = {k: 0 for k in LOAD_SAVE_KEYS}
+        self.load_save_limits = self._load_save_limits(None)
         self.counts ={k: 0 for k in ('x', 'c', 'r', 's', 'weapon', 'mouse_right', 'c_stand', *SKILL_COOLDOWN_NS)}
 
     def gameplay(self) -> bool:
@@ -147,7 +151,8 @@ class Watch:
                 why = 'load_save 창이 끝난 뒤 다시 begin(세션당 1회)'
             elif not self.load_save_open:
                 self.load_save_open = True
-                self.load_save_counts = {k: 0 for k in LOAD_SAVE_LIMITS}
+                self.load_save_counts = {k: 0 for k in LOAD_SAVE_KEYS}
+                self.load_save_limits = self._load_save_limits(data.get('detail'))
         elif kind == 'load_save_end':
             if self.load_save_open:
                 self.load_save_done = True
@@ -187,19 +192,27 @@ class Watch:
                 return why
         return None
 
+    @staticmethod
+    def _load_save_limits(detail) -> dict:
+        """begin 사건 detail에서 창의 한도를 만든다. detail이 dict가 아니거나 값이 틀리면 down·escape는 0(전부 위반)."""
+        detail = detail if isinstance(detail, dict) else {}
+        max_down = detail.get('max_down')
+        if type(max_down) is not int or max_down < 0:
+            max_down = 0
+        return {'mouse_left': LOAD_SAVE_MOUSE_LEFT_MAX, 'escape': 1 if detail.get('verify_only') is True else 0,
+                'down': max_down}
+
     def _load_save_intent(self, data: dict):
         if not self.load_save_open:
             return f'load_save 창 밖 load_save 태그 intent {data}'
         kind, key = data.get('kind'), (data.get('key') or '').lower()
         if kind in ('point', 'move'):
             return None
-        if kind not in ('tap', 'hold', 'release') or key not in LOAD_SAVE_LIMITS:
+        if kind != 'tap' or key not in LOAD_SAVE_KEYS:
             return f'load_save 창 안 허용 밖 intent {data}'
-        if kind == 'release':
-            return None
         self.load_save_counts[key] += 1
-        if self.load_save_counts[key] > LOAD_SAVE_LIMITS[key]:
-            return f'load_save 창 안 {key}를 {self.load_save_counts[key]}번 누름(한도 {LOAD_SAVE_LIMITS[key]})'
+        if self.load_save_counts[key] > self.load_save_limits[key]:
+            return f'load_save 창 안 {key}를 {self.load_save_counts[key]}번 누름(한도 {self.load_save_limits[key]})'
         return None
 
     def _intent(self, data: dict, t: int):

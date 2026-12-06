@@ -838,7 +838,8 @@ class SaveLoadSectionTest(unittest.TestCase):
 
     REQUIRED = ('name_pattern', 'time_regex', 'start_states', 'start_min_conf', 'start_stable_reads', 'entries',
                 'highlight', 'menu_highlight', 'title', 'list', 'stable_reads', 'stable_gap_ms', 'y_tol', 'min_conf', 'max_down',
-                'keys', 'max_mouse_left', 'max_escape', 'limits_ms', 'after_click_states')
+                'keys', 'max_mouse_left', 'max_escape', 'limits_ms', 'after_click_states',
+                'entry_y_tol', 'neighbor_rects', 'frame_size', 'after_click_reads')
 
     @staticmethod
     def base():
@@ -989,6 +990,14 @@ class SaveLoadSectionTest(unittest.TestCase):
         cases = (
             ('save_load.highlight.hsv_lo', lambda s: s['highlight'].pop('hsv_lo')),
             ('save_load.highlight.min_frac', lambda s: s['highlight'].pop('min_frac')),
+            ('save_load.highlight.margin', lambda s: s['highlight'].pop('margin')),
+            ('save_load.limits_ms.sample_age', lambda s: s['limits_ms'].pop('sample_age')),
+            ('save_load.limits_ms.sample_age', lambda s: s['limits_ms'].update(sample_age=0)),
+            ('save_load.frame_size.w', lambda s: s['frame_size'].pop('w')),
+            ('save_load.frame_size.h', lambda s: s['frame_size'].pop('h')),
+            ('save_load.frame_size.tol', lambda s: s['frame_size'].pop('tol')),
+            ('save_load.neighbor_rects.pause_menu', lambda s: s['neighbor_rects'].pop('pause_menu')),
+            ('save_load.neighbor_rects.main_menu', lambda s: s['neighbor_rects'].pop('main_menu')),
             ('save_load.menu_highlight.hsv_lo', lambda s: s['menu_highlight'].pop('hsv_lo')),
             ('save_load.menu_highlight.hsv_hi', lambda s: s['menu_highlight'].pop('hsv_hi')),
             ('save_load.menu_highlight.min_frac', lambda s: s['menu_highlight'].pop('min_frac')),
@@ -1009,6 +1018,79 @@ class SaveLoadSectionTest(unittest.TestCase):
         self.assertProblem(self.variant(lambda s: s.update(after_click_states=['loading', 'nope'])),
                            "save_load.after_click_states: 'nope'은 states에 없음")
         self.assertProblem(self.variant(lambda s: s.update(after_click_states=[])), 'save_load.after_click_states')
+
+    # ---- U3b 안전 강화 키: 모두 필수이고 값 범위를 검사한다
+
+    def test_cyberpunk_card_has_the_u3b_safety_keys_with_their_initial_values(self):
+        spec = GameCard.from_dict(self.base()).save_load()
+        self.assertEqual(spec['limits_ms']['sample_age'], 500)
+        self.assertEqual(spec['entry_y_tol'], 0.012)
+        self.assertEqual(spec['frame_size'], {'w': 1280, 'h': 720, 'tol': 0.03})
+        self.assertEqual(spec['highlight']['margin'], 0.5)
+        self.assertEqual(spec['after_click_reads'], 3)
+        self.assertEqual(set(spec['neighbor_rects']), set(spec['entries']))
+        for state, rects in spec['neighbor_rects'].items():
+            self.assertEqual(len(rects), 2, state)             # 위·아래 이웃 칸
+            own = spec['entries'][state]['rect']
+            self.assertLess(rects[0][3], own[1], state)        # 위 이웃은 칸 위쪽
+            self.assertGreater(rects[1][1], own[3], state)     # 아래 이웃은 칸 아래쪽
+        self.assertIn('초기값', spec['note'])
+        self.assertIn('실게임 확인 전', spec['note'])
+
+    def test_entry_y_tol_range(self):
+        for bad in (0, -0.01, 0.031, 1, '0.012', None, True, [0.01]):
+            with self.subTest(value=bad):
+                self.assertProblem(self.variant(lambda s: s.update(entry_y_tol=bad)), 'save_load.entry_y_tol')
+        for ok in (0.005, 0.012, 0.03, 1e-4):
+            with self.subTest(value=ok):
+                self.assertEqual(validate_card(self.variant(lambda s: s.update(entry_y_tol=ok))), [])
+
+    def test_neighbor_rects_rules(self):
+        self.assertProblem(self.variant(lambda s: s['neighbor_rects'].update(pause_menu=[])),
+                           'save_load.neighbor_rects.pause_menu')
+        self.assertProblem(self.variant(lambda s: s['neighbor_rects'].update(pause_menu=None)),
+                           'save_load.neighbor_rects.pause_menu')
+        self.assertProblem(self.variant(lambda s: s['neighbor_rects'].update(pause_menu=[[0.1, 0.5, 0.17, 1.2]])),
+                           'save_load.neighbor_rects.pause_menu')
+        self.assertProblem(self.variant(lambda s: s['neighbor_rects'].update(main_menu=[[0.2, 0.5, 0.1, 0.6]])),
+                           'save_load.neighbor_rects.main_menu')
+        self.assertProblem(self.variant(lambda s: s['neighbor_rects'].update(main_menu=[[0.1, 0.4, 0.17]])),
+                           'save_load.neighbor_rects.main_menu')
+        self.assertProblem(self.variant(lambda s: s.update(neighbor_rects=[[0.1, 0.4, 0.17, 0.45]])),
+                           'save_load.neighbor_rects: 객체')
+        self.assertProblem(self.variant(lambda s: s['neighbor_rects'].update(death=[[0.1, 0.4, 0.17, 0.45]])),
+                           'save_load.neighbor_rects.death: entries에 없는 상태')
+        d = self.variant(lambda s: s['neighbor_rects'].update(pause_menu=[[0.097, 0.49, 0.166, 0.52]]))   # 칸 자신(0.5~0.531)과 겹침
+        self.assertProblem(d, '칸 자신의 rect와 겹치면')
+        d = self.variant(lambda s: s['neighbor_rects'].update(pause_menu=[[0.097, 0.443, 0.166, 0.474]]))  # 위 이웃 하나만도 허용
+        self.assertEqual(validate_card(d), [])
+
+    def test_frame_size_rules(self):
+        for bad in ('1280x720', [1280, 720], None, 5):
+            with self.subTest(frame_size=bad):
+                self.assertProblem(self.variant(lambda s: s.update(frame_size=bad)), 'save_load.frame_size')
+        for key, bad in (('w', 0), ('w', -1), ('w', 1280.5), ('w', True), ('w', '1280'), ('h', 0), ('h', None),
+                         ('tol', 0), ('tol', -0.1), ('tol', 0.2), ('tol', '0.03'), ('tol', None)):
+            with self.subTest(key=key, value=bad):
+                self.assertProblem(self.variant(lambda s: s['frame_size'].update({key: bad})), f'save_load.frame_size.{key}')
+        d = self.variant(lambda s: s.update(frame_size={'w': 1920, 'h': 1080, 'tol': 0.05}))
+        self.assertEqual(validate_card(d), [])
+
+    def test_after_click_reads_range(self):
+        for bad in (1, 0, -3, 21, 2.5, True, '3', None, [3]):
+            with self.subTest(value=bad):
+                self.assertProblem(self.variant(lambda s: s.update(after_click_reads=bad)), 'save_load.after_click_reads')
+        for ok in (2, 3, 20):
+            with self.subTest(value=ok):
+                self.assertEqual(validate_card(self.variant(lambda s: s.update(after_click_reads=ok))), [])
+
+    def test_highlight_margin_range(self):
+        for bad in (0, -0.1, 1.5, '0.5', None, True, [0.5]):
+            with self.subTest(value=bad):
+                self.assertProblem(self.variant(lambda s: s['highlight'].update(margin=bad)), 'save_load.highlight.margin')
+        for ok in (0.1, 0.5, 1):
+            with self.subTest(value=ok):
+                self.assertEqual(validate_card(self.variant(lambda s: s['highlight'].update(margin=ok))), [])
 
     def test_y_offset_is_optional_but_checked(self):
         d = self.variant(lambda s: s['highlight'].pop('y_offset'))

@@ -23,7 +23,11 @@ SPEC = {
         'main_menu': {'point': [0.13, 0.506], 'rect': [0.097, 0.49, 0.166, 0.521], 'text': 'load game',
                       'neighbors': ['new game']},
     },
-    'highlight': {'hsv_lo': [80, 80, 30], 'hsv_hi': [110, 255, 140], 'min_frac': 0.15, 'y_offset': -0.025},
+    'neighbor_rects': {'pause_menu': [[0.097, 0.443, 0.166, 0.474], [0.097, 0.557, 0.166, 0.588]],
+                       'main_menu': [[0.097, 0.437, 0.166, 0.468], [0.097, 0.54, 0.166, 0.571]]},
+    'entry_y_tol': 0.012,
+    'frame_size': {'w': 1280, 'h': 720, 'tol': 0.03},
+    'highlight': {'hsv_lo': [80, 80, 30], 'hsv_hi': [110, 255, 140], 'min_frac': 0.15, 'margin': 0.5, 'y_offset': -0.025},
     'menu_highlight': {'hsv_lo': [15, 120, 150], 'hsv_hi': [40, 255, 255], 'min_frac': 0.08},
     'title': {'rect': [0.473, 0.024, 0.555, 0.066], 'text': 'load game', 'forbid': ['save']},
     'list': {'rect': [0.197, 0.228, 0.797, 0.835], 'row_h': 0.102, 'click_x': 0.5, 'neutral_point': [0.06, 0.5]},
@@ -85,7 +89,7 @@ class ReaderRowsTest(unittest.TestCase):
 
     def test_highlighted_row_is_the_same_object_in_the_rows_list(self):
         ocr = FakeOcr(words=WORDS)
-        frame = paint_highlight(blank(), 300, 420)             # 두 번째 행의 띠(y 319~393)를 덮는다
+        frame = paint_highlight(blank(), 320, 392)             # 두 번째 행의 띠(y 약 319~393)만 덮는다(이웃 줄 띠에는 안 걸친다)
         rows, hl = SaveListReader(SPEC, ocr).rows(frame)
         self.assertEqual(len(rows), 2)
         self.assertIs(hl, rows[1])                              # == 가 아니라 같은 객체여야 한다
@@ -112,13 +116,38 @@ class ReaderRowsTest(unittest.TestCase):
         self.assertEqual(SaveListReader(spec, ocr).rows(blank()), ([], None))
         self.assertEqual(ocr.word_shapes, [])
 
+    def test_highlight_on_a_line_that_is_not_a_named_row_is_not_a_highlighted_row(self):
+        # 두 번째 행(ManualSave-27, y 0.519) 바로 아래 줄(행 간격 0.102 아래)만 강조: 그 줄은 rows에 없다(AutoSave 등)
+        ocr = FakeOcr(words=WORDS)
+        frame = paint_highlight(blank(), 394, 467)
+        rows, hl = SaveListReader(SPEC, ocr).rows(frame)
+        self.assertEqual(len(rows), 2)
+        self.assertIsNone(hl)
+
+    def test_row_light_accepts_only_the_target_line(self):
+        reader = SaveListReader(SPEC, FakeOcr())
+        frame = paint_highlight(blank(), 320, 393)             # 줄 y 0.52의 띠(0.444~0.546 -> 320~393 px)만
+        self.assertTrue(reader.row_light(frame, 0.52))
+        self.assertFalse(reader.row_light(frame, 0.52 + 0.102))     # 다른 줄을 대상으로 보면 점수 0
+        self.assertFalse(reader.row_light(blank(), 0.52))
+        half = paint_highlight(blank(), 357, 430)              # 대상 줄과 아래 줄에 반씩 걸친 강조
+        self.assertFalse(reader.row_light(half, 0.52))
+        both = paint_highlight(paint_highlight(blank(), 320, 393), 393, 467)     # 대상과 아래 줄 둘 다
+        self.assertFalse(reader.row_light(both, 0.52))
+
+    def test_row_light_never_reads_text(self):
+        ocr = FakeOcr(words=WORDS)
+        SaveListReader(SPEC, ocr).row_light(blank(), 0.52)
+        self.assertEqual((ocr.read_shapes, ocr.word_shapes), ([], []))
+
 
 class ReaderMenuTitleTest(unittest.TestCase):
     def test_menu_reads_the_entry_rect_and_returns_the_highlight_ratio(self):
         ocr = FakeOcr(text='LOAD GAME')
-        text, hl = SaveListReader(SPEC, ocr).menu(blank(), 'pause_menu')
+        text, hl, hl_y = SaveListReader(SPEC, ocr).menu(blank(), 'pause_menu')
         self.assertEqual(text, 'LOAD GAME')
         self.assertEqual(hl, 0.0)                              # 검은 그림: 노란 화소가 없다(None이 아니라 잰 값)
+        self.assertIsNone(hl_y)                                # 노란 화소가 없으니 중심 y도 없다
         self.assertEqual(ocr.read_shapes, [(22, 88)])
 
     def test_menu_highlight_ratio_is_high_for_a_yellow_cell_and_zero_for_a_black_one(self):
@@ -160,7 +189,54 @@ class ReaderMenuTitleTest(unittest.TestCase):
 
     def test_menu_of_unknown_state_reads_nothing(self):
         ocr = FakeOcr(text='LOAD GAME')
-        self.assertEqual(SaveListReader(SPEC, ocr).menu(blank(), 'gameplay'), ('', None))
+        self.assertEqual(SaveListReader(SPEC, ocr).menu(blank(), 'gameplay'), ('', None, None))
+        self.assertEqual(ocr.read_shapes, [])
+
+    def test_menu_returns_the_vertical_center_of_the_yellow_pixels_as_a_frame_ratio(self):
+        yellow = (255, 220, 0)
+        lit = blank()
+        lit[360:382, 124:212] = yellow                         # 칸 사각형 전체(y 360~381)
+        top = blank()
+        top[360:371, 124:212] = yellow                         # 칸의 윗부분만(y 360~370)
+        reader = SaveListReader(SPEC, FakeOcr(text='LOAD GAME'))
+        self.assertAlmostEqual(reader.menu(lit, 'pause_menu')[2], 371 / 720)
+        self.assertAlmostEqual(reader.menu(top, 'pause_menu')[2], 365.5 / 720)
+        self.assertIsNone(reader.menu(blank(), 'pause_menu')[2])
+
+    def test_menu_neighbors_is_the_max_yellow_fraction_over_the_neighbor_rects(self):
+        yellow = (255, 220, 0)
+        reader = SaveListReader(SPEC, FakeOcr(text='LOAD GAME'))
+        above = blank()
+        above[319:341, 124:212] = yellow                       # pause_menu 위 이웃 사각형(y 319~340) 전체
+        below_half = blank()
+        below_half[401:412, 124:212] = yellow                  # 아래 이웃 사각형(y 401~422)의 위쪽 절반
+        self.assertAlmostEqual(reader.menu_neighbors(above, 'pause_menu'), 1.0)
+        self.assertAlmostEqual(reader.menu_neighbors(below_half, 'pause_menu'), 0.5)
+        self.assertEqual(reader.menu_neighbors(blank(), 'pause_menu'), 0.0)
+        lit = blank()
+        lit[360:382, 124:212] = yellow                         # 칸 자신만 노랗다: 이웃은 0
+        self.assertEqual(reader.menu_neighbors(lit, 'pause_menu'), 0.0)
+
+    def test_menu_neighbors_is_none_when_it_cannot_be_measured(self):
+        reader = SaveListReader(SPEC, FakeOcr())
+        self.assertIsNone(reader.menu_neighbors(blank(), 'gameplay'))
+        no_rects = {k: v for k, v in SPEC.items() if k != 'neighbor_rects'}
+        self.assertIsNone(SaveListReader(no_rects, FakeOcr()).menu_neighbors(blank(), 'pause_menu'))
+        self.assertIsNone(SaveListReader({**SPEC, 'neighbor_rects': {'pause_menu': []}}, FakeOcr())
+                          .menu_neighbors(blank(), 'pause_menu'))
+
+    def test_menu_light_gives_fraction_center_and_neighbors_without_reading_text(self):
+        yellow = (255, 220, 0)
+        ocr = FakeOcr(text='LOAD GAME')
+        reader = SaveListReader(SPEC, ocr)
+        lit = blank()
+        lit[360:382, 124:212] = yellow
+        hl, hl_y, nb = reader.menu_light(lit, 'pause_menu')
+        self.assertAlmostEqual(hl, 1.0)
+        self.assertAlmostEqual(hl_y, 371 / 720)
+        self.assertEqual(nb, 0.0)
+        self.assertEqual(reader.menu_light(blank(), 'pause_menu'), (0.0, None, 0.0))
+        self.assertEqual(reader.menu_light(lit, 'gameplay'), (None, None, None))
         self.assertEqual(ocr.read_shapes, [])
 
     def test_title_reads_the_title_rect(self):
@@ -174,8 +250,11 @@ class ReaderMenuTitleTest(unittest.TestCase):
         self.assertEqual(reader.rows(blank())[0][0].name, 'ManualSave-21')
         self.assertEqual(reader.title(blank()), 'LOAD GAME')
         for state in spec['start_states']:
-            self.assertEqual(reader.menu(blank(), state), ('LOAD GAME', 0.0))
+            self.assertEqual(reader.menu(blank(), state), ('LOAD GAME', 0.0, None))
+            self.assertEqual(reader.menu_neighbors(blank(), state), 0.0)         # 카드에 상태별 neighbor_rects가 있다
         self.assertEqual(spec['menu_highlight']['min_frac'], 0.08)
+        self.assertEqual((spec['entry_y_tol'], spec['highlight']['margin'], spec['after_click_reads']), (0.012, 0.5, 3))
+        self.assertEqual((spec['limits_ms']['sample_age'], spec['frame_size']), (500, {'w': 1280, 'h': 720, 'tol': 0.03}))
 
     def test_build_reader_uses_the_injected_ocr(self):
         ocr = FakeOcr(text='t')
@@ -217,7 +296,7 @@ class FakeClock:
 class FakeSource:
     def __init__(self, clock, image=None, frames=True):
         self.clock = clock
-        self.image = blank()[:72, :128] if image is None else image
+        self.image = blank() if image is None else image          # 카드 기준 크기(1280x720)
         self.frames = frames
         self.n = 0
 
@@ -235,17 +314,17 @@ class MenuReader:
 
     def menu(self, image, state):
         self.calls.append(state)
-        return self.text, None
+        return self.text, None, None
 
 
 class DryCheckTest(unittest.TestCase):
     REQ = LoadSaveRequest('ManualSave-3', (2026, 12, 6, 14, 5))
 
-    def run_dry(self, classify, reader=None, frames=True, stop=lambda: False):
+    def run_dry(self, classify, reader=None, frames=True, stop=lambda: False, image=None):
         clock = FakeClock()
         events = []
         reader = reader or MenuReader()
-        result = dry_check(SPEC, self.REQ, source=FakeSource(clock, frames=frames), classify=classify,
+        result = dry_check(SPEC, self.REQ, source=FakeSource(clock, image=image, frames=frames), classify=classify,
                            reader=reader, emit=lambda kind, data: events.append((kind, data)), clock=clock,
                            sleep=lambda s: None, stop=stop)
         return result, events, reader
@@ -284,6 +363,21 @@ class DryCheckTest(unittest.TestCase):
     def test_stop_is_stopped(self):
         result, _, _ = self.run_dry(lambda image: ('pause_menu', 0.95), stop=lambda: True)
         self.assertEqual((result.result, result.reason), ('stopped', 'stop'))
+
+    def test_frame_size_off_the_card_base_fails_without_reading_the_menu(self):
+        for shape in ((360, 640, 3), (720, 1920, 3), (690, 1280, 3), (720, 1380, 3)):
+            with self.subTest(shape=shape):
+                result, _, reader = self.run_dry(lambda image: ('pause_menu', 0.95),
+                                                 image=np.zeros(shape, dtype=np.uint8))
+                self.assertEqual((result.result, result.reason, result.phase), ('failed', 'frame_size_mismatch', 'p0'))
+                self.assertEqual(reader.calls, [])
+                self.assertEqual(sum(result.counts.values()), 0)
+
+    def test_frame_size_within_tolerance_passes(self):
+        for shape in ((720, 1280, 3), (709, 1280, 3), (700, 1280, 3)):       # 709는 오프라인 프레임 크기(1.5%)
+            with self.subTest(shape=shape):
+                result, _, _ = self.run_dry(lambda image: ('pause_menu', 0.95), image=np.zeros(shape, dtype=np.uint8))
+                self.assertEqual(result.result, 'verified')
 
 
 if __name__ == '__main__':
