@@ -9,6 +9,7 @@ from agent.world import situation_key as sk
 from agent.world.situation_key import KeyParams, situation_key
 
 NOW = 100_000_000_000          # 100 s
+ALL_SIX = ('r', 'v', 'd', 't', 's', 'p')
 
 
 def make_snap(signals=None, **bb):
@@ -117,17 +118,32 @@ class WholeKeyTest(unittest.TestCase):
                           'marker_edge': 'none', 'marker_y': 0.05},
                          objective_dist={'stable_m': 400, 'stable_t_ns': NOW - 10_000_000_000},
                          nav={'last_goal_delta': -0.2, 'last': 'follow_route', 'last_ok': False})
-        self.assertEqual(situation_key(snap, NOW), 'r1|vhi|dna|t-|s0|pfollow_route-')
+        self.assertEqual(situation_key(snap, NOW), 'r1|vhi|dna|s0')                      # 기본 필드는 r v d s
+        self.assertEqual(situation_key(snap, NOW, KeyParams(fields=ALL_SIX)), 'r1|vhi|dna|t-|s0|pfollow_route-')
+
+    def test_default_fields_exclude_trend_and_previous_choice(self):
+        """P1-1: t·p는 직전 약속 결과로 정해져 실패 직후 키가 바뀐다. 기본 키는 직전 선택·추세가 달라도 같고, 필드 목록으로 켜면 달라진다."""
+        self.assertEqual(KeyParams().fields, ('r', 'v', 'd', 's'))
+        a = make_snap({'route_visible': True}, nav={'last': 'follow_route', 'last_ok': False, 'last_goal_delta': -1.0})
+        b = make_snap({'route_visible': True}, nav={'last': 'wait', 'last_ok': True, 'last_goal_delta': 1.0})
+        self.assertEqual(situation_key(a, NOW), situation_key(b, NOW))
+        on = KeyParams.from_spec({'fields': ['r', 't', 'p']})
+        self.assertNotEqual(situation_key(a, NOW, on), situation_key(b, NOW, on))
+        self.assertEqual(situation_key(a, NOW, on), 'r1|t-|pfollow_route-')
 
     def test_obs_as_object(self):
         snap = {'obs': SimpleNamespace(signals={'route_visible': True})}
         self.assertEqual(situation_key(snap, NOW).split('|')[0], 'r1')
 
     def test_empty_snap_does_not_raise(self):
-        self.assertEqual(situation_key({}, NOW), 'rna|vnone|dna|t0|s0|pnone')
+        six = KeyParams(fields=ALL_SIX)
+        self.assertEqual(situation_key({}, NOW), 'rna|vnone|dna|s0')
+        self.assertEqual(situation_key({}, NOW, six), 'rna|vnone|dna|t0|s0|pnone')
         self.assertEqual(situation_key({'obs': None, 'nav': None, 'objective_dist': None}, NOW),
+                         'rna|vnone|dna|s0')
+        self.assertEqual(situation_key({'obs': None, 'nav': None, 'objective_dist': None}, NOW, six),
                          'rna|vnone|dna|t0|s0|pnone')
-        self.assertEqual(situation_key({'obs': SimpleNamespace(), 'nav': 3}, NOW), 'rna|vnone|dna|t0|s0|pnone')
+        self.assertEqual(situation_key({'obs': SimpleNamespace(), 'nav': 3}, NOW, six), 'rna|vnone|dna|t0|s0|pnone')
 
     def test_no_fields_is_constant(self):
         params = KeyParams(fields=())
