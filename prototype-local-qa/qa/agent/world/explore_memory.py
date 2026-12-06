@@ -143,3 +143,98 @@ def cells_of(points: Iterable[tuple[float, float]], cell_size: float) -> dict[st
                            {'visits': 0, 'vertical': dict.fromkeys(_VERTICAL, 0)})
         c['visits'] += 1
     return out
+
+
+# ------------------------------------------------------------ 질의 API: 칸 → 방문 횟수·실패한 행동, 다음 frontier
+
+def _pose(pose: Any) -> tuple[float, float, float]:
+    """자세 {'x', 'z', 'yaw_deg'} 또는 (x, z, yaw_deg)를 (x, z, yaw_deg)로. yaw_deg가 없으면 0. 유한한 수가 아니면 ValueError.
+    x는 시작 정면 기준 오른쪽, z는 시작 정면 방향, yaw_deg는 시계 방향(오른쪽 회전)이 +, 0은 시작 정면이다."""
+    if isinstance(pose, Mapping):
+        vals = (pose.get('x'), pose.get('z'), pose.get('yaw_deg', 0.0))
+    elif isinstance(pose, (tuple, list)) and len(pose) in (2, 3):
+        vals = tuple(pose) + (0.0,) * (3 - len(pose))
+    else:
+        vals = (None, None, None)
+    if len(vals) != 3 or not all(_is_finite_number(v) for v in vals):
+        raise ValueError(f'explore_memory: 자세가 {{x, z, yaw_deg}}가 아니다({pose!r})')
+    return float(vals[0]), float(vals[1]), float(vals[2])
+
+
+class ExploreMemory:
+    """실행 중 쌓는 탐색 기억. visit·record_vertical로 기록하고, penalty·best_frontier로 묻는다. save·load는 문서 형식(위)을 쓴다.
+
+    penalty(칸) = visit_weight * 방문 횟수 + fail_weight * (수직 행동 시도 - 움직임). 클수록 덜 가 볼 칸이다.
+    best_frontier(자세): frontier 칸 중 (자세에서 칸 중심까지 거리 / cell_size) + penalty가 가장 작은 칸. 같으면 (ix, iy) 작은 쪽.
+    가중치는 코어가 정하지 않는다(호출자가 카드에서 받아 넘긴다)."""
+
+    def __init__(self, game: str, map_key: str, cell_size: float, *, visit_weight: float, fail_weight: float,
+                 source: str = 'run', doc: Mapping | None = None) -> None:
+        for name, v in (('visit_weight', visit_weight), ('fail_weight', fail_weight)):
+            if not _is_finite_number(v) or v < 0:
+                raise ValueError(f'explore_memory: {name}이 0 이상의 유한수가 아니다')
+        base = doc if doc is not None else snapshot(game, map_key, {}, cell_size, source)
+        if base['game'] != game or base['map_key'] != map_key or base['cell_size'] != float(cell_size):
+            raise ValueError('explore_memory: 문서의 game·map_key·cell_size가 다르다')
+        self._game, self._map_key, self._size, self._source = game, map_key, float(cell_size), source
+        self._vw, self._fw = float(visit_weight), float(fail_weight)
+        self._cells = {k: {'visits': c['visits'], 'vertical': dict(c['vertical'])} for k, c in base['cells'].items()}
+
+    @classmethod
+    def load(cls, path: Any, game: str, map_key: str, cell_size: float, *, visit_weight: float, fail_weight: float,
+             source: str = 'run') -> "ExploreMemory":
+        """이전 실행의 문서를 읽어 이어 쌓는다. 파일이 없으면 ValueError(처음이면 호출자가 새로 만든다)."""
+        return cls(game, map_key, cell_size, visit_weight=visit_weight, fail_weight=fail_weight, source=source,
+                   doc=load(path, game, map_key))
+
+    def _key(self, pose: Any) -> str:
+        x, z, _ = _pose(pose)
+        return cell_key(math.floor(x / self._size), math.floor(z / self._size))
+
+    def _cell(self, key: str) -> dict:
+        return self._cells.setdefault(key, {'visits': 0, 'vertical': dict.fromkeys(_VERTICAL, 0)})
+
+    def visit(self, pose: Any) -> None:
+        self._cell(self._key(pose))['visits'] += 1
+
+    def record_vertical(self, pose: Any, *, moved: bool, floor_changed: bool) -> None:
+        """수직 행동 한 번의 결과. floor_changed이면 moved도 참이어야 한다(아니면 ValueError)."""
+        if floor_changed and not moved:
+            raise ValueError('explore_memory: floor_changed인데 moved가 아니다')
+        v = self._cell(self._key(pose))['vertical']
+        v['tried'] += 1
+        v['moved'] += bool(moved)
+        v['floor_changed'] += bool(floor_changed)
+
+    def penalty(self, pose: Any) -> float:
+        """자세가 놓인 칸의 벌점. 기록이 없는 칸은 0."""
+        c = self._cells.get(self._key(pose))
+        return 0.0 if c is None else self._cell_penalty(c)
+
+    def _cell_penalty(self, c: Mapping) -> float:
+        v = c['vertical']
+        return self._vw * c['visits'] + self._fw * (v['tried'] - v['moved'])
+
+    def best_frontier(self, pose: Any, max_dist: float | None = None) -> dict | None:
+        """가장 가 볼 만한 frontier 칸: {'ix', 'iy', 'bearing_deg'(0 정면, + 오른쪽), 'dist', 'penalty', 'open_sides'}.
+        max_dist(추정 좌표 단위)가 있으면 그보다 먼 칸은 뺀다. frontier가 없으면 None."""
+        x, z, yaw = _pose(pose)
+        best = None
+        for ix, iy, open_sides in frontier(self.to_doc()):
+            cx, cz = (ix + 0.5) * self._size, (iy + 0.5) * self._size
+            dist = math.hypot(cx - x, cz - z)
+            if max_dist is not None and dist > max_dist:
+                continue
+            pen = self._cell_penalty(self._cells[cell_key(ix, iy)])
+            cost = dist / self._size + pen
+            if best is None or (cost, ix, iy) < best[0]:
+                bearing = (math.degrees(math.atan2(cx - x, cz - z)) - yaw + 180.0) % 360.0 - 180.0
+                best = ((cost, ix, iy), {'ix': ix, 'iy': iy, 'bearing_deg': bearing, 'dist': dist, 'penalty': pen,
+                                         'open_sides': open_sides})
+        return None if best is None else best[1]
+
+    def to_doc(self) -> dict:
+        return snapshot(self._game, self._map_key, self._cells, self._size, self._source)
+
+    def save(self, path: Any) -> None:
+        save(self.to_doc(), path)
