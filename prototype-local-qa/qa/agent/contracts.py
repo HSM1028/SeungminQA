@@ -635,6 +635,7 @@ class Observation:
                route_bearing(도, 왼쪽 음수. 경로가 안 보이면 0.0), route_remaining(0..1), prompt(str),
                route_arrow(bool, route_visible과 같은 조건. 미니맵에서 플레이어 화살표를 찾았다 = 미니맵 HUD가 보인다),
                route_branches(list[도], 카드에 branch_ring_px가 있을 때만. 첫 원소가 route_bearing, 안 보이면 []),
+               objective_floor('up'|'down'|'same'|'unknown', 카드에 minimap_route.floor가 있을 때만. 미니맵 목표 아이콘 위(아래)의 갈매기표로 읽은 목표 층. 최근 window개 읽기 다수결)·objective_floor_raw(같은 값의 한 프레임 읽기). 신호만 낸다(행동 연결 없음),
                route_thumb(str, 카드에 minimap_route.stall이 있을 때만. 미니맵 16x16 4비트 축소 그림, 16진 256자. 경로가 안 보여도 낸다),
                threat_icon_bearing_deg(도, 정면 0·오른쪽 +, 아이콘이 없으면 None)·threat_icon_dist(미니맵 ROI px, 없으면 None)  카드에
                perception.minimap_route.threat가 있을 때만. 미니맵의 위협 아이콘 중 가까운 것. follow_minimap_route가 앞쪽 front_deg 안 hold_px 안이면 멈춰 서서 아이콘을 향한다,
