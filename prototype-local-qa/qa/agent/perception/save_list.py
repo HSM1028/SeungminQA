@@ -177,6 +177,8 @@ def parse_rows(words: Sequence[Word], list_rect: Sequence[float], frame_shape: S
     같은 줄의 나머지 낱말을 이어 붙인 글자에서 time_regex에 맞는 곳이 when이다. name_pattern에 맞는 낱말이 없는 줄
     (그룹 머리 'Latest save ...' 등)은 제외한다. name_conf는 이름 낱말의 conf, time_conf는 시각에 걸친 낱말 conf의
     최솟값(시각을 못 읽으면 when None, 0.0). y는 줄 중심의 프레임 대비 비율.
+    이름 낱말 바로 오른쪽 낱말이 숫자로 시작하는데 time_regex 일치(시각)의 일부가 아니면 이름이 쪼개졌을 수 있어('ManualSave-2' + '1')
+    그 줄은 행으로 치지 않는다(시각 낱말이 깨져 time_regex가 안 맞는 줄도 같다: 확인 못 하는 줄은 행이 아니다).
     """
     frame_h = int(frame_shape[0])
     y_off = _rect_px(frame_shape, list_rect)[1]
@@ -198,6 +200,13 @@ def parse_rows(words: Sequence[Word], list_rect: Sequence[float], frame_shape: S
         when: Optional[tuple] = None
         time_conf = 0.0
         m = re.search(time_regex, text)
+        # 이름이 쪼개진 줄: OCR이 'ManualSave-21'을 'ManualSave-2' + '1'로 나누면 앞 조각만으로 name_pattern이 맞는다.
+        # 이름 바로 오른쪽 낱말이 숫자로 시작하는데 시각(time_regex 일치)의 일부가 아니면 그 줄 전체를 행으로 치지 않는다
+        right = next((w for w in ordered if w.x0 > name_word.x0 and w is not name_word), None)
+        if right is not None and right.text.strip()[:1].isdigit():
+            span = next(((s, e) for (s, e, w) in spans if w is right), None)
+            if m is None or span is None or not (span[0] < m.end() and span[1] > m.start()):
+                continue
         if m is not None:
             when = _when_from_match(m)
             if when is not None:

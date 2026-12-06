@@ -320,6 +320,11 @@ class LoadSaveSteps:
                 'p4': frozenset({'title', 'rows'}), 'p5': frozenset({'title'})}.get(self.phase, frozenset())
 
     @property
+    def hover_y(self) -> float:
+        """행 줄로 올린 커서의 y. P4 확정 프레임의 줄 띠·이웃 띠 차이도 이 y로 잰다(클릭 직전 재확인과 같은 기준)."""
+        return self._hover_y
+
+    @property
     def done(self) -> bool:
         return self._result is not None
 
@@ -641,7 +646,9 @@ class LoadSaveSteps:
                 self._log('escape')
                 return self._out([{'kind': 'key', 'key': 'escape', 'ms': self._tap}], t)
             self._enter('p5', t)
-            self.click_check = {'what': 'row', 'y': row.y, 'use_strip': discriminates,
+            # 재확인의 기준 y는 실제 커서 y(_hover_y)다: 클릭은 커서가 있는 곳으로 가고, row.y(글자 줄)를 기준으로 삼으면
+            # 커서-글자 줄 허용 차이(y_tol)에 재확인 허용 차이(2*y_tol)가 더해져 3*y_tol까지 벌어진다
+            self.click_check = {'what': 'row', 'y': self._hover_y, 'use_strip': discriminates,
                                 'strip': obs.row_strip if discriminates else None}
             return self._click(t)
         self._ok_n = 0
@@ -662,8 +669,10 @@ class LoadSaveSteps:
             # loading·press_continue로 보여도 어두운 확인 창일 수 있다: load_list 제목이 사라졌다는 화면 근거가 있는 표본만 센다.
             # 근거 = OCR이 load game을 읽지 못함 + 제목 영역이 마지막 load_list 프레임에서 title_diff_min 이상 변함.
             # OCR이 빈 문자열인 것만으로는 사라진 것으로 세지 않는다. 읽기 자체가 안 됐거나(None) 영역 차이를 못 쟀으면 '모름'이라
-            # 세지도 끊지도 않고 건너뛴다(시간이 다 되면 실패). 아직 보이거나 영역이 그대로면 확인 창 의심이라 연속을 끊는다
+            # 세지 않고 연속도 끊는다(확정·모름·확정이 이어진 것으로 치지 않는다. 모름이 계속되면 시간이 다 되어 실패한다).
+            # 아직 보이거나 영역이 그대로면 확인 창 의심이라 연속을 끊고 의심을 남긴다
             if visible is None:
+                self._ok_n = 0
                 return [], None
             if visible:
                 self._ok_n = 0
@@ -671,6 +680,7 @@ class LoadSaveSteps:
                 return [], None
             self.read['title_diff'] = obs.title_diff
             if obs.title_diff is None:
+                self._ok_n = 0
                 return [], None
             if obs.title_diff < self._title_diff_min:
                 self._ok_n = 0
@@ -722,6 +732,7 @@ def run_load_save(spec, req, *, source, classify, reader, actuator, input_events
                      행 클릭을 막는다(pre_click 이유 'row_changed'). 메뉴 칸 클릭에는 쓰지 않는다 /
                      row_neighbor_min(image, y) -> 대상 띠와 이웃 띠 차이의 최솟값|None. P4에서 재서 row_diff_max 이하(또는 None)이면
                      띠 비교로는 이웃과 구분이 안 되니 띠 비교를 클릭 근거로 쓰지 않는다(read.strip_discriminates·strip_neighbor_min)
+                     (행 확인의 y는 모두 실제 커서 y(steps.hover_y)다: 줄 띠·이웃 띠·강조·재읽기 띠와 y 허용 필터·클릭이 같은 기준)
                      행 클릭 직전 글자 재확인(OCR): row_recheck(image, y, name, when) -> (ok, 정보). 새 프레임에서 그 줄만 다시 읽어
                      이름 정확 일치·시각 일치·신뢰도를 통과해야 클릭한다. 거짓의 정보에는 'why'('row_text_mismatch'|'row_recheck_failed')가 있고
                      예외도 'row_recheck_failed'다. OCR이 끝난 뒤 새 프레임 나이가 sample_age를 넘으면 'row_recheck_stale'이다. 메뉴 칸 클릭에는 쓰지 않는다
@@ -793,8 +804,8 @@ def run_load_save(spec, req, *, source, classify, reader, actuator, input_events
             if steps.phase == 'p4' and o.rows:           # 확정 프레임의 대상 줄 띠를 보관한다(클릭 직전 프레임과 비교)
                 _kind, target = steps.find_target(o.rows)
                 if target is not None:
-                    o.row_strip = reader.row_strip(frame.image, target.y)
-                    o.row_nb_min = reader.row_neighbor_min(frame.image, target.y)
+                    o.row_strip = reader.row_strip(frame.image, steps.hover_y)      # 커서 y 기준: 클릭 직전 재확인의 y와 같다
+                    o.row_nb_min = reader.row_neighbor_min(frame.image, steps.hover_y)
         o.read_age_ms = frame.age_ms(clock())               # 읽기(OCR)가 끝난 시각 기준 나이
         return o
 

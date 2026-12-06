@@ -118,7 +118,7 @@ class SaveListReader:
         return save_list.strip_neighbor_min(image, self._hl_spec(), float(y))
 
     def row_recheck(self, image, y: float, name: str, when) -> tuple:
-        """클릭 직전 재확인: 줄 y의 띠만 잘라 OCR(read_words)로 다시 읽어 (ok, 정보).
+        """클릭 직전 재확인: 줄 y의 띠만 잘라 OCR(read_words)로 다시 읽어 (ok, 정보). y는 실제 커서 y다(P4 확정 행의 y가 아니다).
 
         ok는 그 줄에서 읽은 행이 요청 이름과 정확히 같고(fuzzy 금지) 시각이 분까지 같고 min(name_conf, time_conf)가 카드 min_conf 이상일 때만
         참이다. 정보 dict: 참이면 읽은 행 {'name','when','conf','y'}, 거짓이면 {'why': 'row_text_mismatch'|'row_recheck_failed', 'detail', ...}.

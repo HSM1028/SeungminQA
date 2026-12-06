@@ -211,6 +211,66 @@ class TestParseRows(unittest.TestCase):
         self.assertEqual(rows[0].name, 'ManualSave-21')
         self.assertEqual(rows[0].when, (2026, 12, 4, 12, 22))
 
+    # ---- 이름이 쪼개진 줄: 이름 낱말 바로 오른쪽이 숫자로 시작하고 시각의 일부가 아니면 그 줄은 행이 아니다
+
+    MANUAL = r'^ManualSave-\d+$'
+
+    @staticmethod
+    def time_words(y0=10, x0=640):
+        return [W('12/4/26,', 90, x0, y0), W('12:22', 90, x0 + 60, y0), W('PM', 90, x0 + 120, y0)]
+
+    def test_a_split_name_is_not_a_row(self):
+        # OCR이 ManualSave-21을 'ManualSave-2' + '1'로 나눴다: 앞 조각만으로 name_pattern이 맞지만 행으로 치지 않는다
+        words = [W('ManualSave-2', 90, 540, 10), W('1', 90, 625, 10)] + self.time_words()
+        self.assertEqual(self.parse(words, pattern=self.MANUAL), [])
+
+    def test_a_split_name_never_gives_a_unique_save(self):
+        # 대상은 ManualSave-2(조각과 같은 이름·같은 시각): 조각을 행으로 쳤다면 unique가 나와 클릭했을 것이다
+        words = [W('ManualSave-2', 90, 540, 10), W('1', 90, 625, 10)] + self.time_words()
+        rows = self.parse(words, pattern=self.MANUAL)
+        self.assertEqual(S.find_save(rows, 'ManualSave-2', (2026, 12, 4, 12, 22), 80)[0], 'none')
+
+    def test_a_split_name_with_spaces_or_other_digits_is_rejected_too(self):
+        for piece in ('1', '12', ' 7 ', '1x', '9,'):
+            with self.subTest(piece=piece):
+                words = [W('ManualSave-3', 90, 540, 10), W(piece, 90, 625, 10)] + self.time_words()
+                self.assertEqual(self.parse(words, pattern=self.MANUAL), [])
+
+    def test_a_whole_name_followed_by_its_time_is_unaffected(self):
+        words = [W('ManualSave-21', 90, 540, 10)] + self.time_words()
+        rows = self.parse(words, pattern=self.MANUAL)
+        self.assertEqual([(r.name, r.when) for r in rows], [('ManualSave-21', (2026, 12, 4, 12, 22))])
+
+    def test_a_time_that_starts_with_a_digit_is_not_a_split_name(self):
+        # 오른쪽 낱말 '12/4/26,'는 숫자로 시작하지만 time_regex 일치의 일부라 정상 줄이다. 시각 값이 틀린 날짜(13월)여도 줄은 남고 when만 None이다
+        bad = [W('13/4/26,', 90, 640, 10), W('12:22', 90, 700, 10), W('PM', 90, 760, 10)]
+        rows = self.parse([W('ManualSave-21', 90, 540, 10)] + bad, pattern=self.MANUAL)
+        self.assertEqual([(r.name, r.when) for r in rows], [('ManualSave-21', None)])
+
+    def test_a_time_with_a_wide_gap_after_the_name_is_still_a_time(self):
+        # 이름과 시각 사이가 멀어도('12/4/26,' '12:22' 'PM' 세 낱말) 첫 낱말이 시각 일치에 걸리면 쪼개짐이 아니다
+        words = [W('ManualSave-21', 90, 540, 10), W('12/4/26,', 90, 800, 10), W('12:22', 90, 880, 10), W('PM', 90, 940, 10)]
+        self.assertEqual(len(self.parse(words, pattern=self.MANUAL)), 1)
+
+    def test_a_digit_word_after_the_name_that_cannot_be_confirmed_as_time_drops_the_line(self):
+        # 시각을 알아볼 수 없게 깨진 줄('12/4/26' 하나뿐): 쪼개진 이름인지 시각인지 확인할 수 없으니 행이 아니다
+        words = [W('ManualSave-21', 90, 540, 10), W('12/4/26', 90, 640, 10)]
+        self.assertEqual(self.parse(words, pattern=self.MANUAL), [])
+
+    def test_a_non_digit_word_after_the_name_keeps_the_line_even_without_a_time(self):
+        rows = self.parse([W('ManualSave-21', 90, 540, 10), W('xx', 40, 700, 10)], pattern=self.MANUAL)
+        self.assertEqual([(r.name, r.when, r.time_conf) for r in rows], [('ManualSave-21', None, 0.0)])
+
+    def test_digit_words_left_of_the_name_do_not_matter(self):
+        words = [W('19', 30, 400, 10), W('ManualSave-21', 90, 540, 10)] + self.time_words()
+        self.assertEqual(len(self.parse(words, pattern=self.MANUAL)), 1)
+
+    def test_only_the_split_line_is_dropped_other_rows_stay(self):
+        words = ([W('ManualSave-2', 90, 540, 10), W('1', 90, 625, 10)] + self.time_words()
+                 + [W('ManualSave-30', 90, 540, 100)] + self.time_words(100))
+        rows = self.parse(words, pattern=self.MANUAL)
+        self.assertEqual([r.name for r in rows], ['ManualSave-30'])
+
     def test_no_words_no_rows(self):
         self.assertEqual(self.parse([]), [])
 
