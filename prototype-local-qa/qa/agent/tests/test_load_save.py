@@ -14,6 +14,7 @@ from agent.contracts import Frame, Intent
 from agent.runtime.load_save import (ABORT_EVENTS, ALLOWED_KEYS, DEFAULT_LIMITS_MS, GuardedActuator,
                                      LoadSaveRequest, LoadSaveResult, LoadSaveSteps, Obs, ProgramError,
                                      frame_size_ok, run_load_save)
+from agent.runtime.load_save_reader import SaveListReader
 
 WHEN = (2026, 12, 4, 12, 22)
 NAME = 'ManualSave-3'
@@ -60,7 +61,8 @@ BASE_SPEC = {
     },
     'neighbor_rects': {'pause_menu': [[0.1, 0.43, 0.3, 0.48], [0.1, 0.55, 0.3, 0.6]],
                        'main_menu': [[0.1, 0.42, 0.3, 0.47], [0.1, 0.54, 0.3, 0.59]]},
-    'entry_y_tol': 0.012,
+    'entry_y_tol': 0.006,
+    'row_diff_max': 0.06,
     'frame_size': {'w': 1280, 'h': 720, 'tol': 0.03},
     'highlight': {'hsv_lo': [80, 80, 80], 'hsv_hi': [100, 255, 255], 'min_frac': 0.04, 'margin': 0.5},
     'menu_highlight': {'hsv_lo': [15, 120, 150], 'hsv_hi': [40, 255, 255], 'min_frac': 0.08},
@@ -531,12 +533,53 @@ class SampleAgeTest(unittest.TestCase):
         res = Run(spec=spec, script=script_with(p1={'read_age_ms': 150.0})).run()
         self.assertEqual(res.reason, 'phase_timeout')
 
-    def test_stale_samples_are_skipped_without_breaking_the_run(self):
-        # 읽기가 느린 표본과 빠른 표본이 섞이면 빠른 것만 센다
+    def test_alternating_stale_and_good_samples_never_reach_two_in_a_row(self):
+        # stale 표본은 연속 카운트를 0으로 되돌린다: 빠른 표본이 사이사이 있어도 '연속 2장'이 안 된다
         def mixed(steps, run, kw):
             return {**kw, 'read_age_ms': 900.0 if run.n % 2 else 0.0}
-        res = Run(script=script_with(p1=mixed)).run()
+        r = Run(script=script_with(p1=mixed))
+        res = r.run()
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'phase_timeout', 'p1'))
+        self.assertEqual(r.n_kind('mouse_left'), 0)
+
+    @staticmethod
+    def _stale_second_sample(phase):
+        """그 단계의 두 번째 표본만 stale인 스크립트. 표본 수는 run.q로 센다(stale도 표본 후보라 센다)."""
+        def script(steps, run, kw):
+            run.q = getattr(run, 'q', 0) + (1 if steps.wants(run.t) else 0)
+            return {**kw, 'read_age_ms': 900.0 if run.q == 2 else 0.0}
+        return script_with(**{phase: script})
+
+    def test_a_stale_sample_restarts_the_menu_confirmation_count_p1(self):
+        r = Run(script=self._stale_second_sample('p1'))
+        res = r.run()
+        self.assertEqual(res.result, 'loaded')
+        self.assertEqual(r.q, 4)                               # 1(ok) 2(stale: 처음부터) 3 4(연속 2) -> 클릭. 카운트가 이어졌다면 3에서 클릭
+
+    def test_a_stale_sample_restarts_the_highlight_confirmation_count_p4(self):
+        r = Run(script=self._stale_second_sample('p4'))
+        res = r.run()
+        self.assertEqual(res.result, 'loaded')
+        self.assertEqual(r.q, 4)
+
+    def test_a_stale_sample_restarts_the_loading_count_p5(self):
+        r = Run(script=self._stale_second_sample('p5'))
+        res = r.run()
         self.assertEqual((res.result, res.reason), ('loaded', 'loading_seen'))
+        self.assertEqual(r.q, 5)                               # loading, stale, loading, loading, loading(연속 3). 이어졌다면 4에서 loaded
+
+    def test_a_stale_sample_restarts_the_row_stable_count_p3(self):
+        r = Run(script=self._stale_second_sample('p3'))
+        res = r.run()
+        self.assertEqual(res.result, 'loaded')
+        self.assertEqual(r.q, 5)                               # stable_reads 3: 1, (stale), 3, 4, 5
+
+    def test_a_stale_sample_restarts_the_start_state_count_p0(self):
+        r = Run(script=self._stale_second_sample('p0'))
+        r.run()
+        self.assertEqual(r.steps.start_state, 'pause_menu')
+        self.assertEqual(r.intents[0]['kind'], 'point')
+        self.assertEqual(r.q, 5)                               # start_stable_reads 3: 1, (stale), 3, 4, 5 -> 5번째에서 입력
 
     def test_stale_row_samples_in_p4_do_not_confirm_the_highlight(self):
         r = Run(script=script_with(p4={'read_age_ms': 700.0}))
@@ -558,6 +601,54 @@ class SampleAgeTest(unittest.TestCase):
         self.assertEqual(Run(script=script_with(p1={'read_age_ms': None})).run().result, 'loaded')
 
 
+# 실제 카드(cyberpunk2077)의 칸 좌표와 이웃 칸 사각형. 합성 그림(1280x720)과 진짜 SaveListReader에 쓴다
+CARD_ENTRIES = {
+    'pause_menu': {'point': [0.13, 0.515], 'rect': [0.097, 0.5, 0.166, 0.531], 'text': 'load game', 'neighbors': ['save game']},
+    'main_menu': {'point': [0.13, 0.506], 'rect': [0.097, 0.49, 0.166, 0.521], 'text': 'load game', 'neighbors': ['new game']},
+}
+CARD_NEIGHBORS = {'pause_menu': [[0.097, 0.443, 0.166, 0.474], [0.097, 0.557, 0.166, 0.588]],
+                  'main_menu': [[0.097, 0.437, 0.166, 0.468], [0.097, 0.54, 0.166, 0.571]]}
+YELLOW = (255, 220, 0)
+
+
+def card_spec(**over):
+    return make_spec(entries=copy.deepcopy(CARD_ENTRIES), neighbor_rects=copy.deepcopy(CARD_NEIGHBORS), **over)
+
+
+class TextOcr:
+    """칸 글자는 늘 LOAD GAME으로 읽는 OCR 대역(이 시험은 강조의 위치만 본다)."""
+
+    def read(self, image):
+        return 'LOAD GAME'
+
+    def read_words(self, image, psm=6):
+        return []
+
+
+def menu_image(shift_px=0, extra=()):
+    """pause_menu 칸 rect(y 360~381, x 124~211)와 같은 크기의 노란 상자. shift_px만큼 위로(음수면 아래로) 민다.
+    extra는 이웃 칸 쪽에 덧칠할 (y0, y1) 줄들이다."""
+    img = np.zeros((720, 1280, 3), dtype=np.uint8)
+    top = 360 - shift_px
+    img[top:top + 22, 124:212] = YELLOW
+    for y0, y1 in extra:
+        img[y0:y1, 124:212] = YELLOW
+    return img
+
+
+LINE_A = (300, 700, 305, 335)      # (x0, x1, y0, y1): 대상 줄 띠(가짜 게임의 y 0.45 -> y 287~360) 안의 글자 모양
+LINE_B = (700, 1100, 305, 335)     # 다른 줄의 글자 모양(겹치지 않는 위치)
+
+
+def list_image(blocks):
+    """BASE_SPEC 목록(x 64~1216)에서 대상 줄 띠(y 287~360)가 청록으로 강조된 1280x720 그림. blocks는 흰 글자 덩어리들이다."""
+    img = np.zeros((720, 1280, 3), dtype=np.uint8)
+    img[287:361, 64:1216] = (0, 90, 90)
+    for x0, x1, y0, y1 in blocks:
+        img[y0:y1, x0:x1] = 255
+    return img
+
+
 class MenuCellTest(unittest.TestCase):
     """메뉴 칸 강조는 '커서가 올라간 그 칸'이어야 한다: 노란 중심 y가 point.y·칸 사각형 중심과 함께 맞고 이웃 칸은 노랗지 않다."""
 
@@ -569,32 +660,76 @@ class MenuCellTest(unittest.TestCase):
         self.assertEqual(res.counts['escape'], 0)
         return res
 
-    def test_yellow_center_off_the_cell_fails_without_click(self):
-        # pause_menu point.y 0.515: 반 칸(칸 간격 0.057의 절반 ≈ 0.028) 밀린 강조는 중심 y가 크게 벗어난다
-        for y in (0.515 + 0.0285, 0.515 - 0.0285, 0.515 + 0.02, 0.515 - 0.0125):
-            with self.subTest(y=y):
-                self._failed(menu_hl_y=y)
+    # ---- 진짜 SaveListReader가 합성 그림에서 잰 값을 단계 기계(menu_cell_ok)에 넣는다
+    # 칸 간격(point와 neighbor_rects 중심 사이) ≈ 0.0575 = 41 px. 노란 상자는 칸 rect와 같은 크기(22 px 높이)다
 
-    def test_center_within_tolerance_passes(self):
-        for y in (0.515, 0.515 + 0.0119, 0.515 - 0.0119):
+    @staticmethod
+    def _image_run(img, spec=None):
+        spec = spec or card_spec()
+        reader = SaveListReader(spec, TextOcr())
+        text, hl, hl_y = reader.menu(img, 'pause_menu')
+        obs = {'menu_text': text, 'menu_hl': hl, 'menu_hl_y': hl_y, 'menu_nb_hl': reader.menu_neighbors(img, 'pause_menu')}
+        r = Run(spec=spec, script=script_with(p1=obs))
+        return r, r.run(), obs
+
+    def test_yellow_box_in_place_passes_and_shifted_boxes_never_click(self):
+        # 정위치, 0.25칸(10 px), 0.4칸(16 px), 0.5칸(20 px) 위로 밀린 그림: 정위치만 통과한다
+        for shift, ok in ((0, True), (10, False), (16, False), (20, False)):
+            with self.subTest(shift_px=shift):
+                r, res, obs = self._image_run(menu_image(shift))
+                if ok:
+                    self.assertEqual((res.result, res.reason), ('loaded', 'loading_seen'))
+                else:
+                    self.assertEqual((res.result, res.reason, res.phase), ('failed', 'menu_entry_not_confirmed', 'p1'))
+                    self.assertEqual(r.n_kind('mouse_left'), 0)
+                    self.assertEqual(res.counts['escape'], 0)
+                    self.assertGreater(obs['menu_hl'], 0.0)        # 칸 안에는 아직 노란 화소가 걸쳐 있다: 비율만 보면 통과할 그림이다
+                    self.assertGreater(abs(obs['menu_hl_y'] - 0.515), 0.006)
+
+    def test_shifted_down_boxes_never_click_either(self):
+        for shift in (10, 16, 20):
+            with self.subTest(shift_px=shift):
+                r, res, _obs = self._image_run(menu_image(-shift))
+                self.assertEqual((res.result, res.reason), ('failed', 'menu_entry_not_confirmed'))
+                self.assertEqual(r.n_kind('mouse_left'), 0)
+
+    def test_the_center_is_measured_beyond_the_cell_rect(self):
+        # 칸 rect 안 화소만 쟀다면 중심이 rect(0.5~0.531) 안에 갇힌다. 0.5칸 밀린 상자의 중심은 rect 위에서 나와야 한다
+        _r, _res, obs = self._image_run(menu_image(20))
+        self.assertLess(obs['menu_hl_y'], 0.5)
+
+    def test_yellow_in_the_neighbor_cell_blocks_even_when_the_center_is_fine(self):
+        # 정위치 상자 + 위/아래 이웃 칸 rect 안에 노란 두 줄: 중심은 허용 오차 안이지만 이웃도 노랗다
+        for extra in ([(330, 332)], [(410, 412)]):
+            with self.subTest(extra=extra):
+                r, res, obs = self._image_run(menu_image(0, extra))
+                self.assertLessEqual(abs(obs['menu_hl_y'] - 0.515), 0.006)
+                self.assertGreaterEqual(obs['menu_nb_hl'], 0.08)
+                self.assertEqual((res.result, res.reason), ('failed', 'menu_entry_not_confirmed'))
+                self.assertEqual(r.n_kind('mouse_left'), 0)
+
+    def test_center_boundary_with_given_values(self):
+        for y, ok in ((0.515, True), (0.515 + 0.005, True), (0.515 - 0.005, True), (0.515 + 0.007, False),
+                      (0.515 - 0.007, False)):
             with self.subTest(y=y):
-                self.assertEqual(Run(script=script_with(p1={'menu_hl_y': y})).run().result, 'loaded')
+                res = Run(script=script_with(p1={'menu_hl_y': y})).run()
+                self.assertEqual(res.result == 'loaded', ok)
 
     def test_missing_center_fails(self):
         self._failed(menu_hl_y=None)
 
     def test_center_must_match_both_the_point_and_the_rect_center(self):
-        # 칸 사각형 중심을 0.53으로 옮긴다(point.y는 0.515): 둘 다 entry_y_tol(0.012) 안인 곳만 통과
+        # 칸 사각형 중심을 0.524로 옮긴다(point.y는 0.515): 둘 다 entry_y_tol(0.006) 안인 곳만 통과
         entries = copy.deepcopy(BASE_SPEC['entries'])
-        entries['pause_menu']['rect'] = [0.1, 0.51, 0.3, 0.55]
+        entries['pause_menu']['rect'] = [0.1, 0.51, 0.3, 0.538]
         spec = make_spec(entries=entries)
-        self._failed(spec=spec, menu_hl_y=0.515)               # point와는 맞지만 사각형 중심(0.53)과 0.015 차이
-        self._failed(spec=spec, menu_hl_y=0.535)               # 사각형 중심과는 맞지만 point와 0.02 차이
-        res = Run(spec=spec, script=script_with(p1={'menu_hl_y': 0.522})).run()      # 둘 다 0.008 이내
+        self._failed(spec=spec, menu_hl_y=0.515)               # point와는 맞지만 사각형 중심(0.524)과 0.009 차이
+        self._failed(spec=spec, menu_hl_y=0.529)               # 사각형 중심과는 0.005이지만 point와 0.014 차이
+        res = Run(spec=spec, script=script_with(p1={'menu_hl_y': 0.52})).run()      # 둘 다 0.005 이내
         self.assertEqual(res.result, 'loaded')
 
     def test_tolerance_comes_from_the_spec(self):
-        self._failed(spec=make_spec(entry_y_tol=0.005), menu_hl_y=0.515 + 0.008)
+        self._failed(spec=make_spec(entry_y_tol=0.003), menu_hl_y=0.515 + 0.005)
         res = Run(spec=make_spec(entry_y_tol=0.02), script=script_with(p1={'menu_hl_y': 0.515 + 0.018})).run()
         self.assertEqual(res.result, 'loaded')
 
@@ -611,6 +746,13 @@ class MenuCellTest(unittest.TestCase):
         self.assertEqual((res.result, res.reason, res.phase), ('failed', 'no_entry_y_tol_spec', 'p0'))
         self.assertEqual(r.intents, [])
 
+    def test_spec_without_row_diff_max_fails_before_any_input(self):
+        spec = {k: v for k, v in make_spec().items() if k != 'row_diff_max'}
+        r = Run(spec=spec)
+        res = r.run()
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'no_row_diff_spec', 'p0'))
+        self.assertEqual(r.intents, [])
+
     def test_menu_click_leaves_a_pre_click_check_for_the_loop(self):
         r = Run()
         r.until_phase('p2')
@@ -622,8 +764,13 @@ class RowClickCheckTest(unittest.TestCase):
     def test_row_click_leaves_a_pre_click_check_with_the_target_y(self):
         r = Run()
         r.until_phase('p5')
-        self.assertEqual(r.steps.click_check, {'what': 'row', 'y': 0.40})
+        self.assertEqual(r.steps.click_check, {'what': 'row', 'y': 0.40, 'strip': None})    # 확정 프레임의 줄 띠(여기선 없음)를 함께 보관
         self.assertEqual(r.n_kind('mouse_left'), 2)
+
+    def test_the_confirming_frames_row_strip_is_kept_for_the_row_click_check(self):
+        r = Run(script=script_with(p4=lambda steps, run, kw: {**kw, 'row_strip': f'strip{run.n}'}))
+        r.until_phase('p5')
+        self.assertEqual(r.steps.click_check, {'what': 'row', 'y': 0.40, 'strip': f'strip{r.n}'})   # 마지막(확정) 표본의 것
 
     def test_verify_only_never_leaves_a_row_check(self):
         r = Run(req=VERIFY)
@@ -1342,6 +1489,12 @@ class FakeGame:
         hl = self._hl()
         return hl is not None and abs(hl.y - y) < 0.01
 
+    def row_strip(self, image, y):
+        return ('strip', round(y, 3))
+
+    def row_diff(self, strip, image, y):
+        return 0.0                                             # 가짜 게임의 목록은 움직이지 않는다
+
     def title(self, image):
         # 화면이 loading으로 바뀌면 불러오기 목록 제목은 더는 안 보인다
         return 'LOAD GAME' if self.state == 'load_list' else ''
@@ -1365,6 +1518,12 @@ class ReaderAdapter:
 
     def row_light(self, image, y):
         return self.game.row_light(image, y)
+
+    def row_strip(self, image, y):
+        return self.game.row_strip(image, y)
+
+    def row_diff(self, strip, image, y):
+        return self.game.row_diff(strip, image, y)
 
     def title(self, image):
         return self.game.title(image)
@@ -1728,12 +1887,26 @@ class PreClickTest(unittest.TestCase):
         self.assert_blocked(h, res, 'p2', 'highlight', 0)
         self.assertEqual(h.game.state, 'pause_menu')
 
-    def test_menu_highlight_moved_half_a_cell_in_the_fresh_frame_blocks_the_click(self):
-        class Moved(ReaderAdapter):
+    def test_menu_highlight_shifted_in_the_fresh_frame_blocks_the_click_with_the_real_reader(self):
+        # 클릭 직전 새 프레임의 menu_light를 진짜 SaveListReader가 합성 그림에서 잰다: 정위치만 통과, 0.25·0.4·0.5칸 밀리면 클릭 0
+        class RealLight(ReaderAdapter):
+            def __init__(self, game, spec, img):
+                super().__init__(game)
+                self.real, self.img = SaveListReader(spec, TextOcr()), img
+
             def menu_light(self, image, state):
-                return 0.2, 0.515 + 0.0285, 0.0                # 노란 중심이 반 칸 아래
-        h = Harness()
-        h.reader = Moved(h.game)
+                return self.real.menu_light(self.img, state)
+        for shift in (10, 16, 20, -10, -20):
+            with self.subTest(shift_px=shift):
+                h = Harness(spec=card_spec())
+                h.reader = RealLight(h.game, h.spec, menu_image(shift))
+                self.assert_blocked(h, h.run(), 'p2', 'highlight', 0)
+                self.assertEqual(h.game.state, 'pause_menu')
+        h = Harness(spec=card_spec())
+        h.reader = RealLight(h.game, h.spec, menu_image(0))
+        self.assertEqual(h.run().result, 'loaded')
+        h = Harness(spec=card_spec())                          # 정위치 + 이웃 칸에도 노란 줄: 클릭 0
+        h.reader = RealLight(h.game, h.spec, menu_image(0, [(330, 332)]))
         self.assert_blocked(h, h.run(), 'p2', 'highlight', 0)
 
     def test_neighbor_cell_yellow_in_the_fresh_frame_blocks_the_click(self):
@@ -1768,6 +1941,96 @@ class PreClickTest(unittest.TestCase):
         self.assertEqual(h.run().result, 'loaded')
         self.assertEqual(len(seen), 1)
         self.assertAlmostEqual(seen[0], 0.45)
+
+    # ---- 행 클릭 직전: 강조는 호버를 따라 같은 y에 남으니 그 줄의 내용(띠)이 확정 프레임과 같은지도 본다
+
+    @staticmethod
+    def _strip_reader(game, spec, confirm_img, click_img):
+        class StripReader(ReaderAdapter):
+            """띠는 진짜 SaveListReader가 합성 그림에서 만든다: 확정 프레임에는 confirm_img, 클릭 직전 프레임에는 click_img."""
+
+            def __init__(self):
+                super().__init__(game)
+                self.real = SaveListReader(spec, TextOcr())
+
+            def row_strip(self, image, y):
+                return self.real.row_strip(confirm_img, y)
+
+            def row_diff(self, strip, image, y):
+                return self.real.row_diff(strip, click_img, y)
+        return StripReader()
+
+    def test_same_row_picture_passes_the_row_click(self):
+        h = Harness()
+        h.reader = self._strip_reader(h.game, h.spec, list_image([LINE_A]), list_image([LINE_A]))
+        self.assertEqual(h.run().result, 'loaded')
+
+    def test_a_tiny_change_in_the_row_picture_is_tolerated(self):
+        h = Harness()
+        h.reader = self._strip_reader(h.game, h.spec, list_image([LINE_A]), list_image([LINE_A, (900, 905, 310, 315)]))
+        self.assertEqual(h.run().result, 'loaded')
+
+    def test_list_moved_by_one_row_blocks_the_row_click(self):
+        # 확정 프레임: 대상 줄(LINE_A)과 그 아래 줄(LINE_B). 클릭 직전 프레임: 목록이 한 칸(row_h) 올라가 대상 y 자리에 LINE_B가 있다.
+        # 강조(청록 띠)는 호버를 따라 같은 y에 그대로다
+        h = Harness()
+        confirm = list_image([LINE_A, (700, 1100, 378, 408)])
+        click = list_image([(300, 700, 232, 262), LINE_B])
+        h.reader = self._strip_reader(h.game, h.spec, confirm, click)
+        res = h.run()
+        self.assert_blocked(h, res, 'p5', 'row_changed', 1)    # 칸 클릭 1회, 행 클릭은 0회
+        self.assertGreater(res.read['pre_click']['diff'], 0.06)
+        self.assertEqual(h.game.state, 'load_list')
+
+    def test_same_highlight_color_but_changed_row_text_blocks_the_row_click(self):
+        h = Harness()
+        h.reader = self._strip_reader(h.game, h.spec, list_image([LINE_A]), list_image([LINE_B]))
+        res = h.run()
+        self.assert_blocked(h, res, 'p5', 'row_changed', 1)
+        self.assertGreater(res.read['pre_click']['diff'], 0.06)
+        self.assertAlmostEqual(res.read['pre_click']['y'], 0.45)
+
+    def test_missing_strip_blocks_the_row_click(self):
+        class NoStrip(ReaderAdapter):
+            def row_strip(self, image, y):
+                return None                                    # 확정 프레임의 띠를 못 만들었다
+        h = Harness()
+        h.reader = NoStrip(h.game)
+        res = h.run()
+        self.assert_blocked(h, res, 'p5', 'row_changed', 1)
+        self.assertIsNone(res.read['pre_click']['diff'])
+
+    def test_row_diff_limit_comes_from_the_spec(self):
+        class Diff(ReaderAdapter):
+            def row_diff(self, strip, image, y):
+                return 0.07
+        h = Harness()
+        h.reader = Diff(h.game)
+        self.assert_blocked(h, h.run(), 'p5', 'row_changed', 1)          # 0.07 > 0.06
+        h = Harness(spec=make_spec(row_diff_max=0.1))
+        h.reader = Diff(h.game)
+        self.assertEqual(h.run().result, 'loaded')
+        h = Harness(spec=make_spec(row_diff_max=0.07))                    # 상한과 같으면 통과
+        h.reader = Diff(h.game)
+        self.assertEqual(h.run().result, 'loaded')
+
+    def test_row_diff_is_asked_once_for_the_row_click_and_never_for_the_menu_click_or_verify(self):
+        calls = []
+
+        class Spy(ReaderAdapter):
+            def row_diff(self, strip, image, y):
+                calls.append((strip, y))
+                return 0.0
+        h = Harness()
+        h.reader = Spy(h.game)
+        self.assertEqual(h.run().result, 'loaded')
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], ('strip', 0.45))         # 확정 프레임에서 보관한 띠가 그대로 넘어온다
+        calls.clear()
+        h = Harness(req=VERIFY)
+        h.reader = Spy(h.game)
+        self.assertEqual(h.run().result, 'verified')
+        self.assertEqual(calls, [])
 
     def test_screen_changed_in_the_fresh_frame_blocks_the_click(self):
         h = Harness()
@@ -1921,8 +2184,47 @@ class ErrorHandlingTest(unittest.TestCase):
         res = h.run()
         self.assertTrue(res.reason.startswith('forbidden_intent'))
 
-    def test_normal_run_never_uses_escape_and_the_actuator_guard_rejects_it(self):
-        # run_load_save가 감싼 GuardedActuator는 verify_only가 아니면 escape를 막는다: 가짜 게임에 escape가 닿지 않는다
+    def test_emit_failing_after_input_still_releases_before_ending(self):
+        # 호버(입력)를 보낸 뒤 단계 사건 emit이 예외를 던진다(버스 장애): release_all이 먼저 실행되고 load_save_end는 나간다
+        class StepEmitFails(Harness):
+            def emit(self, kind, data):
+                if kind == 'load_save_step' and data.get('action') == 'enter' and data.get('phase') == 'p2':
+                    raise ValueError('bus down')
+                super().emit(kind, data)
+        h = StepEmitFails()
+        res = h.run()
+        self.assertEqual((res.result, res.reason), ('failed', 'error: ValueError'))
+        self.assertGreater(len(h.game.sent), 0)
+        self.assertEqual(h.game.released, 1)
+        self.assertEqual([i for i in h.game.sent if i.kind == 'tap'], [])
+        self.assertEqual(h.emitted[-1][0], 'load_save_end')
+
+    def test_emit_failing_forever_still_releases_even_though_the_end_event_raises(self):
+        class AllEmitFails(Harness):
+            def emit(self, kind, data):
+                if self.game.sent:                              # 입력이 나간 뒤로는 모든 emit이 실패한다(load_save_end 포함)
+                    raise ValueError('bus down')
+                super().emit(kind, data)
+        h = AllEmitFails()
+        with self.assertRaises(ValueError):
+            h.run()
+        self.assertEqual(h.game.released, 1)                    # 마지막 emit이 예외를 던져도 release_all은 이미 실행됐다
+
+    def test_release_comes_before_the_final_events(self):
+        order = []
+
+        class Tracking(Harness):
+            def emit(self, kind, data):
+                order.append(kind if kind == 'load_save_end' else None)
+                super().emit(kind, data)
+        game = FakeGame([], rows=make_rows(target_index=99))   # 행이 없어 실패로 끝난다(입력은 보냈다)
+        h = Tracking(game=game)
+        orig = game.release_all
+        game.release_all = lambda: (order.append('release'), orig())[1]
+        h.run()
+        self.assertEqual(order[-2:], ['release', 'load_save_end'])
+
+    def test_normal_run_sends_no_escape(self):
         h = Harness()
         h.run()
         self.assertNotIn(('tap', 'escape'), h.intents())

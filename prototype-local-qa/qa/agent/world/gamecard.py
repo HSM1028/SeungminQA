@@ -1956,6 +1956,9 @@ def _check_save_load(spec: Any, states: Any, out: list[str]) -> None:
     eyt = spec.get('entry_y_tol')
     if not _num(eyt) or not 0 < eyt <= 0.03:
         out.append(f'{w}.entry_y_tol: 0 초과 0.03 이하 숫자여야 함(필수, 칸 안 노란 화소의 세로 중심이 point.y·칸 사각형 중심과 맞아야 하는 허용 오차)')
+    rdm = spec.get('row_diff_max')
+    if not _num(rdm) or not 0 < rdm <= 0.3:
+        out.append(f'{w}.row_diff_max: 0 초과 0.3 이하 숫자여야 함(필수, 행 클릭 직전 줄 띠의 평균 절대 화소 차이 상한 0~1)')
     nbr = spec.get('neighbor_rects')
     if not isinstance(nbr, dict):
         out.append(f'{w}.neighbor_rects: 객체여야 함(필수, 상태별 이웃(위·아래) 칸 사각형 목록)')

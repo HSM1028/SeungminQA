@@ -8,6 +8,8 @@ run_load_save가 요구하는 reader 모양을 카드 save_load 절(spec)과 per
   reader.title(image)       -> 제목 글자
   reader.rows(image)        -> (행 목록, 강조된 행|None)   강조된 행은 반드시 같은 목록 안의 같은 Row 객체다
   reader.row_light(image, y) -> 줄 y만 강조됐는가(bool)    OCR 없음. 클릭 직전 재확인용
+  reader.row_strip(image, y) -> 줄 y 띠의 회색조 64x16 배열|None,  reader.row_diff(strip, image, y) -> 평균 절대 차이(0~1)
+                                P4 확정 프레임의 띠와 클릭 직전 프레임의 띠를 비교해 목록이 움직였거나 줄 내용이 바뀐 것을 잡는다
 
 메뉴 칸 강조: 메뉴 칸은 노란 테두리·글자라 행용 highlight(청록 HSV)가 아니라 카드의 menu_highlight(노란 HSV, min_frac)를 쓴다.
 menu는 그 상태 칸 사각형(entries[state].rect)의 노란 화소 비율·중심 y를 칸 글자와 함께 돌려준다. runtime/load_save.py의 menu_cell_ok는
@@ -35,14 +37,27 @@ class SaveListReader:
         self._spec = spec
         self._ocr = ocr
 
+    def _menu_stats(self, image, state: str, entry: dict) -> tuple[float, Optional[float]]:
+        """(칸 사각형 안 노란 비율, 노란 화소의 세로 중심 y). 비율은 칸 rect 기준이지만 중심 y는 rect를 위아래로 한 칸 간격
+        (point와 neighbor_rects 중심 사이의 최대 거리)만큼 넓힌 영역에서 잰다: rect 안 화소만 보면 반 칸 밀린 강조의 중심도
+        rect 안에 갇혀 어긋남이 작아 보인다."""
+        mh = self._spec['menu_highlight']
+        x0, y0, x1, y1 = entry['rect']
+        py = float(entry['point'][1])
+        rects = (self._spec.get('neighbor_rects') or {}).get(state) or []
+        span = max((abs((r[1] + r[3]) / 2 - py) for r in rects), default=0.0)
+        frac, _ = save_list.hsv_stats(image, entry['rect'], mh['hsv_lo'], mh['hsv_hi'])
+        _, cy = save_list.hsv_stats(image, [x0, y0 - span, x1, y1 + span], mh['hsv_lo'], mh['hsv_hi'])
+        return frac, cy
+
     def menu(self, image, state: str) -> tuple[str, Optional[float], Optional[float]]:
-        """(칸 글자, 칸 사각형 안 노란 비율, 그 노란 화소의 세로 중심 y). 노란 화소가 없으면 y는 None, 알 수 없는 상태는 ('', None, None)."""
+        """(칸 글자, 칸 사각형 안 노란 비율, 노란 화소의 세로 중심 y). 중심 y는 칸을 위아래로 한 칸 간격 넓힌 영역에서 잰다.
+        노란 화소가 없으면 y는 None, 알 수 없는 상태는 ('', None, None)."""
         entry = (self._spec.get('entries') or {}).get(state)
         if not entry:
             return '', None, None
-        mh = self._spec['menu_highlight']
         text = save_list.title_text(image, entry['rect'], self._ocr)
-        frac, cy = save_list.hsv_stats(image, entry['rect'], mh['hsv_lo'], mh['hsv_hi'])
+        frac, cy = self._menu_stats(image, state, entry)
         return text, frac, cy
 
     def menu_neighbors(self, image, state: str) -> Optional[float]:
@@ -58,8 +73,7 @@ class SaveListReader:
         entry = (self._spec.get('entries') or {}).get(state)
         if not entry:
             return None, None, None
-        mh = self._spec['menu_highlight']
-        frac, cy = save_list.hsv_stats(image, entry['rect'], mh['hsv_lo'], mh['hsv_hi'])
+        frac, cy = self._menu_stats(image, state, entry)
         return frac, cy, self.menu_neighbors(image, state)
 
     def title(self, image) -> str:
@@ -81,6 +95,14 @@ class SaveListReader:
     def row_light(self, image, y: float) -> bool:
         """클릭 직전 재확인용(OCR 없음): 줄 y의 띠만 강조됐는가(다른 모든 줄과 margin 이상 벌어질 때만 참)."""
         return save_list.highlighted_target(image, float(y), self._hl_spec())
+
+    def row_strip(self, image, y: float):
+        """줄 y의 띠를 회색조 64x16으로 줄인 배열(없으면 None). P4 확정 프레임의 것을 보관했다가 클릭 직전 프레임과 비교한다."""
+        return save_list.row_strip(image, self._hl_spec(), float(y))
+
+    def row_diff(self, strip, image, y: float) -> float:
+        """보관한 띠와 지금 image의 줄 y 띠의 평균 절대 화소 차이(0~1). 어느 쪽이든 없으면 1.0."""
+        return save_list.strip_diff(strip, self.row_strip(image, y))
 
 
 def build_reader(card: Any, spec: dict, ocr: Any = None) -> SaveListReader:

@@ -25,7 +25,7 @@ SPEC = {
     },
     'neighbor_rects': {'pause_menu': [[0.097, 0.443, 0.166, 0.474], [0.097, 0.557, 0.166, 0.588]],
                        'main_menu': [[0.097, 0.437, 0.166, 0.468], [0.097, 0.54, 0.166, 0.571]]},
-    'entry_y_tol': 0.012,
+    'entry_y_tol': 0.006,
     'frame_size': {'w': 1280, 'h': 720, 'tol': 0.03},
     'highlight': {'hsv_lo': [80, 80, 30], 'hsv_hi': [110, 255, 140], 'min_frac': 0.15, 'margin': 0.5, 'y_offset': -0.025},
     'menu_highlight': {'hsv_lo': [15, 120, 150], 'hsv_hi': [40, 255, 255], 'min_frac': 0.08},
@@ -140,6 +140,31 @@ class ReaderRowsTest(unittest.TestCase):
         SaveListReader(SPEC, ocr).row_light(blank(), 0.52)
         self.assertEqual((ocr.read_shapes, ocr.word_shapes), ([], []))
 
+    def test_row_diff_is_zero_for_the_same_picture_and_large_when_the_line_content_changes(self):
+        reader = SaveListReader(SPEC, FakeOcr())
+        base = blank()
+        base[330:360, 300:700] = 255                           # 줄 y 0.52의 띠(y 320~393, x 252~1020) 안 글자 모양 덩어리
+        strip = reader.row_strip(base, 0.52)
+        self.assertEqual(strip.shape, (16, 64))
+        self.assertEqual(reader.row_diff(strip, base.copy(), 0.52), 0.0)
+        swapped = blank()
+        swapped[330:360, 600:1000] = 255                       # 같은 줄에 다른 이름이 그려졌다(글자 자리가 다르다)
+        moved = blank()
+        moved[366:396, 300:700] = 255                          # 목록이 반 줄쯤 밀려 같은 글자가 다른 높이에 있다
+        for name, img in (('swapped', swapped), ('moved', moved), ('empty', blank())):
+            with self.subTest(name=name):
+                self.assertGreater(reader.row_diff(strip, img, 0.52), 0.06)
+        tiny = base.copy()
+        tiny[340:345, 400:405] = 0                             # 작은 점 하나 차이(압축 잡음 수준)는 기준 아래
+        self.assertLess(reader.row_diff(strip, tiny, 0.52), 0.06)
+
+    def test_row_diff_without_a_stored_strip_is_one_and_it_never_reads_text(self):
+        ocr = FakeOcr(words=WORDS)
+        reader = SaveListReader(SPEC, ocr)
+        self.assertEqual(reader.row_diff(None, blank(), 0.52), 1.0)
+        reader.row_diff(reader.row_strip(blank(), 0.52), blank(), 0.52)
+        self.assertEqual((ocr.read_shapes, ocr.word_shapes), ([], []))
+
 
 class ReaderMenuTitleTest(unittest.TestCase):
     def test_menu_reads_the_entry_rect_and_returns_the_highlight_ratio(self):
@@ -203,6 +228,26 @@ class ReaderMenuTitleTest(unittest.TestCase):
         self.assertAlmostEqual(reader.menu(top, 'pause_menu')[2], 365.5 / 720)
         self.assertIsNone(reader.menu(blank(), 'pause_menu')[2])
 
+    def test_menu_center_is_measured_over_the_rect_expanded_by_one_cell_pitch(self):
+        yellow = (255, 220, 0)
+        reader = SaveListReader(SPEC, FakeOcr(text='LOAD GAME'))
+        shifted = blank()
+        shifted[340:362, 124:212] = yellow                     # 칸 rect(y 360~381) 밖으로 반 칸 가까이 밀린 상자(y 340~361)
+        _text, frac, hl_y = reader.menu(shifted, 'pause_menu')
+        self.assertAlmostEqual(frac, 2 / 22)                   # 비율은 rect 기준: 두 줄(360, 361)만 겹친다
+        self.assertAlmostEqual(hl_y, 351 / 720)                # 중심은 넓힌 영역에서: 상자 전체의 중심(rect 안 두 줄이 아니다)
+        above = blank()
+        above[330:341, 124:212] = yellow                       # rect와 안 겹치고 이웃(위) 칸 자리에만 노랗다
+        _text, frac, hl_y = reader.menu(above, 'pause_menu')
+        self.assertEqual(frac, 0.0)
+        self.assertAlmostEqual(hl_y, 335.5 / 720)              # 비율은 0이어도 중심은 잰다(그래서 이웃 노랑이 어긋남으로 드러난다)
+        far = blank()
+        far[100:110, 124:212] = yellow                         # 넓힌 영역 밖
+        self.assertEqual(reader.menu(far, 'pause_menu')[1:], (0.0, None))
+        no_rects = {k: v for k, v in SPEC.items() if k != 'neighbor_rects'}
+        _text, _frac, hl_y = SaveListReader(no_rects, FakeOcr()).menu(shifted, 'pause_menu')
+        self.assertAlmostEqual(hl_y, 361 / 720)                # neighbor_rects가 없으면 넓히지 않고 rect만 본다
+
     def test_menu_neighbors_is_the_max_yellow_fraction_over_the_neighbor_rects(self):
         yellow = (255, 220, 0)
         reader = SaveListReader(SPEC, FakeOcr(text='LOAD GAME'))
@@ -253,7 +298,8 @@ class ReaderMenuTitleTest(unittest.TestCase):
             self.assertEqual(reader.menu(blank(), state), ('LOAD GAME', 0.0, None))
             self.assertEqual(reader.menu_neighbors(blank(), state), 0.0)         # 카드에 상태별 neighbor_rects가 있다
         self.assertEqual(spec['menu_highlight']['min_frac'], 0.08)
-        self.assertEqual((spec['entry_y_tol'], spec['highlight']['margin'], spec['after_click_reads']), (0.012, 0.5, 3))
+        self.assertEqual((spec['entry_y_tol'], spec['highlight']['margin'], spec['after_click_reads']), (0.006, 0.5, 3))
+        self.assertEqual(spec['row_diff_max'], 0.06)
         self.assertEqual((spec['limits_ms']['sample_age'], spec['frame_size']), (500, {'w': 1280, 'h': 720, 'tol': 0.03}))
 
     def test_build_reader_uses_the_injected_ocr(self):

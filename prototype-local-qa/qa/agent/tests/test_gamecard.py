@@ -839,7 +839,7 @@ class SaveLoadSectionTest(unittest.TestCase):
     REQUIRED = ('name_pattern', 'time_regex', 'start_states', 'start_min_conf', 'start_stable_reads', 'entries',
                 'highlight', 'menu_highlight', 'title', 'list', 'stable_reads', 'stable_gap_ms', 'y_tol', 'min_conf', 'max_down',
                 'keys', 'max_mouse_left', 'max_escape', 'limits_ms', 'after_click_states',
-                'entry_y_tol', 'neighbor_rects', 'frame_size', 'after_click_reads')
+                'entry_y_tol', 'row_diff_max', 'neighbor_rects', 'frame_size', 'after_click_reads')
 
     @staticmethod
     def base():
@@ -1024,7 +1024,8 @@ class SaveLoadSectionTest(unittest.TestCase):
     def test_cyberpunk_card_has_the_u3b_safety_keys_with_their_initial_values(self):
         spec = GameCard.from_dict(self.base()).save_load()
         self.assertEqual(spec['limits_ms']['sample_age'], 500)
-        self.assertEqual(spec['entry_y_tol'], 0.012)
+        self.assertEqual(spec['entry_y_tol'], 0.006)
+        self.assertEqual(spec['row_diff_max'], 0.06)
         self.assertEqual(spec['frame_size'], {'w': 1280, 'h': 720, 'tol': 0.03})
         self.assertEqual(spec['highlight']['margin'], 0.5)
         self.assertEqual(spec['after_click_reads'], 3)
@@ -1041,9 +1042,17 @@ class SaveLoadSectionTest(unittest.TestCase):
         for bad in (0, -0.01, 0.031, 1, '0.012', None, True, [0.01]):
             with self.subTest(value=bad):
                 self.assertProblem(self.variant(lambda s: s.update(entry_y_tol=bad)), 'save_load.entry_y_tol')
-        for ok in (0.005, 0.012, 0.03, 1e-4):
+        for ok in (0.005, 0.006, 0.012, 0.03, 1e-4):
             with self.subTest(value=ok):
                 self.assertEqual(validate_card(self.variant(lambda s: s.update(entry_y_tol=ok))), [])
+
+    def test_row_diff_max_range(self):
+        for bad in (0, -0.01, 0.31, 1, '0.06', None, True, [0.06]):
+            with self.subTest(value=bad):
+                self.assertProblem(self.variant(lambda s: s.update(row_diff_max=bad)), 'save_load.row_diff_max')
+        for ok in (0.01, 0.06, 0.3, 1e-4):
+            with self.subTest(value=ok):
+                self.assertEqual(validate_card(self.variant(lambda s: s.update(row_diff_max=ok))), [])
 
     def test_neighbor_rects_rules(self):
         self.assertProblem(self.variant(lambda s: s['neighbor_rects'].update(pause_menu=[])),

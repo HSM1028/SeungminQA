@@ -133,6 +133,7 @@ class L3CardTest(unittest.TestCase):
                 # U3b 안전 강화 키: 클릭 직전 재확인·표본 나이·칸 위치·해상도·성공 판정이 카드에 있어야 한다
                 self.assertTrue(0 < spec['limits_ms']['sample_age'] <= 1000, '표본 나이 상한이 길면 낡은 프레임으로 클릭한다')
                 self.assertTrue(0 < spec['entry_y_tol'] <= 0.03)
+                self.assertTrue(0 < spec['row_diff_max'] <= 0.3, '행 클릭 직전 줄 내용 비교 상한')
                 self.assertEqual(set(spec['neighbor_rects']), set(spec['entries']))
                 self.assertTrue(0 < spec['highlight']['margin'] <= 1)
                 self.assertGreaterEqual(spec['after_click_reads'], 2)

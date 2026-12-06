@@ -261,6 +261,33 @@ def row_band_scores(img: np.ndarray, spec: Mapping[str, Any], anchor: Optional[f
     return [(anchor + k * rh, _band_frac(img, spec, anchor + k * rh)) for k in range(k_lo, k_hi + 1)]
 
 
+STRIP_SIZE = (64, 16)
+"""row_strip의 (가로, 세로) 화소 수."""
+
+
+def row_strip(img: np.ndarray, spec: Mapping[str, Any], line_y: float) -> Optional[np.ndarray]:
+    """줄 y의 띠(목록 가로폭 × y + y_offset ± row_h/2)를 회색조·STRIP_SIZE로 줄인 float32 배열(0~1, 모양 (16, 64)).
+
+    OCR 없이 '그 줄에 무엇이 그려져 있는가'를 비교하는 데 쓴다(strip_diff). 영역이 비면 None.
+    """
+    x0, _y0, x1, _y1 = spec['rect']
+    half = float(spec['row_h']) / 2
+    c = float(line_y) + float(spec.get('y_offset', 0.0))
+    part = crop(img, [x0, c - half, x1, c + half])
+    if part.size == 0:
+        return None
+    gray = cv2.cvtColor(np.ascontiguousarray(part[..., :3], dtype=np.uint8), cv2.COLOR_RGB2GRAY)
+    small = cv2.resize(gray, STRIP_SIZE, interpolation=cv2.INTER_AREA)
+    return small.astype(np.float32) / 255.0
+
+
+def strip_diff(a: Optional[np.ndarray], b: Optional[np.ndarray]) -> float:
+    """두 띠의 평균 절대 화소 차이(0~1). 어느 쪽이든 없거나 모양이 다르면 1.0(다르다고 본다)."""
+    if a is None or b is None or a.shape != b.shape:
+        return 1.0
+    return float(np.mean(np.abs(a - b)))
+
+
 def highlighted_target(img: np.ndarray, target_row: Any, spec: Mapping[str, Any]) -> bool:
     """대상 행(.y를 가진 객체 또는 y 숫자)만 강조됐는가. spec = row_band_scores의 키 + 'min_frac', 'margin'(생략하면 0.5).
 

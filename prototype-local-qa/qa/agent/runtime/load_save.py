@@ -97,6 +97,7 @@ class Obs:
     menu_nb_hl: Optional[float] = None       # P1: 이웃 칸 사각형들의 노란 비율 최댓값(None이면 못 쟀다)
     frame_wh: Optional[tuple] = None         # (가로 px, 세로 px). 모르면 None
     read_age_ms: Optional[float] = None      # 읽기가 끝난 시각 - 프레임 캡처 시각. None이면 나이 검사를 하지 않는다
+    row_strip: Any = None                    # P4: 대상 줄 띠의 회색조 축소본(클릭 직전 새 프레임의 띠와 비교한다). 없으면 None
 
 
 def frame_size_ok(wh: Any, fs: Any) -> bool:
@@ -262,6 +263,8 @@ class LoadSaveSteps:
         eyt = spec.get('entry_y_tol')           # 노란 중심 y가 칸 point·칸 사각형 중심과 이 안으로 맞아야 한다. 없으면 입력 전에 끝낸다
         self._entry_y_tol: Optional[float] = None if eyt is None else float(eyt)
         self._frame_size = spec.get('frame_size')
+        rdm = spec.get('row_diff_max')          # 행 클릭 직전 줄 띠 차이 상한(0~1). 없으면 입력 전에 끝낸다
+        self.row_diff_max: Optional[float] = None if rdm is None else float(rdm)
         title = spec.get('title') or {}
         self._title_text = title.get('text', 'load game')
         self._title_forbid = list(title.get('forbid') or [])
@@ -362,6 +365,10 @@ class LoadSaveSteps:
         return {'p0': 'start_state_unstable', 'p3': 'row_unstable', 'p5': 'load_not_started'}.get(
             self.phase, 'phase_timeout')
 
+    def find_target(self, rows):
+        """요청한 행 찾기: ('unique'|'none'|'ambiguous'|'low_conf', row|None)."""
+        return _find_row(rows, self.req.name, self.req.when, self._min_conf)
+
     def frame_ok(self, wh: Any) -> bool:
         """프레임 크기가 카드 frame_size 안인가(클릭 직전 새 프레임 확인도 쓴다)."""
         return frame_size_ok(wh, self._frame_size)
@@ -383,8 +390,11 @@ class LoadSaveSteps:
         if not self.wants(cap):
             return False
         if obs.read_age_ms is not None and obs.read_age_ms > self.limits['sample_age']:
-            self._stale_n += 1                      # 읽는 사이 화면이 바뀌었을 수 있다: 안정 표본으로 세지 않는다
+            self._stale_n += 1                      # 읽는 사이 화면이 바뀌었을 수 있다: 안정 표본으로 세지 않고 연속도 끊는다
             self.read['stale_samples'] = self._stale_n
+            self._ok_n = 0                          # P1·P4·P5 연속 확인
+            self._p0_n, self._p0_state = 0, None    # P0 시작 상태 연속
+            self._kind, self._n = None, 0           # P3 행 안정 구간
             return False
         self._last_cap = cap
         self.read['state'] = obs.state
@@ -488,6 +498,8 @@ class LoadSaveSteps:
             return self._end('failed', 'no_menu_highlight_spec', t)
         if self._entry_y_tol is None:
             return self._end('failed', 'no_entry_y_tol_spec', t)
+        if self.row_diff_max is None:
+            return self._end('failed', 'no_row_diff_spec', t)
         self._entry = entry
         self._enter('p1', t)
         self._attempt = 1
@@ -610,7 +622,7 @@ class LoadSaveSteps:
                 self._log('escape')
                 return self._out([{'kind': 'key', 'key': 'escape', 'ms': self._tap}], t)
             self._enter('p5', t)
-            self.click_check = {'what': 'row', 'y': row.y}
+            self.click_check = {'what': 'row', 'y': row.y, 'strip': obs.row_strip}
             return self._click(t)
         self._ok_n = 0
         if kind == 'unique':
@@ -677,13 +689,18 @@ def run_load_save(spec, req, *, source, classify, reader, actuator, input_events
                      title(image) -> 글자 / rows(image) -> (행 목록, 강조된 행|None)
                      클릭 직전 가벼운 재확인(OCR 없음): menu_light(image, state) -> (강조 비율, 노란 중심 y, 이웃 노란 비율) /
                      row_light(image, y) -> 그 y의 행만 강조됐는가(bool)
-    actuator         contracts.Actuator. GuardedActuator가 아니면 spec으로 감싼다(escape는 verify_only일 때만 허용)
+                     행 줄 내용 확인: row_strip(image, y) -> 줄 띠 축소본|None(P4 확정 프레임에서 보관) /
+                     row_diff(strip, image, y) -> 보관한 띠와 지금 프레임 띠의 평균 절대 차이(0~1). 카드 row_diff_max를 넘으면
+                     행 클릭을 막는다(pre_click 이유 'row_changed'). 메뉴 칸 클릭에는 쓰지 않는다
+    actuator        contracts.Actuator. GuardedActuator가 아니면 spec으로 감싼다(escape는 verify_only일 때만 허용)
     input_events()   새 operator_input·input_rejected·stop_latched·heartbeat_lost 사건 목록(이름 str 또는 {'kind'})
     emit(kind, data) load_save_step·load_save_end
     clock()          단조 나노초. sleep(초). stop() 외부 중단 여부(F8·창 소실)
     읽기·분류가 예외를 던지면 입력 없이 failed('read_error')다. 그 밖의 예외는 failed('error: <예외 이름>')이다.
     클릭 직전 재확인이 어긋나면 클릭 없이 failed('pre_click_mismatch')이고 어긋난 까닭은 result.read['pre_click']와
-    load_save_step(action 'pre_click_blocked')에 남는다. 어떤 끝이든 입력을 보낸 뒤 failed·stopped면 release_all을 한 번 부른다.
+    load_save_step(action 'pre_click_blocked')에 남는다. 어떤 끝이든 입력을 보낸 뒤 failed·stopped면 release_all을 한 번 부른다
+    (emit·flush보다 먼저라 emit이 계속 실패해도 실행된다).
+    확인 단계에서 stale 표본(sample_age 초과)이 오면 그 단계의 연속 카운트를 0으로 되돌린다.
     """
     guard = actuator if isinstance(actuator, GuardedActuator) else GuardedActuator(actuator, spec, verify_only=req.verify_only)
 
@@ -728,6 +745,10 @@ def run_load_save(spec, req, *, source, classify, reader, actuator, input_events
             o.title = reader.title(frame.image)
         if state == LIST_STATE and 'rows' in need:
             o.rows, o.row_hl = reader.rows(frame.image)
+            if steps.phase == 'p4' and o.rows:           # 확정 프레임의 대상 줄 띠를 보관한다(클릭 직전 프레임과 비교)
+                _kind, target = steps.find_target(o.rows)
+                if target is not None:
+                    o.row_strip = reader.row_strip(frame.image, target.y)
         o.read_age_ms = frame.age_ms(clock())               # 읽기(OCR)가 끝난 시각 기준 나이
         return o
 
@@ -763,6 +784,11 @@ def run_load_save(spec, req, *, source, classify, reader, actuator, input_events
             ok, info = bool(reader.row_light(image, chk['y'])), {'y': chk.get('y')}
         if not ok:
             return {'why': 'highlight', 'what': chk.get('what'), **info}
+        if not menu:                                    # 강조는 호버를 따라 같은 y에 남으니 그 줄의 내용이 그대로인지도 본다
+            strip = chk.get('strip')
+            diff = None if strip is None else reader.row_diff(strip, image, chk['y'])
+            if diff is None or diff > steps.row_diff_max:
+                return {'why': 'row_changed', 'diff': diff, 'y': chk.get('y')}
         age = frame.age_ms(clock())
         if age > float(steps.limits['sample_age']):
             return {'why': 'stale', 'age_ms': age}
@@ -833,13 +859,16 @@ def run_load_save(spec, req, *, source, classify, reader, actuator, input_events
                 sleep(poll_s)
     except Exception as e:                               # 어떤 예외든 release_all·load_save_end를 거쳐 실패로 끝낸다(감시 창이 안 남게)
         result = steps.halt(f'error: {type(e).__name__}', 'failed', now_ms())
-    flush()
     result.counts = dict(guard.counts)
-    if result.result in ('failed', 'stopped') and guard.sent:
+    if result.result in ('failed', 'stopped') and guard.sent:        # 입력을 풀어 주는 것이 먼저다: emit이 계속 실패해도 실행된다
         try:
             guard.release_all()
         except Exception:
             pass
+    try:
+        flush()
+    except Exception:
+        pass
     emit('load_save_end', {'result': result.result, 'reason': result.reason, 'phase': result.phase,
                            'matched': result.matched, 'counts': result.counts, 'elapsed_ms': result.elapsed_ms})
     return result

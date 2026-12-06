@@ -184,6 +184,12 @@ class FakeReader:
     def row_light(self, image, y):
         return True
 
+    def row_strip(self, image, y):          # 클릭 직전 줄 띠 비교 대역: 목록은 안 움직인다
+        return 'strip'
+
+    def row_diff(self, strip, image, y):
+        return 0.0
+
 
 class FakeAgent:
     """Agent 대역. run이 불린 횟수를 세고 믿음 하나를 낸다: 기본은 gameplay, reaches_gameplay가 False면 loading에 머문다."""

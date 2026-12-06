@@ -375,6 +375,76 @@ class TestHighlightedRow(unittest.TestCase):
         self.assertFalse(S.highlighted_target(self.painted(), self.rows()[1], self.spec()))
 
 
+class TestRowStrip(unittest.TestCase):
+    """줄 띠(회색조 64x16)와 평균 절대 차이: OCR 없이 '그 줄에 무엇이 그려졌는가'를 비교한다."""
+    SPEC = {'rect': [0.19, 0.2, 0.81, 0.87], 'row_h': 0.1}        # 줄 y 0.5의 띠: y 324~396, x 243~1037
+
+    @staticmethod
+    def image(bg=None, blocks=()):
+        img = np.zeros((720, 1280, 3), dtype=np.uint8)
+        if bg is not None:
+            img[324:396, 243:1037] = bg
+        for x0, x1, y0, y1 in blocks:
+            img[y0:y1, x0:x1] = 255
+        return img
+
+    def test_shape_dtype_and_range(self):
+        strip = S.row_strip(self.image(blocks=[(300, 700, 340, 370)]), self.SPEC, 0.5)
+        self.assertEqual(strip.shape, (16, 64))
+        self.assertEqual(strip.dtype, np.float32)
+        self.assertTrue(0.0 <= float(strip.min()) and float(strip.max()) <= 1.0)
+        self.assertEqual(S.STRIP_SIZE, (64, 16))
+
+    def test_blank_and_white_bands(self):
+        self.assertEqual(float(S.row_strip(self.image(), self.SPEC, 0.5).max()), 0.0)
+        white = S.row_strip(self.image(bg=(255, 255, 255)), self.SPEC, 0.5)
+        self.assertAlmostEqual(float(white.min()), 1.0, places=5)
+
+    def test_identical_pictures_have_zero_difference(self):
+        a = S.row_strip(self.image(bg=(0, 90, 90), blocks=[(300, 700, 340, 370)]), self.SPEC, 0.5)
+        b = S.row_strip(self.image(bg=(0, 90, 90), blocks=[(300, 700, 340, 370)]), self.SPEC, 0.5)
+        self.assertEqual(S.strip_diff(a, b), 0.0)
+
+    def test_text_shape_change_under_the_same_highlight_color_is_a_large_difference(self):
+        a = S.row_strip(self.image(bg=(0, 90, 90), blocks=[(300, 700, 340, 370)]), self.SPEC, 0.5)
+        b = S.row_strip(self.image(bg=(0, 90, 90), blocks=[(700, 1100, 340, 370)]), self.SPEC, 0.5)
+        self.assertGreater(S.strip_diff(a, b), 0.06)
+
+    def test_list_moved_by_one_row_is_a_large_difference(self):
+        # 한 칸(row_h = 72 px) 올라가면 같은 y 띠에 아래 줄의 글자가 온다
+        before = self.image(bg=(0, 90, 90), blocks=[(300, 700, 340, 370), (700, 1100, 412, 442)])
+        after = self.image(bg=(0, 90, 90), blocks=[(300, 700, 268, 298), (700, 1100, 340, 370)])
+        self.assertGreater(S.strip_diff(S.row_strip(before, self.SPEC, 0.5), S.row_strip(after, self.SPEC, 0.5)), 0.06)
+
+    def test_tiny_change_is_below_the_threshold(self):
+        a = S.row_strip(self.image(bg=(0, 90, 90), blocks=[(300, 700, 340, 370)]), self.SPEC, 0.5)
+        b = S.row_strip(self.image(bg=(0, 90, 90), blocks=[(300, 700, 340, 370), (900, 905, 345, 350)]), self.SPEC, 0.5)
+        self.assertGreater(S.strip_diff(a, b), 0.0)
+        self.assertLess(S.strip_diff(a, b), 0.01)
+
+    def test_other_lines_do_not_leak_into_the_band(self):
+        a = S.row_strip(self.image(blocks=[(300, 700, 340, 370)]), self.SPEC, 0.5)
+        b = S.row_strip(self.image(blocks=[(300, 700, 340, 370), (300, 700, 410, 440), (300, 700, 250, 280)]), self.SPEC, 0.5)
+        self.assertEqual(S.strip_diff(a, b), 0.0)              # 띠(324~396) 밖의 글자는 영향이 없다
+
+    def test_y_offset_moves_the_band(self):
+        img = self.image(blocks=[(300, 900, 400, 440)])        # y 0.5 + 0.08(57.6 px) 아래 띠(381~454) 안
+        plain = S.row_strip(img, self.SPEC, 0.5)
+        shifted = S.row_strip(img, {**self.SPEC, 'y_offset': 0.08}, 0.5)
+        self.assertEqual(float(plain.max()), 0.0)
+        self.assertGreater(float(shifted.mean()), 0.1)
+
+    def test_empty_region_is_none(self):
+        self.assertIsNone(S.row_strip(self.image(), self.SPEC, 2.0))
+        self.assertIsNone(S.row_strip(self.image(), {**self.SPEC, 'rect': [0.5, 0.2, 0.5, 0.8]}, 0.5))
+
+    def test_missing_or_mismatched_strips_count_as_different(self):
+        a = S.row_strip(self.image(), self.SPEC, 0.5)
+        self.assertEqual(S.strip_diff(None, a), 1.0)
+        self.assertEqual(S.strip_diff(a, None), 1.0)
+        self.assertEqual(S.strip_diff(a, np.zeros((8, 8), dtype=np.float32)), 1.0)
+
+
 class TestTitleAndEntry(unittest.TestCase):
     FORBID = ['save']
 
