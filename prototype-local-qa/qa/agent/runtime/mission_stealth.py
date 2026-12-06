@@ -103,6 +103,7 @@ class StealthMode:
         self._gameplay_since: Optional[int] = None  # 이어진 gameplay의 시작
         self._life_since: Optional[int] = None      # 이 목숨의 첫 gameplay
         self._stand_since: Optional[int] = None     # 전투 밖 gameplay에서 확정 자세 'stand'가 이어진 시작
+        self._combat_seen = False                   # 이어진 gameplay 안에서 전투가 있었다(서기 탭 대상이 아니다: 전투 자세 잎이 서게 한다)
         self._ons = 0
         self._offs: dict = {}
 
@@ -139,6 +140,7 @@ class StealthMode:
                 self._gameplay_since = now_ns
         else:
             self._gameplay_since = None
+            self._combat_seen = False
         if self._active:
             if cls == 'dead':
                 self._in_life = False
@@ -157,8 +159,19 @@ class StealthMode:
                 self._stand_since = now_ns
         else:
             self._stand_since = None
+        if combat and cls == 'gameplay':
+            self._combat_seen = True
+        # 서기 탭(reason stand): 은신이 꺼진 채 앞 실행이 남긴 웅크림으로 시작했다(C는 토글이라 저절로 서지 않는다).
+        # 이어진 gameplay마다 한 번, settle_ms 뒤, 그 안에 전투가 없었고 확정 자세가 crouch일 때만(못 읽으면 None이라 안 한다)
+        tried = bb.get('stealth_stand')
+        tried_ns = tried.get('ns') if isinstance(tried, dict) else None
+        stand_due = (not self._active and cls == 'gameplay' and self._gameplay_since is not None
+                     and now_ns - self._gameplay_since >= self._settle_ns and stance == 'crouch'
+                     and not combat and not self._combat_seen
+                     and not (_finite(tried_ns) and tried_ns >= self._gameplay_since))
         bb.set('stealth', {'active': self._active, 'episode': self._ons, 'life': self._life, 'ready': ready, 'objective': self._objective,
-                           'life_since_ns': self._life_since, 'stance': stance, 'stand_since_ns': self._stand_since})
+                           'life_since_ns': self._life_since, 'stance': stance, 'stand_since_ns': self._stand_since,
+                           'stand_due': stand_due})
 
     def stats(self) -> dict:
         return {'ons': self._ons, 'offs': dict(self._offs), 'active': self._active, 'lives': self._life}
@@ -185,6 +198,11 @@ def _due(ctx) -> Optional[str]:
     """지금 할 일: 'first'(첫 탭 또는 건너뜀), 'restore'(복구 탭), 없으면 None(모듈 설명)."""
     card = ctx.services.get('card')
     spec = _card_spec(card) if card is not None else None
+    raw = ctx.bb.get('stealth')
+    if spec is not None and isinstance(raw, dict) and raw.get('active') is not True and raw.get('stand_due') is True:
+        if _combat(ctx) or not _in_gameplay(ctx) or not _frame_fresh(ctx):
+            return None
+        return 'stand'
     flag = _stealth(ctx)
     if spec is None or flag is None or not flag.get('ready'):
         return None
@@ -218,6 +236,13 @@ def tap_crouch(ctx) -> Status:
         return FAILURE
     card = ctx.services['card']
     spec = _card_spec(card)
+    if reason == 'stand':                                    # 은신이 꺼진 채 웅크림으로 시작: 이어진 gameplay에 한 번만 누른다(거절돼도 그 차례는 쓴다)
+        raw = ctx.bb.get('stealth')
+        ctx.bb.set('stealth_stand', {'ns': ctx.now_ns})
+        if ctx.actuator.send(Intent('tap', key=spec['key'], ms=spec.get('tap_ms', STEALTH_TAP_MS), tag='crouch')):
+            ctx.emit('bt', 'crouch_tap', {'life': raw.get('life', 0), 'ms': None, 'objective': raw.get('objective'),
+                                          'reason': 'stand', 'stance': raw.get('stance')})
+        return FAILURE
     flag = _stealth(ctx)
     stance = flag.get('stance')
     rec = dict(_record(ctx, flag) or {'episode': flag.get('episode'), 'life': flag['life'], 'taps': 0, 'last_ns': None})
