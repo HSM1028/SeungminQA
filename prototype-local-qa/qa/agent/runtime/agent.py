@@ -20,7 +20,11 @@ from agent.runtime import trees
 from agent.perception.ocr import OcrUnavailable, TesseractOcr
 from agent.perception import registry as registry_signals
 from agent.perception.slow import SlowPerception
+from agent.plugins import PluginRegistry, default_plugin_registry
 from agent.runtime.leaves import register_runtime_leaves
+from agent.runtime.servo_leaves import register_servo_leaves
+from agent.runtime.topo_leaves import TopoMonitor, register_topo_leaves
+from agent.world.topo_nav import TopoConfig
 from agent.runtime.skills import register_skill_leaves
 from agent.runtime.landmark_leaves import register_landmark_leaves
 from agent.runtime.route_leaves import register_route_leaves
@@ -95,7 +99,8 @@ class Agent:
                  hz: float = 10.0, inline_perception: bool = False, seed: int = 0,
                  world_model: bool = True, goal: Optional[Mapping[str, Any]] = None,
                  ocr: Any = None, depth: Any = None, place: Any = None, marker_ocr: Any = None,
-                 prior: Optional[Mapping[str, Any]] = None, strategy: Any = None) -> None:
+                 prior: Optional[Mapping[str, Any]] = None, strategy: Any = None,
+                 plugin_registry: Optional[PluginRegistry] = None) -> None:
         """depth: 화면 탐색(map.explorer가 visual)이거나 월드모델을 켜고 카드에 perception.depth 절이 있을 때의 깊이 지각. None이면 카드로 스스로 만들고,
         False면 만들지 않고, 객체면 그것을 쓴다(start·stop·stats·available을 가진 것). 그 밖의 구성에서는 쓰지 않는다.
         place: 돌아온 곳 확인(map.loop)을 켠 카드일 때의 장소 지각. depth와 같은 규약이고,
@@ -144,6 +149,11 @@ class Agent:
         register_combat_skill_leaves(registry)     # 카드에 mission.skill이 없으면 꺼진다
         register_threat_leaves(registry)           # 카드에 mission.threat이 꺼져 있으면(기본) 조건이 거짓
         register_dist_leaves(registry)
+        register_topo_leaves(registry)             # 범용 시각 위상 프론티어 탐색
+        register_servo_leaves(registry)            # 범용 고주파 위협 서보
+        self._plugin_registry = plugin_registry if plugin_registry is not None else default_plugin_registry()
+        self._active_plugins = self._plugin_registry.for_card(card)
+        self._plugin_registry.apply_leaves(card, registry)
         library = dict(trees.core_library(card))
         self.director = None
         probe_branch = None
@@ -160,6 +170,7 @@ class Agent:
         if register is not None:
             register(registry)
         library.update(mission_library(card))      # 카드에 mission 절이 없으면 빈 사전
+        library.update(self._plugin_registry.collect_library(card))
         library.update(extra_library or {})
         self.registry = registry
         self.library = library
@@ -196,6 +207,15 @@ class Agent:
         self.route_hidden = RouteHidden() if 'marker' in (card.mission() or {}) else None
         self.tick_actuator = (StealthFilter(self.actuator, self.bb, blocked_keys(card))
                               if self.stealth is not None else self.actuator)
+        # 범용 시각 위상 프론티어 탐색기: 카드에 navigation.topo가 있고 월드모델이 켜져 있을 때 활성화
+        topo_spec = card.topo_nav() if world_model and callable(getattr(card, 'topo_nav', None)) else None
+        self.topo: Optional[TopoMonitor] = None
+        if isinstance(topo_spec, Mapping):
+            topo_fields = {f.name for f in dataclasses.fields(TopoConfig)}
+            topo_cfg = TopoConfig(**{k: v for k, v in topo_spec.items() if k in topo_fields})
+            min_step_ms = float(topo_spec.get('min_step_ms', 500.0)) if isinstance(topo_spec.get('min_step_ms', 500.0), (int, float)) else 500.0
+            self.topo = TopoMonitor(card, emit, config=topo_cfg, frame_source=source, min_step_ms=min_step_ms)
+        self._plugin_monitors = self._plugin_registry.collect_monitors(card, emit, self.bb)
         self.slm = SlmBridge(advisor, card, emit, subtree_ok=self.subtrees.ok)
         # 지도(구조형 월드모델의 공간 부분). 게임 카드에 map이 있고 월드모델을 켰을 때만 만든다.
         # 자기 입력으로 자세를 추정하고, 다닌 곳을 노드와 방향 칸으로 남긴다. 틱 스레드만 만진다
@@ -292,9 +312,10 @@ class Agent:
         route_spec, marker_spec = card.minimap_route(), card.quest_marker()
         self.route_stats: Optional[dict] = {} if route_spec is not None else None
         built = registry_signals.build_signals(card)
+        plugin_signals = self._plugin_registry.collect_signals(card)
         # 스레드나 모델을 가진 탐지기는 함수에 close()를 둔다. shutdown이 부른다
-        self._signal_closers = [fn.close for fn in built if callable(getattr(fn, 'close', None))]
-        extra_signals = [*built, *(extra_signals or [])]
+        self._signal_closers = [fn.close for fn in (*built, *plugin_signals) if callable(getattr(fn, 'close', None))]
+        extra_signals = [*built, *plugin_signals, *(extra_signals or [])]
         self.perception = FastPerception(
             source, classifier or build_classifier(card), self._on_observation,
             clock=clock, emit=emit, hz=hz, extra_signals=extra_signals,
@@ -327,6 +348,8 @@ class Agent:
             'card': card, 'world': self.world, 'expect': self.expect, 'probe': self.director,
             'slm': self.slm, 'frame_source': source, 'subtrees': self.subtrees, 'seed': seed,
             'map': self.space, 'landmarks': self.landmarks, 'prior': self.prior,
+            'topo_graph': self.topo.graph if self.topo is not None else None,
+            'topo_monitor': self.topo,
             # 깊이 지각이 올라오는 중이면 탐색이 첫 view를 기다린다. 없거나 쓸 수 없게 되면 기다리지 않는다
             'view_pending': lambda: (self._depth_started and self.depth is not None
                                      and bool(getattr(self.depth, 'available', False))),
@@ -438,6 +461,10 @@ class Agent:
             self.dist_bias.update(snap, now, self.bb)
         if self.upper_escape is not None:
             self.upper_escape.update(snap, now, self.bb, look_total=getattr(self.actuator, 'look_dx_total', None))
+        if self.topo is not None:
+            self.topo.update(snap, now, self.bb, look_total=getattr(self.actuator, 'look_dx_total', None))
+        for pmon in self._plugin_monitors:
+            pmon.update(snap, now, self.bb)
         if self.strategy is not None:                 # 맨 뒤: 예외가 나도 앞 감시자는 돈다
             self.strategy.update(snap, now, self.bb, self.services)
 
@@ -534,5 +561,7 @@ class Agent:
             'dist_bias': self.dist_bias.stats() if self.dist_bias is not None else None,
             'loop_heading': self.loop_heading.stats() if self.loop_heading is not None else None,
             'upper_escape': self.upper_escape.stats() if self.upper_escape is not None else None,
+            'topo_nav': self.topo.stats() if self.topo is not None else None,
+            'plugins': [p.name for p in self._active_plugins],
             'strategy': self.strategy.stats() if self.strategy is not None else None,
         }

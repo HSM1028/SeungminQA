@@ -188,8 +188,15 @@ def core_library(card) -> dict[str, dict]:
             'explore_map', act('explore_visual' if card.explorer() == 'visual' else 'explore_unvisited', ms=15_000),
             subtree('explore_roam'))),
         'follow_route': _follow_route(card),
+        'explore_frontier': _explore_frontier(card),
         'wait_idle': act('noop'),
     }
+
+
+def _explore_frontier(card) -> dict:
+    """범용 시각 위상 프론티어 탐색 서브트리(agent.runtime.topo_leaves)."""
+    from agent.runtime.topo_leaves import topo_subtree
+    return topo_subtree(card)
 
 
 # ---------------------------------------------------------------- 루트
@@ -229,6 +236,10 @@ def build_root(card, library: Mapping[str, dict], probe_branch: Optional[dict] =
         children.append(guard(f'recover_{cls}_branch', cond('state_class_is', cls=cls),
                               _recover_body(card, cls, library)))
     children.append(guard('stuck', stuck, subtree('unstuck')))
+    from agent.runtime.servo_leaves import servo_branch
+    s_branch = servo_branch(card)
+    if s_branch is not None:
+        children.append(s_branch)
     if probe_branch is not None:
         children.append(probe_branch)
     children.append(guard('plan', cond('bb_true', path='plan'), timeout(PLAN_TIMEOUT_MS, act('run_plan'))))
@@ -236,6 +247,9 @@ def build_root(card, library: Mapping[str, dict], probe_branch: Optional[dict] =
         children.append(guard(f'task_{objective_type}',
                               cond('bb_equals', path='goal.type', value=objective_type),
                               subtree(name)))
+    topo_fn = getattr(card, 'topo_nav', None)
+    if callable(topo_fn) and topo_fn() is not None and 'explore_frontier' in library:
+        children.append(guard('topo_loop_escape', cond('topo_looping'), subtree('explore_frontier')))
     if card.minimap_route() is not None:
         children.append(guard('route', cond('bb_true', path='obs.signals.route_visible'), subtree('follow_route')))
     children.append(subtree(default_subtree(card, 'gameplay', library)))

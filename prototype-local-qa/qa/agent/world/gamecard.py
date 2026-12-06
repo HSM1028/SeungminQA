@@ -1745,7 +1745,7 @@ def _check_map(spec: Any, controls: Any, out: list[str]) -> None:
             out.append('map.pose_source: odometry에는 controls.forward.key가 필요함')
 
 
-def validate_card(data: Any) -> list[str]:
+def validate_card(data: Any, *, plugin_registry: Any = None) -> list[str]:
     """카드의 문제 목록. 비어 있으면 올바른 카드다. 어떤 입력에도 예외를 던지지 않는다."""
     if not isinstance(data, dict):
         return ['카드가 객체(dict)가 아님']
@@ -1788,6 +1788,43 @@ def validate_card(data: Any) -> list[str]:
         _check_transitions(data['transitions'], data.get('states'), out)
     if 'rules' in data:
         _check_rules(data['rules'], data.get('states'), out)
+    if 'control' in data and data['control'] is not None:
+        ctrl = data['control']
+        if not isinstance(ctrl, dict):
+            out.append('control: 객체가 아님')
+        elif ctrl.get('servo') is not None:
+            from agent.control.servo import ServoConfig
+            for p in ServoConfig.check(ctrl['servo']):
+                out.append(f'control.servo: {p}')
+    if 'navigation' in data and data['navigation'] is not None:
+        nav = data['navigation']
+        if not isinstance(nav, dict):
+            out.append('navigation: 객체가 아님')
+        elif nav.get('topo') is not None:
+            topo = nav['topo']
+            if not isinstance(topo, dict):
+                out.append('navigation.topo: 객체가 아님')
+            else:
+                from agent.world.topo_nav import TopoConfig
+                import dataclasses as _dc
+                _topo_fields = {f.name for f in _dc.fields(TopoConfig)}
+                _kw = {}
+                for k, v in topo.items():
+                    if k not in _topo_fields:
+                        continue
+                    if isinstance(v, bool) or not isinstance(v, (int, float)):
+                        out.append(f'navigation.topo.{k}: 숫자여야 함')
+                    else:
+                        _kw[k] = v
+                if _kw:
+                    try:
+                        TopoConfig(**_kw)
+                    except (TypeError, ValueError) as exc:
+                        out.append(f'navigation.topo: {exc}')
+    from agent.plugins import default_plugin_registry
+    preg = plugin_registry if plugin_registry is not None else default_plugin_registry()
+    if 'plugins' in data or preg.names():
+        out.extend(preg.validate_card(data))
     if 'default_actions' in data:
         da = data['default_actions']
         if not isinstance(da, dict):
@@ -1819,22 +1856,22 @@ class GameCard:
     base_dir: Optional[Path] = None
 
     @classmethod
-    def from_dict(cls, d: Any, base_dir: Any = None) -> 'GameCard':
+    def from_dict(cls, d: Any, base_dir: Any = None, *, plugin_registry: Any = None) -> 'GameCard':
         """dict로 카드를 만든다. 다른 카드를 고쳐 다시 만들 때는 상대 경로가 풀리도록 base_dir=card.base_dir를 넘긴다."""
-        problems = validate_card(d)
+        problems = validate_card(d, plugin_registry=plugin_registry)
         if problems:
             raise CardError(problems)
         return cls(copy.deepcopy(flatten(d)[0]), Path(base_dir) if base_dir is not None else None)
 
     @classmethod
-    def load(cls, path: Any) -> 'GameCard':
+    def load(cls, path: Any, *, plugin_registry: Any = None) -> 'GameCard':
         """JSON 파일을 읽어 카드를 만든다. 읽기·해석 실패도 CardError."""
         try:
             with open(Path(path), encoding='utf-8') as f:
                 d = json.load(f)
         except (OSError, ValueError) as e:
             raise CardError([f'카드를 읽을 수 없음: {e}']) from e
-        return cls.from_dict(d, Path(path).resolve().parent)
+        return cls.from_dict(d, Path(path).resolve().parent, plugin_registry=plugin_registry)
 
     def resolve_path(self, p: Any) -> Path:
         """카드에 적힌 경로. 절대 경로는 그대로, 상대 경로는 base_dir 기준(없으면 현재 폴더 기준)."""
@@ -2188,3 +2225,22 @@ class GameCard:
         p = copy.deepcopy(DEFAULT_PROBE)
         p.update(copy.deepcopy(self.data['rules'].get('probe', {})))
         return p
+
+    def servo(self) -> Optional[dict]:
+        """범용 고주파 위협 서보 설정(control.servo). 없으면 None."""
+        ctrl = self.data.get('control')
+        if not isinstance(ctrl, dict) or not isinstance(ctrl.get('servo'), dict):
+            return None
+        return copy.deepcopy(ctrl['servo'])
+
+    def topo_nav(self) -> Optional[dict]:
+        """범용 시각 위상 프론티어 탐색 설정(navigation.topo). 없으면 None."""
+        nav = self.data.get('navigation')
+        if not isinstance(nav, dict) or not isinstance(nav.get('topo'), dict):
+            return None
+        return copy.deepcopy(nav['topo'])
+
+    def plugins(self) -> tuple[str, ...]:
+        """카드가 명시한 게임 확장 플러그인 이름 목록."""
+        raw = self.data.get('plugins')
+        return tuple(raw) if isinstance(raw, list) else ()

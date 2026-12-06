@@ -76,6 +76,10 @@
       "key": "e",
       "note": "상호작용·줍기(소스: PlayerInteractionInputKeys.InteractKey = E). 기본 배회에서는 쓰지 않는다"
     },
+    "drop": {
+      "key": "g",
+      "note": "장착 퀵슬롯 아이템 버리기(소스: PlayerNetworkController.QuickSlots.cs gKey, QaBotRuntime.Chaos.cs Key.G). 비정상 플레이 탐침(drop_pickup_spam)에서 사용"
+    },
     "inventory": {
       "key": "tab",
       "note": "가방 열기(튜토리얼 문구 'TAB → 우클릭'). 기본 행동에서는 쓰지 않는다"
@@ -693,10 +697,47 @@
       "로비·베이스캠프 입장 때의 암전과 진행 막대: 씬 전환 연출이다"
     ],
     "probe": {
-      "allowed": [],
-      "session_ratio": 0.0,
+      "allowed": [
+        "wall_rub",
+        "corner_wedge",
+        "jump_spam",
+        "interact_spam",
+        "drop_pickup_spam",
+        "door_wedge"
+      ],
+      "session_ratio": 0.2,
       "max_ms": 20000,
       "cooldown_ms": 120000
+    }
+  },
+  "control": {
+    "servo": {
+      "enabled": false,
+      "policy": "evade",
+      "hz": 30.0,
+      "evade_sprint": true,
+      "evade_min_clear_deg": 90.0,
+      "strafe_enabled": true
+    },
+    "note": "크리처 조우 시 전투 대신 회피·이탈(evade) 정책을 적용한다"
+  },
+  "navigation": {
+    "topo": {
+      "mode": "frontier_3d",
+      "minimap": false,
+      "merge_cosine": 0.9,
+      "sector_deg": 45.0,
+      "loop_window": 20,
+      "vertical_bias_weight": 0.35,
+      "min_open_depth": 0.35,
+      "hfov_deg": 90.0,
+      "indoor_corridor_bias": true,
+      "frontier": {
+        "depth_strips": 16,
+        "revisit_penalty": 0.6,
+        "door_seek": true
+      },
+      "note": "미니맵 없는 1인칭 실내(Basecamp·매장) 3D 프론티어 위상 탐색 설정"
     }
   }
 }

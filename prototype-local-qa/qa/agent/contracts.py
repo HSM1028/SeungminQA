@@ -82,6 +82,10 @@ EVENT_KINDS = frozenset({
     'strategy_choice', 'strategy_reset',
     # 위협 대응 제어기(agent.runtime.threat_leaves, 코어 agent.control.threat)
     'ctrl_start', 'ctrl_end', 'ctrl_fire', 'ctrl_track', 'ctrl_seek',
+    # 고주파 범용 위협 서보(agent.control.servo, agent.runtime.servo_leaves)
+    'servo_start', 'servo_end',
+    # 범용 시각 위상 프론티어 탐색(agent.world.topo_nav, agent.runtime.topo_leaves)
+    'topo_node_new', 'topo_loop_enter', 'topo_loop_exit',
     # 컷신 건너뛰기 효과 없음: 분류 의심(gameplay 행동 트리에 제어를 넘긴다)
     'cutscene_skip_ineffective',
     # 타임라인 자체
@@ -158,6 +162,11 @@ EVENT_DATA = {
     'ctrl_fire': 'mode, why, streak, yaw, pitch',          # 제어기의 발사 의도. mode hold|tap, why는 발사 근거, streak은 조준선 빨강 연속 관측 수. yaw·pitch는 조준 오차, 없으면 null
     'ctrl_track': 'id, kind, src, hostile, world_yaw',     # 지금 표적의 변화. kind new|switch|drop|reacquire, src는 표적을 낸 신호, hostile은 게임 적대 신호를 받았는지, world_yaw는 감지 않은 누적 방위
     'ctrl_seek': 'to, deg',                                # 화면 밖 찾기 회전을 시작했다. to memory|hit|occluded, deg는 돌 각도
+    'servo_start': 'policy, hz',                           # 고주파 위협 서보(src bt)가 단일 소유권으로 진입했다
+    'servo_end': 'policy, reason, ms, steps, fire_holds, suppressed',  # 고주파 위협 서보가 종료·해제됐다
+    'topo_node_new': 'node_id, nodes, yaw_deg',            # 시각 위상 그래프(src topo)에 새 장소 노드가 추가됐다
+    'topo_loop_enter': 'node_id, novelty, nodes, target_yaw',  # 시각 위상 그래프가 반복 맴돌이(낮은 신기함)를 감지했다
+    'topo_loop_exit': 'node_id, novelty, nodes',           # 시각 위상 그래프가 새 장소 진입으로 맴돌이에서 벗어났다
     'upper_escape_start': 'n, stalled_ms, m, close',  # UpperEscape(src mission)가 벗어나기를 켰다. m은 정체 동안의 최저 확정 거리(못 읽었으면 null), close는 고리 아이콘 근거가 있었는지
     'upper_escape_seg': 'n, seg, offset',  # 벗어나기의 새 방향 구간. offset은 그때 시점 기준 각도(오른쪽 +)
     'upper_escape_end': 'n, reason',  # 벗어나기 끝(reason timeout|reset: 죽음·로딩)

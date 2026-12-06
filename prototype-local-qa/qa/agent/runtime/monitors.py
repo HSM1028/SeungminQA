@@ -12,6 +12,7 @@ SlmBridge       SLM 요청과 응답 적용. 응답은 검증을 통과해야 �
 """
 from __future__ import annotations
 
+import threading
 from collections import deque
 from dataclasses import replace
 from typing import Any, Mapping, Optional
@@ -63,6 +64,7 @@ class TrackingActuator:
     """
 
     def __init__(self, inner: Actuator, emit: Emit, clock, on_intent=None) -> None:
+        self._lock = threading.RLock()
         self._inner = inner
         self._emit = emit
         self._clock = clock
@@ -77,44 +79,47 @@ class TrackingActuator:
 
     @property
     def look_dx_total(self) -> int:
-        return self._look_dx_total
+        with self._lock:
+            return self._look_dx_total
 
     def send(self, intent: Intent) -> bool:
-        now = self._clock()
-        ok = self._inner.send(intent)
-        if not ok:
-            self.refused += 1
-            return False
-        self.sent += 1
-        fresh = True
-        if intent.kind in ('tap', 'hold') and intent.key:
-            fresh = intent.kind == 'tap' or self._held.get(intent.key, 0) <= now
-            self._held[intent.key] = now + int(intent.ms * 1e6)
-            self._last_sent[intent.key] = now
-        elif intent.kind == 'release' and intent.key:
-            fresh = intent.key in self._held
-            self._held.pop(intent.key, None)
-        elif intent.kind == 'release_all':
-            fresh = bool(self._held)
-            self._held.clear()
-        elif intent.kind == 'move':
-            self.last_look_ns = now
-            self._look_dx_total += intent.dx
-        data = {'kind': intent.kind, 'key': intent.key, 'ms': intent.ms, 'dx': intent.dx,
-                'dy': intent.dy, 'x': intent.x, 'y': intent.y, 'tag': intent.tag}
-        if fresh:                                # 기한만 늘리는 hold는 다시 적지 않는다
-            self._emit('bt', 'intent', data)
-        self._call_hook(now, data)
-        return True
+        with self._lock:
+            now = self._clock()
+            ok = self._inner.send(intent)
+            if not ok:
+                self.refused += 1
+                return False
+            self.sent += 1
+            fresh = True
+            if intent.kind in ('tap', 'hold') and intent.key:
+                fresh = intent.kind == 'tap' or self._held.get(intent.key, 0) <= now
+                self._held[intent.key] = now + int(intent.ms * 1e6)
+                self._last_sent[intent.key] = now
+            elif intent.kind == 'release' and intent.key:
+                fresh = intent.key in self._held
+                self._held.pop(intent.key, None)
+            elif intent.kind == 'release_all':
+                fresh = bool(self._held)
+                self._held.clear()
+            elif intent.kind == 'move':
+                self.last_look_ns = now
+                self._look_dx_total += intent.dx
+            data = {'kind': intent.kind, 'key': intent.key, 'ms': intent.ms, 'dx': intent.dx,
+                    'dy': intent.dy, 'x': intent.x, 'y': intent.y, 'tag': intent.tag}
+            if fresh:                                # 기한만 늘리는 hold는 다시 적지 않는다
+                self._emit('bt', 'intent', data)
+            self._call_hook(now, data)
+            return True
 
     def release_all(self) -> None:
-        had = bool(self._held)
-        self._held.clear()
-        self._inner.release_all()
-        if had:                                   # 타임라인에도 남긴다. 재생한 자세 추정이 실행 중과 같아야 한다
-            self._emit('bt', 'intent', {'kind': 'release_all', 'key': None, 'ms': 0, 'dx': 0, 'dy': 0,
-                                        'x': None, 'y': None, 'tag': None})
-        self._call_hook(self._clock(), {'kind': 'release_all'})
+        with self._lock:
+            had = bool(self._held)
+            self._held.clear()
+            self._inner.release_all()
+            if had:                                   # 타임라인에도 남긴다. 재생한 자세 추정이 실행 중과 같아야 한다
+                self._emit('bt', 'intent', {'kind': 'release_all', 'key': None, 'ms': 0, 'dx': 0, 'dy': 0,
+                                            'x': None, 'y': None, 'tag': None})
+            self._call_hook(self._clock(), {'kind': 'release_all'})
 
     def _call_hook(self, now_ns: int, data: dict) -> None:
         if self.on_intent is None:
@@ -128,7 +133,8 @@ class TrackingActuator:
         return self._inner.stopped()
 
     def held(self, now_ns: int) -> set[str]:
-        return {k for k, until in self._held.items() if until > now_ns}
+        with self._lock:
+            return {k for k, until in self._held.items() if until > now_ns}
 
     def holding_any(self, keys, now_ns: int) -> bool:
         held = self.held(now_ns)
@@ -136,10 +142,11 @@ class TrackingActuator:
 
     def active_recently(self, keys, now_ns: int, grace_ms: float = 600) -> bool:
         """keys 중 하나를 누르고 있거나 방금까지 눌렀는가. 단계 사이의 짧은 틈을 메운다."""
-        if self.holding_any(keys, now_ns):
-            return True
-        grace = int(grace_ms * 1e6)
-        return any(now_ns - self._last_sent.get(k, -10**18) <= grace for k in keys)
+        with self._lock:
+            if any(self._held.get(k, 0) > now_ns for k in keys):
+                return True
+            grace = int(grace_ms * 1e6)
+            return any(now_ns - self._last_sent.get(k, -10**18) <= grace for k in keys)
 
 
 def _move_keys(card) -> list[str]:

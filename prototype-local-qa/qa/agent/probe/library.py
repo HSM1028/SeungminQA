@@ -9,7 +9,10 @@ from typing import Optional
 
 from agent.world.gamecard import GameCard
 
-PROBE_KINDS = ('wall_rub', 'corner_wedge', 'jump_spam', 'interact_spam')
+PROBE_KINDS = (
+    'wall_rub', 'corner_wedge', 'jump_spam', 'interact_spam',
+    'drop_pickup_spam', 'door_wedge',
+)
 
 FIT_RATIO = 0.8
 """공칭 길이를 max_ms의 이 비율 안에 둔다. 틱 간격 때문에 생기는 초과를 흡수한다."""
@@ -18,8 +21,14 @@ LOOK_DX = 400
 """wall_rub에서 시점을 한 번 돌리는 마우스 이동량(MAX_MOVE 안)."""
 
 # 종류별 한 번(주기)의 공칭 길이(ms)와 최대 반복 수
-_CYCLE_MS = {'wall_rub': 700, 'corner_wedge': 500, 'jump_spam': 220, 'interact_spam': 140}
-_MAX_CYCLES = {'wall_rub': 8, 'corner_wedge': 10, 'jump_spam': 20, 'interact_spam': 25}
+_CYCLE_MS = {
+    'wall_rub': 700, 'corner_wedge': 500, 'jump_spam': 220, 'interact_spam': 140,
+    'drop_pickup_spam': 500, 'door_wedge': 500,
+}
+_MAX_CYCLES = {
+    'wall_rub': 8, 'corner_wedge': 10, 'jump_spam': 20, 'interact_spam': 25,
+    'drop_pickup_spam': 10, 'door_wedge': 10,
+}
 
 
 def _key(card: GameCard, name: str) -> Optional[str]:
@@ -93,13 +102,40 @@ def build_probe(kind: str, card: GameCard, max_ms: float) -> Optional[dict]:
         for _ in range(n):
             steps += [_mark('jump', kind, jump), _act('tap', key=jump, ms=80), _wait(220)]
         body = _walking(fwd, steps, max_ms)
-    else:  # interact_spam
+    elif kind == 'interact_spam':
         use = _key(card, 'interact')
         if use is None:
             return None
         for _ in range(n):
             steps += [_mark('interact', kind, use), _act('tap', key=use, ms=60), _wait(140)]
         body = {'type': 'Sequence', 'children': steps}
+    elif kind == 'drop_pickup_spam':
+        use = _key(card, 'interact')
+        if fwd is None or use is None:
+            return None
+        drop = _key(card, 'drop')
+        back = _key(card, 'back')
+        for _ in range(n):
+            if drop is not None:
+                steps += [_mark('drop', kind, drop), _act('tap', key=drop, ms=60), _wait(100)]
+            steps += [_mark('interact', kind, use), _act('tap', key=use, ms=60), _wait(100)]
+            steps += [_mark('nudge_forward', kind, fwd), _act('hold', key=fwd, ms=100), _wait(50)]
+            if back is not None:
+                steps += [_mark('nudge_back', kind, back), _act('hold', key=back, ms=100), _wait(50)]
+        body = {'type': 'Sequence', 'children': steps}
+    else:  # door_wedge
+        use, left, right = _key(card, 'interact'), _key(card, 'left'), _key(card, 'right')
+        if fwd is None or use is None or left is None or right is None:
+            return None
+        steps.append(_mark('hold_forward', kind, fwd))
+        for _ in range(n):
+            steps += [
+                _mark('interact', kind, use), _act('tap', key=use, ms=60), _wait(100),
+                _mark('strafe_left', kind, left), _act('tap', key=left, ms=120), _wait(150),
+                _mark('interact', kind, use), _act('tap', key=use, ms=60), _wait(100),
+                _mark('strafe_right', kind, right), _act('tap', key=right, ms=120), _wait(150),
+            ]
+        body = _walking(fwd, steps, max_ms)
     return {'type': 'Timeout', 'ms': max_ms, 'name': f'probe_{kind}', 'child': body}
 
 
