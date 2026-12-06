@@ -9,13 +9,17 @@
 2. 벽 후보 = 채도 wall_s_max 이하이고 밝기가 wall_v 범위인 픽셀. 가장자리 여백(청록 테두리·시계·AREA 띠)과 화살표 둘레는 뺀다.
    베이지 위협 아이콘·노랑 경로·초록 화살표는 밝기·채도로 걸러진다(경로·아이콘은 wall_v 상한 위).
 3. 벽 후보를 8-이웃 연결 성분으로 나눈다. 길이(가로·세로 큰 쪽)가 wall_min_extent 이상이면 벽 조각, 아니면 점(점선의 한 획).
-4. 점선 문턱: 점들을 dash_link_px 이내끼리 잇고, 점 dash_min_pieces개 이상이 이은 무리(벽 조각 끝에 닿은 점도 포함)를 문으로 낸다.
+4. 점선 문턱: 점들을 dash_link_px 이내끼리 잇고, 점 dash_min_pieces개 이상이 이은 무리를 문으로 낸다.
+   벽 조각+점 수가 max_pieces를 넘는 지도(빽빽한 시가지)는 비용 상한으로 신호 없음(빈 목록)이다.
    자리는 무리 중심, 폭은 무리의 큰 쪽 길이.
 5. 벽 사이 틈: 서로 다른 벽 조각의 끝점 쌍이 gap_px 범위 안에서 마주 보고(두 조각의 방향과 이은 선이 align_deg 이내),
    그 사이에 벽 픽셀이 없으면 틈의 중심을 문으로 낸다.
 6. 같은 문이 둘로 잡히는 것은 merge_px 이내를 하나로 합친다. 화살표에서 가까운 순으로 max_openings개.
 
 7. 벽 사이 틈의 중심이 경로(노랑, 카드 route 색) 둘레 route_near_px 안이면 kind를 route_gap으로 바꾼다(길이 이미 지나는 곳. 새 방향이 아님).
+
+route_gap 판정의 경로 마스크는 색만 본다(minimap_route의 길이·구역 테두리 걸러내기를 쓰지 않는다). 노랑·주황 구역 테두리 옆의 틈도 route_gap이 될 수 있다.
+실측(12-06 세 실행 180프레임, CPU 한 코어): 프레임당 평균 1.35 ms, p95 1.65 ms, 최대 16 ms.
 
 한계(24프레임 육안 대조, 12-06 073716·165319·170418): 검출 정밀도 약 18/20이지만 열린 곳의 재현율은 약 30~40%다.
 점선 문턱이 실제로 통과 가능한 문인지는 확인하지 못했다. 점선 상당수·희미한 틈을 놓친다. 그래서 신호는 '없음'이 흔하고,
@@ -72,9 +76,12 @@ class OpeningParams:
     door_min_area: int
     door_fill: float
     icon_clear_px: int
-    route_hsv_lo: tuple = (10, 100, 150)
-    route_hsv_hi: tuple = (30, 255, 255)
-    route_near_px: int = 5
+    max_pieces: int
+    icon_hsv_lo: tuple
+    icon_hsv_hi: tuple
+    route_hsv_lo: tuple
+    route_hsv_hi: tuple
+    route_near_px: int
 
     @classmethod
     def from_spec(cls, spec: Mapping) -> "OpeningParams":
@@ -86,9 +93,10 @@ class OpeningParams:
                    float(spec['gap_min_px']), float(spec['gap_max_px']), float(spec['align_deg']),
                    float(spec['merge_px']), int(spec['max_openings']), int(spec['icon_min_px']),
                    float(spec['icon_fill']), tuple(int(v) for v in spec['door_box_px']), int(spec['door_min_area']),
-                   float(spec['door_fill']), int(spec['icon_clear_px']),
+                   float(spec['door_fill']), int(spec['icon_clear_px']), int(spec['max_pieces']),
+                   tuple(int(v) for v in spec['icon_hsv_lo']), tuple(int(v) for v in spec['icon_hsv_hi']),
                    tuple(int(v) for v in spec['route']['hsv_lo']), tuple(int(v) for v in spec['route']['hsv_hi']),
-                   int(spec.get('route_near_px', 5)))
+                   int(spec['route_near_px']))
 
 
 @dataclass(frozen=True)
@@ -146,7 +154,7 @@ def wall_mask(roi_rgb: np.ndarray, params: OpeningParams, arrow: Optional[tuple]
 def _axis_ends(pts: np.ndarray) -> tuple:
     """점 모음(N,2의 x,y)의 주축 방향 단위벡터와 양 끝점."""
     c = pts.mean(axis=0)
-    u, _, vt = np.linalg.svd((pts - c).astype(np.float64), full_matrices=False) if len(pts) > 1 else (None, None, np.array([[1.0, 0.0]]))
+    _, _, vt = np.linalg.svd((pts - c).astype(np.float64), full_matrices=False) if len(pts) > 1 else (None, None, np.array([[1.0, 0.0]]))
     d = vt[0]
     t = (pts - c) @ d
     return d, pts[int(t.argmin())], pts[int(t.argmax())]
@@ -186,6 +194,8 @@ def detect_openings(rgb: np.ndarray, roi: Sequence[float], *, params: OpeningPar
             cands.append((float(cent[i][0]), float(cent[i][1]), float(extent), 'door'))   # 벽에 붙은 문 표시(작은 상자)
             continue
         (walls if extent >= params.wall_min_extent_px else dots).append(i)
+    if len(walls) + len(dots) > params.max_pieces:          # 조각이 너무 많은 지도(비용 상한): 신호 없음
+        return OpeningObs(arrow, ())
     # 점선 문턱: 점 무리
     if len(dots) >= params.dash_min_pieces:
         dc = np.array([cent[i] for i in dots])
@@ -211,8 +221,9 @@ def detect_openings(rgb: np.ndarray, roi: Sequence[float], *, params: OpeningPar
     # 벽 사이 틈: 서로 다른 벽 조각의 마주 보는 끝점
     info = []
     for i in walls:
-        ys, xs = np.where(lab == i)
-        pts = np.stack([xs, ys], axis=1)
+        bx, by = stats[i, cv2.CC_STAT_LEFT], stats[i, cv2.CC_STAT_TOP]
+        ys, xs = np.where(lab[by:by + stats[i, cv2.CC_STAT_HEIGHT], bx:bx + stats[i, cv2.CC_STAT_WIDTH]] == i)
+        pts = np.stack([xs + bx, ys + by], axis=1)
         d, p0, p1 = _axis_ends(pts)
         info.append((i, d, p0, p1))
     for a in range(len(info)):
@@ -238,7 +249,7 @@ def detect_openings(rgb: np.ndarray, roi: Sequence[float], *, params: OpeningPar
             mid = (pa + pb) / 2.0
             cands.append((float(mid[0]), float(mid[1]), dist, 'gap'))
     # 가까운 것끼리 합치고 거리순
-    beige = ((hsv[..., 0] >= 8) & (hsv[..., 0] <= 30) & (hsv[..., 1] >= 25) & (hsv[..., 1] <= 95) & (hsv[..., 2] >= 100))
+    beige = _in_hsv(hsv, params.icon_hsv_lo, params.icon_hsv_hi)
     zone = cv2.dilate(beige.astype(np.uint8), np.ones((2 * params.icon_clear_px + 1,) * 2, np.uint8)) > 0
     cands = [c for c in cands if not zone[min(max(int(round(c[1])), 0), zone.shape[0] - 1),
                                          min(max(int(round(c[0])), 0), zone.shape[1] - 1)]]
@@ -272,16 +283,6 @@ def make_signals(spec: Mapping, roi: Sequence[float]) -> Callable[[np.ndarray], 
         return {'minimap_openings': [{'bearing_deg': round(o.bearing_deg, 1), 'dist_px': round(o.dist_px, 1),
                                       'width_px': round(o.width_px, 1), 'kind': o.kind} for o in obs.openings]}
     return signals
-
-
-REQUIRED = ('wall_s_max', 'wall_v_lo', 'wall_v_hi', 'margin_px', 'arrow_clear_px', 'wall_min_extent_px', 'dash_link_px',
-            'dash_min_pieces', 'gap_min_px', 'gap_max_px', 'align_deg', 'merge_px', 'max_openings', 'icon_min_px',
-            'icon_fill', 'door_box_px', 'door_min_area', 'door_fill', 'icon_clear_px')
-
-
-def check(spec: Mapping) -> list[str]:
-    """카드 minimap_openings 절의 문제 목록(없으면 빈 목록)."""
-    return [f'{k}: 필요함' for k in REQUIRED if k not in spec]
 
 
 def build(spec: Mapping, card) -> Callable[[np.ndarray], dict]:

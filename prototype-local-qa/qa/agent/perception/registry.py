@@ -215,8 +215,24 @@ def _openings(spec: dict, card: Any) -> Callable:
     return _mod('minimap_openings').build(spec, card)
 
 
+_OPENINGS_KEYS = ('wall_s_max', 'wall_v_lo', 'wall_v_hi', 'margin_px', 'arrow_clear_px', 'wall_min_extent_px',
+                  'dash_link_px', 'dash_min_pieces', 'gap_min_px', 'gap_max_px', 'align_deg', 'merge_px', 'max_openings',
+                  'icon_min_px', 'icon_fill', 'door_box_px', 'door_min_area', 'door_fill', 'icon_clear_px', 'max_pieces',
+                  'icon_hsv_lo', 'icon_hsv_hi', 'route_near_px')
+_OPENINGS_LENGTHS = {'margin_px': 4, 'door_box_px': 2, 'icon_hsv_lo': 3, 'icon_hsv_hi': 3}
+
+
 def _openings_check(spec: dict) -> list[str]:
-    return _mod('minimap_openings').check(spec)
+    """값이 있는지와 목록 길이·수 형식을 본다(프레임마다 터지지 않게). 표준 라이브러리만 쓴다(cv2를 올리지 않는다)."""
+    out = [f'{k}: 필요함' for k in _OPENINGS_KEYS if k not in spec]
+    for k, n in _OPENINGS_LENGTHS.items():
+        v = spec.get(k)
+        if k in spec and not (isinstance(v, (list, tuple)) and len(v) == n and all(isinstance(x, (int, float)) for x in v)):
+            out.append(f'{k}: 수 {n}개 목록이어야 함')
+    for k in _OPENINGS_KEYS:
+        if k in spec and k not in _OPENINGS_LENGTHS and (isinstance(spec[k], bool) or not isinstance(spec[k], (int, float))):
+            out.append(f'{k}: 수여야 함')
+    return out
 
 
 register('minimap_openings', ('route',), _openings, _openings_check)    # 미니맵 문 틈 방향. 신호만(행동 안 바꿈)

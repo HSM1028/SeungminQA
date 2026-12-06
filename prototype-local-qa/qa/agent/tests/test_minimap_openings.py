@@ -80,6 +80,29 @@ class DetectTest(unittest.TestCase):
     def test_solid_wall_gives_nothing(self):
         self.assertEqual(signals_for(frame(walls=((1120, 70, 1210, 70),)))['minimap_openings'], [])
 
+    def test_small_door_box_is_a_door(self):
+        img = frame()
+        cv2.rectangle(img, (1190, 60), (1196, 66), GRAY, -1)                 # 7x7 채운 상자
+        out = signals_for(img)['minimap_openings']
+        self.assertEqual([o['kind'] for o in out], ['door'])
+
+    def test_beige_icon_zone_drops_candidates_next_to_it(self):
+        img = frame(walls=GAP_WALLS)
+        cv2.circle(img, (1164, 70), 4, (150, 130, 100), -1)                  # 틈 자리의 베이지 아이콘(H~19, S~66)
+        self.assertEqual(signals_for(img)['minimap_openings'], [])
+
+    def test_too_many_pieces_gives_empty_list(self):
+        walls = tuple((1100 + (k % 4) * 3, 30 + k * 2, 1108 + (k % 4) * 3, 30 + k * 2) for k in range(70))
+        s = {k: v for k, v in spec().items() if k != 'detector'}
+        s['max_pieces'] = 5
+        fn = registry.TYPES['minimap_openings'].build(s, card())
+        self.assertEqual(fn(frame(walls=GAP_WALLS + walls))['minimap_openings'], [])
+
+    def test_tiny_or_outside_roi_frames_do_not_raise(self):
+        fn = registry.TYPES['minimap_openings'].build({k: v for k, v in spec().items() if k != 'detector'}, card())
+        self.assertEqual(fn(np.zeros((8, 8, 3), np.uint8))['minimap_openings'], [])
+        self.assertEqual(fn(np.zeros((H, W, 3), np.uint8))['minimap_openings'], [])
+
     def test_results_are_nearest_first_and_capped(self):
         dots = []
         for y in (100, 80, 60, 45, 30, 20):
@@ -99,13 +122,28 @@ class WiringTest(unittest.TestCase):
 
     def test_vocab_has_standard_name_under_route(self):
         self.assertEqual(vocab.SIGNALS['minimap_openings'].concept, 'route')
-        for name in ('objective_floor', 'objective_floor_raw'):
-            self.assertNotEqual(name, 'minimap_openings')
 
-    def test_check_reports_missing_keys(self):
-        bad = {k: v for k, v in spec().items() if k not in ('detector', 'merge_px')}
-        self.assertEqual(mo.check(bad), ['merge_px: 필요함'])
-        self.assertEqual(mo.check({k: v for k, v in spec().items() if k != 'detector'}), [])
+    def test_only_one_signal_function_emits_the_key_and_no_route_name_is_reused(self):
+        fns = registry.build_signals(card())
+        outs = [set(fn(np.zeros((720, 1280, 3), np.uint8))) for fn in fns]
+        self.assertEqual(sum('minimap_openings' in o for o in outs), 1)
+        self.assertEqual(sum(1 for o in outs if 'minimap_openings' in o and len(o) > 1), 0)
+
+    def test_check_reports_missing_keys_and_bad_shapes(self):
+        full = {k: v for k, v in spec().items() if k not in ('detector', 'note')}
+        check = registry.TYPES['minimap_openings'].check
+        self.assertEqual(check(full), [])
+        self.assertEqual(check({k: v for k, v in full.items() if k != 'merge_px'}), ['merge_px: 필요함'])
+        self.assertEqual(check({**full, 'margin_px': [4, 12]}), ['margin_px: 수 4개 목록이어야 함'])
+        self.assertEqual(check({**full, 'icon_hsv_lo': 'x'}), ['icon_hsv_lo: 수 3개 목록이어야 함'])
+        self.assertEqual(check({**full, 'max_pieces': 'many'}), ['max_pieces: 수여야 함'])
+
+    def test_card_without_minimap_route_is_rejected_by_validation(self):
+        import json
+        raw = json.loads(CYBERPUNK.read_text(encoding='utf-8'))
+        raw['perception']['concepts']['route']['detectors'] = [
+            e for e in raw['perception']['concepts']['route']['detectors'] if e['detector'] == 'minimap_openings']
+        self.assertIn('perception.concepts.route: minimap_openings는 minimap_route가 필요함', validate_card(raw))
 
     def test_build_needs_route_card(self):
         class NoRoute:
