@@ -630,6 +630,8 @@ def _check_minimap_route(spec: Any, out: list[str], screen: Any = None, controls
                     for c in ('forward', 'back', 'left', 'right'):
                         if not isinstance(ctl.get(c), dict) or 'key' not in ctl[c]:
                             out.append(f'{ww}: controls.{c}.key가 있어야 함(w·a·s·d로 걷는다)')
+    if spec.get('floor') is not None:
+        _check_floor(spec['floor'], out, f'{w}.floor')
     if spec.get('scan') is not None:
         wsc = f'{w}.scan'
         sc = spec['scan']
@@ -667,6 +669,42 @@ def _check_minimap_route(spec: Any, out: list[str], screen: Any = None, controls
         rois = screen.get('hud_rois') if isinstance(screen, dict) else None
         if not isinstance(rois, dict) or not _rect(rois.get('minimap')):
             out.append(f'{w}.roi: 없으면 screen.hud_rois.minimap(비율 사각형)이 필요함')
+
+
+def _check_floor(fl: Any, out: list[str], w: str) -> None:
+    """perception.minimap_route.floor: 미니맵 목표 아이콘의 층(갈매기표 ^/v)을 읽는 값. 모든 키가 필수다(코어 기본값 없음)."""
+    if not isinstance(fl, dict):
+        out.append(f'{w}: 객체여야 함')
+        return
+    ok = True
+    for k in ('hsv_lo', 'hsv_hi'):
+        v = fl.get(k)
+        if not (isinstance(v, (list, tuple)) and len(v) == 3 and all(_int(c) for c in v)
+                and all(0 <= c <= m for c, m in zip(v, (179, 255, 255)))):
+            ok = False
+            out.append(f'{w}.{k}: [H 0..179, S 0..255, V 0..255] 정수 세 개여야 함(필수)')
+    if ok and any(lo > hi for lo, hi in zip(fl['hsv_lo'], fl['hsv_hi'])):
+        out.append(f'{w}: hsv_lo가 hsv_hi보다 큰 채널이 있음')
+
+    v = fl.get('tick_rows')     # (gap, 높이): 순서 조건 없음. 높이 0이면 갈매기표 띠가 비어 늘 up이므로 1 이상
+    if not (isinstance(v, (list, tuple)) and len(v) == 2 and _int(v[0]) and v[0] >= 0 and _int(v[1]) and v[1] >= 1):
+        out.append(f'{w}.tick_rows: (gap 0 이상, 높이 1 이상) 정수 두 개여야 함(필수)')
+    v = fl.get('tick_mass')     # (최소, 최대): 최소 0이면 빈 띠도 갈매기표라 1 이상
+    if not (isinstance(v, (list, tuple)) and len(v) == 2 and all(_int(c) for c in v) and 1 <= v[0] <= v[1]):
+        out.append(f'{w}.tick_mass: 1 <= 최소 <= 최대인 정수 두 개여야 함(필수)')
+    v = fl.get('icon_px')
+    if not (isinstance(v, (list, tuple)) and len(v) == 4 and all(_int(c) and c > 0 for c in v) and v[0] <= v[1] and v[2] <= v[3]):
+        out.append(f'{w}.icon_px: (w_min, w_max, h_min, h_max) 양의 정수 네 개여야 함(필수)')
+    for k, lo, hi in (('narrow_w', 1, 30), ('merged_rows', 1, 30), ('gap_mass', 0, 30), ('far_rows', 0, 30), ('far_mass', 0, 200),
+                      ('window', 1, 200), ('min_known', 1, 200)):
+        if not _int(fl.get(k)) or not lo <= fl[k] <= hi:
+            out.append(f'{w}.{k}: {lo}..{hi} 정수여야 함(필수)')
+    if _int(fl.get('window')) and _int(fl.get('min_known')) and fl['min_known'] > fl['window']:
+        out.append(f'{w}.min_known: window 이하여야 함(더 크면 늘 unknown)')
+    if not _num(fl.get('dx_px')) or not 0 <= fl['dx_px'] <= 30:
+        out.append(f'{w}.dx_px: 0..30 숫자여야 함(필수)')
+    if not _num(fl.get('top_band')) or not 0 <= fl['top_band'] < 1:
+        out.append(f'{w}.top_band: 0 이상 1 미만 숫자여야 함(필수)')
 
 
 DEFAULT_QUEST_MARKER = {'ref_width': 1280, 'aspect': [0.75, 1.33], 'min_fill': 0.6, 'min_hole': 0.0, 'exclude': [],
