@@ -510,8 +510,8 @@ class AfterClickTest(unittest.TestCase):
         self.assertEqual(Run(spec=spec, script=script_with(p5={'title_diff': 0.1})).run(n=1000).result, 'failed')
         self.assertEqual(Run(spec=spec, script=script_with(p5={'title_diff': 0.2})).run().result, 'loaded')
 
-    def test_an_unknown_sample_is_skipped_without_restarting_the_count(self):
-        # 읽기 실패(제목 None)와 영역 차이를 못 잰 표본은 세지도 끊지도 않는다: 3표본이 연속이 아니어도 모은다
+    def test_an_unknown_sample_restarts_the_consecutive_count(self):
+        # 읽기 실패(제목 None)와 영역 차이를 못 잰 표본은 세지 않고 연속도 끊는다: 확정·모름·확정·모름·확정은 3연속이 아니다
         def seq(steps, run, kw):
             run.q = getattr(run, 'q', 0) + (1 if steps.wants(run.t) else 0)
             if run.q == 2:
@@ -522,8 +522,25 @@ class AfterClickTest(unittest.TestCase):
         r = Run(script=script_with(p5=seq))
         res = r.run()
         self.assertEqual((res.result, res.reason), ('loaded', 'loading_seen'))
-        self.assertEqual(r.q, 5)                               # 1(ok) 2(모름) 3(ok) 4(모름) 5(ok): 세 번째 센 표본에서 끝
+        self.assertEqual(r.q, 7)                               # 1(ok) 2(모름: 처음부터) 3(ok) 4(모름: 처음부터) 5 6 7(연속 3)
         self.assertEqual(res.read['after_states'][-1], ['loading', False])
+
+    def test_confirmed_and_unknown_samples_alternating_never_succeed(self):
+        for unknown in ({'title': None}, {'title_diff': None}):
+            with self.subTest(unknown=unknown):
+                def seq(steps, run, kw, unknown=unknown):
+                    run.q = getattr(run, 'q', 0) + (1 if steps.wants(run.t) else 0)
+                    return {**kw, **unknown} if run.q % 2 == 0 else kw
+                r = Run(script=script_with(p5=seq))
+                res = r.run(n=1000)
+                self.assertEqual((res.result, res.reason, res.phase), ('failed', 'load_not_started', 'p5'))
+                self.assertEqual(r.n_kind('mouse_left'), 2)     # 모름이 이어져도 아무것도 더 누르지 않는다
+
+    def test_unknown_samples_never_turn_into_success_and_end_with_load_not_started(self):
+        res = Run(script=script_with(p5={'title': None})).run(n=1000)
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'load_not_started', 'p5'))
+        res = Run(script=script_with(p5={'title_diff': None})).run(n=1000)
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'load_not_started', 'p5'))
 
     def test_an_unchanged_region_sample_restarts_the_count(self):
         def seq(steps, run, kw):
@@ -743,15 +760,16 @@ def when_text(when):
     return f'{month}/{day}/{year % 100}, {hour % 12 or 12}:{minute:02d} {"PM" if hour >= 12 else "AM"}'
 
 
-def world_image(table, shift=0.0, big=False):
+def world_image(table, shift=0.0, big=False, dy=0):
     """BASE_SPEC 목록(x 64~1216) 그림. 대상 y(0.45 = 324 px) 자리에 table[TARGET_INDEX + shift]의 줄이 온다(shift 1이면 목록이 한 줄 올라간 것).
     줄마다 이름 숫자·시각 분 글자 덩어리가 조금 다르다(이웃 줄 띠 차이 약 0.004~0.007, row_diff_max 0.01 아래).
-    big이면 줄마다 길이가 크게 다른 설명 줄도 있다(이웃 줄 띠 차이 약 0.02~0.03, 0.01 위. 실측 이웃 줄 차이 0.026~0.095 수준)."""
+    big이면 줄마다 길이가 크게 다른 설명 줄도 있다(이웃 줄 띠 차이 약 0.02~0.03, 0.01 위. 실측 이웃 줄 차이 0.026~0.095 수준).
+    dy는 모든 글자 줄을 아래로(음수면 위로) 미는 픽셀 수다. 커서에 붙은 강조 띠는 그대로라 글자 줄만 커서에서 벗어난다."""
     img = np.zeros((720, 1280, 3), dtype=np.uint8)
     img[144:648, 64:1216] = (40, 20, 20)
     img[287:361, 64:1216] = (0, 90, 90)
     for i, (name, when) in enumerate(table):
-        cy = int(round(324 + (i - TARGET_INDEX - shift) * ROW_PX))
+        cy = int(round(324 + (i - TARGET_INDEX - shift) * ROW_PX)) + dy
         if not 156 <= cy <= 636:
             continue
         n, m = int(name.rsplit('-', 1)[1]), when[4] % 10
@@ -923,6 +941,23 @@ class RowClickCheckTest(unittest.TestCase):
         self.assertEqual(r.steps.click_check, {'what': 'row', 'y': 0.40, 'use_strip': True, 'strip': f'strip{r.n}'})   # 마지막(확정) 표본의 것
         self.assertIs(r.steps.read['strip_discriminates'], True)
         self.assertEqual(r.steps.read['strip_neighbor_min'], 0.5)
+
+    def test_the_recheck_y_is_the_cursor_y_not_the_confirming_rows_y(self):
+        # P4가 읽은 행 y(0.405)는 커서(0.40)에서 y_tol(0.006) 안에서 벗어나 있다. 클릭·재확인은 커서가 있는 곳(0.40) 기준이다
+        r = Run(script=script_with(p4={'rows': [row(y=0.405)], 'row_hl': row(y=0.405)}))
+        r.until_phase('p5')
+        self.assertEqual(r.steps.hover_y, 0.40)
+        self.assertEqual(r.steps.click_check['y'], 0.40)
+        self.assertEqual(r.steps.matched['y'], 0.405)          # 확정 행 자체의 y는 읽은 그대로 남긴다
+
+    def test_after_a_p4_retry_the_cursor_y_is_the_new_hover_position(self):
+        # 행이 커서에서 y_tol 넘게 벗어나면 P4는 그 행 y로 커서를 다시 올린다(재시도). 이후 재확인 y는 새 커서 위치다
+        r = Run(script=script_with(p4={'rows': [row(y=0.43)], 'row_hl': row(y=0.43)}))
+        r.until_phase('p5')
+        self.assertEqual(r.steps.hover_y, 0.43)
+        self.assertEqual(r.steps.click_check['y'], 0.43)
+        self.assertEqual([i['kind'] for i in r.intents[-5:]], ['point', 'move', 'move', 'wait', 'mouse_left'])
+        self.assertEqual(r.intents[-5]['y'], 0.43)             # 재시도 호버(point)가 새 y로 나갔고 곧바로 클릭 확인으로 이어졌다
 
     def test_a_strip_that_cannot_tell_neighbors_apart_is_not_used_and_is_recorded(self):
         # 자기 보정: 이웃 띠 차이 최솟값이 row_diff_max(0.01) 이하이면 구분 불가. 실측 이웃 줄 차이는 0.026~0.095, 잡음은 0.0006
@@ -2288,11 +2323,12 @@ class PreClickTest(unittest.TestCase):
     # 아래는 진짜 SaveListReader가 현실 수준 합성 목록 그림(world_image)에서 띠·이웃 차이·글자 재읽기를 한다(OCR만 WorldOcr 대역)
 
     @staticmethod
-    def _world(table=WORLD, shift=0.0, big=False, conf=95.0, spec=None, click=None):
+    def _world(table=WORLD, shift=0.0, big=False, conf=95.0, spec=None, click=None, dy=0):
         spec = spec or world_spec()
         h = Harness(spec=spec)
         confirm = world_image(table, big=big)
-        h.reader = WorldReader(h.game, spec, table, confirm, world_image(table, shift, big) if click is None else click, conf)
+        h.reader = WorldReader(h.game, spec, table, confirm,
+                               world_image(table, shift, big, dy) if click is None else click, conf)
         return h
 
     def test_list_moved_by_one_row_blocks_the_row_click_with_the_real_reader(self):
@@ -2316,6 +2352,66 @@ class PreClickTest(unittest.TestCase):
         res_h = self._world(shift=0.5)
         res = res_h.run()
         self.assert_blocked(res_h, res, 'p5', 'row_text_mismatch', 1)
+
+    def test_a_text_line_pushed_away_from_the_cursor_blocks_the_click(self):
+        # 글자 줄이 커서(0.45 = 324 px)에서 2*y_tol(0.012 = 8.6 px)과 반 줄(0.051 = 37 px) 사이로 밀렸다: 0.15줄(11 px)·0.3줄(22 px)
+        # 강조는 커서에 붙어 그대로이고 이름·시각은 대상과 같아도(밀린 줄이 대상 줄 자신이다) 클릭하지 않는다
+        for dy in (11, -11, 22, -22):
+            with self.subTest(dy=dy):
+                h = self._world(dy=dy)
+                res = h.run()
+                self.assert_blocked(h, res, 'p5', 'row_text_mismatch', 1)
+                self.assertEqual((res.read['pre_click']['detail'], res.read['pre_click']['read']), ('none', []))
+                self.assertEqual(h.game.state, 'load_list')
+
+    def test_the_recheck_tolerance_around_the_cursor_is_two_y_tol(self):
+        for dy, ok in ((0, True), (8, True), (-8, True), (9, False), (-9, False)):          # 8 px = 0.0111 <= 0.012 < 9 px = 0.0125
+            with self.subTest(dy=dy):
+                h = self._world(dy=dy)
+                res = h.run()
+                if ok:
+                    self.assertEqual((res.result, res.reason), ('loaded', 'loading_seen'))
+                else:
+                    self.assert_blocked(h, res, 'p5', 'row_text_mismatch', 1)
+
+    @staticmethod
+    def _p4_rows_read_below_the_cursor(dy, spy):
+        """P4의 행 읽기는 줄 중심을 커서 y보다 0.0055(y_tol 0.006 안) 아래로 읽는다. 글자 줄은 그림에서 dy px 아래에 있다."""
+        class Shifted(WorldReader):
+            def rows(self, image):
+                rows, hl = super().rows(image)
+                if self.game.cursor and abs(self.game.cursor[0] - 0.5) < 1e-9:       # 커서가 행 줄로 올라간 뒤(P4)
+                    moved = [FakeRow(r.name, r.name_conf, r.when, r.time_conf, r.y + 0.0055) for r in rows]
+                    return moved, next((m for r, m in zip(rows, moved) if r == hl), None)
+                return rows, hl
+
+            def row_strip(self, image, y):
+                spy.append(('strip', y))
+                return super().row_strip(image, y)
+
+            def row_neighbor_min(self, image, y):
+                spy.append(('nb', y))
+                return super().row_neighbor_min(image, y)
+        h = Harness(spec=world_spec())
+        h.reader = Shifted(h.game, h.spec, WORLD, world_image(WORLD), world_image(WORLD, dy=dy))
+        return h
+
+    def test_the_recheck_is_based_on_the_cursor_y_so_the_allowed_gap_does_not_add_up_to_three_y_tol(self):
+        # P4 확정 행이 커서에서 0.0055(y_tol 안) 벗어났다. 재확인 기준이 그 행 y(0.4555)였다면 글자 줄이 커서에서 0.0167(12 px) 벗어나도
+        # 기준에서는 0.0111이라 통과해 누적 허용이 약 3*y_tol(0.0175)이 된다. 커서 y(0.45) 기준이면 2*y_tol(0.012)에서 끊긴다
+        spy = []
+        h = self._p4_rows_read_below_the_cursor(12, spy)
+        res = h.run()
+        self.assert_blocked(h, res, 'p5', 'row_text_mismatch', 1)
+        self.assertAlmostEqual(res.read['pre_click']['y'], 0.45)             # 재확인 y는 P4 행(0.4555)이 아니라 커서
+        self.assertAlmostEqual(res.matched['y'], 0.4555)                      # 확정 행 자체는 읽은 y 그대로 기록한다
+        # 같은 어긋남이 한 쪽으로만 있는 경우도 마찬가지로 허용 안에서는 통과한다(8 px = 0.0111)
+        h = self._p4_rows_read_below_the_cursor(8, [])
+        self.assertEqual(h.run().result, 'loaded')
+        # 확정 프레임의 줄 띠·이웃 띠도 커서 y 기준으로 쟀다(클릭 직전 재확인과 같은 기준)
+        self.assertTrue(spy)
+        for _kind, y in spy:
+            self.assertAlmostEqual(y, 0.45)
 
     def test_an_unmoved_list_passes_the_text_recheck_and_clicks(self):
         h = self._world()

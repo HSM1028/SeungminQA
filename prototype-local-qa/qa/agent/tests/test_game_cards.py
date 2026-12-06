@@ -135,6 +135,7 @@ class L3CardTest(unittest.TestCase):
                 self.assertTrue(0 < spec['entry_y_tol'] <= 0.03)
                 self.assertTrue(0 < spec['row_diff_max'] <= 0.3, '행 클릭 직전 줄 내용 비교 상한')
                 self.assertTrue(spec['row_diff_max'] <= 0.026, '실측 이웃 줄 띠 차이 최소(0.026)보다 작아야 띠 비교가 이웃을 가른다')
+                self.assertLess(spec['y_tol'], spec['list']['row_h'] / 12, '재확인이 커서에서 2*y_tol까지 받으니 줄 높이의 1/12 미만')
                 self.assertTrue(0 < spec['title_diff_min'] <= 0.5, '성공 판정에서 제목이 사라졌다고 보는 제목 영역 차이 하한')
                 for state, rects in spec['neighbor_rects'].items():       # entry_y_tol은 그 상태 칸 간격의 1/4 미만(반 칸 밀림 차단)
                     py = spec['entries'][state]['point'][1]

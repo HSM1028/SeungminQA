@@ -1929,6 +1929,9 @@ def _check_save_load(spec: Any, states: Any, out: list[str]) -> None:
         out.append(f'{w}.stable_gap_ms: 양수여야 함(필수)')
     if not _num(spec.get('y_tol')) or not 0 < spec['y_tol'] <= 1:
         out.append(f'{w}.y_tol: 0 초과 1 이하 숫자여야 함(필수)')
+    elif isinstance(lst, dict) and _num(lst.get('row_h')) and lst['row_h'] > 0 and spec['y_tol'] >= lst['row_h'] / 12:
+        out.append(f'{w}.y_tol: list.row_h({lst["row_h"]})의 1/12({lst["row_h"] / 12:.4f}) 미만이어야 함'
+                   '(행 클릭 직전 글자 재확인은 커서에서 2*y_tol까지 받으니 그 이상이면 이웃 줄에 가까운 어긋남이 통과한다)')
     if not _num(spec.get('min_conf')) or not 0 < spec['min_conf'] <= 100:
         out.append(f'{w}.min_conf: 0 초과 100 이하 숫자여야 함(필수, Tesseract 신뢰도)')
     if not _int(spec.get('max_down')) or not 0 <= spec['max_down'] <= 30:

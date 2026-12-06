@@ -1091,6 +1091,26 @@ class SaveLoadSectionTest(unittest.TestCase):
             with self.subTest(value=ok):
                 self.assertEqual(validate_card(self.variant(lambda s: s.update(row_diff_max=ok))), [])
 
+    def test_y_tol_must_be_under_a_twelfth_of_the_row_height(self):
+        # 행 클릭 직전 글자 재확인은 커서에서 2*y_tol까지 받는다: row_h(0.102)/12 = 0.0085 이상(0.0086 등)이면 이웃 줄에 가까운 어긋남도 통과한다
+        for bad in (0.0086, 0.009, 0.0153, 0.03, 0.051):
+            with self.subTest(value=bad):
+                self.assertProblem(self.variant(lambda s: s.update(y_tol=bad)), 'save_load.y_tol: list.row_h')
+        for ok in (0.006, 0.0084, 1e-4):
+            with self.subTest(value=ok):
+                self.assertEqual(validate_card(self.variant(lambda s: s.update(y_tol=ok))), [])
+        self.assertLess(self.base()['save_load']['y_tol'], self.base()['save_load']['list']['row_h'] / 12)
+
+    def test_the_y_tol_cross_check_follows_row_h_and_is_skipped_for_unusable_values(self):
+        d = self.variant(lambda s: (s['list'].update(row_h=0.2), s.update(y_tol=0.0165)))      # 0.2/12 = 0.01667
+        self.assertEqual(validate_card(d), [])
+        self.assertProblem(self.variant(lambda s: (s['list'].update(row_h=0.2), s.update(y_tol=0.017))), 'save_load.y_tol: list.row_h')
+        for mutate in (lambda s: s['list'].update(row_h=0), lambda s: s['list'].pop('row_h'), lambda s: s.update(list=None),
+                       lambda s: s.update(y_tol=0), lambda s: s.update(y_tol='0.006')):
+            problems = validate_card(self.variant(mutate))
+            self.assertTrue(problems)
+            self.assertFalse(any('1/12' in p for p in problems), problems)             # 다른 오류만 보고하고 예외는 없다
+
     def test_title_diff_min_range(self):
         for bad in (0, -0.01, 0.51, 1, '0.05', None, True, [0.05]):
             with self.subTest(value=bad):
