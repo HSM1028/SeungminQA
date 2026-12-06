@@ -169,9 +169,9 @@ def mission_library(card) -> dict[str, dict]:
                 act('hold_control', name='forward', ms=2000), act('upper_unstick_done'))),
             act('upper_unstick_done'))))
     if 'upper_escape' in spec:
-        # 위층 아이콘 아래 맴돌이를 벗어나는 동안(mission_upper): 경로가 안 보이면 새 방향으로 돌고 탐색한다. 마커 걷기보다 앞이다
-        from agent.runtime.mission_upper import route_loop_enabled   # QA_FLOOR_EXPLORE=1이면 벗어나기는 경로가 보여도 걷는다(경로선은 위층 목표의 수직 투영점까지의 갈고리일 수 있다)
-        gate = [] if route_loop_enabled() else [cond('route_hidden')]
+        # 위층 아이콘 아래 맴돌이를 벗어나는 동안(mission_upper): 경로가 안 보이면 새 방향으로 돌고 탐색한다. QA_FLOOR_EXPLORE=1이면 경로 조건 없음. 마커 걷기보다 앞이다
+        from agent.runtime.mission_upper import floor_explore_enabled   # QA_FLOOR_EXPLORE=1이면 벗어나기는 경로가 보여도 걷는다(경로선은 위층 목표의 수직 투영점까지의 갈고리일 수 있다)
+        gate = [] if floor_explore_enabled() else [cond('route_hidden')]
         branches.append(guard('mission_upper', seq('upper_escaping', cond('upper_escape_active'), *gate), timeout(
             UPPER_MS, {'type': 'ReactiveSequence', 'name': 'upper_walk',
                        'children': [act('upper_turn'), {'type': 'Repeat', 'child': subtree('explore_roam')}]})))

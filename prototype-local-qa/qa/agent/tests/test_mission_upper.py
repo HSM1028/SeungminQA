@@ -4,13 +4,12 @@ import json
 import os
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
 from agent.bt import TickContext
 from agent.contracts import Belief, Blackboard, Observation, Status, null_emit
 from agent.runtime.mission_trees import mission_library
-from agent.runtime.mission_upper import (UpperEscape, UpperTurn, upper_escape_active, upper_escape_enabled, upper_escape_loop, upper_unstick_done,
+from agent.runtime.mission_upper import (UpperEscape, UpperTurn, upper_escape_active, upper_escape_enabled, upper_unstick_done,
                                          upper_unstick_pending)
 from agent.world.gamecard import GameCard
 
@@ -298,10 +297,8 @@ class RouteLoopTest(UpperEscapeTest):
         self.assertIsNone(self.state())
         self.loop(1, 3000)
         self.assertTrue(self.state()['active'])
-        self.assertTrue(self.state()['loop'])
         self.assertEqual(self.kinds(), ['route_loop_start', 'upper_escape_seg'])
         self.assertEqual(self.events[0][1], {'ends': 6, 'window_ms': 30000, 'm': None})
-        self.assertTrue(upper_escape_loop(SimpleNamespace(snap=self.bb.snapshot())))
 
     def test_slow_ends_and_far_distance_do_not_start(self):
         self.end(0)
@@ -321,8 +318,20 @@ class RouteLoopTest(UpperEscapeTest):
         self.loop(6, 3000)
         self.hold(91_000, over=False)
         self.assertFalse(self.state()['active'])
-        self.assertFalse(self.state()['loop'])
-        self.assertFalse(upper_escape_loop(SimpleNamespace(snap=self.bb.snapshot())))
+
+    def test_ends_during_combat_or_death_do_not_count(self):
+        self.end(0)
+        self.tick(over=False)
+        self.end(3)
+        self.hold(10_000, over=False, combat=True)     # 전투 중 늘어난 끝은 세지 않는다
+        self.end(5)
+        self.tick(over=False)
+        self.assertIsNone(self.state())
+        self.end(4)
+        self.hold(2000, over=False, state='dead')      # 죽음 앞의 끝은 버린다
+        self.end(2)
+        self.hold(2000, over=False)
+        self.assertIsNone(self.state())
 
     def test_off_by_default(self):
         with mock.patch.dict(os.environ, {'QA_FLOOR_EXPLORE': '0'}):

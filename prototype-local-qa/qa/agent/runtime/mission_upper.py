@@ -48,18 +48,19 @@ MEMORY = 8
 """기억하는 지난 방향 수."""
 MAX_STEP_MS = 1000
 """한 틱에 더하는 시간 상한(끊긴 동안은 세지 않는다)."""
-ENV_ROUTE_LOOP = 'QA_FLOOR_EXPLORE'
+ENV_FLOOR_EXPLORE = 'QA_FLOOR_EXPLORE'
 LOOP_ENDS = 6
 LOOP_WINDOW_MS = 30000
 LOOP_MAX_M = 100
 """등 뒤 경로 고리(QA_FLOOR_EXPLORE=1일 때만, 기본 꺼짐): route 잎의 경로 끝(bb route_end n)이 LOOP_WINDOW_MS 안에 LOOP_ENDS번 늘면 벗어나기를 켠다.
 12-06 d60unstick30(20261206-073716) 1200초 뒤 10분: 경로가 등 뒤(-163/-135/-112)인데 3초 주기로 route_end→전환→좌우 돌기(합 0)가
 되풀이돼 걷는 키가 한 번도 안 눌렸다(route_end 10분에 약 200번, 다른 실행은 30분에 10~16번). 목표가 100 m 안이라 LoopHeading의 가까움 가드가 꺼져 있었다.
-신선한 확정 거리가 LOOP_MAX_M보다 멀면 LoopHeading 몫이라 켜지 않는다(거리를 못 읽으면 켠다). 켜진 동안은 경로가 보여도 걷는다(upper_escape.loop)."""
+신선한 확정 거리가 LOOP_MAX_M보다 멀면 LoopHeading 몫이라 켜지 않는다(거리를 못 읽으면 켠다). QA_FLOOR_EXPLORE=1이면 모든 벗어나기가 경로가 보여도 걷는다(BT 가지 mission_upper에서 route_hidden 조건이 빠진다: 경로선은
+위층 목표의 수직 투영점까지의 짧은 갈고리일 수 있다). 센 경로 끝은 전투·대화·메뉴·벗어나기 중·죽음 동안에는 기준을 옮겨 세지 않는다."""
 
 
-def route_loop_enabled() -> bool:
-    return os.environ.get(ENV_ROUTE_LOOP) == '1'
+def floor_explore_enabled() -> bool:
+    return os.environ.get(ENV_FLOOR_EXPLORE) == '1'
 
 
 def upper_escape_enabled(card) -> bool:
@@ -100,8 +101,7 @@ class UpperEscape:
         self._seg = 0
         self._tried: list[int] = []
         self._n = 0
-        self._loop_on = route_loop_enabled()
-        self._loop_run = False                         # 지금 벗어나기가 경로 고리로 켜졌다
+        self._loop_on = floor_explore_enabled()
         self._end_n: Optional[int] = None              # 마지막으로 센 bb route_end n
         self._ends: deque = deque()                    # 경로 끝이 늘어난 시각(ns)
 
@@ -112,9 +112,11 @@ class UpperEscape:
             if self._left_ms > 0:
                 self._end(bb, 'reset')
             self._stall_ms, self._min_m, self._over_ns, self._tried, self._close = 0.0, None, None, [], False
+            self._sync_ends(bb, True)
         if (not isinstance(signals, Mapping) or not _in_gameplay(snap, bb, self._card, obs)
                 or signals.get('combat') is True or resolve(snap, 'talk_hold.active') is True or not _is_int(look_total)):
             self._last_ns = None                       # 이 시간은 어느 시계에도 넣지 않는다
+            self._sync_ends(bb)                        # 이 동안 늘어난 경로 끝도 세지 않는다
             return
         dt = 0.0 if self._last_ns is None else min(max((now_ns - self._last_ns) / 1e6, 0.0), MAX_STEP_MS)
         self._last_ns = now_ns
@@ -123,6 +125,7 @@ class UpperEscape:
         if over:
             self._over_ns = now_ns
         if self._left_ms > 0:
+            self._sync_ends(bb)
             self._left_ms -= dt
             self._seg_left_ms -= dt
             if self._left_ms <= 0:
@@ -149,6 +152,14 @@ class UpperEscape:
                                                     'm': self._min_m, 'close': self._close})
             self._segment(bb, look_total)
 
+    def _sync_ends(self, bb, clear: bool = False) -> None:
+        """세지 않은 동안(전투·대화·메뉴·벗어나기 중·죽음)에 늘어난 경로 끝은 세지 않게 기준을 지금 n으로 옮긴다. clear면 센 시각도 버린다."""
+        state = bb.get('route_end') if self._loop_on else None
+        n = state.get('n') if isinstance(state, Mapping) else None
+        self._end_n = n if _is_int(n) else None
+        if clear:
+            self._ends.clear()
+
     def _route_loop(self, bb, now_ns: int, m: Optional[int], look_total: int) -> bool:
         """route 잎의 경로 끝 횟수가 짧은 시간에 되풀이되면 벗어나기를 켠다(모듈 위 설명). 켰으면 True."""
         state = bb.get('route_end')
@@ -157,6 +168,7 @@ class UpperEscape:
             return False
         if self._end_n is None or n < self._end_n:
             self._end_n = n                            # 처음 보거나 되돌아갔다(새 잎): 지금부터 센다
+            self._ends.clear()
             return False
         for _ in range(min(n - self._end_n, LOOP_ENDS)):
             self._ends.append(now_ns)
@@ -168,7 +180,6 @@ class UpperEscape:
         ends = len(self._ends)
         self._ends.clear()
         self._n += 1
-        self._loop_run = True
         self._left_ms = self._p['escape_ms']
         self._emit(SRC, 'route_loop_start', {'ends': ends, 'window_ms': LOOP_WINDOW_MS, 'm': m})
         self._segment(bb, look_total)
@@ -206,15 +217,14 @@ class UpperEscape:
         self._tried = (self._tried + [target])[-MEMORY:]
         self._seg += 1
         self._seg_left_ms = self._p['segment_ms']
-        bb.set('upper_escape', {'active': True, 'seg': self._seg, 'target': target, 'loop': self._loop_run})
+        bb.set('upper_escape', {'active': True, 'seg': self._seg, 'target': target})
         self._emit(SRC, 'upper_escape_seg', {'n': self._n, 'seg': self._seg, 'offset': offset})
 
     def _end(self, bb, reason: str) -> None:
         self._left_ms = 0.0
-        self._loop_run = False
         self._ends.clear()
         self._stall_ms, self._min_m, self._over_ns, self._close = 0.0, None, None, False
-        bb.set('upper_escape', {'active': False, 'seg': self._seg, 'target': None, 'loop': False})
+        bb.set('upper_escape', {'active': False, 'seg': self._seg, 'target': None})
         self._emit(SRC, 'upper_escape_end', {'n': self._n, 'reason': reason})
 
     def stats(self) -> dict:
@@ -228,12 +238,6 @@ def upper_escape_active(ctx) -> bool:
     if isinstance(signals, Mapping) and signals.get('combat') is True:
         return False
     return isinstance(state, dict) and state.get('active') is True
-
-
-def upper_escape_loop(ctx) -> bool:
-    """지금 벗어나기가 경로 고리로 켜졌다(그동안은 경로가 보여도 걷는다)."""
-    state = ctx.snap.get('upper_escape')
-    return isinstance(state, dict) and state.get('loop') is True
 
 
 def upper_unstick_pending(ctx) -> bool:
@@ -285,7 +289,6 @@ class UpperTurn:
 
 def register_upper_leaves(registry: Registry) -> None:
     registry.register_condition('upper_escape_active', upper_escape_active)
-    registry.register_condition('upper_escape_loop', upper_escape_loop)
     registry.register_action('upper_turn', UpperTurn)
     registry.register_condition('upper_unstick_pending', upper_unstick_pending)
     registry.register_action('upper_unstick_done', upper_unstick_done, instant=True)
