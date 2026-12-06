@@ -13,6 +13,7 @@ strategy_reset {objective: 새 목표, from: 풀린 전략}.
 from __future__ import annotations
 
 import copy
+import os
 from collections import deque
 from typing import Any, Callable, Mapping, Optional
 
@@ -22,6 +23,7 @@ from agent.slm.advisor import Advisor
 from agent.world.gamecard import CardError, GameCard
 
 SRC = 'strategy'
+ENV_ENABLE = 'QA_STRATEGY'
 NEED = 2
 DEADLINE_MS = 15_000
 FRAME_EVERY_NS = 1_000_000_000
@@ -30,9 +32,12 @@ FEED_SIZE = 2000
 
 
 def strategy_clause(card) -> Optional[dict]:
-    """켜져 있고 검사를 통과한 mission.strategy 절의 사본. 아니면 None."""
+    """켜져 있고 검사를 통과한 mission.strategy 절의 사본. 아니면 None. QA_STRATEGY=1이면 카드가 꺼져 있어도 검사를 통과한 절을 켠다(실게임 시험용, QA_THREAT와 같은 방식)."""
     clause = (card.mission() or {}).get('strategy')
-    if not isinstance(clause, dict) or clause.get('enabled') is not True or strategy.check(clause, card.data['mission']):
+    if not isinstance(clause, dict) or not clause:
+        return None
+    forced = os.environ.get(ENV_ENABLE) == '1'
+    if (clause.get('enabled') is not True and not forced) or strategy.check(clause, card.data['mission']):
         return None
     return copy.deepcopy(clause)
 
