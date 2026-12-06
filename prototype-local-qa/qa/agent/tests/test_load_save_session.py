@@ -399,9 +399,10 @@ class FailedTest(SessionCase):
         r = self.run_fake(found=False, load_save=NAME, load_save_time=TIME)
         self.assertEqual(r.game.agent_runs, 0)
         block = r.summary['load_save']
-        self.assertEqual((block['result'], block['reason']), ('failed', 'row_not_found'))
+        # 카드 max_down 30(12-07): 가짜 게임 목록은 안 움직이므로 down 3번 뒤 scroll_stuck으로 멈춘다(대상 클릭·Esc 없음)
+        self.assertEqual((block['result'], block['reason']), ('failed', 'scroll_stuck'))
         self.assertEqual(block['counts']['mouse_left'], 1)     # 메뉴 칸 클릭만
-        self.assertEqual((block['counts']['escape'], block['counts']['down']), (0, 0))
+        self.assertEqual((block['counts']['escape'], block['counts']['down']), (0, 3))
         self.assertEqual(r.summary['end_reason'], 'load_save_failed')
         self.assertEqual(r.game.released, 1)                  # 입력을 보냈으니 실패 끝에서 release_all
 
@@ -532,7 +533,7 @@ class VerifyOnlyTest(SessionCase):
         self.assertEqual(r.code, 1)
         self.assertEqual(r.summary['end_reason'], 'load_save_failed')
         block = r.summary['load_save']
-        self.assertEqual((block['result'], block['reason']), ('failed', 'row_not_found'))
+        self.assertEqual((block['result'], block['reason']), ('failed', 'scroll_stuck'))    # 카드 max_down 30, 목록이 안 움직인다
         self.assertEqual(block['counts']['escape'], 0)
         self.assertEqual(r.game.agent_runs, 0)
 

@@ -2831,5 +2831,357 @@ class ErrorHandlingTest(unittest.TestCase):
         self.assertNotIn(('tap', 'escape'), h.intents())
 
 
+# ---------------------------------------------------------------- 카드 max_down=30(사용자 12-07 허용): 이동 경로 안전 시험
+
+DOWN_TAP = {'kind': 'key', 'key': 'down', 'ms': 80}
+DOWN_WAIT = {'kind': 'wait', 'ms': 200}
+
+
+def scroll_script(found_at, p3_over=None, **p4_over):
+    """ScrollTest._screens와 같은 화면(down마다 다른 줄 5개 -> 서명이 바뀐다, found_at번째 down부터 대상 줄이 y=0.40)에 덮어쓰기를 얹는다.
+    p3_over(steps, run, kw, d)는 있으면 P3 관측을 고친다(d는 지금까지 누른 down 수). p4_over는 P4 관측 덮어쓰기(기본은 대상 줄이 강조)."""
+    def p3(steps, run, kw):
+        d = steps.counts['down']
+        rows = [row(name=f'AutoSave-{d}-{i}', when=(2026, 12, 4, 10, i), y=0.25 + 0.1 * i) for i in range(5)]
+        if d >= found_at:
+            rows.append(TARGET)
+        kw = {**kw, 'rows': rows}
+        return p3_over(steps, run, kw, d) if p3_over else kw
+    return script_with(p3=p3, p4={'rows': [TARGET], 'row_hl': TARGET, **p4_over})
+
+
+class ScrollSafetyStepsTest(unittest.TestCase):
+    """단계 기계 수준: down으로 대상 줄이 나타난 뒤에도 기존 확인 절차를 처음부터 거치고, 어긋나면 입력 없이 끝난다."""
+
+    def assert_idle_after_the_end(self, r, res):
+        n = len(r.intents)
+        for _ in range(10):
+            r.tick()
+        self.assertEqual(len(r.intents), n)                    # 끝난 뒤에는 어떤 입력도 더 나가지 않는다
+        self.assertIs(r.result, res)
+
+    # ---- (가) down 뒤 화면이 목록이 아니거나 제목이 load game이 아니면 즉시 끝난다
+
+    def test_screen_leaving_the_list_after_a_down_ends_at_once_with_no_more_input(self):
+        for state in ('gameplay', 'pause_menu', 'main_menu', 'unknown', 'quit_confirm', 'loading'):
+            with self.subTest(state=state):
+                r = Run(spec=make_spec(max_down=30),
+                        script=scroll_script(99, lambda steps, run, kw, d: {**kw, 'state': state} if d >= 1 else kw))
+                res = r.run(n=2000)
+                self.assertEqual((res.result, res.reason, res.phase), ('failed', 'unexpected_state', 'p3'))
+                self.assertEqual(r.keys(), ['down'])           # 키 목록이 그 down까지만
+                self.assertEqual(res.counts, {'mouse_left': 1, 'down': 1, 'point': 2, 'move': 4, 'escape': 0})   # 클릭은 메뉴 칸 하나
+                self.assertEqual(r.intents[-2:], [DOWN_TAP, DOWN_WAIT])
+                self.assert_idle_after_the_end(r, res)
+
+    def test_title_not_load_game_after_a_down_ends_at_once_with_no_more_input(self):
+        for title in ('SAVE GAME', 'LOAD GAME SAVE', 'SETTINGS', '', None):
+            with self.subTest(title=title):
+                r = Run(spec=make_spec(max_down=30),
+                        script=scroll_script(99, lambda steps, run, kw, d: {**kw, 'title': title} if d >= 1 else kw))
+                res = r.run(n=2000)
+                self.assertEqual((res.result, res.reason, res.phase), ('failed', 'title_mismatch', 'p3'))
+                self.assertEqual(r.keys(), ['down'])
+                self.assertEqual(res.counts, {'mouse_left': 1, 'down': 1, 'point': 2, 'move': 4, 'escape': 0})
+                self.assertEqual(r.intents[-2:], [DOWN_TAP, DOWN_WAIT])
+                self.assert_idle_after_the_end(r, res)
+
+    def test_screen_leaving_the_list_after_the_second_down_stops_at_the_second_down(self):
+        r = Run(spec=make_spec(max_down=30),
+                script=scroll_script(99, lambda steps, run, kw, d: {**kw, 'state': 'gameplay'} if d >= 2 else kw))
+        res = r.run(n=2000)
+        self.assertEqual((res.reason, res.phase), ('unexpected_state', 'p3'))
+        self.assertEqual(r.keys(), ['down', 'down'])
+        self.assertEqual(res.counts['mouse_left'], 1)
+        self.assert_idle_after_the_end(r, res)
+
+    # ---- (나) 대상 줄이 down으로 나타난 뒤에도 안정 표본·강조·클릭 직전 재확인을 처음부터 거친다
+
+    def test_a_target_that_just_appeared_is_not_hovered_until_stable_reads_samples(self):
+        for reads in (2, 3, 4):
+            with self.subTest(stable_reads=reads):
+                def count_seen(steps, run, kw, d):
+                    if d >= 2 and steps.wants(run.t):          # 대상 줄이 보이는 표본(두 번째 down 뒤)
+                        run.seen = getattr(run, 'seen', 0) + 1
+                    return kw
+                r = Run(spec=make_spec(max_down=5, stable_reads=reads), script=scroll_script(2, count_seen))
+                log = []                                       # (대상 줄이 보인 표본 수, 지금까지 나간 point 수)
+                while r.result is None and r.n < 2000 and r.steps.phase != 'p4':
+                    r.tick()
+                    log.append((getattr(r, 'seen', 0), r.n_kind('point')))
+                self.assertEqual(r.steps.phase, 'p4')
+                self.assertEqual(r.steps.counts['down'], 2)
+                hover_at = next(n for n, (_seen, points) in enumerate(log) if points == 3)     # 칸 1 + 중립 1 + 행 1
+                self.assertEqual(log[hover_at][0], reads)      # 호버는 stable_reads번째 표본에서만 나간다
+                shown = [(seen_n, points) for seen_n, points in log[:hover_at] if seen_n >= 1]
+                self.assertEqual({seen_n for seen_n, _points in shown}, set(range(1, reads)))   # 1..reads-1번째 표본을 실제로 거쳤고
+                self.assertTrue(all(points == 2 for _seen_n, points in shown))                  # 그동안 행 호버(3번째 point)는 없었다
+                self.assertEqual((r.intents[-4]['x'], r.intents[-4]['y']), (0.5, 0.40))
+
+    def test_a_target_seen_for_fewer_than_stable_reads_samples_is_never_hovered(self):
+        def flicker(steps, run, kw, d):
+            if d == 2 and steps.wants(run.t):
+                run.s2 = getattr(run, 's2', 0) + 1
+            if d >= 2 and (d >= 3 or getattr(run, 's2', 0) > 2):       # 두 번째 down 뒤 표본 둘만 보이고 사라진다
+                return {**kw, 'rows': kw['rows'][:-1]}
+            return kw
+        r = Run(spec=make_spec(max_down=4), script=scroll_script(2, flicker))
+        res = r.run(n=2000)
+        self.assertGreaterEqual(r.s2, 3)                       # 보였다 사라진 표본까지 실제로 거쳤다
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'row_not_found', 'p3'))
+        self.assertEqual([i for i in r.intents if i['kind'] == 'point' and i['x'] == 0.5], [])     # 행 호버 0
+        self.assertEqual(r.keys(), ['down'] * 4)               # 못 찾은 줄로 보고 계속 내려갔다
+        self.assertEqual(res.counts['mouse_left'], 1)
+
+    def test_another_row_highlighted_after_a_scroll_retries_once_then_fails_without_row_click(self):
+        for label, hl in (('첫 줄', OTHERS[0]), ('이웃 줄', OTHERS[1]), ('강조 없음', None)):
+            with self.subTest(highlight=label):
+                r = Run(spec=make_spec(max_down=5), script=scroll_script(2, row_hl=hl))
+                res = r.run(n=2000)
+                self.assertEqual((res.result, res.reason, res.phase), ('failed', 'row_not_highlighted', 'p4'))
+                self.assertEqual(r.keys(), ['down', 'down'])
+                self.assertEqual(res.counts, {'mouse_left': 1, 'down': 2, 'point': 4, 'move': 8, 'escape': 0})   # 칸 1 + 중립 1 + 행 2(재시도 1)
+                self.assert_idle_after_the_end(r, res)
+
+    def test_after_a_scroll_the_row_click_still_needs_two_highlight_reads(self):
+        seen = []
+        base = scroll_script(2)
+
+        def script(steps, run):
+            if steps.phase == 'p4' and steps.wants(run.t):
+                seen.append(run.n_kind('mouse_left'))          # 이 P4 표본을 읽기 전까지 나간 클릭 수
+            return base(steps, run)
+        r = Run(spec=make_spec(max_down=5), script=script)
+        res = r.run(n=2000)
+        self.assertEqual(res.result, 'loaded')
+        self.assertEqual(seen, [1, 1])                         # P4 표본 둘을 읽는 동안 행 클릭은 아직 없다(칸 클릭 1만)
+        self.assertEqual(res.counts['mouse_left'], 2)
+
+    # ---- (다) 30회 안에 못 찾으면 down 30회 뒤 입력 없이 실패한다
+
+    def test_thirty_downs_without_the_row_fail_with_row_not_found_and_no_more_input(self):
+        r = Run(spec=make_spec(max_down=30), script=scroll_script(99))
+        res = r.run(n=3000)
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'row_not_found', 'p3'))
+        self.assertEqual(r.keys(), ['down'] * 30)              # 정확히 30회
+        self.assertEqual(res.counts, {'mouse_left': 1, 'down': 30, 'point': 2, 'move': 4, 'escape': 0})   # 클릭은 메뉴 칸 하나, escape 0
+        self.assertEqual(r.intents[-2:], [DOWN_TAP, DOWN_WAIT])    # 마지막 입력은 30번째 down과 그 대기
+        self.assertEqual(r.n_kind('mouse_left'), 1)
+        self.assertEqual([i for i in r.intents if i['kind'] == 'point' and i['x'] == 0.5], [])     # 행 호버 0
+        self.assert_idle_after_the_end(r, res)
+
+    # ---- (라) 키보드 선택 강조와 마우스 호버 강조가 어긋나면 행 클릭은 나가지 않는다
+
+    def test_highlight_not_on_the_hovered_target_row_blocks_the_row_click(self):
+        cases = (('키보드 선택 줄(첫 줄)', OTHERS[0]), ('키보드 선택 줄(이웃 줄)', OTHERS[1]),
+                 ('이름은 같지만 호버 위치와 다른 y', row(y=0.50)), ('이름은 같지만 y_tol 밖', row(y=0.41)),
+                 ('강조가 없다', None))
+        for label, hl in cases:
+            with self.subTest(highlight=label):
+                r = Run(spec=make_spec(max_down=5), script=scroll_script(2, row_hl=hl))
+                res = r.run(n=2000)
+                self.assertEqual((res.result, res.reason), ('failed', 'row_not_highlighted'))
+                self.assertEqual(r.n_kind('mouse_left'), 1)    # 메뉴 칸 클릭만, 행 클릭 0
+
+    def test_highlight_on_the_target_row_clicks_it(self):
+        for label, hl in (('정확히 대상 줄', TARGET), ('y_tol 안으로 같은 줄', row(y=0.404))):
+            with self.subTest(highlight=label):
+                r = Run(spec=make_spec(max_down=5), script=scroll_script(2, row_hl=hl))
+                res = r.run(n=2000)
+                self.assertEqual((res.result, res.reason), ('loaded', 'loading_seen'))
+                self.assertEqual(r.n_kind('mouse_left'), 2)    # 메뉴 칸 + 행
+
+
+class ScrollSlowLimitsTest(unittest.TestCase):
+    """느린 OCR(표본 간격 550ms): down 한 번에 표본 3개 = 1650ms가 걸린다. p3 40초·list_dwell 45초 한도에 down 수 x 2000ms를 얹는 것(U3e)을
+    잰다. down 30번이면 50초 넘게 걸려 옛 한도(p3 40초·list_dwell 45초)로는 끝까지 못 간다. 시계는 가짜(틱 간격)라 결정적이다."""
+
+    SLOW_MS = 550
+
+    def drive(self, r, n=3000):
+        """끝날 때까지 틱을 돌리며 단계 진입 시각(p3)과 LOAD GAME 클릭 시각을 적는다."""
+        self.p3_at = self.click_at = None
+        while r.result is None and r.n < n:
+            r.tick()
+            if self.p3_at is None and r.steps.phase == 'p3':
+                self.p3_at = r.t
+            if self.click_at is None and r.n_kind('mouse_left') >= 1:
+                self.click_at = r.t
+        return r.result
+
+    def test_thirty_downs_at_slow_reads_take_over_50_seconds_and_still_end_with_row_not_found(self):
+        r = Run(spec=make_spec(max_down=30), script=scroll_script(99), step_ms=self.SLOW_MS)
+        res = self.drive(r)
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'row_not_found', 'p3'))
+        self.assertEqual(r.keys(), ['down'] * 30)              # 정확히 30회, 시간 한도에 걸려 중간에 끝나지 않았다
+        self.assertEqual(res.counts, {'mouse_left': 1, 'down': 30, 'point': 2, 'move': 4, 'escape': 0})
+        self.assertGreater(r.t - self.p3_at, 50000)            # 옛 p3 한도(40초)를 한참 넘겼고
+        self.assertGreater(r.t - self.click_at, 50000)         # 옛 list_dwell 한도(45초)도 넘겼다
+        self.assertLess(r.t - self.p3_at, DEFAULT_LIMITS_MS['p3'] + 2000 * 30)
+
+    def test_target_appearing_after_the_25th_down_at_slow_reads_still_loads(self):
+        r = Run(spec=make_spec(max_down=30), script=scroll_script(25), step_ms=self.SLOW_MS)
+        res = self.drive(r)
+        self.assertEqual((res.result, res.reason, res.phase), ('loaded', 'loading_seen', 'p5'))
+        self.assertEqual(r.keys(), ['down'] * 25)              # 25번째 down 뒤 대상이 나타나 멈췄다
+        self.assertEqual(res.counts['mouse_left'], 2)          # 메뉴 칸 + 행
+        self.assertGreater(r.t - self.p3_at, DEFAULT_LIMITS_MS['p3'])           # P3를 40초 넘게 지나 P4로 갔고
+        self.assertGreater(r.t - self.click_at, DEFAULT_LIMITS_MS['list_dwell'])    # LOAD GAME 클릭 뒤 45초도 넘겨 로딩을 봤다
+
+    def test_without_any_down_the_old_p3_limit_still_applies(self):
+        # 대상 줄 y가 계속 흔들려 안정이 안 되면 down은 한 번도 나가지 않는다 -> 얹히는 시간이 0이라 40초 근처에서 끝나야 한다
+        def jitter(steps, run, kw):
+            run.j = getattr(run, 'j', 0) + (1 if steps.wants(run.t) else 0)
+            return {**kw, 'rows': [row(y=0.40 if run.j % 2 else 0.45)]}
+        r = Run(spec=make_spec(max_down=30), script=script_with(p3=jitter), step_ms=self.SLOW_MS)
+        res = self.drive(r)
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'row_unstable', 'p3'))
+        self.assertEqual(r.keys(), [])
+        self.assertEqual(res.counts['down'], 0)
+        spent = r.t - self.p3_at
+        self.assertGreater(spent, DEFAULT_LIMITS_MS['p3'])
+        self.assertLessEqual(spent, DEFAULT_LIMITS_MS['p3'] + self.SLOW_MS)
+
+
+class ScrollSafetyLoopTest(unittest.TestCase):
+    """루프(run_load_save + FakeGame) 수준: 실제 입력 통로·클릭 직전 재확인과 함께 같은 안전을 본다."""
+
+    @staticmethod
+    def taps(h):
+        return [i.key for i in h.game.sent if i.kind == 'tap']
+
+    # ---- (가)
+
+    def test_game_leaving_the_list_on_a_down_ends_with_no_more_input(self):
+        for after in ({'after_state': 'gameplay'}, {'after_state': 'pause_menu'}, {'after_title': 'SAVE GAME'}):
+            with self.subTest(after=after):
+                game = DriftingGame([], rows=make_rows(target_index=8), **after)
+                h = Harness(spec=make_spec(max_down=30), game=game)
+                res = h.run()
+                reason = 'title_mismatch' if 'after_title' in after else 'unexpected_state'
+                self.assertEqual((res.result, res.reason, res.phase), ('failed', reason, 'p3'))
+                self.assertEqual(self.taps(h), ['mouse_left', 'down'])     # 메뉴 칸 클릭 하나와 down 하나, 그 뒤는 없다
+                self.assertEqual(game.sent[-1].key, 'down')
+                self.assertEqual(res.counts, {'mouse_left': 1, 'down': 1, 'point': 2, 'move': 4, 'escape': 0})
+                self.assertEqual(game.released, 1)
+
+    # ---- (나) 클릭 직전 재읽기 불일치
+
+    def test_text_recheck_mismatch_after_a_scroll_blocks_the_row_click(self):
+        class ShiftsAtRecheck(ReaderAdapter):
+            def row_recheck(self, image, y, name, when):
+                self.game.offset += 1                          # 강조 확인 뒤 클릭 직전 사이 목록이 한 줄 더 밀렸다
+                return super().row_recheck(image, y, name, when)
+        game = FakeGame([], rows=make_rows(target_index=8), scroll=True)
+        h = Harness(spec=make_spec(max_down=10), game=game)
+        h.reader = ShiftsAtRecheck(game)
+        res = h.run()
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'pre_click_mismatch', 'p5'))
+        self.assertEqual(res.blocked_click, 'row')
+        self.assertEqual(res.read['pre_click']['why'], 'row_text_mismatch')
+        self.assertEqual(res.read['pre_click']['read'][0]['name'], 'AutoSave-9')   # 그 자리에는 다른 줄이 와 있다
+        self.assertEqual(self.taps(h), ['mouse_left', 'down', 'down', 'down'])     # 행 클릭 0
+        self.assertEqual(res.counts['mouse_left'], 1)
+        self.assertEqual(res.counts['down'], 3)
+        self.assertEqual(res.counts['escape'], 0)
+        self.assertEqual(game.state, 'load_list')
+        self.assertEqual(game.released, 1)
+        blocked = [d for k, d in h.emitted if k == 'load_save_step' and d['action'] == 'pre_click_blocked']
+        self.assertEqual(len(blocked), 1)
+
+    def test_highlight_gone_in_the_fresh_frame_after_a_scroll_blocks_the_row_click(self):
+        class Gone(ReaderAdapter):
+            def row_light(self, image, y):
+                return False                                   # 클릭 직전 새 프레임에서는 그 줄이 강조가 아니다
+        game = FakeGame([], rows=make_rows(target_index=8), scroll=True)
+        h = Harness(spec=make_spec(max_down=10), game=game)
+        h.reader = Gone(game)
+        res = h.run()
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'pre_click_mismatch', 'p5'))
+        self.assertEqual((res.blocked_click, res.read['pre_click']['why']), ('row', 'highlight'))
+        self.assertEqual(self.taps(h), ['mouse_left', 'down', 'down', 'down'])
+        self.assertEqual(res.counts['mouse_left'], 1)
+
+    # ---- (다)
+
+    def test_thirty_downs_through_the_loop_then_row_not_found(self):
+        game = FakeGame([], rows=make_rows(target_index=99, n=45), scroll=True)
+        h = Harness(spec=make_spec(max_down=30), game=game)
+        res = h.run()
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'row_not_found', 'p3'))
+        self.assertEqual(self.taps(h), ['mouse_left'] + ['down'] * 30)       # 클릭은 메뉴 칸 하나, down 정확히 30회, escape 0
+        self.assertEqual(res.counts, {'mouse_left': 1, 'down': 30, 'point': 2, 'move': 4, 'escape': 0})
+        self.assertEqual((game.sent[-1].kind, game.sent[-1].key), ('tap', 'down'))   # 마지막 down 뒤 point·클릭·esc 없음
+        self.assertEqual(game.offset, 30)
+        self.assertEqual(game.state, 'load_list')              # 눌러서 빠져나오지 않는다
+        self.assertEqual(game.released, 1)
+        downs = [d for k, d in h.emitted if k == 'load_save_step' and d['action'] == 'down']
+        self.assertEqual([d['detail']['n'] for d in downs], list(range(1, 31)))
+        self.assertEqual(h.emitted[-1][1]['reason'], 'row_not_found')
+
+    # ---- (라)
+
+    def test_keyboard_selection_highlight_stays_on_another_row_so_no_row_click_goes_out(self):
+        game = KeyboardSelectGame([], hover_takes_over=False, rows=make_rows(target_index=8))
+        h = Harness(spec=make_spec(max_down=10), game=game)
+        res = h.run()
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'row_not_highlighted', 'p4'))
+        self.assertEqual(self.taps(h), ['mouse_left', 'down', 'down', 'down'])     # 행 클릭 0
+        self.assertEqual(res.counts, {'mouse_left': 1, 'down': 3, 'point': 4, 'move': 8, 'escape': 0})
+        self.assertEqual(game.state, 'load_list')
+        self.assertEqual(game.released, 1)
+
+    def test_hover_taking_over_the_highlight_from_the_keyboard_selection_clicks_the_target_row(self):
+        game = KeyboardSelectGame([], hover_takes_over=True, rows=make_rows(target_index=8))
+        h = Harness(spec=make_spec(max_down=10), game=game)
+        res = h.run()
+        self.assertEqual((res.result, res.reason), ('loaded', 'loading_seen'))
+        self.assertEqual(self.taps(h), ['mouse_left', 'down', 'down', 'down', 'mouse_left'])
+        self.assertEqual(game.state, 'loading')
+
+
+class DriftingGame(FakeGame):
+    """down을 누르면 화면이 바뀌는 가짜 게임: after_state면 그 상태로 나가고, after_title이면 목록 제목이 그 글자로 읽힌다."""
+
+    def __init__(self, trace, after_state=None, after_title=None, **kw):
+        super().__init__(trace, scroll=True, **kw)
+        self.after_state, self.after_title = after_state, after_title
+
+    def send(self, intent):
+        out = super().send(intent)
+        if intent.kind == 'tap' and intent.key == 'down' and self.after_state is not None:
+            self.state = self.after_state
+        return out
+
+    def title(self, image):
+        if self.after_title is not None and self.offset >= 1:
+            return self.after_title
+        return super().title(image)
+
+
+class KeyboardSelectGame(FakeGame):
+    """down을 누르면 보이는 첫 줄이 키보드 선택(강조)이 된다. hover_takes_over면 마우스 호버(point·move)가 그 강조를 넘겨받고,
+    아니면 키보드 선택 강조가 호버와 무관하게 첫 줄에 남는다."""
+
+    def __init__(self, trace, hover_takes_over, **kw):
+        super().__init__(trace, scroll=True, **kw)
+        self.takes_over = hover_takes_over
+        self.kb = None
+
+    def send(self, intent):
+        out = super().send(intent)
+        if intent.kind == 'tap' and intent.key == 'down':
+            self.kb = 0
+        elif intent.kind in ('point', 'move') and self.takes_over:
+            self.kb = None
+        return out
+
+    def _hl(self):
+        if self.kb is not None:
+            vis = self.visible()
+            return vis[self.kb] if vis else None
+        return super()._hl()
+
+
 if __name__ == '__main__':
     unittest.main()

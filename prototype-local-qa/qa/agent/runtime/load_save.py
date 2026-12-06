@@ -47,7 +47,9 @@ _MAX_POINT_DEFAULT = 6
 _MAX_MOVE_DEFAULT = 16
 _SCROLL_STUCK_LIMIT = 3
 _READ_ROWS_KEEP = 12
-_PER_DOWN_TOTAL_MS = 800
+# down 한 번(입력·정착 대기·안정 표본 3개 읽기)에 실제로 드는 시간 몫. total·p3·list_dwell 한도 모두에 down 수만큼 얹는다
+# (U3e: total만 늘리면 먼저 걸리는 p3 40초·list_dwell 45초가 30회 내려가기 전에 끝내거나, 찾은 뒤 로딩을 기다리다 거짓 실패를 낸다)
+_PER_DOWN_TOTAL_MS = 2000
 
 LIST_STATE = 'load_list'
 
@@ -359,13 +361,14 @@ class LoadSaveSteps:
                 return self._end('stopped', _event_name(e), t)
         if self.phase == 'verify_escape':
             return self._verify_escape(obs)
-        if t - self.t0 > self.limits['total'] + _PER_DOWN_TOTAL_MS * self.counts['down']:
+        extra = _PER_DOWN_TOTAL_MS * self.counts['down']
+        if t - self.t0 > self.limits['total'] + extra:
             return self._end('failed', 'total_timeout', t)
         if obs.frame_age_ms > self.limits['frame_age']:
             return self._end('failed', 'frame_stale', t, {'frame_age_ms': obs.frame_age_ms})
-        if self._list_since is not None and t - self._list_since > self.limits['list_dwell']:
+        if self._list_since is not None and t - self._list_since > self.limits['list_dwell'] + extra:
             return self._end('failed', 'list_dwell_timeout', t)
-        if t - self._phase_start > self.limits[self.phase]:
+        if t - self._phase_start > self.limits[self.phase] + (extra if self.phase == 'p3' else 0):
             return self._end('failed', self._timeout_reason(), t)
         if not self._accept(obs):
             return [], None

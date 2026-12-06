@@ -129,7 +129,7 @@ class L3CardTest(unittest.TestCase):
                 mh = spec['menu_highlight']          # 메뉴 칸 호버 확인(노란색)은 필수: 없으면 사전 단계가 칸을 확인하지 못한다
                 self.assertTrue(all(lo <= hi for lo, hi in zip(mh['hsv_lo'], mh['hsv_hi'])))
                 self.assertTrue(0 < mh['min_frac'] <= 1)
-                self.assertEqual(spec['max_down'], 0, '사용자 답 전까지 0')
+                self.assertEqual(spec['max_down'], 30, '사용자 12-07 허용: load_list 안·사전 단계 안의 down만, 30회 상한')
                 # U3b 안전 강화 키: 클릭 직전 재확인·표본 나이·칸 위치·해상도·성공 판정이 카드에 있어야 한다
                 self.assertTrue(0 < spec['limits_ms']['sample_age'] <= 1000, '표본 나이 상한이 길면 낡은 프레임으로 클릭한다')
                 self.assertTrue(0 < spec['entry_y_tol'] <= 0.03)

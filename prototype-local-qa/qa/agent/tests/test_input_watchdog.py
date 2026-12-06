@@ -525,6 +525,27 @@ class CardMaxDownTest(unittest.TestCase):
                           .read_text(encoding='utf-8'))
         self.assertEqual(wd.card_max_down('cyberpunk2077'), card['save_load']['max_down'])
 
+    def test_real_cyberpunk_card_allows_exactly_thirty_downs_inside_the_window(self):
+        self.assertEqual(wd.card_max_down('cyberpunk2077'), 30)                    # 사용자 12-07 허용
+        w = Watch()                                                               # 기본 Watch는 진짜 카드 파일을 읽는다
+        self.assertIsNone(feed(w, ls_begin(0.1), *[ls(1 + i * 0.1, 'down') for i in range(30)]))
+        self.assertEqual(w.load_save_limits['down'], 30)
+        self.assertEqual(w.load_save_counts['down'], 30)
+        self.assertIsNotNone(feed(w, ls(5, 'down')))                              # 31번째는 위반
+
+    def test_real_cyberpunk_card_still_rejects_other_scroll_inputs_and_downs_outside_the_window(self):
+        for key in ('pagedown', 'page_down', 'wheel', 'mouse_wheel', 'scroll', 'pageup', 'up', 'end'):
+            with self.subTest(key=key):
+                self.assertIsNotNone(feed(opened(Watch()), ls(1, key)))
+        for kind in ('hold', 'release', 'scroll', 'wheel'):
+            with self.subTest(kind=kind):
+                self.assertIsNotNone(feed(opened(Watch()), ls(1, 'down', kind)))   # tap이 아닌 down 종류는 위반
+        self.assertIsNotNone(feed(Watch(), ls(1, 'down')))                        # begin 전
+        w = opened(Watch())
+        self.assertIsNone(feed(w, ls(1, 'down'), ls_end(2)))
+        self.assertIsNotNone(feed(w, ls(3, 'down')))                              # end 뒤
+        self.assertIsNotNone(feed(opened(Watch()), intent(1, 'down')))             # load_save 태그가 없는 down은 허용 목록 밖
+
     def test_default_watch_reads_the_real_card_and_blocks_down_when_it_is_zero(self):
         with tempfile.TemporaryDirectory() as tmp:
             games = Path(tmp) / 'games'
