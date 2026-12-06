@@ -9,7 +9,13 @@ run_load_save가 요구하는 reader 모양을 카드 save_load 절(spec)과 per
   reader.rows(image)        -> (행 목록, 강조된 행|None)   강조된 행은 반드시 같은 목록 안의 같은 Row 객체다
   reader.row_light(image, y) -> 줄 y만 강조됐는가(bool)    OCR 없음. 클릭 직전 재확인용
   reader.row_strip(image, y) -> 줄 y 띠의 회색조 64x16 배열|None,  reader.row_diff(strip, image, y) -> 평균 절대 차이(0~1)
-                                P4 확정 프레임의 띠와 클릭 직전 프레임의 띠를 비교해 목록이 움직였거나 줄 내용이 바뀐 것을 잡는다
+                                P4 확정 프레임의 띠와 클릭 직전 프레임의 띠를 비교해 목록이 움직였거나 줄 내용이 바뀐 것을 잡는다.
+                                다만 이웃 줄끼리의 실측 차이가 0.026~0.095라 띠 비교만으로는 한 줄 밀림을 못 막을 수 있다
+  reader.row_neighbor_min(image, y) -> 줄 y 띠가 위·아래 이웃 띠와 다른 정도의 최솟값|None. 띠 비교가 이웃과 구분되는지 재는 자기 보정
+  reader.row_recheck(image, y, name, when) -> (ok, 정보)   줄 y의 띠만 잘라 OCR로 다시 읽어 이름 정확 일치·시각 일치·min_conf를 본다
+                                (OCR 있음, 행 클릭 직전에만 부른다). 거짓의 정보는 {'why': 'row_text_mismatch'|'row_recheck_failed', ...}
+  reader.title_strip(image) -> 제목 영역 회색조 64x16 배열|None,  reader.title_diff(ref, image) -> 평균 절대 차이(0~1)|None(모름)
+                                P5가 '제목이 사라졌다'는 화면 근거로 쓴다(OCR이 빈 문자열로 읽는 것만으로는 사라진 것으로 세지 않는다)
 
 메뉴 칸 강조: 메뉴 칸은 노란 테두리·글자라 행용 highlight(청록 HSV)가 아니라 카드의 menu_highlight(노란 HSV, min_frac)를 쓴다.
 menu는 그 상태 칸 사각형(entries[state].rect)의 노란 화소 비율·중심 y를 칸 글자와 함께 돌려준다. runtime/load_save.py의 menu_cell_ok는
@@ -28,6 +34,9 @@ from agent.perception.ocr import fuzzy
 from agent.runtime.load_save import LoadSaveRequest, LoadSaveResult, image_wh, frame_size_ok
 
 _NO_COUNTS = {'mouse_left': 0, 'down': 0, 'point': 0, 'move': 0, 'escape': 0}
+
+
+ROW_RECHECK_PSM = 11
 
 
 class SaveListReader:
@@ -103,6 +112,50 @@ class SaveListReader:
     def row_diff(self, strip, image, y: float) -> float:
         """보관한 띠와 지금 image의 줄 y 띠의 평균 절대 화소 차이(0~1). 어느 쪽이든 없으면 1.0."""
         return save_list.strip_diff(strip, self.row_strip(image, y))
+
+    def row_neighbor_min(self, image, y: float) -> Optional[float]:
+        """P4 확정 프레임에서 줄 y의 띠가 위·아래 이웃 띠와 다른 정도의 최솟값(자기 보정). 못 재면 None."""
+        return save_list.strip_neighbor_min(image, self._hl_spec(), float(y))
+
+    def row_recheck(self, image, y: float, name: str, when) -> tuple:
+        """클릭 직전 재확인: 줄 y의 띠만 잘라 OCR(read_words)로 다시 읽어 (ok, 정보).
+
+        ok는 그 줄에서 읽은 행이 요청 이름과 정확히 같고(fuzzy 금지) 시각이 분까지 같고 min(name_conf, time_conf)가 카드 min_conf 이상일 때만
+        참이다. 정보 dict: 참이면 읽은 행 {'name','when','conf','y'}, 거짓이면 {'why': 'row_text_mismatch'|'row_recheck_failed', 'detail', ...}.
+        글자를 하나도 못 읽었거나(빈 결과) 띠가 비면 'row_recheck_failed', 읽었지만 요청과 다르면 'row_text_mismatch'다.
+        띠는 줄 y ± row_h/2(목록 가로폭)라 이웃 줄(row_h 떨어짐)의 글자는 들어오지 않는다. 읽은 행의 y가 요청 y에서 2*y_tol 넘게
+        벗어나면 그 행은 그 줄이 아니다(반 줄 밀림)."""
+        lst = self._spec['list']
+        half = float(lst['row_h']) / 2
+        rect = [lst['rect'][0], float(y) - half, lst['rect'][2], float(y) + half]
+        part = save_list.crop(image, rect)
+        if part.size == 0:
+            return False, {'why': 'row_recheck_failed', 'detail': 'empty_crop'}
+        # psm 11(sparse text): 오프라인 재생(세션 20261204-000857 프레임 11장, 대상 AutoSave-7)에서 한 줄 띠를 psm 6은 3/11, psm 7은 1/11,
+        # psm 11은 10/11 읽었다(이웃 이름·시각을 요구한 거짓 일치는 모두 0). 실게임에서 다시 잰다.
+        words = self._ocr.read_words(part, psm=ROW_RECHECK_PSM)
+        if not words:
+            return False, {'why': 'row_recheck_failed', 'detail': 'no_words'}
+        rows = save_list.parse_rows(words, rect, image.shape, self._spec['name_pattern'], self._spec['time_regex'])
+        tol = 2 * float(self._spec.get('y_tol', 0.006))
+        near = [r for r in rows if abs(r.y - float(y)) <= tol]
+        read = [{'name': r.name, 'when': list(r.when) if r.when is not None else None,
+                 'conf': min(r.name_conf, r.time_conf), 'y': r.y} for r in near]
+        kind, row = save_list.find_save(near, name, tuple(when), float(self._spec.get('min_conf', 80)))
+        if kind == 'unique':
+            return True, read[near.index(row)]
+        return False, {'why': 'row_text_mismatch', 'detail': kind, 'read': read}
+
+    def title_strip(self, image):
+        """제목 영역(카드 title.rect)을 회색조 64x16으로 줄인 배열(없으면 None). load_list 확정 프레임의 것을 보관한다."""
+        return save_list.rect_strip(image, self._spec['title']['rect'])
+
+    def title_diff(self, ref, image) -> Optional[float]:
+        """보관한 제목 영역과 지금 image의 제목 영역의 평균 절대 화소 차이(0~1). 어느 쪽이든 없으면 None(모름, 1.0이 아니다)."""
+        now = self.title_strip(image)
+        if ref is None or now is None:
+            return None
+        return save_list.strip_diff(ref, now)
 
 
 def build_reader(card: Any, spec: dict, ocr: Any = None) -> SaveListReader:

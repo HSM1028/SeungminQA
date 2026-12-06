@@ -1959,6 +1959,9 @@ def _check_save_load(spec: Any, states: Any, out: list[str]) -> None:
     rdm = spec.get('row_diff_max')
     if not _num(rdm) or not 0 < rdm <= 0.3:
         out.append(f'{w}.row_diff_max: 0 초과 0.3 이하 숫자여야 함(필수, 행 클릭 직전 줄 띠의 평균 절대 화소 차이 상한 0~1)')
+    tdm = spec.get('title_diff_min')
+    if not _num(tdm) or not 0 < tdm <= 0.5:
+        out.append(f'{w}.title_diff_min: 0 초과 0.5 이하 숫자여야 함(필수, 성공 판정에서 제목이 사라졌다고 보는 제목 영역 평균 절대 화소 차이 하한 0~1)')
     nbr = spec.get('neighbor_rects')
     if not isinstance(nbr, dict):
         out.append(f'{w}.neighbor_rects: 객체여야 함(필수, 상태별 이웃(위·아래) 칸 사각형 목록)')
@@ -1972,6 +1975,12 @@ def _check_save_load(spec: Any, states: Any, out: list[str]) -> None:
             own = entries[name].get('rect') if isinstance(entries[name], dict) else None
             if _rect(own) and any(own[0] < r[2] and r[0] < own[2] and own[1] < r[3] and r[1] < own[3] for r in rects):
                 out.append(f'{wn}: 칸 자신의 rect와 겹치면 안 됨(이웃 칸만 가리켜야 함)')
+            pt = entries[name].get('point') if isinstance(entries[name], dict) else None
+            if _num(eyt) and isinstance(pt, list) and len(pt) == 2 and _num(pt[1]):
+                pitch = min(abs((r[1] + r[3]) / 2 - pt[1]) for r in rects)      # point.y와 이웃 칸 중심 사이 최소 거리(칸 간격)
+                if eyt >= pitch / 4:
+                    out.append(f'{w}.entry_y_tol: {name}의 칸 간격({pitch:.4f})의 1/4({pitch / 4:.4f}) 미만이어야 함'
+                               '(그 이상이면 반 칸 밀린 강조도 통과한다)')
         for name in nbr:
             if not isinstance(entries, dict) or name not in entries:
                 out.append(f'{w}.neighbor_rects.{name}: entries에 없는 상태')

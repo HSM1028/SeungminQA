@@ -594,7 +594,8 @@ def _load_save_after(events: list) -> Optional[int]:
 
 def _load_save_block(opt: 'SessionOptions', req: Any, result: Any, events: list, watch_reason: Optional[str]) -> dict:
     """summary.load_save. result가 None이면 사전 단계가 결과를 못 낸 것(중단·예외).
-    loaded면 after에 load_save_end 뒤 첫 gameplay까지 ms(못 정했으면 None)와 reached_gameplay(그 gameplay 확정이 있었는가)를 함께 남긴다."""
+    loaded면 after에 load_save_end 뒤 첫 gameplay까지 ms(못 정했으면 None)와 reached_gameplay(그 gameplay 확정이 있었는가)를 함께 남긴다.
+    result.blocked_click이 있으면(클릭 직전 재확인이 막은 menu|row) blocked_before_click=True와 blocked_click을 남기고, 없으면(None) 두 키 모두 넣지 않는다."""
     block: dict = {'name': req.name, 'time': opt.load_save_time, 'when': list(req.when),
                    'verify_only': req.verify_only, 'dry_input': opt.dry_input}
     if result is None:
@@ -605,6 +606,9 @@ def _load_save_block(opt: 'SessionOptions', req: Any, result: Any, events: list,
     if result.result == 'loaded':
         block['after'] = _load_save_after(events)
         block['reached_gameplay'] = block['after'] is not None
+    blocked_click = getattr(result, 'blocked_click', None)
+    if blocked_click is not None:                     # 클릭 직전 재확인이 막았다: 클릭은 나가지 않았다(counts.mouse_left에 안 센다)
+        block.update(blocked_before_click=True, blocked_click=blocked_click)
     if watch_reason:
         block['watch_reason'] = watch_reason          # 감시 스레드가 먼저 정한 끝 사유(창 소실·최소화·멈춤 등)
     return block

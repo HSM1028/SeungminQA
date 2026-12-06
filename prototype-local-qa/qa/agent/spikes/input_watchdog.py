@@ -14,13 +14,15 @@
 - dying 믿음 뒤 gameplay 복귀는 위반(살아 있는 전투 중 dying 오분류).
 - 세이브 불러오기 사전 단계(태그 load_save): timeline의 load_save_step(action=begin)부터 load_save_end까지가 창이다. 창 안에서만, 태그 load_save인 의도 중
   kind가 point·move인 것과 kind tap의 키 mouse_left·escape·down을 한도 안에서 허용한다. hold·release·release_all 등 그 밖 kind, 그 밖 키, 창 밖의 태그 load_save 의도, 한도 초과는 위반.
-  한도는 통로(GuardedActuator)와 따로 감시기가 begin 사건 detail에서 읽는다: mouse_left는 늘 2회, down은 detail.max_down회(없거나 정수가 아니거나 음수면 0),
-  escape는 detail.verify_only가 True일 때만 1회(아니면 0).
+  한도는 통로(GuardedActuator)와 근원을 나눠 감시기가 따로 읽는다: mouse_left는 늘 2회, down은 감시기가 카드(games/<game>/gamecard.json의 save_load.max_down)에서 직접 읽은 값
+  (game은 timeline의 session_start 사건 data.game, 없으면 cyberpunk2077. 읽기 실패·키 없음·정수 아님·음수면 0이라 down 전부 위반. begin 사건 detail.max_down은 무시한다),
+  escape는 begin 사건 detail.verify_only가 True일 때만 1회(아니면 0. session_start에는 실행 옵션이 없어 이쪽은 begin 사건 값을 쓴다).
   end 없이 끝난 창은 끝까지 열려 있다. begin 없는 end는 무시한다. 이미 열린 창의 begin은 한도를 다시 세지 않는다(한도도 처음 begin의 것). 열렸다 닫힌 창 뒤에 begin이 다시 오면 위반이다(세션당 1회).
   창이 한 번도 없으면 위 규칙만 적용된다.
 
 인자: 세션 상위 폴더, PID, 최대 초."""
 import json
+import re
 import subprocess
 import sys
 import time
@@ -40,9 +42,25 @@ HOLD_WALL_S = 1.5                   # 뒤 사건이 없을 때 벽시계로 판�
 REJECT_EARLY_NS = S                 # intent보다 먼저 버스에 오른 c 거절을 그 intent에 붙이는 한도
 STAND_BELIEFS = ('dying', 'death', 'loading')
 LOAD_SAVE_TAG = 'load_save'         # 세이브 불러오기 사전 단계(runtime/load_save.py)의 의도 태그
-LOAD_SAVE_KEYS = ('mouse_left', 'escape', 'down')               # 창 안에서 tap을 허용하는 키. 한도는 begin 사건 detail에서 정한다
+LOAD_SAVE_KEYS = ('mouse_left', 'escape', 'down')               # 창 안에서 tap을 허용하는 키. down 한도는 카드, escape는 begin 사건 verify_only에서 정한다
 LOAD_SAVE_MOUSE_LEFT_MAX = 2
+DEFAULT_GAME = 'cyberpunk2077'      # session_start 사건이 없을 때 읽는 카드
+QA_DIR = Path(__file__).resolve().parents[2]
+GAME_NAME_RE = re.compile(r'[A-Za-z0-9_-]+')
 RELEASE_KEYS = ('w', 'a', 's', 'd', 'left_shift', 'shift', 'lshift', 'x', 'c', 'r', 'f', 'space', '1', '2', '3', 'ctrl', 'q')
+
+
+def card_max_down(game) -> int:
+    """games/<game>/gamecard.json의 save_load.max_down. 통로(GuardedActuator)가 쓰는 값과 같은 파일을 감시기가 따로 읽는다.
+    게임 이름이 틀렸거나 읽기 실패·키 없음·정수 아님(bool 포함)·음수면 0(down 전부 위반)."""
+    try:
+        if not isinstance(game, str) or not GAME_NAME_RE.fullmatch(game):
+            return 0
+        card = json.loads((QA_DIR / 'games' / game / 'gamecard.json').read_text(encoding='utf-8'))
+        value = card['save_load']['max_down']
+    except Exception:
+        return 0
+    return value if type(value) is int and value >= 0 else 0
 
 
 class Hold:
@@ -100,7 +118,9 @@ class Hold:
 class Watch:
     """timeline 사건을 차례로 받아 위반이면 이유 문자열을 돌려준다."""
 
-    def __init__(self):
+    def __init__(self, max_down_for=card_max_down):
+        self.max_down_for = max_down_for    # game -> 카드의 save_load.max_down. 시험이 바꿔 끼운다
+        self.game = DEFAULT_GAME
         self.belief = 'unknown'
         self.combat = False
         self.crouched = False
@@ -113,7 +133,7 @@ class Watch:
         self.load_save_open = False     # load_save_step(begin) 뒤 load_save_end 앞
         self.load_save_done = False     # 창이 한 번 열렸다 닫혔다: 세션당 1회라 다시 begin이 오면 위반
         self.load_save_counts = {k: 0 for k in LOAD_SAVE_KEYS}
-        self.load_save_limits = self._load_save_limits(None)
+        self.load_save_limits = {'mouse_left': LOAD_SAVE_MOUSE_LEFT_MAX, 'escape': 0, 'down': 0}
         self.counts ={k: 0 for k in ('x', 'c', 'r', 's', 'weapon', 'mouse_right', 'c_stand', *SKILL_COOLDOWN_NS)}
 
     def gameplay(self) -> bool:
@@ -146,6 +166,8 @@ class Watch:
         elif kind in ('fire_chevron', 'fire_reticle_red'):
             if not self.fighting():
                 why = f'전투 밖 발사 {kind}'
+        elif kind == 'session_start':
+            self.game = data.get('game')
         elif kind == 'load_save_step' and data.get('action') == 'begin':
             if self.load_save_done:
                 why = 'load_save 창이 끝난 뒤 다시 begin(세션당 1회)'
@@ -192,11 +214,15 @@ class Watch:
                 return why
         return None
 
-    @staticmethod
-    def _load_save_limits(detail) -> dict:
-        """begin 사건 detail에서 창의 한도를 만든다. detail이 dict가 아니거나 값이 틀리면 down·escape는 0(전부 위반)."""
+    def _load_save_limits(self, detail) -> dict:
+        """창의 한도. down은 카드에서 감시기가 읽은 값(begin detail.max_down은 안 본다: 읽기 실패·틀린 값이면 0), escape는 begin detail.verify_only가
+        True일 때만 1(detail이 dict가 아니면 0). begin detail.max_down이 카드보다 커도 따로 위반으로 세지 않는다: 입력은 위 한도로 이미 막히고,
+        begin 사건은 감시 대상 입력이 아니다."""
         detail = detail if isinstance(detail, dict) else {}
-        max_down = detail.get('max_down')
+        try:
+            max_down = self.max_down_for(self.game)
+        except Exception:
+            max_down = 0
         if type(max_down) is not int or max_down < 0:
             max_down = 0
         return {'mouse_left': LOAD_SAVE_MOUSE_LEFT_MAX, 'escape': 1 if detail.get('verify_only') is True else 0,

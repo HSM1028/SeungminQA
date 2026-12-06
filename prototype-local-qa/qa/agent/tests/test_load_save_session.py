@@ -190,6 +190,20 @@ class FakeReader:
     def row_diff(self, strip, image, y):
         return 0.0
 
+    def row_neighbor_min(self, image, y):    # 띠 비교가 이웃 줄을 구분한다고 본다
+        return 1.0
+
+    def row_recheck(self, image, y, name, when):      # 클릭 직전 한 줄 OCR 재확인: 대상 그대로
+        return True, {'name': name}
+
+    def title_strip(self, image):
+        return 'T'
+
+    def title_diff(self, ref, image):         # 제목 영역은 load_list일 때만 그려져 있다
+        if ref is None:
+            return None
+        return 0.0 if self.game is None or self.game.state == 'load_list' else 1.0
+
 
 class FakeAgent:
     """Agent 대역. run이 불린 횟수를 세고 믿음 하나를 낸다: 기본은 gameplay, reaches_gameplay가 False면 loading에 머문다."""
@@ -213,7 +227,7 @@ class FakeAgent:
 
 class SessionCase(unittest.TestCase):
     def run_fake(self, start='pause_menu', found=True, f8_after_clicks=None, frames=True, argv=None,
-                 agent_reaches_gameplay=True, **opt):
+                 agent_reaches_gameplay=True, reader_cls=FakeReader, **opt):
         """run_session(argv가 있으면 CLI main)을 가짜로 돌린다. SimpleNamespace(summary, events, kinds, game, ...)를 돌려준다."""
         game = FakeGame(start, f8_after_clicks)
         spec = fast_spec()                                    # 패치 전에 진짜 카드에서 읽는다
@@ -239,7 +253,7 @@ class SessionCase(unittest.TestCase):
             win = enter(mock.patch('agent.harness.winapi.RealWinBackend'))
             enter(mock.patch('agent.perception.classifier.build_classifier', return_value=FakeClassifier(game)))
             build_reader = enter(mock.patch('agent.runtime.load_save_reader.build_reader',
-                                            return_value=FakeReader(found, spec, game)))
+                                            return_value=reader_cls(found, spec, game)))
             enter(mock.patch.object(GameCard, 'save_load', lambda self: copy.deepcopy(spec)))
             enter(mock.patch.dict(sys.modules, {'agent.report': None}))
             code = None
@@ -402,6 +416,81 @@ class FailedTest(SessionCase):
         self.assertEqual((block['result'], block['reason']), ('failed', 'frame_stale'))
         self.assertEqual(r.game.intents, [])
         self.assertEqual(r.game.agent_runs, 0)
+
+
+class MenuBlockedReader(FakeReader):
+    """읽기(menu)는 칸을 확인하지만 클릭 직전 가벼운 재확인(menu_light)에서는 강조가 사라진 화면."""
+
+    def menu_light(self, image, state):
+        return 0.0, self._cell_y(state), 0.0
+
+
+class RowBlockedReader(FakeReader):
+    """행 읽기는 확인되지만 클릭 직전 재확인에서는 그 줄만 강조된 것이 아니고(row_light) 줄 띠도 보관한 것과 아주 다른(row_diff 1.0) 화면."""
+
+    def row_light(self, image, y):
+        return False
+
+    def row_diff(self, strip, image, y):
+        return 1.0
+
+
+class BlockedBeforeClickTest(SessionCase):
+    """클릭 직전 재확인(pre_click_mismatch)이 막은 실행은 summary.load_save에 blocked_before_click·blocked_click이 남는다.
+    LoadSaveResult.blocked_click은 runtime/load_save.py(다른 worker)가 채우는 필드라 이 시험은 그 구현에 기댄다."""
+
+    def test_menu_click_blocked(self):
+        r = self.run_fake(reader_cls=MenuBlockedReader, load_save=NAME, load_save_time=TIME)
+        block = r.summary['load_save']
+        self.assertEqual((block['result'], block['reason']), ('failed', 'pre_click_mismatch'))
+        self.assertIs(block['blocked_before_click'], True)
+        self.assertEqual(block['blocked_click'], 'menu')
+        self.assertEqual(block['counts']['mouse_left'], 0)         # 클릭은 나가지 않았다
+        self.assertEqual(r.game.count('mouse_left'), 0)
+        self.assertEqual(r.summary['end_reason'], 'load_save_failed')
+        self.assertEqual(r.game.agent_runs, 0)
+
+    def test_row_click_blocked(self):
+        r = self.run_fake(reader_cls=RowBlockedReader, load_save=NAME, load_save_time=TIME)
+        block = r.summary['load_save']
+        self.assertEqual((block['result'], block['reason']), ('failed', 'pre_click_mismatch'))
+        self.assertIs(block['blocked_before_click'], True)
+        self.assertEqual(block['blocked_click'], 'row')
+        self.assertEqual(block['counts']['mouse_left'], 1)         # 메뉴 칸 클릭만 나갔고 행 클릭은 막혔다
+        self.assertEqual(r.game.count('mouse_left'), 1)
+
+    def test_other_failures_and_success_have_neither_key(self):
+        for r in (self.run_fake(load_save=NAME, load_save_time=TIME),                       # loaded
+                  self.run_fake(start='gameplay', load_save=NAME, load_save_time=TIME),     # start_state_not_allowed
+                  self.run_fake(found=False, load_save=NAME, load_save_time=TIME),          # row_not_found
+                  self.run_fake(load_save=NAME, load_save_time=TIME, load_save_verify_only=True)):   # verified
+            block = r.summary['load_save']
+            self.assertNotIn('blocked_before_click', block, block['reason'])
+            self.assertNotIn('blocked_click', block, block['reason'])
+
+    def test_block_keys_follow_result_blocked_click(self):
+        opt = SimpleNamespace(load_save_time=TIME, dry_input=False)
+        req = SimpleNamespace(name=NAME, when=(2026, 12, 6, 14, 5), verify_only=False)
+
+        def result(**extra):
+            fields = dict(result='failed', reason='pre_click_mismatch', phase='p1', start_state='pause_menu', matched=None,
+                          counts={}, read={}, elapsed_ms=1)
+            fields.update(extra)
+            return SimpleNamespace(**fields)
+
+        for what in ('menu', 'row'):
+            block = sess._load_save_block(opt, req, result(blocked_click=what), [], None)
+            self.assertIs(block['blocked_before_click'], True)
+            self.assertEqual(block['blocked_click'], what)
+        for res in (result(blocked_click=None), result(),                                  # 필드가 없는 결과도 키 없음
+                    result(result='loaded', reason='loading_seen', blocked_click=None),
+                    result(result='stopped', reason='stop', blocked_click=None)):
+            block = sess._load_save_block(opt, req, res, [], None)
+            self.assertNotIn('blocked_before_click', block)
+            self.assertNotIn('blocked_click', block)
+        block = sess._load_save_block(opt, req, None, [], None)                           # 결과 없음(중단·예외)
+        self.assertEqual(block['reason'], 'no_result')
+        self.assertNotIn('blocked_click', block)
 
 
 class StoppedTest(SessionCase):

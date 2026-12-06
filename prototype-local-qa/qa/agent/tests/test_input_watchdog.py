@@ -1,8 +1,11 @@
 import json
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from agent.contracts import EVENT_DATA, EVENT_KINDS
+from agent.spikes import input_watchdog as wd
 from agent.spikes.input_watchdog import GAMEPLAY_BELIEFS, Watch
 
 
@@ -324,7 +327,7 @@ class HolocallTest(unittest.TestCase):
 
 
 def ls_begin(sec, detail=None):
-    """detail을 안 주면 넉넉한 창(max_down 30, verify_only 참). detail=''처럼 dict가 아닌 값도 그대로 보낸다."""
+    """detail을 안 주면 {'max_down': 30, 'verify_only': True}. 감시기는 max_down을 무시하고 카드 값을 쓴다. detail=''처럼 dict가 아닌 값도 그대로 보낸다."""
     return ev(sec, 'load_save_step', phase='P0', action='begin',
               detail={'max_down': 30, 'verify_only': True} if detail is None else detail)
 
@@ -341,8 +344,13 @@ def ls_point(sec, kind='point'):
     return ev(sec, 'intent', kind=kind, key=None, x=0.13, y=0.5, dx=0, dy=0, ms=0, tag='load_save')
 
 
-def opened(watch=None, detail=None):
-    w = watch or Watch()
+def card_watch(card_down=30):
+    """카드의 save_load.max_down을 card_down으로 바꿔 끼운 감시기(진짜 카드 파일을 읽지 않는다)."""
+    return Watch(max_down_for=lambda game: card_down)
+
+
+def opened(watch=None, detail=None, card_down=30):
+    w = watch or card_watch(card_down)
     assert feed(w, ls_begin(0.1, detail)) is None
     return w
 
@@ -419,18 +427,43 @@ class LoadSaveWindowTest(unittest.TestCase):
         self.assertIsNone(feed(opened(), ls(1, 'mouse_left'), ls(2, 'mouse_left'), ls(3, 'escape'), ls(4, 'down')))
         self.assertIsNotNone(feed(opened(), ls(1, 'mouse_left'), ls(2, 'mouse_left'), ls(3, 'mouse_left')))
 
-    def test_down_limit_comes_from_the_begin_detail(self):
-        w = opened(detail={'max_down': 0, 'verify_only': False})
-        self.assertIsNotNone(feed(w, ls(1, 'down')))
-        w = opened(detail={'max_down': 3, 'verify_only': False})
-        self.assertIsNone(feed(w, ls(1, 'down'), ls(1.1, 'down'), ls(1.2, 'down')))
+    def test_down_limit_comes_from_the_card_not_the_begin_detail(self):
+        w = opened(detail={'max_down': 30, 'verify_only': False}, card_down=0)
+        self.assertIsNotNone(feed(w, ls(1, 'down')))                              # 카드 0이면 begin이 30이라 해도 위반
+        w = opened(detail={'max_down': 0, 'verify_only': False}, card_down=3)
+        self.assertIsNone(feed(w, ls(1, 'down'), ls(1.1, 'down'), ls(1.2, 'down')))   # begin이 0이라 해도 카드 3이면 3회
         self.assertIsNotNone(feed(w, ls(1.3, 'down')))
         self.assertEqual(w.load_save_limits['down'], 3)
+        w = opened(detail={'max_down': 100, 'verify_only': False}, card_down=3)   # begin이 카드보다 커도 한도는 카드
+        self.assertIsNone(feed(w, ls(1, 'down'), ls(1.1, 'down'), ls(1.2, 'down')))
+        self.assertIsNotNone(feed(w, ls(1.3, 'down')))
 
-    def test_bad_max_down_counts_as_zero(self):
-        for detail in ({'verify_only': True}, {'max_down': '3'}, {'max_down': 3.0}, {'max_down': None},
-                       {'max_down': True}, {'max_down': -1}, '', [], {}):
-            self.assertIsNotNone(feed(opened(detail=detail), ls(1, 'down')), detail)
+    def test_begin_detail_max_down_is_ignored_even_when_malformed_or_missing(self):
+        for detail in ({'verify_only': True}, {'max_down': '3'}, {'max_down': None}, {'max_down': -1}, '', [], {}):
+            self.assertIsNone(feed(opened(detail=detail, card_down=2), ls(1, 'down'), ls(1.1, 'down')), detail)
+            self.assertIsNotNone(feed(opened(detail=detail, card_down=0), ls(1, 'down')), detail)
+
+    def test_bad_card_value_counts_as_zero(self):
+        for value in ('3', 3.0, None, True, -1, [], {}):
+            self.assertIsNotNone(feed(opened(card_down=value), ls(1, 'down')), value)
+
+    def test_card_read_failure_blocks_down(self):
+        def broken(game):
+            raise OSError('카드를 못 읽음')
+        self.assertIsNotNone(feed(opened(Watch(max_down_for=broken)), ls(1, 'down')))
+        self.assertIsNone(feed(opened(Watch(max_down_for=broken)), ls(1, 'mouse_left')))      # 클릭은 그대로
+
+    def test_card_is_chosen_by_session_start_game_and_defaults_to_cyberpunk(self):
+        asked = []
+        w = Watch(max_down_for=lambda game: asked.append(game) or 1)
+        self.assertIsNone(feed(w, ev(0, 'session_start', game='arena', input='os', started_utc='x'), ls_begin(1)))
+        self.assertEqual(asked, ['arena'])
+        w = Watch(max_down_for=lambda game: asked.append(game) or 1)
+        feed(w, ls_begin(1))
+        self.assertEqual(asked[-1], 'cyberpunk2077')
+        w = Watch(max_down_for=lambda game: asked.append(game) or 1)
+        feed(w, ev(0, 'session_start', input='os', started_utc='x'), ls_begin(1))      # game이 없으면 카드를 못 정한다
+        self.assertIsNone(asked[-1])
 
     def test_escape_only_when_verify_only(self):
         w = opened(detail={'max_down': 3, 'verify_only': True})
@@ -440,21 +473,69 @@ class LoadSaveWindowTest(unittest.TestCase):
                        {'max_down': 3, 'verify_only': 'true'}, '', [], {}):
             self.assertIsNotNone(feed(opened(detail=detail), ls(1, 'escape')), detail)
 
-    def test_begin_without_detail_blocks_down_and_escape_but_not_clicks(self):
-        w = Watch()
+    def test_begin_without_detail_blocks_escape_but_not_clicks_or_card_downs(self):
+        w = card_watch(2)
         self.assertIsNone(feed(w, ev(0.1, 'load_save_step', phase='P0', action='begin')))
-        self.assertIsNone(feed(w, ls_point(1), ls(2, 'mouse_left'), ls(3, 'mouse_left')))
+        self.assertIsNone(feed(w, ls_point(1), ls(2, 'mouse_left'), ls(3, 'mouse_left'), ls(3.5, 'down'), ls(3.6, 'down')))
         self.assertIsNotNone(feed(w, ls(4, 'mouse_left')))
-        for key in ('down', 'escape'):
-            w = Watch()
-            feed(w, ev(0.1, 'load_save_step', phase='P0', action='begin'))
-            self.assertIsNotNone(feed(w, ls(1, key)), key)
+        w = card_watch(2)
+        feed(w, ev(0.1, 'load_save_step', phase='P0', action='begin'))
+        self.assertIsNotNone(feed(w, ls(1, 'escape')))
+        self.assertIsNotNone(feed(Watch(max_down_for=lambda game: 0), ls_begin(0.1), ls(1, 'down')))
 
     def test_limits_follow_the_first_begin_of_an_open_window(self):
-        w = opened(detail={'max_down': 0, 'verify_only': False})
+        w = opened(detail={'max_down': 0, 'verify_only': False}, card_down=1)
         self.assertIsNone(feed(w, ls_begin(2, {'max_down': 30, 'verify_only': True})))
-        self.assertIsNotNone(feed(w, ls(3, 'down')))
-        self.assertIsNotNone(feed(w, ls(4, 'escape')))
+        self.assertIsNone(feed(w, ls(3, 'down')))
+        self.assertIsNotNone(feed(w, ls(3.1, 'down')))                            # 카드 한도 1
+        self.assertIsNotNone(feed(w, ls(4, 'escape')))                            # 처음 begin의 verify_only 거짓
+
+
+class CardMaxDownTest(unittest.TestCase):
+    """감시기가 카드 파일에서 직접 읽는 max_down. 읽기 실패·키 없음·정수 아님·음수는 0."""
+
+    def card(self, games_dir, game, text):
+        d = games_dir / game
+        d.mkdir(parents=True)
+        (d / 'gamecard.json').write_text(text, encoding='utf-8')
+
+    def test_reads_the_save_load_clause_and_falls_back_to_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            games = Path(tmp) / 'games'
+            self.card(games, 'g_ok', json.dumps({'save_load': {'max_down': 5}}))
+            self.card(games, 'g_zero', json.dumps({'save_load': {'max_down': 0}}))
+            self.card(games, 'g_nokey', json.dumps({'save_load': {}}))
+            self.card(games, 'g_noclause', json.dumps({'x': 1}))
+            self.card(games, 'g_null', json.dumps({'save_load': None}))
+            self.card(games, 'g_str', json.dumps({'save_load': {'max_down': '5'}}))
+            self.card(games, 'g_float', json.dumps({'save_load': {'max_down': 5.0}}))
+            self.card(games, 'g_bool', json.dumps({'save_load': {'max_down': True}}))
+            self.card(games, 'g_neg', json.dumps({'save_load': {'max_down': -2}}))
+            self.card(games, 'g_broken', '{not json')
+            with mock.patch.object(wd, 'QA_DIR', Path(tmp)):
+                self.assertEqual(wd.card_max_down('g_ok'), 5)
+                self.assertEqual(wd.card_max_down('g_zero'), 0)
+                for game in ('g_nokey', 'g_noclause', 'g_null', 'g_str', 'g_float', 'g_bool', 'g_neg', 'g_broken', 'g_missing'):
+                    self.assertEqual(wd.card_max_down(game), 0, game)
+                for game in (None, 3, '', '../g_ok', 'g_ok/..', 'g ok'):
+                    self.assertEqual(wd.card_max_down(game), 0, game)
+
+    def test_real_cyberpunk_card_value_is_what_the_watchdog_reads(self):
+        card = json.loads((Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json')
+                          .read_text(encoding='utf-8'))
+        self.assertEqual(wd.card_max_down('cyberpunk2077'), card['save_load']['max_down'])
+
+    def test_default_watch_reads_the_real_card_and_blocks_down_when_it_is_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            games = Path(tmp) / 'games'
+            self.card(games, 'cyberpunk2077', json.dumps({'save_load': {'max_down': 0}}))
+            with mock.patch.object(wd, 'QA_DIR', Path(tmp)):
+                self.assertIsNotNone(feed(Watch(), ls_begin(0.1, {'max_down': 30, 'verify_only': True}), ls(1, 'down')))
+                self.card(games, 'g2', json.dumps({'save_load': {'max_down': 2}}))
+                w = Watch()
+                self.assertIsNone(feed(w, ev(0, 'session_start', game='g2', input='os', started_utc='x'), ls_begin(0.1),
+                                       ls(1, 'down'), ls(1.1, 'down')))
+                self.assertIsNotNone(feed(w, ls(1.2, 'down')))
 
     def test_second_window_after_end_violates_once_per_session(self):
         w = opened()

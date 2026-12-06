@@ -265,15 +265,9 @@ STRIP_SIZE = (64, 16)
 """row_strip의 (가로, 세로) 화소 수."""
 
 
-def row_strip(img: np.ndarray, spec: Mapping[str, Any], line_y: float) -> Optional[np.ndarray]:
-    """줄 y의 띠(목록 가로폭 × y + y_offset ± row_h/2)를 회색조·STRIP_SIZE로 줄인 float32 배열(0~1, 모양 (16, 64)).
-
-    OCR 없이 '그 줄에 무엇이 그려져 있는가'를 비교하는 데 쓴다(strip_diff). 영역이 비면 None.
-    """
-    x0, _y0, x1, _y1 = spec['rect']
-    half = float(spec['row_h']) / 2
-    c = float(line_y) + float(spec.get('y_offset', 0.0))
-    part = crop(img, [x0, c - half, x1, c + half])
+def rect_strip(img: np.ndarray, rect: Sequence[float]) -> Optional[np.ndarray]:
+    """rect(비율)를 회색조·STRIP_SIZE로 줄인 float32 배열(0~1, 모양 (16, 64)). 영역이 비면 None."""
+    part = crop(img, rect)
     if part.size == 0:
         return None
     gray = cv2.cvtColor(np.ascontiguousarray(part[..., :3], dtype=np.uint8), cv2.COLOR_RGB2GRAY)
@@ -281,11 +275,43 @@ def row_strip(img: np.ndarray, spec: Mapping[str, Any], line_y: float) -> Option
     return small.astype(np.float32) / 255.0
 
 
+def row_strip(img: np.ndarray, spec: Mapping[str, Any], line_y: float) -> Optional[np.ndarray]:
+    """줄 y의 띠(목록 가로폭 × y + y_offset ± row_h/2)를 rect_strip으로 줄인 배열.
+
+    OCR 없이 '그 줄에 무엇이 그려져 있는가'를 비교하는 데 쓴다(strip_diff). 영역이 비면 None.
+    """
+    x0, _y0, x1, _y1 = spec['rect']
+    half = float(spec['row_h']) / 2
+    c = float(line_y) + float(spec.get('y_offset', 0.0))
+    return rect_strip(img, [x0, c - half, x1, c + half])
+
+
 def strip_diff(a: Optional[np.ndarray], b: Optional[np.ndarray]) -> float:
     """두 띠의 평균 절대 화소 차이(0~1). 어느 쪽이든 없거나 모양이 다르면 1.0(다르다고 본다)."""
     if a is None or b is None or a.shape != b.shape:
         return 1.0
     return float(np.mean(np.abs(a - b)))
+
+
+def strip_neighbor_min(img: np.ndarray, spec: Mapping[str, Any], line_y: float) -> Optional[float]:
+    """줄 y의 띠가 위·아래 이웃 줄(y ± row_h)의 띠와 얼마나 다른가의 최솟값(자기 보정용). 비교할 쌍이 없으면 None.
+
+    쌍은 (대상, 위), (대상, 아래), (위, 아래)다. 대상 띠는 강조되어 있고 이웃은 아니라 앞의 두 쌍은 강조 색 차이가 섞여 크게 나온다.
+    그래서 강조 없는 두 이웃끼리의 차이(위, 아래)까지 넣어 가장 작은 값을 쓴다(보수적으로 '구분이 어렵다' 쪽). 프레임 밖으로 걸친 띠는 뺀다.
+    실측(오프라인 프레임)에서 이웃 줄끼리의 차이는 0.026~0.095였고 같은 줄을 다른 프레임에서 본 잡음은 0.0005~0.0006이다.
+    """
+    pitch = float(spec['row_h'])
+    half = pitch / 2
+    off = float(spec.get('y_offset', 0.0))
+    strips = {}
+    for k in (-1, 0, 1):
+        y = float(line_y) + k * pitch
+        c = y + off
+        inside = c - half >= -1e-9 and c + half <= 1.0 + 1e-9
+        strips[k] = row_strip(img, spec, y) if inside else None
+    diffs = [strip_diff(strips[a], strips[b]) for a, b in ((0, -1), (0, 1), (-1, 1))
+             if strips[a] is not None and strips[b] is not None]
+    return min(diffs) if diffs else None
 
 
 def highlighted_target(img: np.ndarray, target_row: Any, spec: Mapping[str, Any]) -> bool:

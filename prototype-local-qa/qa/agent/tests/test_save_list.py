@@ -444,6 +444,65 @@ class TestRowStrip(unittest.TestCase):
         self.assertEqual(S.strip_diff(a, None), 1.0)
         self.assertEqual(S.strip_diff(a, np.zeros((8, 8), dtype=np.float32)), 1.0)
 
+    def test_rect_strip_is_the_same_reduction_for_any_rect(self):
+        img = self.image(blocks=[(300, 700, 340, 370)])
+        a = S.rect_strip(img, [0.19, 0.45, 0.81, 0.55])        # 줄 y 0.5의 띠(y 324~396, x 243~1037)와 같은 영역
+        self.assertEqual(a.shape, (16, 64))
+        self.assertEqual(S.strip_diff(a, S.row_strip(img, self.SPEC, 0.5)), 0.0)
+        self.assertIsNone(S.rect_strip(img, [0.5, 0.5, 0.5, 0.9]))
+        self.assertIsNone(S.rect_strip(img, [0.2, 1.5, 0.8, 1.9]))
+
+
+class TestStripNeighborMin(unittest.TestCase):
+    """대상 띠와 위·아래 이웃 띠의 차이 최솟값(자기 보정). 띠(row_h 0.1 = 72 px): 위 252~324, 대상 324~396, 아래 396~468, x 243~1037."""
+    SPEC = TestRowStrip.SPEC
+    UP, TARGET, DOWN = 268, 340, 412                           # 각 띠 안 같은 높이(띠 윗선 + 16)의 글자 시작 y
+
+    @classmethod
+    def image(cls, widths=(200, 200, 200), highlight_target=False):
+        """위·대상·아래 줄에 x 300부터 widths만큼 긴 글자 덩어리(높이 30)를 그린다."""
+        img = np.zeros((720, 1280, 3), dtype=np.uint8)
+        if highlight_target:
+            img[324:396, 243:1037] = (0, 90, 90)
+        for y, w in zip((cls.UP, cls.TARGET, cls.DOWN), widths):
+            img[y:y + 30, 300:300 + w] = 255
+        return img
+
+    def test_identical_neighbors_give_zero(self):
+        self.assertEqual(S.strip_neighbor_min(self.image(), self.SPEC, 0.5), 0.0)
+
+    def test_it_is_the_smallest_of_the_three_pair_differences(self):
+        # 글자 길이 위 300·대상 200·아래 500: (대상,위) 100px 차, (대상,아래) 300px 차, (위,아래) 200px 차 -> 가장 작은 (대상,위)
+        m = S.strip_neighbor_min(self.image(widths=(300, 200, 500)), self.SPEC, 0.5)
+        self.assertGreater(m, 0.04)
+        self.assertLess(m, 0.07)                                # 100*30 / (794*72) = 0.0525
+        pair = lambda a, b: S.strip_diff(S.row_strip(self.image(widths=(300, 200, 500)), self.SPEC, a),
+                                         S.row_strip(self.image(widths=(300, 200, 500)), self.SPEC, b))
+        self.assertAlmostEqual(m, min(pair(0.5, 0.4), pair(0.5, 0.6), pair(0.4, 0.6)), places=6)
+
+    def test_the_highlight_color_of_the_target_does_not_make_neighbors_look_different(self):
+        # 대상 띠만 강조 색이면 (대상,이웃) 차이는 크지만 강조 없는 두 이웃끼리는 같다: 최솟값은 0(구분 불가)
+        img = self.image(highlight_target=True)
+        self.assertGreater(S.strip_diff(S.row_strip(img, self.SPEC, 0.5), S.row_strip(img, self.SPEC, 0.6)), 0.05)
+        self.assertEqual(S.strip_neighbor_min(img, self.SPEC, 0.5), 0.0)
+
+    def test_bands_outside_the_frame_are_left_out(self):
+        img = self.image()
+        # y 0.06: 위 띠가 프레임 위로 나간다 -> (대상, 아래) 한 쌍만 남아 값이 나온다
+        self.assertIsNotNone(S.strip_neighbor_min(img, self.SPEC, 0.06))
+        # y 0.03: 대상 띠와 위 띠가 모두 프레임 밖으로 걸친다 -> 비교할 쌍이 없어 None
+        self.assertIsNone(S.strip_neighbor_min(img, self.SPEC, 0.03))
+        self.assertIsNone(S.strip_neighbor_min(img, self.SPEC, 2.0))
+
+    def test_y_offset_is_applied_to_all_three_bands(self):
+        spec = {**self.SPEC, 'y_offset': 0.08}                  # 줄 y 0.5의 띠가 381~453, 위 309~381, 아래 453~525
+        img = np.zeros((720, 1280, 3), dtype=np.uint8)
+        img[330:360, 300:800] = 255                             # 위 띠 안에만 글자(대상·아래 띠는 비어 있다)
+        pair = lambda a, b: S.strip_diff(S.row_strip(img, spec, a), S.row_strip(img, spec, b))
+        self.assertGreater(pair(0.5, 0.4), 0.0)
+        self.assertEqual(S.strip_neighbor_min(img, spec, 0.5), min(pair(0.5, 0.4), pair(0.5, 0.6), pair(0.4, 0.6)))
+        self.assertEqual(S.strip_neighbor_min(img, spec, 0.5), 0.0)       # (대상, 아래)는 둘 다 비어 있어 0
+
 
 class TestTitleAndEntry(unittest.TestCase):
     FORBID = ['save']

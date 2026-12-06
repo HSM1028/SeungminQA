@@ -11,6 +11,7 @@ from typing import Optional
 import numpy as np
 
 from agent.contracts import Frame, Intent
+from agent.perception.ocr import Word
 from agent.runtime.load_save import (ABORT_EVENTS, ALLOWED_KEYS, DEFAULT_LIMITS_MS, GuardedActuator,
                                      LoadSaveRequest, LoadSaveResult, LoadSaveSteps, Obs, ProgramError,
                                      frame_size_ok, run_load_save)
@@ -62,7 +63,8 @@ BASE_SPEC = {
     'neighbor_rects': {'pause_menu': [[0.1, 0.43, 0.3, 0.48], [0.1, 0.55, 0.3, 0.6]],
                        'main_menu': [[0.1, 0.42, 0.3, 0.47], [0.1, 0.54, 0.3, 0.59]]},
     'entry_y_tol': 0.006,
-    'row_diff_max': 0.06,
+    'row_diff_max': 0.01,
+    'title_diff_min': 0.05,
     'frame_size': {'w': 1280, 'h': 720, 'tol': 0.03},
     'highlight': {'hsv_lo': [80, 80, 80], 'hsv_hi': [100, 255, 255], 'min_frac': 0.04, 'margin': 0.5},
     'menu_highlight': {'hsv_lo': [15, 120, 150], 'hsv_hi': [40, 255, 255], 'min_frac': 0.08},
@@ -100,7 +102,7 @@ def coop(steps, run):
         return {'state': 'load_list', 'title': 'LOAD GAME', 'rows': screen_with(),
                 'row_hl': TARGET if ph == 'p4' else None}
     if ph == 'p5':
-        return {'state': 'loading', 'title': ''}        # 불러오기 목록 제목이 더는 안 보인다
+        return {'state': 'loading', 'title': '', 'title_diff': 1.0}        # 불러오기 목록 제목이 더는 안 보이고 제목 영역도 크게 변했다
     return {'state': steps.start_state}          # verify_escape
 
 
@@ -473,6 +475,79 @@ class AfterClickTest(unittest.TestCase):
         res = Run(script=script_with(p5={'state': 'loading', 'title': None})).run(n=1000)
         self.assertEqual((res.result, res.reason, res.phase), ('failed', 'load_not_started', 'p5'))
 
+    # ---- U3c: '제목 안 보임'은 OCR 빈 문자열이 아니라 화면 근거(제목 영역이 마지막 load_list 프레임에서 title_diff_min 이상 변함)로 센다
+
+    def test_empty_ocr_with_an_unchanged_title_region_is_never_success(self):
+        r = Run(script=script_with(p5={'state': 'loading', 'title': '', 'title_diff': 0.0}))
+        res = r.run(n=1000)
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'confirm_dialog_suspected', 'p5'))
+        self.assertEqual(r.n_kind('mouse_left'), 2)            # 아무것도 더 누르지 않는다
+        self.assertEqual(r.n_kind('key'), 0)
+        self.assertEqual(res.read['title_diff'], 0.0)
+
+    def test_ocr_not_reading_load_game_with_a_greatly_changed_title_region_counts(self):
+        for title in ('', 'LOADING', 'xq'):
+            with self.subTest(title=title):
+                res = Run(script=script_with(p5={'state': 'loading', 'title': title, 'title_diff': 0.4})).run()
+                self.assertEqual((res.result, res.reason), ('loaded', 'loading_seen'))
+
+    def test_ocr_reading_load_game_means_visible_even_if_the_region_changed(self):
+        r = Run(script=script_with(p5={'state': 'loading', 'title': 'LOAD GAME', 'title_diff': 0.9}))
+        res = r.run(n=1000)
+        self.assertEqual((res.result, res.reason), ('failed', 'confirm_dialog_suspected'))
+        self.assertEqual(r.n_kind('mouse_left'), 2)
+
+    def test_unmeasured_title_region_is_unknown_so_it_never_counts(self):
+        res = Run(script=script_with(p5={'state': 'loading', 'title': '', 'title_diff': None})).run(n=1000)
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'load_not_started', 'p5'))   # 확인 창 의심이 아니라 모름
+
+    def test_title_diff_threshold_is_inclusive_and_comes_from_the_spec(self):
+        for diff, want in ((0.05, 'loaded'), (0.0499, 'failed')):
+            with self.subTest(diff=diff):
+                res = Run(script=script_with(p5={'title_diff': diff})).run(n=1000)
+                self.assertEqual(res.result, want)
+        spec = make_spec(title_diff_min=0.2)
+        self.assertEqual(Run(spec=spec, script=script_with(p5={'title_diff': 0.1})).run(n=1000).result, 'failed')
+        self.assertEqual(Run(spec=spec, script=script_with(p5={'title_diff': 0.2})).run().result, 'loaded')
+
+    def test_an_unknown_sample_is_skipped_without_restarting_the_count(self):
+        # 읽기 실패(제목 None)와 영역 차이를 못 잰 표본은 세지도 끊지도 않는다: 3표본이 연속이 아니어도 모은다
+        def seq(steps, run, kw):
+            run.q = getattr(run, 'q', 0) + (1 if steps.wants(run.t) else 0)
+            if run.q == 2:
+                return {**kw, 'title': None}
+            if run.q == 4:
+                return {**kw, 'title_diff': None}
+            return kw
+        r = Run(script=script_with(p5=seq))
+        res = r.run()
+        self.assertEqual((res.result, res.reason), ('loaded', 'loading_seen'))
+        self.assertEqual(r.q, 5)                               # 1(ok) 2(모름) 3(ok) 4(모름) 5(ok): 세 번째 센 표본에서 끝
+        self.assertEqual(res.read['after_states'][-1], ['loading', False])
+
+    def test_an_unchanged_region_sample_restarts_the_count(self):
+        def seq(steps, run, kw):
+            run.q = getattr(run, 'q', 0) + (1 if steps.wants(run.t) else 0)
+            return {**kw, 'title_diff': 0.0 if run.q == 2 else 1.0}
+        r = Run(script=script_with(p5=seq))
+        self.assertEqual(r.run().result, 'loaded')
+        self.assertEqual(r.q, 5)                               # 1(ok) 2(영역 그대로: 처음부터) 3 4 5
+
+    def test_the_last_confirmed_load_list_frames_title_strip_is_kept_as_the_reference(self):
+        def strips(steps, run, kw):
+            return {**kw, 'title_strip': f'ref{run.n}'}
+        r = Run(script=script_with(p3=strips, p4=strips))
+        r.until_phase('p5')
+        self.assertEqual(r.steps.title_ref, f'ref{r.n}')       # P4 확정 프레임(마지막 load_list 확정)의 것
+        self.assertIsNone(Run().steps.title_ref)
+
+    def test_spec_without_title_diff_min_fails_before_any_input(self):
+        spec = {k: v for k, v in make_spec().items() if k != 'title_diff_min'}
+        r = Run(spec=spec)
+        res = r.run()
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'no_title_diff_spec', 'p0'))
+        self.assertEqual(r.intents, [])
+
     def test_a_visible_title_in_between_restarts_the_consecutive_count(self):
         def seq(steps, run, kw):
             run.q = getattr(run, 'q', 0) + (1 if steps.wants(run.t) else 0)
@@ -649,6 +724,78 @@ def list_image(blocks):
     return img
 
 
+# ---- 현실 수준 합성 목록(U3c): 같은 배경·같은 강조·같은 모양의 줄들이 이름 숫자·시각 분 몇 자만 다르다.
+# 호버 강조(청록 띠)는 커서가 있는 y(0.45)에 붙어 목록이 움직여도 그 자리에 그대로 있다.
+
+NAME_PATTERN = r'^ManualSave-\d+$'
+TIME_REGEX = r'(\d{1,2})/(\d{1,2})/(\d{2}),?\s+(\d{1,2}):(\d{2})\s*([AaPp][Mm])'
+MARK0 = 100                                    # 줄 번호 표식 (255, 255, MARK0 + 번호): 가짜 OCR이 그림에서 어느 줄인지 알아보는 데 쓴다
+TEXT = (150, 150, 150)                         # 글자 덩어리 색(회색조 0.59). 마커(255, 255, MARK0+번호)와 겹치지 않는다
+ROW_PX = 0.102 * 720                           # 줄 간격(px)
+TARGET_INDEX = 2
+WORLD = [('ManualSave-1', (2026, 12, 4, 12, 10)), ('ManualSave-2', (2026, 12, 4, 12, 16)), (NAME, WHEN),
+         ('ManualSave-4', (2026, 12, 4, 12, 30)), ('ManualSave-5', (2026, 12, 4, 12, 41)),
+         ('ManualSave-6', (2026, 12, 4, 12, 55)), ('ManualSave-7', (2026, 12, 4, 13, 2))]
+
+
+def when_text(when):
+    year, month, day, hour, minute = when
+    return f'{month}/{day}/{year % 100}, {hour % 12 or 12}:{minute:02d} {"PM" if hour >= 12 else "AM"}'
+
+
+def world_image(table, shift=0.0, big=False):
+    """BASE_SPEC 목록(x 64~1216) 그림. 대상 y(0.45 = 324 px) 자리에 table[TARGET_INDEX + shift]의 줄이 온다(shift 1이면 목록이 한 줄 올라간 것).
+    줄마다 이름 숫자·시각 분 글자 덩어리가 조금 다르다(이웃 줄 띠 차이 약 0.004~0.007, row_diff_max 0.01 아래).
+    big이면 줄마다 길이가 크게 다른 설명 줄도 있다(이웃 줄 띠 차이 약 0.02~0.03, 0.01 위. 실측 이웃 줄 차이 0.026~0.095 수준)."""
+    img = np.zeros((720, 1280, 3), dtype=np.uint8)
+    img[144:648, 64:1216] = (40, 20, 20)
+    img[287:361, 64:1216] = (0, 90, 90)
+    for i, (name, when) in enumerate(table):
+        cy = int(round(324 + (i - TARGET_INDEX - shift) * ROW_PX))
+        if not 156 <= cy <= 636:
+            continue
+        n, m = int(name.rsplit('-', 1)[1]), when[4] % 10
+        img[cy - 6:cy + 6, 300:400] = TEXT
+        img[cy - 6:cy + 6, 400 + 2 * n:406 + 2 * n] = TEXT
+        img[cy - 6:cy + 6, 950:1080] = TEXT
+        img[cy - 6:cy + 6, 1080 + 2 * m:1086 + 2 * m] = TEXT
+        if big:
+            img[cy - 12:cy + 12, 450:450 + 150 * (1 + i % 3)] = TEXT
+        img[cy - 6:cy + 6, 290:296] = (255, 255, MARK0 + i)
+    return img
+
+
+class WorldOcr:
+    """read_words가 그림 속 줄 표식을 보고 그 줄의 이름·시각 낱말을 돌려주는 OCR 대역(줄 y를 보고 이름을 돌려주는 대역)."""
+
+    def __init__(self, table, conf=95.0, title='LOAD GAME'):
+        self.table, self.conf, self.title = table, conf, title
+        self.word_calls = 0
+
+    def read(self, image):
+        return self.title
+
+    def read_words(self, image, psm=6):
+        self.word_calls += 1
+        mark = (image[..., 0] == 255) & (image[..., 1] == 255) & (image[..., 2] >= MARK0) & (image[..., 2] < MARK0 + 100)
+        ys = np.flatnonzero(mark.any(axis=1))
+        if ys.size == 0:
+            return []
+        words = []
+        for g in np.split(ys, np.flatnonzero(np.diff(ys) > 1) + 1):
+            y0, y1 = int(g[0]), int(g[-1]) + 1
+            x = int(np.flatnonzero(mark[g[0]])[0])
+            name, when = self.table[int(image[g[0], x, 2]) - MARK0]
+            words.append(Word(name, self.conf, 300, y0, 400, y1))
+            for k, part in enumerate(when_text(when).split()):
+                words.append(Word(part, 90.0, 950 + 70 * k, y0, 1010 + 70 * k, y1))
+        return words
+
+
+def world_spec(**over):
+    return make_spec(name_pattern=NAME_PATTERN, time_regex=TIME_REGEX, **over)
+
+
 class MenuCellTest(unittest.TestCase):
     """메뉴 칸 강조는 '커서가 올라간 그 칸'이어야 한다: 노란 중심 y가 point.y·칸 사각형 중심과 함께 맞고 이웃 칸은 노랗지 않다."""
 
@@ -764,18 +911,47 @@ class RowClickCheckTest(unittest.TestCase):
     def test_row_click_leaves_a_pre_click_check_with_the_target_y(self):
         r = Run()
         r.until_phase('p5')
-        self.assertEqual(r.steps.click_check, {'what': 'row', 'y': 0.40, 'strip': None})    # 확정 프레임의 줄 띠(여기선 없음)를 함께 보관
+        # 확정 프레임에 이웃 띠 차이(row_nb_min)가 없으면 띠 비교는 근거로 쓰지 않는다(use_strip False, 띠도 안 넘긴다)
+        self.assertEqual(r.steps.click_check, {'what': 'row', 'y': 0.40, 'use_strip': False, 'strip': None})
         self.assertEqual(r.n_kind('mouse_left'), 2)
 
-    def test_the_confirming_frames_row_strip_is_kept_for_the_row_click_check(self):
-        r = Run(script=script_with(p4=lambda steps, run, kw: {**kw, 'row_strip': f'strip{run.n}'}))
+    def test_the_confirming_frames_row_strip_is_kept_when_the_strip_tells_neighbors_apart(self):
+        def p4(steps, run, kw):
+            return {**kw, 'row_strip': f'strip{run.n}', 'row_nb_min': 0.5}
+        r = Run(script=script_with(p4=p4))
         r.until_phase('p5')
-        self.assertEqual(r.steps.click_check, {'what': 'row', 'y': 0.40, 'strip': f'strip{r.n}'})   # 마지막(확정) 표본의 것
+        self.assertEqual(r.steps.click_check, {'what': 'row', 'y': 0.40, 'use_strip': True, 'strip': f'strip{r.n}'})   # 마지막(확정) 표본의 것
+        self.assertIs(r.steps.read['strip_discriminates'], True)
+        self.assertEqual(r.steps.read['strip_neighbor_min'], 0.5)
+
+    def test_a_strip_that_cannot_tell_neighbors_apart_is_not_used_and_is_recorded(self):
+        # 자기 보정: 이웃 띠 차이 최솟값이 row_diff_max(0.01) 이하이면 구분 불가. 실측 이웃 줄 차이는 0.026~0.095, 잡음은 0.0006
+        for nb, want in ((0.0, False), (0.0006, False), (0.01, False), (0.0101, True), (0.026, True), (0.5, True)):
+            with self.subTest(nb_min=nb):
+                r = Run(script=script_with(p4=lambda steps, run, kw, nb=nb: {**kw, 'row_strip': 'S', 'row_nb_min': nb}))
+                r.until_phase('p5')
+                self.assertIs(r.steps.read['strip_discriminates'], want)
+                self.assertEqual(r.steps.read['strip_neighbor_min'], nb)
+                self.assertEqual(r.steps.click_check['use_strip'], want)
+                self.assertEqual(r.steps.click_check['strip'], 'S' if want else None)
+
+    def test_unmeasured_neighbor_difference_means_not_discriminating(self):
+        r = Run(script=script_with(p4={'row_strip': 'S', 'row_nb_min': None}))
+        res = r.run()
+        self.assertIs(res.read['strip_discriminates'], False)
+        self.assertIsNone(res.read['strip_neighbor_min'])
+
+    def test_the_row_diff_max_of_the_spec_is_the_calibration_threshold(self):
+        spec = make_spec(row_diff_max=0.1)
+        r = Run(spec=spec, script=script_with(p4={'row_strip': 'S', 'row_nb_min': 0.08}))
+        r.until_phase('p5')
+        self.assertIs(r.steps.read['strip_discriminates'], False)
 
     def test_verify_only_never_leaves_a_row_check(self):
-        r = Run(req=VERIFY)
-        r.run()
+        r = Run(req=VERIFY, script=script_with(p4={'row_nb_min': 0.5}))
+        res = r.run()
         self.assertEqual(r.steps.click_check, {'what': 'menu', 'state': 'pause_menu'})     # 칸 클릭 것 그대로(소비는 루프 몫)
+        self.assertIs(res.read['strip_discriminates'], True)   # 보정 값은 확인만 하는 실행에도 남는다
 
 
 class FrameSizeTest(unittest.TestCase):
@@ -1495,6 +1671,25 @@ class FakeGame:
     def row_diff(self, strip, image, y):
         return 0.0                                             # 가짜 게임의 목록은 움직이지 않는다
 
+    def row_neighbor_min(self, image, y):
+        return 0.5                                             # 가짜 게임의 줄 띠는 이웃과 뚜렷이 달라 띠 비교가 구분한다
+
+    def row_recheck(self, image, y, name, when):
+        # 지금 화면에서 y 자리의 줄을 다시 읽은 것: 화면에 보이는 줄 중 y에 가장 가까운 줄(0.012 안)의 이름·시각
+        for r in self.visible():
+            if abs(r.y - y) <= 0.012:
+                got = {'name': r.name, 'when': list(r.when), 'conf': min(r.name_conf, r.time_conf), 'y': r.y}
+                if r.name == name and tuple(r.when) == tuple(when):
+                    return True, got
+                return False, {'why': 'row_text_mismatch', 'detail': 'none', 'read': [got]}
+        return False, {'why': 'row_recheck_failed', 'detail': 'no_words'}
+
+    def title_strip(self, image):
+        return f'T:{self.state}'                               # 제목 영역 모양은 화면 상태가 정한다
+
+    def title_diff(self, ref, image):
+        return None if ref is None else (0.0 if ref == self.title_strip(image) else 1.0)
+
     def title(self, image):
         # 화면이 loading으로 바뀌면 불러오기 목록 제목은 더는 안 보인다
         return 'LOAD GAME' if self.state == 'load_list' else ''
@@ -1524,6 +1719,18 @@ class ReaderAdapter:
 
     def row_diff(self, strip, image, y):
         return self.game.row_diff(strip, image, y)
+
+    def row_neighbor_min(self, image, y):
+        return self.game.row_neighbor_min(image, y)
+
+    def row_recheck(self, image, y, name, when):
+        return self.game.row_recheck(image, y, name, when)
+
+    def title_strip(self, image):
+        return self.game.title_strip(image)
+
+    def title_diff(self, ref, image):
+        return self.game.title_diff(ref, image)
 
     def title(self, image):
         return self.game.title(image)
@@ -1836,6 +2043,29 @@ class SlowReader(ReaderAdapter):
         return out
 
 
+class WorldReader(ReaderAdapter):
+    """행 확인(띠·이웃 띠 차이·글자 재읽기)은 진짜 SaveListReader가 합성 목록 그림에서 한다(OCR만 WorldOcr 대역).
+    확정(P4) 프레임의 그림은 confirm_img, 클릭 직전 새 프레임의 그림은 click_img다. 나머지(칸·강조·제목)는 가짜 게임이 낸다."""
+
+    def __init__(self, game, spec, table, confirm_img, click_img, conf=95.0):
+        super().__init__(game)
+        self.ocr = WorldOcr(table, conf)
+        self.real = SaveListReader(spec, self.ocr)
+        self.confirm_img, self.click_img = confirm_img, click_img
+
+    def row_strip(self, image, y):
+        return self.real.row_strip(self.confirm_img, y)
+
+    def row_neighbor_min(self, image, y):
+        return self.real.row_neighbor_min(self.confirm_img, y)
+
+    def row_diff(self, strip, image, y):
+        return self.real.row_diff(strip, self.click_img, y)
+
+    def row_recheck(self, image, y, name, when):
+        return self.real.row_recheck(self.click_img, y, name, when)
+
+
 class PreClickTest(unittest.TestCase):
     """클릭(mouse_left)은 보내기 직전의 새 프레임으로 화면 상태·강조를 다시 확인한 뒤에만 나간다."""
 
@@ -1845,13 +2075,15 @@ class PreClickTest(unittest.TestCase):
     def assert_blocked(self, h, res, phase, why, clicks):
         self.assertEqual((res.result, res.reason, res.phase), ('failed', 'pre_click_mismatch', phase))
         self.assertEqual(res.read['pre_click']['why'], why)
+        self.assertEqual(res.blocked_click, 'menu' if phase == 'p2' else 'row')        # 막힌 클릭: p2는 칸 클릭, p5는 행 클릭
         self.assertEqual(len(self.taps(h)), clicks)
         self.assertEqual(res.counts['mouse_left'], clicks)
         self.assertEqual(h.game.released, 1)                   # 입력(호버·메뉴 클릭)은 보냈으니 release_all은 한 번
         ends = [d for k, d in h.emitted if k == 'load_save_end']
         self.assertEqual(len(ends), 1)
         self.assertEqual(ends[0]['reason'], 'pre_click_mismatch')
-        blocked = [d for k, d in h.emitted if k == 'load_save_step' and d['action'] == 'pre_click_blocked']
+        self.assertNotIn('blocked_click', ends[0])             # load_save_end 사건 데이터는 계약 그대로(matched 등에 안 섞는다)
+        blocked =[d for k, d in h.emitted if k == 'load_save_step' and d['action'] == 'pre_click_blocked']
         self.assertEqual(len(blocked), 1)
         self.assertEqual(blocked[0]['detail']['why'], why)
 
@@ -1970,9 +2202,10 @@ class PreClickTest(unittest.TestCase):
         h.reader = self._strip_reader(h.game, h.spec, list_image([LINE_A]), list_image([LINE_A, (900, 905, 310, 315)]))
         self.assertEqual(h.run().result, 'loaded')
 
-    def test_list_moved_by_one_row_blocks_the_row_click(self):
+    def test_a_big_content_change_when_the_list_moves_is_caught_by_the_strip_when_it_discriminates(self):
         # 확정 프레임: 대상 줄(LINE_A)과 그 아래 줄(LINE_B). 클릭 직전 프레임: 목록이 한 칸(row_h) 올라가 대상 y 자리에 LINE_B가 있다.
-        # 강조(청록 띠)는 호버를 따라 같은 y에 그대로다
+        # 강조(청록 띠)는 호버를 따라 같은 y에 그대로다. 줄 내용이 크게 다른 합성 그림이라 띠 비교가 구분한다(실게임 이웃 줄은 이보다 비슷하다:
+        # 아래 test_list_moved_by_one_row_*가 현실 수준 그림으로 본다)
         h = Harness()
         confirm = list_image([LINE_A, (700, 1100, 378, 408)])
         click = list_image([(300, 700, 232, 262), LINE_B])
@@ -1980,6 +2213,7 @@ class PreClickTest(unittest.TestCase):
         res = h.run()
         self.assert_blocked(h, res, 'p5', 'row_changed', 1)    # 칸 클릭 1회, 행 클릭은 0회
         self.assertGreater(res.read['pre_click']['diff'], 0.06)
+        self.assertIs(res.read['strip_discriminates'], True)
         self.assertEqual(h.game.state, 'load_list')
 
     def test_same_highlight_color_but_changed_row_text_blocks_the_row_click(self):
@@ -2006,13 +2240,31 @@ class PreClickTest(unittest.TestCase):
                 return 0.07
         h = Harness()
         h.reader = Diff(h.game)
-        self.assert_blocked(h, h.run(), 'p5', 'row_changed', 1)          # 0.07 > 0.06
+        self.assert_blocked(h, h.run(), 'p5', 'row_changed', 1)          # 0.07 > 0.01 (이웃 띠 차이는 가짜 게임이 0.5로 잰다)
         h = Harness(spec=make_spec(row_diff_max=0.1))
         h.reader = Diff(h.game)
         self.assertEqual(h.run().result, 'loaded')
         h = Harness(spec=make_spec(row_diff_max=0.07))                    # 상한과 같으면 통과
         h.reader = Diff(h.game)
         self.assertEqual(h.run().result, 'loaded')
+
+    def test_the_strip_check_is_skipped_when_the_strip_cannot_tell_neighbors_apart(self):
+        calls = []
+
+        class Calibrated(ReaderAdapter):
+            def row_neighbor_min(self, image, y):
+                return 0.004                                   # 이웃과 띠가 거의 같다(0.01 이하)
+
+            def row_diff(self, strip, image, y):
+                calls.append(y)
+                return 0.9                                     # 불러졌다면 막았을 값
+        h = Harness()
+        h.reader = Calibrated(h.game)
+        res = h.run()
+        self.assertEqual(res.result, 'loaded')                 # 띠 비교는 근거로 쓰지 않고 (가) 글자 재확인만으로 판정했다
+        self.assertEqual(calls, [])
+        self.assertIs(res.read['strip_discriminates'], False)
+        self.assertEqual(res.read['strip_neighbor_min'], 0.004)
 
     def test_row_diff_is_asked_once_for_the_row_click_and_never_for_the_menu_click_or_verify(self):
         calls = []
@@ -2031,6 +2283,161 @@ class PreClickTest(unittest.TestCase):
         h.reader = Spy(h.game)
         self.assertEqual(h.run().result, 'verified')
         self.assertEqual(calls, [])
+
+    # ---- U3c P1: 목록이 한 줄 밀려도 강조(호버 y)는 그대로라 강조·띠 비교로는 못 막는다. 클릭 직전 그 줄만 다시 OCR로 읽어 이름·시각을 확인한다.
+    # 아래는 진짜 SaveListReader가 현실 수준 합성 목록 그림(world_image)에서 띠·이웃 차이·글자 재읽기를 한다(OCR만 WorldOcr 대역)
+
+    @staticmethod
+    def _world(table=WORLD, shift=0.0, big=False, conf=95.0, spec=None, click=None):
+        spec = spec or world_spec()
+        h = Harness(spec=spec)
+        confirm = world_image(table, big=big)
+        h.reader = WorldReader(h.game, spec, table, confirm, world_image(table, shift, big) if click is None else click, conf)
+        return h
+
+    def test_list_moved_by_one_row_blocks_the_row_click_with_the_real_reader(self):
+        # 이웃 줄과 띠가 거의 같은 목록(이웃 차이 < row_diff_max): 띠 비교는 한 줄 밀림을 못 잡는다. 글자 재읽기만이 막는다
+        for shift, other in ((1, 'ManualSave-4'), (-1, 'ManualSave-2'), (2, 'ManualSave-5'), (-2, 'ManualSave-1')):
+            with self.subTest(shift=shift):
+                h = self._world(shift=shift)
+                res = h.run()
+                self.assert_blocked(h, res, 'p5', 'row_text_mismatch', 1)       # 칸 클릭 1회, 행 클릭 0회
+                self.assertEqual(res.read['pre_click']['detail'], 'none')
+                self.assertEqual(res.read['pre_click']['read'][0]['name'], other)   # 대상 y 자리에서 다른 저장을 읽었다
+                self.assertEqual(h.game.state, 'load_list')
+                # (나) 자기 보정이 이 그림에서는 띠 비교가 이웃과 구분되지 않음을 알렸고, 띠 차이로는 실제로 못 막는 값이다
+                self.assertIs(res.read['strip_discriminates'], False)
+                self.assertLess(res.read['strip_neighbor_min'], 0.01)
+                real = h.reader.real
+                diff = real.row_diff(real.row_strip(world_image(WORLD), 0.45), world_image(WORLD, shift), 0.45)
+                self.assertLess(diff, 0.01)
+
+    def test_list_moved_by_half_a_row_blocks_the_row_click(self):
+        res_h = self._world(shift=0.5)
+        res = res_h.run()
+        self.assert_blocked(res_h, res, 'p5', 'row_text_mismatch', 1)
+
+    def test_an_unmoved_list_passes_the_text_recheck_and_clicks(self):
+        h = self._world()
+        res = h.run()
+        self.assertEqual((res.result, res.reason), ('loaded', 'loading_seen'))
+        self.assertEqual(h.game.state, 'loading')
+        self.assertIs(res.read['strip_discriminates'], False)  # 띠 비교 없이 글자 재읽기만으로 판정해도 정상 경로는 통과한다
+        self.assertEqual(h.reader.ocr.word_calls, 1)           # 행 클릭 직전에 한 번만 읽는다(칸 클릭에는 읽지 않는다)
+        self.assertIsNone(res.blocked_click)
+
+    def test_same_name_with_another_time_or_another_name_with_the_same_time_is_not_the_target(self):
+        for label, moved in (('시각이 다름', (NAME, (2026, 12, 4, 12, 23))), ('이름이 편집 거리 1', ('ManualSave-30', WHEN)),
+                             ('이름이 다름', ('ManualSave-4', WHEN))):
+            with self.subTest(label):
+                table = list(WORLD)
+                table[3] = moved
+                h = self._world(table=table, shift=1)
+                res = h.run()
+                self.assert_blocked(h, res, 'p5', 'row_text_mismatch', 1)
+                self.assertEqual(res.read['pre_click']['read'][0]['name'], moved[0])
+
+    def test_low_confidence_in_the_recheck_blocks_the_row_click(self):
+        h = self._world(conf=70.0)                             # 카드 min_conf 80 미만
+        res = h.run()
+        self.assert_blocked(h, res, 'p5', 'row_text_mismatch', 1)
+        self.assertEqual(res.read['pre_click']['detail'], 'low_conf')
+
+    def test_an_unreadable_row_in_the_recheck_blocks_the_row_click(self):
+        h = self._world(click=np.zeros((720, 1280, 3), dtype=np.uint8))      # 그 줄에서 글자를 하나도 못 읽는다(빈 결과)
+        res = h.run()
+        self.assert_blocked(h, res, 'p5', 'row_recheck_failed', 1)
+        self.assertEqual(res.read['pre_click']['detail'], 'no_words')
+
+    def test_an_exception_in_the_recheck_blocks_the_row_click(self):
+        class Boom(WorldReader):
+            def row_recheck(self, image, y, name, when):
+                raise RuntimeError('ocr died')
+        h = self._world()
+        h.reader = Boom(h.game, h.spec, WORLD, world_image(WORLD), world_image(WORLD))
+        res = h.run()
+        self.assert_blocked(h, res, 'p5', 'row_recheck_failed', 1)
+        self.assertEqual(res.read['pre_click']['detail'], 'error: RuntimeError')
+
+    def test_a_slow_recheck_makes_the_fresh_frame_stale_and_blocks_the_row_click(self):
+        class SlowRecheck(WorldReader):
+            delay_ms = 700
+
+            def row_recheck(self, image, y, name, when):
+                h.clock.ns += self.delay_ms * 1_000_000        # 글자 재읽기가 오래 걸린다(OCR 끝 시각 - 캡처 시각)
+                return super().row_recheck(image, y, name, when)
+        h = self._world()
+        h.reader = SlowRecheck(h.game, h.spec, WORLD, world_image(WORLD), world_image(WORLD))
+        res = h.run()
+        self.assert_blocked(h, res, 'p5', 'row_recheck_stale', 1)
+        self.assertGreater(res.read['pre_click']['age_ms'], 500)
+        SlowRecheck.delay_ms = 400                              # 한도 안이면 통과한다
+        h = self._world()
+        h.reader = SlowRecheck(h.game, h.spec, WORLD, world_image(WORLD), world_image(WORLD))
+        self.assertEqual(h.run().result, 'loaded')
+
+    def test_when_the_strip_discriminates_a_moved_list_is_caught_by_the_strip_first(self):
+        # 이웃 줄 차이가 큰 목록(약 0.02~0.03, 실측 0.026~0.095 수준): row_diff_max 0.01로 띠 비교가 한 줄 밀림을 잡는다
+        h = self._world(shift=1, big=True)
+        res = h.run()
+        self.assert_blocked(h, res, 'p5', 'row_changed', 1)
+        self.assertIs(res.read['strip_discriminates'], True)
+        self.assertGreater(res.read['strip_neighbor_min'], 0.01)
+        self.assertGreater(res.read['pre_click']['diff'], 0.01)
+        self.assertEqual(h.reader.ocr.word_calls, 0)           # 띠에서 막혔으니 글자는 읽지 않았다
+        h = self._world(big=True)                               # 밀리지 않으면 띠도 글자도 통과한다
+        self.assertEqual(h.run().result, 'loaded')
+
+    def test_the_old_limit_0_06_would_not_have_stopped_a_neighbor_row(self):
+        # 실측 이웃 줄 차이(0.026·0.035·0.036·0.037·0.044·0.054)는 0.06 아래다. 0.01이면 모두 구분 가능으로 보정되고 띠가 막는다
+        for diff in (0.026, 0.035, 0.036, 0.037, 0.044, 0.054, 0.087, 0.094, 0.095):
+            with self.subTest(diff=diff):
+                self.assertGreater(diff, BASE_SPEC['row_diff_max'])
+        for spec_max, blocked in ((0.06, False), (0.01, True)):
+            class Neighbor(ReaderAdapter):
+                def row_neighbor_min(self, image, y):
+                    return 0.026
+                def row_diff(self, strip, image, y):
+                    return 0.026                                # 한 줄 밀려 이웃 줄이 그 자리에 온 띠 차이(실측 최소)
+            h = Harness(spec=make_spec(row_diff_max=spec_max))
+            h.reader = Neighbor(h.game)
+            res = h.run()
+            self.assertEqual(res.result == 'failed', blocked, spec_max)
+
+    def test_the_text_recheck_is_asked_once_for_the_row_click_only(self):
+        calls = []
+
+        class Spy(ReaderAdapter):
+            def row_recheck(self, image, y, name, when):
+                calls.append((y, name, tuple(when)))
+                return super().row_recheck(image, y, name, when)
+        h = Harness()
+        h.reader = Spy(h.game)
+        self.assertEqual(h.run().result, 'loaded')
+        self.assertEqual(len(calls), 1)
+        self.assertAlmostEqual(calls[0][0], 0.45)
+        self.assertEqual(calls[0][1:], (NAME, WHEN))           # 요청한 이름·시각으로 다시 읽는다
+        calls.clear()
+        h = Harness(req=VERIFY)
+        h.reader = Spy(h.game)
+        self.assertEqual(h.run().result, 'verified')
+        self.assertEqual(calls, [])                            # 칸 클릭·확인만 하는 실행에는 글자 재확인이 없다
+
+    def test_a_row_recheck_mismatch_from_the_fake_game_blocks_the_click(self):
+        class Wrong(ReaderAdapter):
+            def row_recheck(self, image, y, name, when):
+                return False, {'why': 'row_text_mismatch', 'detail': 'none', 'read': []}
+        h = Harness()
+        h.reader = Wrong(h.game)
+        self.assert_blocked(h, h.run(), 'p5', 'row_text_mismatch', 1)
+
+    def test_a_recheck_without_why_is_still_a_text_mismatch(self):
+        class Bare(ReaderAdapter):
+            def row_recheck(self, image, y, name, when):
+                return False, None
+        h = Harness()
+        h.reader = Bare(h.game)
+        self.assert_blocked(h, h.run(), 'p5', 'row_text_mismatch', 1)
 
     def test_screen_changed_in_the_fresh_frame_blocks_the_click(self):
         h = Harness()
@@ -2104,6 +2511,31 @@ class PreClickTest(unittest.TestCase):
         self.assertEqual((res.result, res.reason), ('failed', 'read_error: RuntimeError'))
         self.assertEqual(self.taps(h), [])
         self.assertEqual(h.game.released, 1)
+        self.assertEqual(res.blocked_click, 'menu')            # 재확인 읽기가 실패해 칸 클릭이 나가지 못했다
+
+    def test_blocked_click_is_none_unless_the_pre_click_check_blocked_a_click(self):
+        self.assertIsNone(LoadSaveResult('failed', 'x', 'p1').blocked_click)          # 필드 기본값
+        res = Harness().run()
+        self.assertEqual((res.result, res.blocked_click), ('loaded', None))
+        h = Harness(game=FakeGame([], rows=make_rows(target_index=99)))              # 행이 없어 실패(클릭 재확인과 무관)
+        res = h.run()
+        self.assertEqual((res.result, res.blocked_click), ('failed', None))
+        h = Harness(req=VERIFY)
+        self.assertEqual(h.run().blocked_click, None)
+
+    def test_blocked_click_names_the_menu_click_or_the_row_click(self):
+        class Gone(ReaderAdapter):
+            def menu_light(self, image, state):
+                return 0.0, None, 0.0
+        h = Harness()
+        h.reader = Gone(h.game)
+        self.assertEqual(h.run().blocked_click, 'menu')
+        class NoRow(ReaderAdapter):
+            def row_light(self, image, y):
+                return False
+        h = Harness()
+        h.reader = NoRow(h.game)
+        self.assertEqual(h.run().blocked_click, 'row')
 
     def test_event_during_the_pre_click_wait_stops_before_the_click(self):
         game = FakeGame([])
@@ -2136,6 +2568,79 @@ class PreClickTest(unittest.TestCase):
         h.reader = Spy(h.game)
         self.assertEqual(h.run().result, 'verified')
         self.assertEqual(seen, [])                             # 행 클릭이 없으니 행 재확인도 없다
+
+
+class TitleWorldReader(ReaderAdapter):
+    """제목 영역 비교는 진짜 SaveListReader가 합성 그림에서 한다: 가짜 게임이 load_list면 list_img, 아니면 after_img를 본 것으로 친다.
+    loading_title가 있으면 loading 화면에서 OCR이 그 글자를 읽고, boom이면 loading 화면에서 제목 읽기가 예외를 던진다."""
+
+    def __init__(self, game, spec, list_img, after_img, loading_title=None, boom=False):
+        super().__init__(game)
+        self.real = SaveListReader(spec, TextOcr())
+        self.list_img, self.after_img = list_img, after_img
+        self.loading_title, self.boom = loading_title, boom
+
+    def _img(self):
+        return self.list_img if self.game.state == 'load_list' else self.after_img
+
+    def title_strip(self, image):
+        return self.real.title_strip(self._img())
+
+    def title_diff(self, ref, image):
+        return self.real.title_diff(ref, self._img())
+
+    def title(self, image):
+        if self.game.state != 'load_list':
+            if self.boom:
+                raise RuntimeError('ocr died')
+            if self.loading_title is not None:
+                return self.loading_title
+        return super().title(image)
+
+
+class TitleEvidenceLoopTest(unittest.TestCase):
+    """성공 판정의 '제목 안 보임'은 OCR 빈 문자열이 아니라 제목 영역의 화면 근거(마지막 load_list 프레임과의 차이 >= title_diff_min)로 센다."""
+
+    @staticmethod
+    def _list_img():
+        img = np.zeros((720, 1280, 3), dtype=np.uint8)
+        img[45:75, 200:400] = 255                              # 제목 rect(x 128~512, y 36~86) 안 글자 덩어리: 영역의 약 31%
+        return img
+
+    def _run(self, after_img, **kw):
+        h = Harness()
+        h.reader = TitleWorldReader(h.game, h.spec, self._list_img(), after_img, **kw)
+        return h, h.run()
+
+    def test_empty_ocr_with_an_unchanged_title_region_is_not_success(self):
+        h, res = self._run(self._list_img())
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'confirm_dialog_suspected', 'p5'))
+        self.assertEqual(res.counts['mouse_left'], 2)          # 칸 1 + 행 1, 더 누르지 않는다
+        self.assertEqual(res.read['title_diff'], 0.0)
+        self.assertEqual(h.game.state, 'loading')
+
+    def test_a_greatly_changed_title_region_with_ocr_not_reading_it_is_success(self):
+        h, res = self._run(np.zeros((720, 1280, 3), dtype=np.uint8))
+        self.assertEqual((res.result, res.reason), ('loaded', 'loading_seen'))
+        self.assertGreater(res.read['title_diff'], 0.3)
+        self.assertEqual(res.read['after_states'][-3:], [['loading', False]] * 3)
+
+    def test_ocr_reading_load_game_is_visible_even_if_the_region_changed(self):
+        h, res = self._run(np.zeros((720, 1280, 3), dtype=np.uint8), loading_title='LOAD GAME')
+        self.assertEqual((res.result, res.reason), ('failed', 'confirm_dialog_suspected'))
+        self.assertEqual(res.counts['mouse_left'], 2)
+
+    def test_a_small_change_in_the_title_region_is_below_the_threshold(self):
+        after = self._list_img()
+        after[45:55, 200:210] = 0                              # 100 화소(영역의 0.5%)만 변했다: title_diff_min 0.05 미만
+        h, res = self._run(after)
+        self.assertEqual((res.result, res.reason), ('failed', 'confirm_dialog_suspected'))
+        self.assertLess(res.read['title_diff'], 0.05)
+
+    def test_a_title_read_exception_after_the_click_is_unknown_not_a_read_error(self):
+        h, res = self._run(np.zeros((720, 1280, 3), dtype=np.uint8), boom=True)
+        self.assertEqual((res.result, res.reason, res.phase), ('failed', 'load_not_started', 'p5'))
+        self.assertEqual(res.counts['mouse_left'], 2)
 
 
 class ErrorHandlingTest(unittest.TestCase):

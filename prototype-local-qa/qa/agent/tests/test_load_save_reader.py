@@ -158,6 +158,96 @@ class ReaderRowsTest(unittest.TestCase):
         tiny[340:345, 400:405] = 0                             # 작은 점 하나 차이(압축 잡음 수준)는 기준 아래
         self.assertLess(reader.row_diff(strip, tiny, 0.52), 0.06)
 
+    def test_row_neighbor_min_is_the_smallest_difference_between_the_target_band_and_its_neighbors(self):
+        reader = SaveListReader(SPEC, FakeOcr())
+        self.assertEqual(reader.row_neighbor_min(blank(), 0.52), 0.0)           # 아무것도 없으면 이웃과 구분이 안 된다
+        img = blank()
+        img[340:370, 300:700] = 255                            # 대상 띠(y 0.52 + y_offset -0.025 -> 320~393)에만 글자
+        self.assertEqual(reader.row_neighbor_min(img, 0.52), 0.0)             # 강조 없는 두 이웃(위·아래)은 같다
+        img2 = blank()
+        img2[340:370, 300:700] = 255                           # 대상 띠
+        img2[266:296, 300:500] = 255                           # 위 이웃 띠(대상 - row_h 0.102 = 73 px 위)
+        img2[414:444, 300:900] = 255                           # 아래 이웃 띠
+        m = reader.row_neighbor_min(img2, 0.52)
+        self.assertGreater(m, 0.05)
+        self.assertLess(m, 0.15)                               # 가장 가까운 (대상, 이웃) 쌍: 200열 x 30행 차이 / (768 x 73) 약 0.107
+        self.assertIsNone(reader.row_neighbor_min(blank(), 0.02))              # 띠가 프레임 밖으로 걸치면 못 잰다
+        ocr = FakeOcr(words=WORDS)
+        SaveListReader(SPEC, ocr).row_neighbor_min(blank(), 0.52)
+        self.assertEqual((ocr.read_shapes, ocr.word_shapes), ([], []))
+
+    def test_row_recheck_reads_only_the_target_band_and_passes_on_the_exact_name_and_time(self):
+        ocr = FakeOcr(words=line('ManualSave-21', '12/4/26, 12:22 PM', 26))       # y 0.52: 띠 338~411, 줄 중심 338 + 36 = 374 px
+        ok, info = SaveListReader(SPEC, ocr).row_recheck(blank(), 0.52, 'ManualSave-21', (2026, 12, 4, 12, 22))
+        self.assertTrue(ok)
+        self.assertEqual((info['name'], info['when']), ('ManualSave-21', [2026, 12, 4, 12, 22]))
+        self.assertAlmostEqual(info['y'], 374 / 720, places=3)
+        self.assertEqual(ocr.word_shapes, [(73, 768)])          # list.rect 가로폭 × (y ± row_h/2)만 읽는다(이웃 줄은 안 들어온다)
+        self.assertEqual(ocr.read_shapes, [])
+
+    def test_row_recheck_rejects_another_name_another_time_and_fuzzy_names(self):
+        words = line('ManualSave-21', '12/4/26, 12:22 PM', 26)
+        cases = (('ManualSave-27', (2026, 12, 4, 12, 22)),     # 이름이 다르다
+                 ('ManualSave-2', (2026, 12, 4, 12, 22)),      # 편집 거리 1(fuzzy 금지)
+                 ('ManualSave-21', (2026, 12, 4, 12, 23)),     # 분이 다르다
+                 ('ManualSave-21', (2026, 12, 5, 12, 22)),     # 날짜가 다르다
+                 ('ManualSave-21', (2026, 12, 4, 0, 22)))      # 오전/오후가 다르다
+        for name, when in cases:
+            with self.subTest(name=name, when=when):
+                ok, info = SaveListReader(SPEC, FakeOcr(words=words)).row_recheck(blank(), 0.52, name, when)
+                self.assertFalse(ok)
+                self.assertEqual((info['why'], info['detail']), ('row_text_mismatch', 'none'))
+                self.assertEqual(info['read'][0]['name'], 'ManualSave-21')
+
+    def test_row_recheck_rejects_low_confidence(self):
+        ocr = FakeOcr(words=line('ManualSave-21', '12/4/26, 12:22 PM', 26, conf=70.0))
+        ok, info = SaveListReader(SPEC, ocr).row_recheck(blank(), 0.52, 'ManualSave-21', (2026, 12, 4, 12, 22))
+        self.assertEqual((ok, info['why'], info['detail']), (False, 'row_text_mismatch', 'low_conf'))
+        spec = {**SPEC, 'min_conf': 60}                         # min_conf는 카드 값을 따른다
+        ok, _info = SaveListReader(spec, FakeOcr(words=line('ManualSave-21', '12/4/26, 12:22 PM', 26, conf=70.0))).row_recheck(
+            blank(), 0.52, 'ManualSave-21', (2026, 12, 4, 12, 22))
+        self.assertTrue(ok)
+
+    def test_row_recheck_ignores_rows_that_are_not_on_the_target_line(self):
+        # 읽은 줄의 중심이 요청 y에서 2*y_tol(0.012) 넘게 벗어나면 그 줄이 아니다(반 줄 밀림): 이름·시각이 맞아도 막는다
+        words = line('ManualSave-21', '12/4/26, 12:22 PM', 62)  # 중심 338 + 72 = 410 px = 0.569
+        ok, info = SaveListReader(SPEC, FakeOcr(words=words)).row_recheck(blank(), 0.52, 'ManualSave-21', (2026, 12, 4, 12, 22))
+        self.assertEqual((ok, info['why'], info['read']), (False, 'row_text_mismatch', []))
+        two = line('ManualSave-27', '12/4/26, 12:30 PM', 55) + line('ManualSave-21', '12/4/26, 12:22 PM', 26)
+        ok, info = SaveListReader(SPEC, FakeOcr(words=two)).row_recheck(blank(), 0.52, 'ManualSave-21', (2026, 12, 4, 12, 22))
+        self.assertTrue(ok)                                    # 띠 안에 다른 줄이 걸쳐 있어도 요청 y의 줄만 본다
+
+    def test_row_recheck_with_nothing_read_or_an_empty_band_is_a_read_failure(self):
+        ocr = FakeOcr()
+        ok, info = SaveListReader(SPEC, ocr).row_recheck(blank(), 0.52, 'ManualSave-21', (2026, 12, 4, 12, 22))
+        self.assertEqual((ok, info['why'], info['detail']), (False, 'row_recheck_failed', 'no_words'))
+        ocr = FakeOcr(words=WORDS)
+        ok, info = SaveListReader(SPEC, ocr).row_recheck(blank(), 2.0, 'ManualSave-21', (2026, 12, 4, 12, 22))
+        self.assertEqual((ok, info['why'], info['detail']), (False, 'row_recheck_failed', 'empty_crop'))
+        self.assertEqual(ocr.word_shapes, [])                  # 띠가 비면 읽지 않는다
+
+    def test_title_strip_and_diff_compare_the_title_rect(self):
+        reader = SaveListReader(SPEC, FakeOcr())
+        ref_img = blank()
+        ref_img[20:45, 620:700] = 255                          # 제목 rect(x 605~710, y 17~48) 안 글자 덩어리(영역의 약 61%)
+        ref = reader.title_strip(ref_img)
+        self.assertEqual(ref.shape, (16, 64))
+        self.assertEqual(reader.title_diff(ref, ref_img.copy()), 0.0)
+        self.assertGreater(reader.title_diff(ref, blank()), 0.1)                 # 글자가 사라졌다
+        small = ref_img.copy()
+        small[20:23, 620:623] = 0
+        self.assertLess(reader.title_diff(ref, small), 0.01)                     # 9 화소(영역의 0.3%): 잡음 수준 변화
+        outside = ref_img.copy()
+        outside[200:300, 300:900] = 255                        # 제목 rect 밖은 영향이 없다
+        self.assertEqual(reader.title_diff(ref, outside), 0.0)
+
+    def test_title_diff_is_unknown_not_one_when_a_strip_is_missing(self):
+        reader = SaveListReader(SPEC, FakeOcr())
+        self.assertIsNone(reader.title_diff(None, blank()))
+        empty = {**SPEC, 'title': {**SPEC['title'], 'rect': [0.5, 0.5, 0.5, 0.6]}}
+        self.assertIsNone(SaveListReader(empty, FakeOcr()).title_strip(blank()))
+        self.assertIsNone(SaveListReader(empty, FakeOcr()).title_diff(reader.title_strip(blank()), blank()))
+
     def test_row_diff_without_a_stored_strip_is_one_and_it_never_reads_text(self):
         ocr = FakeOcr(words=WORDS)
         reader = SaveListReader(SPEC, ocr)
@@ -299,7 +389,7 @@ class ReaderMenuTitleTest(unittest.TestCase):
             self.assertEqual(reader.menu_neighbors(blank(), state), 0.0)         # 카드에 상태별 neighbor_rects가 있다
         self.assertEqual(spec['menu_highlight']['min_frac'], 0.08)
         self.assertEqual((spec['entry_y_tol'], spec['highlight']['margin'], spec['after_click_reads']), (0.006, 0.5, 3))
-        self.assertEqual(spec['row_diff_max'], 0.06)
+        self.assertEqual((spec['row_diff_max'], spec['title_diff_min']), (0.01, 0.05))
         self.assertEqual((spec['limits_ms']['sample_age'], spec['frame_size']), (500, {'w': 1280, 'h': 720, 'tol': 0.03}))
 
     def test_build_reader_uses_the_injected_ocr(self):

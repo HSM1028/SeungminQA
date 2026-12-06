@@ -18,6 +18,8 @@ run_load_save   루프. 프레임·분류·글자 읽기·입력·시계를 주�
 클릭 안전(U3b): 표본 나이(읽기가 끝난 시각 - 캡처 시각)가 limits_ms.sample_age를 넘으면 그 표본은 버린다. 클릭(mouse_left)은 보내기 직전에
 새 프레임 한 장으로 화면 상태와 강조(무거운 OCR 없이)를 다시 확인하고 그 프레임의 나이도 sample_age 이내일 때만 나간다.
 단계 기계가 클릭 의도를 내면서 `click_check`(무엇을 다시 볼지)를 남기고, run_load_save가 그것을 소비한다.
+행 클릭은 목록이 한 줄 밀려도 강조(호버 y)가 그대로라 강조·띠 비교만으로는 막지 못하므로(이웃 줄 띠 차이 실측 0.026~0.095) 직전 새 프레임에서
+그 줄만 OCR로 다시 읽어 이름·시각을 확인해야 나간다(U3c).
 """
 from __future__ import annotations
 
@@ -77,6 +79,7 @@ class LoadSaveResult:
     counts: dict = field(default_factory=dict)   # {'mouse_left', 'down', 'point', 'move', 'escape'}
     read: dict = field(default_factory=dict)     # 마지막으로 읽은 것(summary용)
     elapsed_ms: int = 0
+    blocked_click: Optional[str] = None      # 클릭 직전 재확인이 막은 클릭: 'menu' | 'row' | None(막지 않았다)
 
 
 @dataclass
@@ -98,6 +101,9 @@ class Obs:
     frame_wh: Optional[tuple] = None         # (가로 px, 세로 px). 모르면 None
     read_age_ms: Optional[float] = None      # 읽기가 끝난 시각 - 프레임 캡처 시각. None이면 나이 검사를 하지 않는다
     row_strip: Any = None                    # P4: 대상 줄 띠의 회색조 축소본(클릭 직전 새 프레임의 띠와 비교한다). 없으면 None
+    row_nb_min: Optional[float] = None       # P4: 대상 띠와 위·아래 이웃 띠의 차이 최솟값(자기 보정). 못 쟀으면 None
+    title_strip: Any = None                  # P3~P4: 제목 영역 회색조 축소본(load_list 확정 프레임의 것을 P5 비교 기준으로 보관한다)
+    title_diff: Optional[float] = None       # P5: 보관한 제목 영역과 지금 제목 영역의 차이(0~1). None이면 못 쟀다(모름)
 
 
 def frame_size_ok(wh: Any, fs: Any) -> bool:
@@ -265,6 +271,8 @@ class LoadSaveSteps:
         self._frame_size = spec.get('frame_size')
         rdm = spec.get('row_diff_max')          # 행 클릭 직전 줄 띠 차이 상한(0~1). 없으면 입력 전에 끝낸다
         self.row_diff_max: Optional[float] = None if rdm is None else float(rdm)
+        tdm = spec.get('title_diff_min')        # P5 '제목 안 보임'의 화면 근거: 제목 영역 차이가 이 이상이어야 센다. 없으면 입력 전에 끝낸다
+        self._title_diff_min: Optional[float] = None if tdm is None else float(tdm)
         title = spec.get('title') or {}
         self._title_text = title.get('text', 'load game')
         self._title_forbid = list(title.get('forbid') or [])
@@ -300,6 +308,7 @@ class LoadSaveSteps:
         self._stale_n = 0
         self._dialog_suspect = False
         self._after_log: list = []
+        self.title_ref: Any = None                  # 마지막으로 load_list로 확정한 프레임의 제목 영역 축소본(P5가 비교한다)
         self.click_check: Optional[dict] = None     # 방금 낸 클릭 의도를 보내기 직전에 새 프레임으로 다시 볼 것({'what': 'menu'|'row', ...})
 
     # ------------------------------------------------------------ 공개
@@ -469,6 +478,8 @@ class LoadSaveSteps:
             return self._unexpected(obs, t)
         if not self._title_ok(obs.title):
             return self._end('failed', 'title_mismatch', t, {'title': obs.title})
+        if obs.title_strip is not None:
+            self.title_ref = obs.title_strip        # 제목이 load game으로 확정된 마지막 프레임의 제목 영역
         return None
 
     # ------------------------------------------------------------ 단계
@@ -500,6 +511,8 @@ class LoadSaveSteps:
             return self._end('failed', 'no_entry_y_tol_spec', t)
         if self.row_diff_max is None:
             return self._end('failed', 'no_row_diff_spec', t)
+        if self._title_diff_min is None:
+            return self._end('failed', 'no_title_diff_spec', t)
         self._entry = entry
         self._enter('p1', t)
         self._attempt = 1
@@ -617,12 +630,19 @@ class LoadSaveSteps:
             if self._ok_n < self._hl_reads:
                 return [], None
             self.matched = _row_brief(row)
+            # 자기 보정: 대상 띠와 이웃 띠의 차이 최솟값이 row_diff_max 이하면 띠 비교로는 이웃과 구분이 안 된다(실측: 이웃 줄끼리
+            # 0.026~0.095, 같은 줄 잡음 0.0005~0.0006). 그러면 띠 비교를 클릭 근거로 쓰지 않고 클릭 직전 OCR 재확인만으로 판정한다
+            nb = obs.row_nb_min
+            discriminates = nb is not None and nb > self.row_diff_max
+            self.read['strip_discriminates'] = discriminates
+            self.read['strip_neighbor_min'] = nb
             if self.req.verify_only:
                 self._enter('verify_escape', t)
                 self._log('escape')
                 return self._out([{'kind': 'key', 'key': 'escape', 'ms': self._tap}], t)
             self._enter('p5', t)
-            self.click_check = {'what': 'row', 'y': row.y, 'strip': obs.row_strip}
+            self.click_check = {'what': 'row', 'y': row.y, 'use_strip': discriminates,
+                                'strip': obs.row_strip if discriminates else None}
             return self._click(t)
         self._ok_n = 0
         if kind == 'unique':
@@ -639,12 +659,20 @@ class LoadSaveSteps:
         self._after_log = (self._after_log + [[obs.state, visible]])[-_READ_ROWS_KEEP:]
         self.read['after_states'] = [list(x) for x in self._after_log]
         if obs.state in self._after_states:
-            # loading·press_continue로 보여도 어두운 확인 창일 수 있다: load_list 제목이 더는 안 보이는 표본만 센다.
-            # 제목을 못 읽었거나 아직 보이면 아무것도 누르지 않고 기다리다 시간이 다 되면 실패한다
+            # loading·press_continue로 보여도 어두운 확인 창일 수 있다: load_list 제목이 사라졌다는 화면 근거가 있는 표본만 센다.
+            # 근거 = OCR이 load game을 읽지 못함 + 제목 영역이 마지막 load_list 프레임에서 title_diff_min 이상 변함.
+            # OCR이 빈 문자열인 것만으로는 사라진 것으로 세지 않는다. 읽기 자체가 안 됐거나(None) 영역 차이를 못 쟀으면 '모름'이라
+            # 세지도 끊지도 않고 건너뛴다(시간이 다 되면 실패). 아직 보이거나 영역이 그대로면 확인 창 의심이라 연속을 끊는다
             if visible is None:
-                self._ok_n = 0
                 return [], None
             if visible:
+                self._ok_n = 0
+                self._dialog_suspect = True
+                return [], None
+            self.read['title_diff'] = obs.title_diff
+            if obs.title_diff is None:
+                return [], None
+            if obs.title_diff < self._title_diff_min:
                 self._ok_n = 0
                 self._dialog_suspect = True
                 return [], None
@@ -691,14 +719,21 @@ def run_load_save(spec, req, *, source, classify, reader, actuator, input_events
                      row_light(image, y) -> 그 y의 행만 강조됐는가(bool)
                      행 줄 내용 확인: row_strip(image, y) -> 줄 띠 축소본|None(P4 확정 프레임에서 보관) /
                      row_diff(strip, image, y) -> 보관한 띠와 지금 프레임 띠의 평균 절대 차이(0~1). 카드 row_diff_max를 넘으면
-                     행 클릭을 막는다(pre_click 이유 'row_changed'). 메뉴 칸 클릭에는 쓰지 않는다
+                     행 클릭을 막는다(pre_click 이유 'row_changed'). 메뉴 칸 클릭에는 쓰지 않는다 /
+                     row_neighbor_min(image, y) -> 대상 띠와 이웃 띠 차이의 최솟값|None. P4에서 재서 row_diff_max 이하(또는 None)이면
+                     띠 비교로는 이웃과 구분이 안 되니 띠 비교를 클릭 근거로 쓰지 않는다(read.strip_discriminates·strip_neighbor_min)
+                     행 클릭 직전 글자 재확인(OCR): row_recheck(image, y, name, when) -> (ok, 정보). 새 프레임에서 그 줄만 다시 읽어
+                     이름 정확 일치·시각 일치·신뢰도를 통과해야 클릭한다. 거짓의 정보에는 'why'('row_text_mismatch'|'row_recheck_failed')가 있고
+                     예외도 'row_recheck_failed'다. OCR이 끝난 뒤 새 프레임 나이가 sample_age를 넘으면 'row_recheck_stale'이다. 메뉴 칸 클릭에는 쓰지 않는다
+                     P5 제목 소멸의 화면 근거: title_strip(image) -> 제목 영역 축소본|None(load_list 확정 프레임에서 보관) /
+                     title_diff(ref, image) -> 차이(0~1)|None(모름). 카드 title_diff_min 이상이고 OCR이 load game을 못 읽을 때만 '안 보임'으로 센다
     actuator        contracts.Actuator. GuardedActuator가 아니면 spec으로 감싼다(escape는 verify_only일 때만 허용)
     input_events()   새 operator_input·input_rejected·stop_latched·heartbeat_lost 사건 목록(이름 str 또는 {'kind'})
     emit(kind, data) load_save_step·load_save_end
     clock()          단조 나노초. sleep(초). stop() 외부 중단 여부(F8·창 소실)
     읽기·분류가 예외를 던지면 입력 없이 failed('read_error')다. 그 밖의 예외는 failed('error: <예외 이름>')이다.
     클릭 직전 재확인이 어긋나면 클릭 없이 failed('pre_click_mismatch')이고 어긋난 까닭은 result.read['pre_click']와
-    load_save_step(action 'pre_click_blocked')에 남는다. 어떤 끝이든 입력을 보낸 뒤 failed·stopped면 release_all을 한 번 부른다
+    load_save_step(action 'pre_click_blocked')에 남고 result.blocked_click이 막힌 클릭('menu'|'row')이다. 어떤 끝이든 입력을 보낸 뒤 failed·stopped면 release_all을 한 번 부른다
     (emit·flush보다 먼저라 emit이 계속 실패해도 실행된다).
     확인 단계에서 stale 표본(sample_age 초과)이 오면 그 단계의 연속 카운트를 0으로 되돌린다.
     """
@@ -742,13 +777,24 @@ def run_load_save(spec, req, *, source, classify, reader, actuator, input_events
             o.menu_text, o.menu_hl, o.menu_hl_y = reader.menu(frame.image, state)
             o.menu_nb_hl = reader.menu_neighbors(frame.image, state)
         if 'title' in need and (state == LIST_STATE or steps.phase == 'p5'):      # P5는 loading이어도 제목이 아직 있는지 본다
-            o.title = reader.title(frame.image)
+            if steps.phase == 'p5':
+                try:                                     # P5의 제목 읽기 실패는 '모름'(None)이다: 세지도 끊지도 않는다
+                    o.title = reader.title(frame.image)
+                    if o.title is not None:
+                        o.title_diff = reader.title_diff(steps.title_ref, frame.image) if steps.title_ref is not None else None
+                except Exception:
+                    o.title, o.title_diff = None, None
+            else:
+                o.title = reader.title(frame.image)
+                if state == LIST_STATE and steps.phase in ('p3', 'p4'):
+                    o.title_strip = reader.title_strip(frame.image)      # load_list 확정 프레임의 제목 영역(P5 비교 기준)
         if state == LIST_STATE and 'rows' in need:
             o.rows, o.row_hl = reader.rows(frame.image)
             if steps.phase == 'p4' and o.rows:           # 확정 프레임의 대상 줄 띠를 보관한다(클릭 직전 프레임과 비교)
                 _kind, target = steps.find_target(o.rows)
                 if target is not None:
                     o.row_strip = reader.row_strip(frame.image, target.y)
+                    o.row_nb_min = reader.row_neighbor_min(frame.image, target.y)
         o.read_age_ms = frame.age_ms(clock())               # 읽기(OCR)가 끝난 시각 기준 나이
         return o
 
@@ -784,14 +830,24 @@ def run_load_save(spec, req, *, source, classify, reader, actuator, input_events
             ok, info = bool(reader.row_light(image, chk['y'])), {'y': chk.get('y')}
         if not ok:
             return {'why': 'highlight', 'what': chk.get('what'), **info}
-        if not menu:                                    # 강조는 호버를 따라 같은 y에 남으니 그 줄의 내용이 그대로인지도 본다
-            strip = chk.get('strip')
-            diff = None if strip is None else reader.row_diff(strip, image, chk['y'])
-            if diff is None or diff > steps.row_diff_max:
-                return {'why': 'row_changed', 'diff': diff, 'y': chk.get('y')}
-        age = frame.age_ms(clock())
+        if not menu:
+            # 강조는 호버를 따라 같은 y에 남으니 목록이 한 줄 밀려도 줄 y의 강조는 그대로다. 그 줄의 내용을 두 가지로 본다.
+            # (1) 띠 비교: P4 자기 보정이 '이웃과 구분된다'고 했을 때만(use_strip). 아니면 근거로 쓰지 않는다
+            if chk.get('use_strip'):
+                strip = chk.get('strip')
+                diff = None if strip is None else reader.row_diff(strip, image, chk['y'])
+                if diff is None or diff > steps.row_diff_max:
+                    return {'why': 'row_changed', 'diff': diff, 'y': chk.get('y')}
+            # (2) 새 프레임에서 그 줄만 OCR로 다시 읽어 이름 정확 일치·시각 일치·신뢰도를 통과해야 한다. 읽기 실패·예외는 막는다
+            try:
+                ok, info = reader.row_recheck(image, chk['y'], req.name, req.when)
+            except Exception as e:
+                return {'why': 'row_recheck_failed', 'detail': f'error: {type(e).__name__}', 'y': chk.get('y')}
+            if not ok:
+                return {**(info or {}), 'why': (info or {}).get('why', 'row_text_mismatch'), 'y': chk.get('y')}
+        age = frame.age_ms(clock())                     # 나이는 OCR이 끝난 뒤에 잰다: 느리면 클릭하지 않는다
         if age > float(steps.limits['sample_age']):
-            return {'why': 'stale', 'age_ms': age}
+            return {'why': 'stale' if menu else 'row_recheck_stale', 'age_ms': age}
         return None
 
     def run_intents(intents: list[dict]) -> Optional[LoadSaveResult]:
@@ -815,11 +871,15 @@ def run_load_save(spec, req, *, source, classify, reader, actuator, input_events
                 try:
                     bad = pre_click(chk) if chk else {'why': 'no_check'}
                 except Exception as e:
-                    return steps.halt(f'read_error: {type(e).__name__}', 'failed', now_ms())
+                    res = steps.halt(f'read_error: {type(e).__name__}', 'failed', now_ms())
+                    res.blocked_click = chk.get('what')
+                    return res
                 if bad is not None:
                     steps.read['pre_click'] = bad
                     emit('load_save_step', {'phase': steps.phase, 'action': 'pre_click_blocked', 'detail': bad})
-                    return steps.halt('pre_click_mismatch', 'failed', now_ms(), bad)
+                    res = steps.halt('pre_click_mismatch', 'failed', now_ms(), bad)
+                    res.blocked_click = chk.get('what') if chk else None
+                    return res
                 reason = abort_in(drain_events())          # 재확인에 걸린 시간 동안 일어난 중단도 본다
                 if reason:
                     return steps.halt(reason, 'stopped', now_ms())

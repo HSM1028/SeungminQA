@@ -839,7 +839,7 @@ class SaveLoadSectionTest(unittest.TestCase):
     REQUIRED = ('name_pattern', 'time_regex', 'start_states', 'start_min_conf', 'start_stable_reads', 'entries',
                 'highlight', 'menu_highlight', 'title', 'list', 'stable_reads', 'stable_gap_ms', 'y_tol', 'min_conf', 'max_down',
                 'keys', 'max_mouse_left', 'max_escape', 'limits_ms', 'after_click_states',
-                'entry_y_tol', 'row_diff_max', 'neighbor_rects', 'frame_size', 'after_click_reads')
+                'entry_y_tol', 'row_diff_max', 'title_diff_min', 'neighbor_rects', 'frame_size', 'after_click_reads')
 
     @staticmethod
     def base():
@@ -1025,7 +1025,8 @@ class SaveLoadSectionTest(unittest.TestCase):
         spec = GameCard.from_dict(self.base()).save_load()
         self.assertEqual(spec['limits_ms']['sample_age'], 500)
         self.assertEqual(spec['entry_y_tol'], 0.006)
-        self.assertEqual(spec['row_diff_max'], 0.06)
+        self.assertEqual(spec['row_diff_max'], 0.01)           # 오프라인 실측: 이웃 줄 띠 차이 최소 0.026, 같은 줄 잡음 0.0006
+        self.assertEqual(spec['title_diff_min'], 0.05)
         self.assertEqual(spec['frame_size'], {'w': 1280, 'h': 720, 'tol': 0.03})
         self.assertEqual(spec['highlight']['margin'], 0.5)
         self.assertEqual(spec['after_click_reads'], 3)
@@ -1042,9 +1043,45 @@ class SaveLoadSectionTest(unittest.TestCase):
         for bad in (0, -0.01, 0.031, 1, '0.012', None, True, [0.01]):
             with self.subTest(value=bad):
                 self.assertProblem(self.variant(lambda s: s.update(entry_y_tol=bad)), 'save_load.entry_y_tol')
-        for ok in (0.005, 0.006, 0.012, 0.03, 1e-4):
+        for ok in (0.005, 0.006, 0.012, 1e-4):
             with self.subTest(value=ok):
                 self.assertEqual(validate_card(self.variant(lambda s: s.update(entry_y_tol=ok))), [])
+
+    def test_entry_y_tol_must_be_under_a_quarter_of_the_cell_pitch_of_every_start_state(self):
+        # 칸 간격 = point.y와 neighbor_rects 중심 사이 최소 거리: 일시정지 0.0565(1/4 = 0.0141), 메인 0.0495(1/4 = 0.0124)
+        # 한 칸 간격의 반 이상 밀린 강조가 통과하는 값(반 칸 0.025~0.03)은 카드가 쓸 수 없다
+        for bad in (0.0125, 0.0141, 0.02, 0.025, 0.03):
+            with self.subTest(value=bad):
+                self.assertProblem(self.variant(lambda s: s.update(entry_y_tol=bad)), 'save_load.entry_y_tol: main_menu의 칸 간격')
+        for ok in (0.012, 0.0123):
+            with self.subTest(value=ok):
+                self.assertEqual(validate_card(self.variant(lambda s: s.update(entry_y_tol=ok))), [])
+
+    def test_the_quarter_pitch_check_uses_each_states_own_neighbor_rects(self):
+        # 일시정지만 이웃을 멀리(간격 0.2) 두면 그 상태의 1/4(0.05)은 넉넉하지만 메인 상태가 여전히 막는다
+        def wide_pause(s):
+            s['neighbor_rects']['pause_menu'] = [[0.097, 0.2, 0.166, 0.23], [0.097, 0.8, 0.166, 0.83]]
+            s['entry_y_tol'] = 0.02
+        problems = validate_card(self.variant(wide_pause))
+        self.assertTrue(any('main_menu의 칸 간격' in p for p in problems), problems)
+        self.assertFalse(any('pause_menu의 칸 간격' in p for p in problems), problems)
+
+        def tight_pause(s):
+            s['neighbor_rects']['pause_menu'] = [[0.097, 0.47, 0.166, 0.499], [0.097, 0.531, 0.166, 0.56]]   # 간격 약 0.03(1/4 = 0.0076)
+            s['entry_y_tol'] = 0.006
+        self.assertEqual(validate_card(self.variant(tight_pause)), [])
+        problems = validate_card(self.variant(lambda s: (tight_pause(s), s.update(entry_y_tol=0.0077))))
+        self.assertTrue(any('pause_menu의 칸 간격' in p for p in problems), problems)
+
+    def test_the_quarter_pitch_check_is_skipped_when_the_rects_or_point_are_unusable(self):
+        # neighbor_rects·point가 잘못되면 그 오류만 보고하고 간격 검사에서 예외를 던지지 않는다
+        for mutate in (lambda s: s['neighbor_rects'].update(pause_menu=[]),
+                       lambda s: s['entries']['pause_menu'].update(point=[0.13]),
+                       lambda s: s['entries']['pause_menu'].update(point='x'),
+                       lambda s: s.update(neighbor_rects=None)):
+            problems = validate_card(self.variant(mutate))
+            self.assertTrue(problems)
+            self.assertFalse(any('칸 간격' in p for p in problems), problems)
 
     def test_row_diff_max_range(self):
         for bad in (0, -0.01, 0.31, 1, '0.06', None, True, [0.06]):
@@ -1053,6 +1090,14 @@ class SaveLoadSectionTest(unittest.TestCase):
         for ok in (0.01, 0.06, 0.3, 1e-4):
             with self.subTest(value=ok):
                 self.assertEqual(validate_card(self.variant(lambda s: s.update(row_diff_max=ok))), [])
+
+    def test_title_diff_min_range(self):
+        for bad in (0, -0.01, 0.51, 1, '0.05', None, True, [0.05]):
+            with self.subTest(value=bad):
+                self.assertProblem(self.variant(lambda s: s.update(title_diff_min=bad)), 'save_load.title_diff_min')
+        for ok in (0.01, 0.05, 0.2, 0.5):
+            with self.subTest(value=ok):
+                self.assertEqual(validate_card(self.variant(lambda s: s.update(title_diff_min=ok))), [])
 
     def test_neighbor_rects_rules(self):
         self.assertProblem(self.variant(lambda s: s['neighbor_rects'].update(pause_menu=[])),
