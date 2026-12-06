@@ -69,8 +69,9 @@ MARKER_MS = 20_000
 UNSTICK_MS = 25_000
 """빠져나오기 걸음(약 12.5초)의 상한."""
 UPPER_MS = 600_000
-FLOOR_WALK_MS = 3000
 """위층 벗어나기 가지의 Repeat를 감싸는 안전 상한. 카드 escape_ms(생산자가 끄는 시간)보다 훨씬 길다: 먼저 터지면 그 틱에 마커 가지가 끼어든다."""
+FLOOR_WALK_MS = 3000
+"""QA_FLOOR_EXPLORE 걷기 한 걸음 길이(floor_aim 뒤 앞으로 걷는 시간)."""
 DENIED_BACKOFF_MS = 3000
 COMBAT_ENGAGE_MS = 1500
 

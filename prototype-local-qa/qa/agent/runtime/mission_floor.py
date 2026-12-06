@@ -37,6 +37,15 @@ SMOOTH = 3
 """이웃 열 평균 폭(문 폭만 한 개구부가 한두 열이라 좁은 틈 하나가 이기지 않게)."""
 
 
+def _units_per_degree(card) -> float:
+    """카드의 look.units_per_degree를 실수 그대로(정수로 자르지 않는다). 없으면 큰 각도의 단위에서 나눠 구한다."""
+    look = (card.control('look') if card is not None else None) or {}
+    value = look.get('units_per_degree')
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+        return float(value)
+    return look_units(card, 360) / 360.0 if card is not None else 0.0
+
+
 def _circle(a: float, b: float) -> float:
     d = abs(a - b) % 360.0
     return min(d, 360.0 - d)
@@ -62,7 +71,8 @@ def columns_from_view(view) -> list:
 def choose_heading(columns: Sequence, here_deg: float, memory: Sequence[float], hand: int = 1) -> Optional[float]:
     """columns(열마다 (화면 가운데 기준 각도(오른쪽 +), 트인 정도))에서 가장 점수가 높은 열의 각도를 돌려준다. 트인 곳이 없으면 None.
 
-    점수 = 이웃 평균 트인 정도 x (1 - 벌점), 벌점은 지난 몸 방위(memory, 오래될수록 약함)와 here_deg + 각도의 차가 SAME_DEG 안일 때 생긴다.
+    memory는 지난 걸음의 걸어간 몸 방위(걷기 직전 방위)다. 점수 = 이웃 평균 트인 정도 x (1 - 벌점)이고, 벌점은 here_deg + 각도가 걸어온 쪽의 반대(방위 + 180)에
+    SAME_DEG 안으로 가까울 때(= 왔던 곳으로 되돌아감, 오래될수록 약함) 생긴다. 문 쪽으로 계속 가는 것은 깎지 않는다.
     고른 열의 (벌점 전) 트인 정도가 OPEN_MIN 미만이면 None이다.
     """
     n = len(columns)
@@ -77,7 +87,7 @@ def choose_heading(columns: Sequence, here_deg: float, memory: Sequence[float], 
         angle = float(columns[c][0])
         pen = 0.0
         for age, past in enumerate(reversed(memory)):
-            near = _circle(here_deg + angle, past)
+            near = _circle(here_deg + angle, past + 180.0)
             if near < SAME_DEG:
                 pen = max(pen, PENALTY * (1.0 - near / SAME_DEG) * (1.0 - age / (MEMORY + 1)))
         score = open_ * (1.0 - pen) * (1.0 + HAND_BIAS * hand * math.sin(math.radians(angle)))
@@ -95,6 +105,8 @@ class FloorAim:
         self._memory: deque = deque(maxlen=MEMORY)     # 몸 방위(도, 시점 이동 누적값 기준)
         self._flip = 1
         self._hand = 1
+        self._seg = None
+        self._sent_ns = 0
 
     def start(self, ctx) -> None:
         pass
@@ -102,37 +114,39 @@ class FloorAim:
     def tick(self, ctx) -> Status:
         card = ctx.services.get('card')
         total = getattr(ctx.actuator, 'look_dx_total', None)
-        per_deg = look_units(card, 1) if card is not None else 0
+        per_deg = _units_per_degree(card)
         if not isinstance(total, int) or isinstance(total, bool) or per_deg <= 0:
             return Status.FAILURE
         here = total / per_deg
         state = ctx.snap.get('upper_escape')
         hand = state.get('hand') if isinstance(state, dict) and state.get('hand') in (1, -1) else 1
-        if hand != self._hand:                         # 손을 바꿨다(floor_explore_switch): 가 본 방위 기억을 비우고 새로 시작
-            self._hand = hand
+        seg = state.get('seg') if isinstance(state, dict) else None
+        if hand != self._hand or (isinstance(seg, int) and isinstance(self._seg, int) and seg < self._seg):
+            self._hand = hand                          # 손을 바꿨거나(floor_explore_switch) 벗어나기가 다시 시작됐다: 가 본 방위 기억을 비운다
             self._memory.clear()
+        self._seg = seg
         angle = None
         view = ctx.snap.get('view')
         if isinstance(view, dict) and isinstance(view.get('t_ns'), int):
             age = (ctx.now_ns - view['t_ns']) / 1e6
+            if -200.0 <= age <= VIEW_MAX_AGE_MS and view['t_ns'] <= self._sent_ns:
+                return Status.SUCCESS                   # 마지막으로 돌린 뒤에 찍힌 프레임이 아니다: 낡은 방향으로 고르지 않고 걷는다
             columns = columns_from_view(view) if -200.0 <= age <= VIEW_MAX_AGE_MS else []
             if columns:
                 angle = choose_heading(columns, here, list(self._memory), self._hand)
                 if angle is None:
-                    angle = self._turn_blocked(here)
-                self._memory.append(here + angle)
-                return Status.SUCCESS if _send_look(ctx, int(round(angle * per_deg))) else Status.FAILURE
+                    self._flip = -self._flip
+                    angle = self._flip * BLOCKED_TURN_DEG
+                return self._turn(ctx, here, angle, per_deg)
         self._flip = -self._flip
-        angle = self._flip * NO_VIEW_TURN_DEG
-        self._memory.append(here + angle)
-        return Status.SUCCESS if _send_look(ctx, int(round(angle * per_deg))) else Status.FAILURE
+        return self._turn(ctx, here, self._flip * NO_VIEW_TURN_DEG, per_deg)
 
-    def _turn_blocked(self, here: float) -> float:
-        """트인 곳이 없다: 가장 최근 방위와 반대쪽(없으면 오른쪽)으로 크게 돈다."""
-        if not self._memory:
-            return BLOCKED_TURN_DEG
-        last = self._memory[-1] - here
-        return -BLOCKED_TURN_DEG if last >= 0 else BLOCKED_TURN_DEG
+    def _turn(self, ctx, here: float, angle: float, per_deg: float) -> Status:
+        """angle도 돌린다. 못 보내도 걷기는 이어 가도록 SUCCESS(기억엔 적지 않는다). 걷기 직전 방위 here를 가 본 방위로 적는다."""
+        if _send_look(ctx, int(round(angle * per_deg))):
+            self._memory.append(here)
+            self._sent_ns = ctx.now_ns
+        return Status.SUCCESS
 
     def halt(self, ctx) -> None:
         pass
