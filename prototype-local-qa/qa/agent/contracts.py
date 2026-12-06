@@ -185,7 +185,7 @@ EVENT_DATA = {
     'breakaway_end': 'reason, ms, strafes, jumps',         # 돌파가 끝났다. reason done|combat_off|dead|objective|route_lost|stalled(막힘 대응 stall_max번 뒤 또 막힘)|refused|halted, strafes는 막혀서 한 옆걸음 수, jumps는 막혀서 한 점프 수
     'stealth_on': 'deaths, objective',                     # StealthMode(src mission): 같은 목표에서 진 전투가 deaths번 이어져 다음 목숨부터 bb.stealth를 켰다(deaths 0이면 첫 틱)
     'stealth_off': 'reason, lives',                        # 은신을 풀었다. reason objective(목표 바뀜, objective_done과 함께, deaths 0이면 없음). lives는 은신 중 목숨 수
-    'crouch_tap': 'life, ms, objective, reason, stance',   # tap_crouch(src bt)가 mission.stealth.key를 탭했다. reason first(목숨의 첫 탭)|restore(서기가 이어져 복구), stance는 그때 확정 자세. life는 은신 중 몇 번째 목숨, ms는 그 목숨 gameplay 시작부터
+    'crouch_tap': 'life, ms, objective, reason, stance',   # tap_crouch(src bt)가 mission.stealth.key를 탭했다. reason first(목숨의 첫 탭)|restore(서기가 이어져 복구)|stand(은신이 꺼진 채 웅크림으로 시작해 서기, 이어진 gameplay에 한 번), stance는 그때 확정 자세. life는 은신 중 몇 번째 목숨, ms는 그 목숨 gameplay 시작부터
     'fire_chevron': 'x, y, w, h, ring, yaw, pitch, reticle',       # engage_chevron(src bt)이 고립 갈매기표를 보고 쐈다. x·y 0..1, w·h px, ring 고리 빨강 비율, reticle 발사 틱의 조준선 색(없으면 'none')
     'fire_reticle_red': 'streak',                          # fire_reticle_red(src bt)가 조준선 빨강 연속 streak관측으로 쐈다(해골·갈매기표 없이도, 청록이면 쏘지 않는다). streak은 그때 빨강 연속 관측 수
     'fire_hold': 'ms, reason',                             # 발사 키 누르고 있기(mission.combat.fire_hold)를 놓았다(src bt). ms는 실제 누른 시간, reason combat_off|not_gameplay|dead|ammo_empty|in_vehicle|holstered|cyan|unknown|lost|max|engage_end|breakaway(경로 쪽 돌파 시작)
