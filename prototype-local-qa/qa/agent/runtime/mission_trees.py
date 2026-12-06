@@ -101,7 +101,7 @@ def _weapon_branches(spec: dict) -> list[dict]:
 
 
 def unstick_steps(done: bool = True) -> list[dict]:
-    """위층 빠져나오기 걸음(약 12.5초)의 잎들. done이면 맨 끝에 upper_unstick_done을 적는 잎이 붙는다(nav 가지는 구간 기록이 필요 없어 뺀다)."""
+    """위층 빠져나오기 걸음(약 12.5초)의 잎들. done이면 맨 끝에 upper_unstick_done을 적는 잎이 붙는다."""
     steps = [
         act('hold_control', name='back', ms=2500), act('hold_control', name='left', ms=1500),
         act('hold_control', name='back', ms=1500), act('hold_control', name='right', ms=2500), act('control', name='jump'),
@@ -111,6 +111,14 @@ def unstick_steps(done: bool = True) -> list[dict]:
     if done:
         steps.append(act('upper_unstick_done'))
     return steps
+
+
+def unstick_branch() -> dict:
+    """구간마다 한 번 빠져나오는 걸음(upper_unstick_pending일 때만, 끝나거나 실패·Timeout이어도 done을 적는다). 꺼짐의 mission_upper_unstick 가지이고
+    nav의 find_way_up이 그대로 재사용한다."""
+    return guard('mission_upper_unstick', cond('upper_unstick_pending'), fallback(
+        'upper_unstick_once', timeout(UNSTICK_MS, seq('upper_unstick_steps', *unstick_steps())),
+        act('upper_unstick_done')))
 
 
 def floor_step() -> dict:
@@ -139,7 +147,8 @@ def nav_branch(card) -> dict:
     NAV_BODY_MS Timeout은 몸통 바깥이라 시간 초과도 플래그를 세우지 않는다(Navigator의 약속 시간이 정한다)."""
     spec = (card.mission() if hasattr(card, 'mission') else None) or {}
     unstick = isinstance(spec.get('upper_escape'), dict) and spec['upper_escape'].get('unstick')
-    way_up = ([seq('upper_unstick_steps', *unstick_steps(done=False))] if unstick else []) + [
+    # 빠져나오기는 꺼짐 때처럼 구간마다 한 번(upper_unstick_pending일 때만, 끝나면 done을 적어 upper_unstick 사건도 남는다). 대기 중이 아니면 건너뛴다
+    way_up = ([fallback('nav_unstick_if_pending', unstick_branch(), act('noop'))] if unstick else []) + [
         {'type': 'Repeat', 'child': floor_step()}]
     bodies = {
         'follow_route': ({'type': 'Repeat', 'child': subtree('follow_route')} if card.minimap_route() is not None
@@ -228,9 +237,7 @@ def mission_library(card, nav: bool = False) -> dict[str, dict]:
     if not nav and 'upper_escape' in spec and spec['upper_escape'].get('unstick'):
         # 구간마다 좁은 틈에서 빠져나오는 걸음을 한 번 끝까지 간다(mission_upper). 끝나야 done을 적어 이 가지가 닫힌다
         # 잎이 실패하거나 Timeout이 터져도 done을 적는다(같은 구간에서 처음부터 되풀이하지 않는다)
-        branches.append(guard('mission_upper_unstick', cond('upper_unstick_pending'), fallback(
-            'upper_unstick_once', timeout(UNSTICK_MS, seq('upper_unstick_steps', *unstick_steps())),
-            act('upper_unstick_done'))))
+        branches.append(unstick_branch())
     if not nav and 'upper_escape' in spec:
         # 위층 아이콘 아래 맴돌이를 벗어나는 동안(mission_upper): 경로가 안 보이면 새 방향으로 돌고 탐색한다. QA_FLOOR_EXPLORE=1이면 경로 조건 없음. 마커 걷기보다 앞이다
         from agent.runtime.mission_upper import floor_explore_enabled   # QA_FLOOR_EXPLORE=1이면 벗어나기는 경로가 보여도 걷는다(경로선은 위층 목표의 수직 투영점까지의 갈고리일 수 있다)

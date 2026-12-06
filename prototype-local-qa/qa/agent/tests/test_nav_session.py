@@ -76,6 +76,11 @@ class NavSessionTest(unittest.TestCase):
     def test_not_saved_when_contaminated_or_abnormal(self):
         o = opts(self.tmp.name)
         cases = [
+            ('stopped', [], {}, 'end_reason'),                          # 계획된 종료만 저장한다
+            ('interrupted', [], {}, 'end_reason'),
+            ('game_exit', [], {}, 'end_reason'),
+            ('done', [{'kind': 'stop_latched', 'data': {'source': 'f8'}}], {}, 'stop_latched'),
+            ('done', [{'kind': 'stop_latched', 'data': {'source': 'error'}}], {}, 'stop_latched'),
             ('done', [{'kind': 'operator_input'}], {}, 'operator_input'),
             ('done', [{'kind': 'intervention_mark'}], {}, 'operator_input'),
             ('error: ValueError: x', [], {}, 'end_reason'),
@@ -100,6 +105,38 @@ class NavSessionTest(unittest.TestCase):
         rep2 = {'ticks': 1}
         _save_nav(o, None, 'done', [], {}, [], rep2)
         self.assertNotIn('nav', rep2)
+
+
+
+class NavCliTest(unittest.TestCase):
+    def run_main(self, *argv):
+        """run_session을 막아 둔다: 검사가 깨져도 실게임 세션이 시작되지 않는다."""
+        from agent.__main__ import main
+        brief = {'session': 's', 'out': 'o', 'end_reason': 'done', 'notes': [], 'events': 0, 'incidents': []}
+        with mock.patch('agent.runtime.session.run_session', return_value=brief) as session, mock.patch('sys.stderr'),                 mock.patch('builtins.print'):
+            try:
+                return main(['run', '--game', 'cyberpunk2077', *argv]), session
+            except SystemExit as exc:
+                return exc.code, session
+
+    def test_same_in_out_path_is_rejected_after_resolve(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / 'sub').mkdir()
+            code, session = self.run_main('--map-key', 'k', '--nav-in', str(Path(d) / 'a.json'),
+                                          '--nav-out', str(Path(d) / 'sub' / '..' / 'a.json'))
+        self.assertEqual(code, 2)
+        session.assert_not_called()
+
+    def test_different_files_pass_the_check(self):
+        with tempfile.TemporaryDirectory() as d:
+            code, session = self.run_main('--map-key', 'k', '--nav-in', str(Path(d) / 'a.json'),
+                                          '--nav-out', str(Path(d) / 'b.json'))
+        session.assert_called_once()
+
+    def test_nav_files_need_map_key(self):
+        code, session = self.run_main('--nav-out', 'x.json')
+        self.assertEqual(code, 2)
+        session.assert_not_called()
 
 
 if __name__ == '__main__':

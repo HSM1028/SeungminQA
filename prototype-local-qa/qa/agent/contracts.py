@@ -533,7 +533,7 @@ CARD_KEYS = {
         '"reward"?: {"goal"?: 0..5, "floor"?: 0..5, "new_place"?: 0..5, "stuck"?: 0..5}, '
         '"priors"?: {"<선택지>": {"n": 0..5 가짜 시도 수, "mean": -1..1 평균}}, "key"?: {"top_y"?, "low_y"?, "dist_bins_m"?, "stale_ms"?, "fields"?}(상황 키, agent.world.situation_key.KeyParams), "note"?: 근거 글} '
         '길 찾기 선택기(Navigator, agent.runtime.navigator). 선택지 이름은 follow_route·go_to_marker·find_way_up·explore_unvisited·turn_back·wait만이다. '
-        '적지 않은 값은 NavParams 기본값이고 값 검사는 NavParams.check가 한다(없는 이름·범위 밖 값·틀린 key는 검증 오류). 절이 있으면 켠다(없으면 꺼짐). '
+        '적지 않은 값은 NavParams 기본값이고 값 검사는 NavParams.check가 한다(commit_ms·priors 안의 선택지가 아닌 이름, 범위 밖 값, 틀린 key는 검증 오류. 모르는 최상위 키는 걸러지지 않는다). 절이 있고 환경 변수 QA_NAV=1이면 켠다(둘 중 하나라도 없으면 꺼짐). '
         '앞으로 가는 선택지가 있으니 controls에 forward가 있어야 한다. 몸통이 쓰는 지각(미니맵 경로·마커)이 없으면 그 선택지는 noop으로 떨어진다. '
         '사건 nav_start·nav_end (mission())',
     'perception.skill':

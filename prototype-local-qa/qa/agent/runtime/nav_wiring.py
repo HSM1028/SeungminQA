@@ -2,7 +2,7 @@
 
 NavStep.step()이 틱마다 하는 일: 직전 틱 BT 결과로 owner(누가 조작을 쥐었나)를 가르고, 몸통 실패 표지를 한 틱만 body_failed로 넘기고,
 snap·actuator·카드에서 NavInputs를 만들어 Navigator.update()를 부르고, 돌려받은 bb를 bb['nav']로 쓰고, 사건(nav_start·nav_end)을 내고,
-약속이 있다가 없어지면 누르던 키를 뗀다. 예외는 삼키되 wiring_errors·last_error로 summary에 드러낸다(bb['nav']는 None이라 nav 가드가 거짓).
+선택이 없어지면 bb['nav'].choice가 None이 되어 같은 틱 BT가 nav 몸통을 halt하고 Hold가 키를 뗀다(여기서 release_all은 부르지 않는다). 예외는 삼키되 wiring_errors·last_error로 summary에 드러낸다(bb['nav']는 None이라 nav 가드가 거짓).
 
 owner 규약(설계 14·15절): 약속이 없을 때 아무도 조작을 안 쥐고 있으면 None을 넘겨야 새 약속이 선다.
   승자 = 루트 자식 중 직전 틱 status가 SUCCESS·RUNNING인 첫 자식(앞 자식은 FAILURE, 반응형 루트라 매 틱 앞에서부터 다시 평가한다).
@@ -11,7 +11,10 @@ owner 규약(설계 14·15절): 약속이 없을 때 아무도 조작을 안 쥐
   채움 가지(filler_names, 기본 route) 또는 루트의 마지막 자식(기본 진행 서브트리) -> owner None, 라벨 'safety_net'(nav가 못 쥘 때 받쳐 주는 쪽).
   task_* 가지 -> 그 안쪽 승자의 이름(조건 노드는 건너뛰고, 승자가 서브트리 노드면 그 안까지 한 단계). 못 찾으면 task 이름.
   그 밖 -> 승자 이름(남의 가지: 선점으로 센다).
-시간 소유 집계(owner_ms): 직전 step 이후 시간(상한 1000ms)을 이번 틱의 라벨에 더한다. nav_own_ratio·safety_net_ratio는 총 시간 대비.
+시간 소유 집계(owner_ms): 직전 step 이후 시간(상한 1000ms)을 이번 틱의 라벨에 더한다. nav_own_ratio·safety_net_ratio의 분모는
+gameplay가 아닌 시간(메뉴·사망 화면 등)도 포함한 총시간이다.
+켜짐의 의도된 변화(Head 지시): DistBias·LoopHeading을 끈다(서로 방향을 되돌리던 주체라 선택의 결과를 해석할 수 없어서). 그래서 follow_route 몸통의
+방향 편향 부분은 꺼짐 때와 다르다. UpperEscape는 신호만 내고 행동 가지(mission_upper*)는 nav의 find_way_up이 대신한다.
 import는 표준 라이브러리 일부와 agent 내부 모듈뿐이고 open·시계 호출이 없다(AST 시험으로 지킨다)."""
 from __future__ import annotations
 
@@ -129,7 +132,6 @@ class NavStep:
         self.navigator = Navigator(NavParams.from_spec(spec), memory, keyer)
         self.errors = 0
         self.last_error: Optional[str] = None
-        self._prev_choice: Optional[str] = None
         self._bb = None                                   # step이 받은 마지막 bb(halt가 nav를 비운다)
         self._last_ns: Optional[int] = None
         self._owner_ms: dict[str, float] = {}
@@ -155,14 +157,10 @@ class NavStep:
             bb.set('nav', cmd.bb)                         # choice가 None이면 nav 가드(bb_equals nav.choice)가 거짓이다
             for ev in cmd.events:
                 self._emit('nav', ev['kind'], ev['data'])
-            if self._prev_choice is not None and cmd.choice is None and owner in ('nav', None):
-                # 약속이 끝나 몸통이 쥐던 키를 뗀다. 남의 가지(전투·unstuck)가 쥔 틱이면 떼지 않는다: nav 몸통은 이미 반응형 루트가 halt했고
-                # release_all은 쥔 쪽의 hold까지 끊는다(리뷰 P2-1)
-                actuator.release_all()
-            self._prev_choice = cmd.choice
+            # 선택이 사라져도 release_all을 부르지 않는다: 같은 틱 BT에서 nav 가드가 거짓이 되면 반응형 루트가 nav 몸통을 halt하고
+            # HoldControl.halt가 쥐던 키를 뗀다(leaves.py:105-110, 실제 BT 시험 test_nav_agent). release_all은 쥔 쪽(전투·unstuck·route)의 hold까지 끊는다
         except Exception as e:                            # 삼키되 summary에 드러낸다
             self._fail(e)
-            self._prev_choice = None
             try:
                 bb.set('nav', None)
             except Exception:
@@ -173,7 +171,6 @@ class NavStep:
             cmd = self.navigator.halt(int(now_ns), reason)
             for ev in cmd.events:
                 self._emit('nav', ev['kind'], ev['data'])
-            self._prev_choice = None
             if self._bb is not None:
                 self._bb.set('nav', None)
             if cmd.release:

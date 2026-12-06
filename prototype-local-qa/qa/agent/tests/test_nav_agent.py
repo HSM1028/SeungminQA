@@ -168,7 +168,8 @@ class _FailLeaf:
 class NavBodyFailureIntegrationTest(unittest.TestCase):
     """실제 BT·Agent로: 몸통 FAILURE → set_bb 표지 → 다음 틱 감시자가 body_failed=True를 그 틱에만 넘긴다."""
 
-    def build(self, choice):
+    def build(self, script):
+        """script: 틱마다 가짜 Navigator가 돌려줄 choice(마지막 값을 이어 쓴다)."""
         card, gt = game_files('cyberpunk2077')
 
         def swap(registry):
@@ -177,40 +178,93 @@ class NavBodyFailureIntegrationTest(unittest.TestCase):
 
         clock = FakeClock()
         game = SimGame(clock)
+        bus = TimelineBus('t', clock)
+        sub = bus.subscribe('t', maxsize=200_000)
         with mock.patch.dict(os.environ, {'QA_NAV': '1'}):
-            agent = Agent(card, game, game, clock=clock, inline_perception=True, probe=False, ocr=NoText(), marker_ocr=NoText(),
-                          depth=False, place=False, extra_library=gt.get('library'), task_subtrees=gt.get('tasks'),
-                          goal=gt.get('default_goal'), register=swap)
+            agent = Agent(card, game, game, clock=clock, emit=bus.emit, inline_perception=True, probe=False, ocr=NoText(),
+                          marker_ocr=NoText(), depth=False, place=False, extra_library=gt.get('library'),
+                          task_subtrees=gt.get('tasks'), goal=gt.get('default_goal'), register=swap)
         calls = []
 
         def update(inp, owner, body_failed=False):
+            choice = script[min(len(calls), len(script) - 1)]
             calls.append((owner, body_failed))
             bb = {'choice': choice, 'seq': 1, 'since_ns': 0, 'until_ns': 10**15, 'key': 'k', 'last': None, 'last_ok': None,
                   'last_goal_delta': None}
             return NavCommand(choice, 1, False, bb, ())
 
         agent.nav.navigator.update = update
-        return agent, clock, game, calls
+        return agent, clock, game, sub, calls
 
-    def test_structural_failure_sets_flag_once_and_owner_becomes_nav(self):
-        agent, clock, game, calls = self.build('go_to_marker')
-        for _ in range(6):
+    def tick(self, agent, clock, game, n=1):
+        for _ in range(n):
             clock.advance(TICK_MS)
             game.step()
             agent.tick()
+
+    def test_structural_failure_flags_exactly_the_next_tick(self):
+        agent, clock, game, sub, calls = self.build(['go_to_marker'] * 6 + ['wait'])
+        self.tick(agent, clock, game, 10)
         self.assertEqual(agent.monitor_errors, 0, agent.last_monitor_error)
-        self.assertFalse(calls[0][1])
-        self.assertTrue(any(failed for _, failed in calls[1:]))
-        self.assertIn('nav', [owner for owner, _ in calls[1:]])    # 실패한 틱에도 nav 가지가 SUCCESS(Fallback)로 끝나 owner가 nav
+        # 처음 세 틱은 복귀 가지가 쥔다(믿음 unknown). nav가 쥔 틱마다 몸통이 실패해 다음 틱에 True. 선택이 wait로 바뀐 틱(6)에도
+        # 앞 틱의 표지가 한 번 읽히고(True) 지워져, wait에는 새지 않는다(7부터 False).
+        self.assertEqual([failed for _, failed in calls], [False, False, False, True, True, True, True, False, False, False])
+        self.assertEqual([owner for owner, _ in calls[3:]], ['nav'] * 7)     # 실패한 틱에도 nav 가지가 SUCCESS(Fallback)로 끝나 owner가 nav
         agent.shutdown()
 
     def test_other_choice_never_gets_the_marker_flag(self):
-        agent, clock, game, calls = self.build('wait')
-        for _ in range(10):
+        agent, clock, game, sub, calls = self.build(['wait'])
+        self.tick(agent, clock, game, 10)
+        self.assertFalse(any(failed for _, failed in calls))     # wait 몸통(noop)은 실패하지 않고, 표지는 다른 선택지에 새지 않는다
+        agent.shutdown()
+
+    def test_choice_end_halts_body_which_releases_its_key(self):
+        """선택이 사라지면 같은 틱 BT에서 nav 가드가 거짓이 되어 몸통이 halt되고 Hold가 쥐던 키를 뗀다(release_all 호출 없이)."""
+        agent, clock, game, sub, calls = self.build(['explore_unvisited'] * 30 + [None])
+        self.tick(agent, clock, game, 30)
+        self.assertIn('w', game.held())
+        sub.drain()
+        self.tick(agent, clock, game)                              # 선택이 None이 된 틱
+        intents = [e['data'] for e in sub.drain() if e['kind'] == 'intent']
+        self.assertEqual((intents[0]['kind'], intents[0]['key']), ('release', 'w'))
+        agent.shutdown()
+
+
+class NavFindWayUpTest(unittest.TestCase):
+    """find_way_up 몸통의 빠져나오기는 꺼짐 때처럼 구간마다 한 번(upper_unstick_pending일 때만), 끝나면 done과 upper_unstick 사건을 남긴다."""
+
+    def run_up(self, upper_escape, ticks=160):
+        card, gt = game_files('cyberpunk2077')
+        agent, clock, game, bus, sub = make(card, gt, {'QA_NAV': '1'})
+        agent.upper_escape = None                       # 구간 상태를 시험이 쥔다(감시자가 덮어쓰지 않게)
+        agent.stuck.update = lambda *a, **k: False      # SimGame에서 막힘 가지가 몸통을 끊지 않게
+
+        def update(inp, owner, body_failed=False):
+            bb = {'choice': 'find_way_up', 'seq': 1, 'since_ns': 0, 'until_ns': 10**15, 'key': 'k', 'last': None,
+                  'last_ok': None, 'last_goal_delta': None}
+            return NavCommand('find_way_up', 1, False, bb, ())
+
+        agent.nav.navigator.update = update
+        events = []
+        for _ in range(ticks):
             clock.advance(TICK_MS)
             game.step()
+            agent.bb.set('upper_escape', upper_escape)
             agent.tick()
-        self.assertFalse(any(failed for _, failed in calls))     # wait 몸통(noop)은 실패하지 않고, 표지는 다른 선택지에 새지 않는다
+            events += sub.drain()
+        return agent, events
+
+    def test_pending_segment_unsticks_once_and_marks_done(self):
+        agent, events = self.run_up({'active': True, 'seg': 3})
+        done = [e for e in events if e['kind'] == 'upper_unstick']
+        self.assertEqual([e['data']['seg'] for e in done], [3])
+        self.assertEqual(agent.bb.get('upper_unstick_done'), 3)
+        agent.shutdown()
+
+    def test_not_pending_skips_unstick(self):
+        agent, events = self.run_up(None, ticks=40)
+        self.assertFalse([e for e in events if e['kind'] == 'upper_unstick'])
+        self.assertIsNone(agent.bb.get('upper_unstick_done'))
         agent.shutdown()
 
 

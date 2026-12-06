@@ -14,7 +14,7 @@ from agent.bt import load_tree, validate_tree
 from agent.runtime import trees
 from agent.runtime.agent import Agent
 from agent.runtime.mission_trees import (NAV_BODY_MS, NAV_BRANCH, NAV_FAILED_KEY, MARKER_MS, floor_step, marker_steer,
-                                         mission_library, nav_branch, unstick_steps)
+                                         mission_library, nav_branch, unstick_branch, unstick_steps)
 from agent.runtime.navigator import CHOICES
 from agent.tests.simgame import FakeClock, SimGame
 from agent.world.gamecard import GameCard
@@ -176,7 +176,8 @@ class NavOnTreeTest(unittest.TestCase):
         self.assertEqual(unstick['children'][:-1], unstick_steps(False))
         self.assertEqual(unstick['children'][-1], trees.act('upper_unstick_done'))
         find = choice_parts(nav, 'find_way_up')[3]
-        self.assertEqual(find['children'][0], trees.seq('upper_unstick_steps', *unstick_steps(False)))
+        self.assertEqual(find['children'][0], trees.fallback('nav_unstick_if_pending', unstick_branch(), trees.act('noop')))
+        self.assertEqual(find['children'][0]['children'][0], branch(off, 'mission_upper_unstick'))     # 꺼짐 가지 그대로(구간마다 한 번)
         self.assertEqual(find['children'][1], {'type': 'Repeat', 'child': floor_step()})
         marker = branch(off, 'mission_marker')['children'][1]
         self.assertEqual(marker, trees.timeout(MARKER_MS, marker_steer()))

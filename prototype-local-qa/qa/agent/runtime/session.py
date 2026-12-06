@@ -439,14 +439,14 @@ def _load_nav_memory(opt: 'SessionOptions', card: Any, notes: list) -> Any:
     return store
 
 
-_NAV_SAVE_REASONS = ('done', 'stopped', 'interrupted', 'game_exit')
+_NAV_SAVE_REASONS = ('done',)      # 계획된 종료(시간 만료)만. stopped(F8 비상 정지·입력 프로세스 유실)·interrupted·game_exit는 저장하지 않는다
 
 
 def _save_nav(opt: 'SessionOptions', memory: Any, reason: str, events: list, capture_stats: dict, notes: list,
               agent_report: Optional[dict]) -> None:
-    """깨끗한 정상 종료일 때만 선택 기억을 저장한다. 사람 입력(operator_input·intervention_mark)이 섞였거나,
-    비정상 종료(error·crash·hang·forbidden 등)이거나, 캡처가 무효(받은 프레임 0.9 미만)이면 저장하지 않고
-    summary.agent.nav.store에 까닭을 남긴다."""
+    """계획된 종료(end_reason done)일 때만 선택 기억을 저장한다. 사람 입력(operator_input·intervention_mark)이 섞였거나,
+    done이 아닌 모든 끝 사유(stopped·interrupted·game_exit·error·crash 등)이거나, stop_latched 사건(F8·입력 프로세스 유실)이 있거나,
+    캡처가 무효(받은 프레임 0.9 미만)이면 저장하지 않고 notes와 summary.agent.nav.store.why_not_saved에 까닭을 남긴다."""
     nav = (agent_report or {}).get('nav')
     if nav is None:
         return
@@ -459,6 +459,8 @@ def _save_nav(opt: 'SessionOptions', memory: Any, reason: str, events: list, cap
         why = f'end_reason:{reason}'
     elif capture_stats.get('frames') and capture_stats.get('grabbed', 0) / capture_stats['frames'] < 0.9:
         why = 'capture_invalid'
+    elif any(ev.get('kind') == 'stop_latched' for ev in events):
+        why = 'stop_latched'                          # F8·입력 프로세스 유실은 끝 사유가 stopped라도 사건으로 한 번 더 막는다
     elif any(ev.get('kind') in ('operator_input', 'intervention_mark') for ev in events):
         why = 'operator_input'
     saved = False

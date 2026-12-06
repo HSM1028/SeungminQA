@@ -439,21 +439,14 @@ class InputsTest(unittest.TestCase):
 # ------------------------------------------------------------------ 키 떼기·사건·오류
 
 class ReleaseEmitErrorTest(unittest.TestCase):
-    def test_release_once_when_choice_goes_away(self):
+    def test_no_release_when_choice_goes_away(self):
         rig = rec_rig()
         rig.nav.cmds = [cmd('wait'), cmd('wait'), cmd('explore_unvisited', 2), cmd(None), cmd(None), cmd(None)]
         seen = []
         for _ in range(6):
             rig.step()
             seen.append(rig.act.releases)
-        self.assertEqual(seen, [0, 0, 0, 1, 1, 1])      # 바꾸는 틱(wait -> explore)에는 떼지 않고 없어질 때 한 번
-
-    def test_no_release_when_another_branch_holds_the_keys(self):
-        rig = rec_rig()
-        rig.nav.cmds = [cmd('wait'), cmd(None)]
-        rig.step()
-        rig.step(std_root('plan'))                        # 다른 가지가 쥐었다: 약속이 끝나도 그쪽 키를 떼지 않는다(리뷰 P2-1)
-        self.assertEqual(rig.act.releases, 0)
+        self.assertEqual(seen, [0, 0, 0, 0, 0, 0])      # 키 떼기는 같은 틱 BT의 가지 halt가 한다(test_nav_agent의 실제 BT 시험)
 
     def test_bb_nav_is_the_command_bb(self):
         rig = rec_rig()

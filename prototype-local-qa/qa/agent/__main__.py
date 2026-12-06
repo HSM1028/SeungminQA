@@ -105,6 +105,8 @@ def main(argv=None) -> int:
         parser.error('--map-in, --map-out에는 --map-key가 필요합니다')
     if (args.nav_in or args.nav_out) and not args.map_key:
         parser.error('--nav-in, --nav-out에는 --map-key가 필요합니다')
+    if args.nav_in and args.nav_out and Path(args.nav_in).resolve() == Path(args.nav_out).resolve():
+        parser.error('--nav-in과 --nav-out은 다른 파일이어야 합니다(실행마다 기억 파일을 따로 둔다: 지난 기록을 덮어쓰지 않는다)')
     if args.exe and args.launch:
         parser.error('--exe와 --launch는 함께 쓸 수 없습니다')
     slm_controls = {}
