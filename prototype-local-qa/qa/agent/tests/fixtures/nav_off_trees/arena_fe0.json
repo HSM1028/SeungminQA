@@ -1,0 +1,639 @@
+{
+ "library": {
+  "find_terminal": {
+   "child": {
+    "children": [
+     {
+      "action": "mark_objective",
+      "args": {
+       "id": "terminal",
+       "text": "Find the terminal",
+       "type": "activate"
+      },
+      "type": "Action"
+     },
+     {
+      "action": "set_pitch",
+      "args": {
+       "degrees": 25
+      },
+      "type": "Action"
+     },
+     {
+      "children": [
+       {
+        "args": {
+         "pattern": "go to the exit"
+        },
+        "condition": "objective_text_is",
+        "type": "Condition"
+       },
+       {
+        "child": {
+         "ref": "seek_terminal_once",
+         "type": "Subtree"
+        },
+        "type": "Repeat"
+       }
+      ],
+      "name": "terminal_loop",
+      "type": "ReactiveFallback"
+     },
+     {
+      "action": "complete_objective",
+      "args": {
+       "ok": true
+      },
+      "type": "Action"
+     }
+    ],
+    "name": "find_terminal_steps",
+    "type": "Sequence"
+   },
+   "ms": 300000,
+   "type": "Timeout"
+  },
+  "open_what_is_in_front": {
+   "children": [
+    {
+     "args": {
+      "pattern": "press e",
+      "roi": "prompt"
+     },
+     "condition": "prompt_now",
+     "type": "Condition"
+    },
+    {
+     "child": {
+      "action": "control",
+      "args": {
+       "ms": 120,
+       "name": "interact"
+      },
+      "type": "Action"
+     },
+     "ms": 1500,
+     "type": "Cooldown"
+    }
+   ],
+   "name": "press_e_prompt",
+   "type": "Sequence"
+  },
+  "reach_exit": {
+   "child": {
+    "children": [
+     {
+      "action": "mark_objective",
+      "args": {
+       "id": "exit",
+       "text": "Go to the exit",
+       "type": "reach"
+      },
+      "type": "Action"
+     },
+     {
+      "action": "set_pitch",
+      "args": {
+       "degrees": 10
+      },
+      "type": "Action"
+     },
+     {
+      "children": [
+       {
+        "args": {
+         "pattern": "complete"
+        },
+        "condition": "objective_text_is",
+        "type": "Condition"
+       },
+       {
+        "child": {
+         "ref": "seek_exit_once",
+         "type": "Subtree"
+        },
+        "type": "Repeat"
+       }
+      ],
+      "name": "exit_loop",
+      "type": "ReactiveFallback"
+     },
+     {
+      "action": "complete_objective",
+      "args": {
+       "ok": true
+      },
+      "type": "Action"
+     }
+    ],
+    "name": "reach_exit_steps",
+    "type": "Sequence"
+   },
+   "ms": 300000,
+   "type": "Timeout"
+  },
+  "seek_exit_once": {
+   "children": [
+    {
+     "ref": "open_what_is_in_front",
+     "type": "Subtree"
+    },
+    {
+     "children": [
+      {
+       "args": {
+        "kind": "exit",
+        "max_age_ms": 1000
+       },
+       "condition": "cue_seen",
+       "type": "Condition"
+      },
+      {
+       "child": {
+        "child": {
+         "action": "approach_cue",
+         "args": {
+          "kind": "exit",
+          "ms": 6000
+         },
+         "type": "Action"
+        },
+        "ms": 8000,
+        "type": "Timeout"
+       },
+       "ms": 3000,
+       "type": "Cooldown"
+      }
+     ],
+     "name": "approach_exit",
+     "type": "Sequence"
+    },
+    {
+     "children": [
+      {
+       "args": {
+        "kind": "exit"
+       },
+       "condition": "landmark_known",
+       "type": "Condition"
+      },
+      {
+       "child": {
+        "args": {
+         "kind": "exit",
+         "max_age_ms": 1000
+        },
+        "condition": "cue_seen",
+        "type": "Condition"
+       },
+       "type": "Inverter"
+      },
+      {
+       "child": {
+        "action": "go_to_landmark",
+        "args": {
+         "kind": "exit",
+         "ms": 90000
+        },
+        "type": "Action"
+       },
+       "ms": 95000,
+       "type": "Timeout"
+      }
+     ],
+     "name": "go_to_exit",
+     "type": "Sequence"
+    },
+    {
+     "ref": "explore_map",
+     "type": "Subtree"
+    }
+   ],
+   "name": "exit_reactions",
+   "type": "ReactiveFallback"
+  },
+  "seek_terminal_once": {
+   "children": [
+    {
+     "children": [
+      {
+       "args": {
+        "pattern": "hold e",
+        "roi": "prompt"
+       },
+       "condition": "text_seen",
+       "type": "Condition"
+      },
+      {
+       "child": {
+        "action": "hold_until_text",
+        "args": {
+         "control": "interact",
+         "ms": 3000,
+         "pattern": "terminal on",
+         "roi": "prompt"
+        },
+        "type": "Action"
+       },
+       "ms": 4000,
+       "type": "Timeout"
+      }
+     ],
+     "name": "activate",
+     "type": "Sequence"
+    },
+    {
+     "ref": "open_what_is_in_front",
+     "type": "Subtree"
+    },
+    {
+     "children": [
+      {
+       "args": {
+        "kind": "terminal",
+        "max_age_ms": 1000
+       },
+       "condition": "cue_seen",
+       "type": "Condition"
+      },
+      {
+       "child": {
+        "child": {
+         "action": "approach_cue",
+         "args": {
+          "kind": "terminal",
+          "ms": 6000
+         },
+         "type": "Action"
+        },
+        "ms": 8000,
+        "type": "Timeout"
+       },
+       "ms": 3000,
+       "type": "Cooldown"
+      }
+     ],
+     "name": "approach_terminal",
+     "type": "Sequence"
+    },
+    {
+     "children": [
+      {
+       "args": {
+        "kind": "terminal"
+       },
+       "condition": "landmark_known",
+       "type": "Condition"
+      },
+      {
+       "child": {
+        "args": {
+         "kind": "terminal",
+         "max_age_ms": 1000
+        },
+        "condition": "cue_seen",
+        "type": "Condition"
+       },
+       "type": "Inverter"
+      },
+      {
+       "child": {
+        "action": "go_to_landmark",
+        "args": {
+         "kind": "terminal",
+         "ms": 90000
+        },
+        "type": "Action"
+       },
+       "ms": 95000,
+       "type": "Timeout"
+      }
+     ],
+     "name": "go_to_terminal",
+     "type": "Sequence"
+    },
+    {
+     "ref": "explore_map",
+     "type": "Subtree"
+    }
+   ],
+   "name": "terminal_reactions",
+   "type": "ReactiveFallback"
+  },
+  "task_arena_run": {
+   "children": [
+    {
+     "children": [
+      {
+       "children": [
+        {
+         "children": [
+          {
+           "args": {
+            "pattern": "go to the exit"
+           },
+           "condition": "objective_text_is",
+           "type": "Condition"
+          },
+          {
+           "args": {
+            "pattern": "complete"
+           },
+           "condition": "objective_text_is",
+           "type": "Condition"
+          }
+         ],
+         "name": "past_terminal",
+         "type": "Fallback"
+        },
+        {
+         "action": "complete_objective",
+         "args": {
+          "id": "terminal",
+          "ok": true
+         },
+         "type": "Action"
+        }
+       ],
+       "name": "terminal_already_on",
+       "type": "Sequence"
+      },
+      {
+       "ref": "find_terminal",
+       "type": "Subtree"
+      }
+     ],
+     "name": "terminal_step",
+     "type": "Fallback"
+    },
+    {
+     "children": [
+      {
+       "children": [
+        {
+         "args": {
+          "pattern": "complete"
+         },
+         "condition": "objective_text_is",
+         "type": "Condition"
+        },
+        {
+         "action": "complete_objective",
+         "args": {
+          "id": "exit",
+          "ok": true
+         },
+         "type": "Action"
+        }
+       ],
+       "name": "exit_already_reached",
+       "type": "Sequence"
+      },
+      {
+       "ref": "reach_exit",
+       "type": "Subtree"
+      }
+     ],
+     "name": "exit_step",
+     "type": "Fallback"
+    },
+    {
+     "action": "set_pitch",
+     "args": {
+      "degrees": 0
+     },
+     "type": "Action"
+    },
+    {
+     "action": "finish_goal",
+     "args": {
+      "ok": true
+     },
+     "type": "Action"
+    }
+   ],
+   "name": "arena_run",
+   "type": "Sequence"
+  }
+ },
+ "root": {
+  "children": [
+   {
+    "children": [
+     {
+      "args": {},
+      "condition": "actuator_stopped",
+      "type": "Condition"
+     },
+     {
+      "action": "noop",
+      "args": {},
+      "type": "Action"
+     }
+    ],
+    "name": "safety_stop",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "ms": 200
+      },
+      "condition": "frame_stale",
+      "type": "Condition"
+     },
+     {
+      "action": "release_all",
+      "args": {},
+      "type": "Action"
+     }
+    ],
+    "name": "blind",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "path": "forbidden"
+      },
+      "condition": "bb_true",
+      "type": "Condition"
+     },
+     {
+      "ref": "recover_forbidden",
+      "type": "Subtree"
+     }
+    ],
+    "name": "forbidden",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "cls": "loading"
+      },
+      "condition": "state_class_is",
+      "type": "Condition"
+     },
+     {
+      "ref": "wait_idle",
+      "type": "Subtree"
+     }
+    ],
+    "name": "recover_loading_branch",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "cls": "cutscene"
+      },
+      "condition": "state_class_is",
+      "type": "Condition"
+     },
+     {
+      "ref": "wait_idle",
+      "type": "Subtree"
+     }
+    ],
+    "name": "recover_cutscene_branch",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "cls": "dialog"
+      },
+      "condition": "state_class_is",
+      "type": "Condition"
+     },
+     {
+      "ref": "wait_idle",
+      "type": "Subtree"
+     }
+    ],
+    "name": "recover_dialog_branch",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "cls": "menu"
+      },
+      "condition": "state_class_is",
+      "type": "Condition"
+     },
+     {
+      "ref": "wait_idle",
+      "type": "Subtree"
+     }
+    ],
+    "name": "recover_menu_branch",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "cls": "dead"
+      },
+      "condition": "state_class_is",
+      "type": "Condition"
+     },
+     {
+      "ref": "wait_idle",
+      "type": "Subtree"
+     }
+    ],
+    "name": "recover_dead_branch",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "cls": "unknown"
+      },
+      "condition": "state_class_is",
+      "type": "Condition"
+     },
+     {
+      "ref": "wait_idle",
+      "type": "Subtree"
+     }
+    ],
+    "name": "recover_unknown_branch",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "path": "stuck"
+      },
+      "condition": "bb_true",
+      "type": "Condition"
+     },
+     {
+      "ref": "unstuck",
+      "type": "Subtree"
+     }
+    ],
+    "name": "stuck",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "path": "plan"
+      },
+      "condition": "bb_true",
+      "type": "Condition"
+     },
+     {
+      "child": {
+       "action": "run_plan",
+       "args": {},
+       "type": "Action"
+      },
+      "ms": 60000,
+      "type": "Timeout"
+     }
+    ],
+    "name": "plan",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "path": "goal.type",
+       "value": "arena_run"
+      },
+      "condition": "bb_equals",
+      "type": "Condition"
+     },
+     {
+      "ref": "task_arena_run",
+      "type": "Subtree"
+     }
+    ],
+    "name": "task_arena_run",
+    "type": "ReactiveSequence"
+   },
+   {
+    "ref": "explore_forward",
+    "type": "Subtree"
+   }
+  ],
+  "name": "root",
+  "type": "ReactiveFallback"
+ }
+}

@@ -215,9 +215,10 @@ def missing_defaults(card, library: Mapping[str, dict]) -> list[str]:
 
 
 def build_root(card, library: Mapping[str, dict], probe_branch: Optional[dict] = None,
-               task_subtrees: Optional[Mapping[str, str]] = None) -> dict:
+               task_subtrees: Optional[Mapping[str, str]] = None, nav_branch: Optional[dict] = None) -> dict:
     """루트 트리 스펙. task_subtrees는 세션 목표(bb.goal.type) → 서브트리 이름.
-    카드에 mission.retreat.breakaway가 있으면 stuck 가지는 돌파가 켜져 있는 동안 서지 않는다(mission_breakaway.stuck_outside_breakaway)."""
+    카드에 mission.retreat.breakaway가 있으면 stuck 가지는 돌파가 켜져 있는 동안 서지 않는다(mission_breakaway.stuck_outside_breakaway).
+    nav_branch(mission_trees.nav_branch)가 있으면 task_* 가지들 뒤·route 앞에 둔다(route·기본 진행은 안전망으로 남는다). None이면 넣지 않는다."""
     from agent.runtime.mission_breakaway import breakaway_enabled   # mission_breakaway의 가져오기 사슬이 크다: 늦게 가져온다
     stuck = cond('stuck_outside_breakaway') if breakaway_enabled(card) else cond('bb_true', path='stuck')
     children = [
@@ -236,6 +237,8 @@ def build_root(card, library: Mapping[str, dict], probe_branch: Optional[dict] =
         children.append(guard(f'task_{objective_type}',
                               cond('bb_equals', path='goal.type', value=objective_type),
                               subtree(name)))
+    if nav_branch is not None:
+        children.append(nav_branch)
     if card.minimap_route() is not None:
         children.append(guard('route', cond('bb_true', path='obs.signals.route_visible'), subtree('follow_route')))
     children.append(subtree(default_subtree(card, 'gameplay', library)))

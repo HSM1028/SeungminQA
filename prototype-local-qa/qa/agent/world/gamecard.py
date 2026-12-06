@@ -785,6 +785,7 @@ DEFAULT_MISSION = {
     'safety_gate': {'after_combat_ms': 10000, 'threat_ms': 2000, 'confirm': 2, 'stale_ms': 5000, 'unknown_rest_ms': 3000},
     'skill': {},
     'upper_escape': {},                           # 위층 목표 맴돌이 벗어나기. 기본값은 agent.runtime.mission_upper가 갖는다
+    'nav': {},                                    # 길 찾기 선택기(Navigator). 기본값과 검사는 agent.runtime.navigator가 갖는다
 }
 """mission 절에서 적지 않은 값. 절이 카드에 있을 때만 채운다."""
 
@@ -1345,6 +1346,17 @@ def _check_threat(sec: dict, out: list[str]) -> None:
             out.append(f'mission.threat: 검사할 수 없음({type(e).__name__}: {e})')
 
 
+def _check_nav(sec: dict, ctl: dict, out: list[str]) -> None:
+    """mission.nav: 값 검사(key 절 포함)는 Navigator 모듈의 NavParams.check에 맡긴다. 앞으로 가는 선택지가 있으니 controls.forward가 있어야 한다."""
+    try:
+        from agent.runtime.navigator import NavParams
+        out.extend(NavParams.check(sec))
+    except Exception as e:                  # 카드 검증은 어떤 입력에도 예외를 내지 않는다
+        out.append(f'mission.nav: 검사할 수 없음({type(e).__name__}: {e})')
+    if not isinstance(ctl.get('forward'), dict) or not _text(ctl['forward'].get('key')):
+        out.append('mission.nav: controls.forward.key가 있어야 함')
+
+
 def _check_strategy(sec: dict, mission: dict, out: list[str]) -> None:
     """mission.strategy: 검사는 agent.slm.strategy의 check(section, mission)에 맡긴다(덮어쓰기 허용 목록 포함). 그 모듈이
     없으면 enabled의 꼴만 보고, 모듈 없이 켠 카드는 거부한다."""
@@ -1564,6 +1576,8 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
             _check_threat(sec, out)
         elif name == 'strategy':
             _check_strategy(sec, spec, out)
+        elif name == 'nav':
+            _check_nav(sec, ctl, out)
         elif name == 'safety_gate':                             # 입력 안전 문(U12): 절이 있으면 켠다
             for k in ('after_combat_ms', 'threat_ms', 'stale_ms', 'unknown_rest_ms'):
                 pos(name, sec, k, False)

@@ -1,0 +1,205 @@
+{
+ "library": {},
+ "root": {
+  "children": [
+   {
+    "children": [
+     {
+      "args": {},
+      "condition": "actuator_stopped",
+      "type": "Condition"
+     },
+     {
+      "action": "noop",
+      "args": {},
+      "type": "Action"
+     }
+    ],
+    "name": "safety_stop",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "ms": 200
+      },
+      "condition": "frame_stale",
+      "type": "Condition"
+     },
+     {
+      "action": "release_all",
+      "args": {},
+      "type": "Action"
+     }
+    ],
+    "name": "blind",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "path": "forbidden"
+      },
+      "condition": "bb_true",
+      "type": "Condition"
+     },
+     {
+      "ref": "recover_forbidden",
+      "type": "Subtree"
+     }
+    ],
+    "name": "forbidden",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "cls": "loading"
+      },
+      "condition": "state_class_is",
+      "type": "Condition"
+     },
+     {
+      "ref": "wait_idle",
+      "type": "Subtree"
+     }
+    ],
+    "name": "recover_loading_branch",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "cls": "cutscene"
+      },
+      "condition": "state_class_is",
+      "type": "Condition"
+     },
+     {
+      "ref": "wait_idle",
+      "type": "Subtree"
+     }
+    ],
+    "name": "recover_cutscene_branch",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "cls": "dialog"
+      },
+      "condition": "state_class_is",
+      "type": "Condition"
+     },
+     {
+      "ref": "wait_idle",
+      "type": "Subtree"
+     }
+    ],
+    "name": "recover_dialog_branch",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "cls": "menu"
+      },
+      "condition": "state_class_is",
+      "type": "Condition"
+     },
+     {
+      "ref": "wait_idle",
+      "type": "Subtree"
+     }
+    ],
+    "name": "recover_menu_branch",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "cls": "dead"
+      },
+      "condition": "state_class_is",
+      "type": "Condition"
+     },
+     {
+      "ref": "wait_idle",
+      "type": "Subtree"
+     }
+    ],
+    "name": "recover_dead_branch",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "cls": "unknown"
+      },
+      "condition": "state_class_is",
+      "type": "Condition"
+     },
+     {
+      "ref": "wait_idle",
+      "type": "Subtree"
+     }
+    ],
+    "name": "recover_unknown_branch",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "path": "stuck"
+      },
+      "condition": "bb_true",
+      "type": "Condition"
+     },
+     {
+      "ref": "unstuck",
+      "type": "Subtree"
+     }
+    ],
+    "name": "stuck",
+    "type": "ReactiveSequence"
+   },
+   {
+    "children": [
+     {
+      "args": {
+       "path": "plan"
+      },
+      "condition": "bb_true",
+      "type": "Condition"
+     },
+     {
+      "child": {
+       "action": "run_plan",
+       "args": {},
+       "type": "Action"
+      },
+      "ms": 60000,
+      "type": "Timeout"
+     }
+    ],
+    "name": "plan",
+    "type": "ReactiveSequence"
+   },
+   {
+    "ref": "explore_forward",
+    "type": "Subtree"
+   }
+  ],
+  "name": "root",
+  "type": "ReactiveFallback"
+ }
+}
