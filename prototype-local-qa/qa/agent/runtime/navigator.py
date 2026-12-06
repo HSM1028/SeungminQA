@@ -319,7 +319,8 @@ class NavCommand:
 
 @dataclass
 class _RS:
-    n: int = 0
+    n: int = 0            # 시도 수('모름' 포함: 탐색 보너스를 줄인다)
+    nk: int = 0           # 평가된(모름이 아닌) 결과 수: 평균의 분모
     total: float = 0.0
     last_fail: bool = False
     fail_ns: Optional[int] = None
@@ -421,7 +422,7 @@ class Navigator:
         n = len(lat)
         per = {}
         for c, d in self._pc.items():
-            per[c] = {'tried': d['tried'], 'mean_reward': d['reward_sum'] / d['tried'] if d['tried'] else None,
+            per[c] = {'tried': d['tried'], 'mean_reward': d['reward_sum'] / (d['tried'] - d['unknown']) if d['tried'] > d['unknown'] else None,   # 모름은 평균에서 뺀다
                       'fails': d['fails'], 'unknown': d['unknown'], 'own_ms': d['own_ms']}
         return {
             'refail_picks': self._refail_picks, 'refail_forced': self._refail_forced, 'same_fail_repeats': self._same_fail,
@@ -572,7 +573,7 @@ class Navigator:
         pre_ns = cur.pre_total + (now - cur.pre_start if cur.pre_start is not None else 0)
         own_ms = max(0.0, ms - pre_ns / 1e6)
         r = self._result(cur, reason, now)
-        recorded = reason in RECORD_REASONS
+        recorded = reason in RECORD_REASONS and not r['unknown']   # 사건의 recorded는 저장소에 실제로 남겼는가
         self._pc[cur.choice]['own_ms'] += own_ms
         self._ended += 1
         if own_ms >= p.min_ms(cur.choice):
@@ -580,7 +581,7 @@ class Navigator:
         if reason != 'timeout':
             self._breaks[reason] = self._breaks.get(reason, 0) + 1
         ok = None
-        if recorded:
+        if reason in RECORD_REASONS:
             self._record(cur, r, now)
             ok = False if r['fail'] else (True if (r['reward'] or 0.0) > 0 else None)
             if r['fail'] and self._pending is None:
@@ -598,13 +599,15 @@ class Navigator:
         if r['fail'] and rs.last_fail:
             self._same_fail += 1
         rs.n += 1
-        rs.total += reward
         rs.last_fail = r['fail']
         if r['fail']:
             rs.fail_ns = now
-        g = self._glob.setdefault(cur.choice, [0, 0.0])
-        g[0] += 1
-        g[1] += reward
+        if not r['unknown']:                  # '모름'은 평균·전역 되물림에 넣지 않는다(시도 수와 unknown 수로만 센다)
+            rs.nk += 1
+            rs.total += reward
+            g = self._glob.setdefault(cur.choice, [0, 0.0])
+            g[0] += 1
+            g[1] += reward
         pc = self._pc[cur.choice]
         pc['tried'] += 1
         pc['reward_sum'] += reward
@@ -613,7 +616,7 @@ class Navigator:
         self._evaluated += 1
         self._unknown += 1 if r['unknown'] else 0
         self._nonzero += 1 if reward != 0.0 else 0
-        if self._mem is not None and info.pid is not None:
+        if self._mem is not None and info.pid is not None and not r['unknown']:   # 실행 사이에는 평가된 결과만 남긴다
             self._mem.record(info.pid, cur.choice, r['outcome'])
 
     # ------------------------------------------------------------ 시작(고르기)
@@ -630,17 +633,18 @@ class Navigator:
         """(n_eff, m_eff)."""
         p = self._p
         rs = info.run.get(choice)
-        n_run, tot_run = (rs.n, rs.total) if rs is not None else (0, 0.0)
+        n_run, nk_run, tot_run = (rs.n, rs.nk, rs.total) if rs is not None else (0, 0, 0.0)
         xs = info.xstats.get(choice)
         n_x, m_x = (X_WEIGHT * min(xs.tried, X_TRIED_CAP), xs.mean_reward) if xs is not None else (0.0, 0.0)
         n0, m0 = p.prior(choice)
         gl = self._glob.get(choice)
         n_g, tot_g = (gl[0], gl[1]) if gl is not None else (0, 0.0)
         wg = min(p.cross_weight * n_g, p.cross_cap) if n_g else 0.0
-        n = n_run + n_x + n0 + wg
+        n = n_run + n_x + n0 + wg                 # 탐색 보너스용(모름 시도 포함)
         if n <= 0:
             return 0.0, 0.0
-        m = (tot_run + n_x * m_x + n0 * m0 + (wg * tot_g / n_g if n_g else 0.0)) / n
+        n_mean = nk_run + n_x + n0 + wg           # 평균의 분모(모름 제외)
+        m = (tot_run + n_x * m_x + n0 * m0 + (wg * tot_g / n_g if n_g else 0.0)) / n_mean if n_mean > 0 else 0.0
         return n, m
 
     def _tabu(self, info: _KeyInfo, choice: str, now: int) -> bool:

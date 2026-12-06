@@ -1,5 +1,6 @@
 """Navigator(nav-core) 시험. 가짜 시계는 now_ns를 직접 늘리고, 메모리는 PlaceStore 실물을 감싼 호출 횟수 세기와 통계만 주는 가짜 둘 다 쓴다."""
 import ast
+import math
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -299,7 +300,9 @@ class CommitTest(unittest.TestCase):
     def test_timeout_records_once_with_memory(self):
         mem = CountingMemory()
         h = new(memory=mem)
-        h.repeat(11, route_visible=True)
+        kw = dict(route_visible=True, objective_id='o')
+        h.step(objective_dist_m=100.0, **kw)
+        h.repeat(10, objective_dist_m=50.0, **kw)               # 알려진 결과(거리 +1)여야 저장소에 기록된다('모름'은 기록하지 않는다)
         self.assertEqual(mem.calls, {'locate_key': 1, 'visit': 2, 'record': 1, 'choice_stats': 1})
         pid, choice, outcome = mem.records[0]
         self.assertEqual((pid, choice), ('k:k', 'follow_route'))
@@ -356,14 +359,14 @@ class PreemptTest(unittest.TestCase):
 
     def test_short_preempt_extends_deadline(self):
         h = new(self.long_params())
-        h.step(route_visible=True)                              # t=100, 마감 5100
-        h.step(1000, route_visible=True)                        # t=1100(자기 틱)
+        h.step(route_visible=True, moving=True)                 # t=100, 마감 5100. moving 표본이 있어 결과가 알려진 0이다(모름이면 recorded False)
+        h.step(1000, route_visible=True, moving=True)           # t=1100(자기 틱)
         for _ in range(19):                                     # t=1200..3000 남의 가지
-            c = h.step(owner='mission_prompt', route_visible=True)
+            c = h.step(owner='mission_prompt', route_visible=True, moving=True)
             self.assertEqual((c.choice, c.events), ('follow_route', ()))
-        h.step(route_visible=True)                              # t=3100 돌려줌: 1900ms를 마감에 더한다 -> 7000
+        h.step(route_visible=True, moving=True)                 # t=3100 돌려줌: 1900ms를 마감에 더한다 -> 7000
         while not h.ends():
-            h.step(route_visible=True)
+            h.step(route_visible=True, moving=True)
         end = h.ends()[0]
         self.assertEqual(end['reason'], 'timeout')
         self.assertEqual(h.t, 7000 * MS)
@@ -488,14 +491,24 @@ class EarlyStopTest(unittest.TestCase):
 
     def test_inapplicable_needs_over_one_second(self):
         h = new(self.p10(), memory=CountingMemory())
-        h.step(route_visible=True)
+        h.step(route_visible=True, moving=True)                 # moving 표본으로 결과를 알려진 0으로 만든다(모름이면 recorded False)
         for _ in range(11):                                     # 거짓 0~1000ms
-            self.assertEqual(h.step(route_visible=False).events, ())
-        c = h.step(route_visible=False)                         # 1100ms
+            self.assertEqual(h.step(route_visible=False, moving=True).events, ())
+        c = h.step(route_visible=False, moving=True)            # 1100ms
         end = h.ends()[0]
         self.assertEqual((end['reason'], end['recorded']), ('inapplicable', True))
-        self.assertIsNone(end['reward'])                        # 신호 없는 끝은 모름(실패 아님)
+        self.assertEqual(end['reward'], 0.0)
         self.assertIsNotNone(c.choice)
+
+    def test_inapplicable_unknown_is_not_recorded(self):
+        """신호 없는 inapplicable 끝은 '모름'(실패 아님)이라 저장소에 남기지 않는다: recorded False, record 0."""
+        mem = CountingMemory()
+        h = new(self.p10(), memory=mem)
+        h.step(route_visible=True)
+        h.repeat(12, route_visible=False)
+        end = h.ends()[0]
+        self.assertEqual((end['reason'], end['recorded'], end['reward']), ('inapplicable', False, None))
+        self.assertEqual(mem.calls['record'], 0)
 
     def test_inapplicable_flicker_resets(self):
         h = new(self.p10())
@@ -661,7 +674,7 @@ class RewardTest(unittest.TestCase):
             self.assertEqual((s['evaluated_commits'], s['unknown_ratio'], s['nonzero_reward_commits']), (1, 1.0, 0))
             self.assertEqual(s['per_choice']['follow_route']['fails'], 0)
             self.assertEqual(s['per_choice']['follow_route']['unknown'], 1)
-            self.assertEqual(h.nav.summary()['per_choice']['follow_route']['mean_reward'], 0.0)
+            self.assertEqual(h.nav.summary()['per_choice']['follow_route']['mean_reward'], None)   # 모름만 낸 선택지는 평균이 없다
 
     def test_outcome_values_are_plain_python(self):
         mem = CountingMemory()
@@ -692,6 +705,80 @@ class RewardTest(unittest.TestCase):
         self.assertAlmostEqual(per['explore_unvisited']['mean_reward'], 1.0)
         self.assertAlmostEqual(per['follow_route']['mean_reward'], -1.0)
         self.assertAlmostEqual(per['wait']['mean_reward'], -2.0)
+
+
+class UnknownCommitTest(unittest.TestCase):
+    """'모름' 약속(거리·층 항 None, 끼임 아님, extra 없음): 실행 사이 저장소에는 안 남기고, 실행 안에서는 시도 수 n에만 센다."""
+
+    def test_unknown_only_choice_stays_untried_in_store(self):
+        mem = CountingMemory()
+        h = new(memory=mem)
+        h.repeat(11, route_visible=True)                        # follow_route: 신호 없음 -> 모름, 이어서 explore 시작
+        end = h.ends()[0]
+        self.assertEqual((end['choice'], end['reason'], end['reward'], end['recorded']), ('follow_route', 'timeout', None, False))
+        self.assertEqual(mem.calls['record'], 0)
+        st = mem.store.choice_stats('k:k').get('follow_route')
+        self.assertTrue(st is None or st.tried == 0)
+        d = h.nav.summary()['per_choice']['follow_route']
+        self.assertEqual((d['tried'], d['unknown'], d['fails']), (1, 1, 0))
+        h2 = new(memory=CountingMemory(mem.store))              # 다음 실행: 저장소에 시도가 없으니 안 해 본 것이다
+        h2.step(route_visible=True)
+        s = h2.starts()[0]
+        self.assertEqual((s['choice'], s['why'], s['n']), ('follow_route', 'untried', 0.0))
+
+    def test_unknown_commit_counts_in_run_n_but_not_mean(self):
+        p = params(priors={'follow_route': (1.0, 0.5), 'explore_unvisited': (1.0, 0.0), 'wait': (1.0, 0.0)})
+        h = new(p)
+        h.step(route_visible=True)                              # t=100, 사전값만: n=1, m=0.5
+        self.assertEqual(h.nav._eff(h.nav._keys['k'], 'follow_route'), (1.0, 0.5))
+        h.repeat(10, route_visible=True)                        # t=1100 timeout(모름) 뒤 같은 선택지를 다시 고른다
+        self.assertEqual(h.nav._eff(h.nav._keys['k'], 'follow_route'), (2.0, 0.5))   # n은 늘고 평균은 그대로
+        s0, s1 = h.starts()[0], h.starts()[1]
+        self.assertEqual((s0['choice'], s1['choice']), ('follow_route', 'follow_route'))
+        self.assertEqual((s1['n'], s1['mean']), (2.0, 0.5))
+        self.assertAlmostEqual(s1['score'], 0.5 + 0.5 * math.sqrt(math.log1p(4.0) / 2.0))
+        self.assertLess(s1['score'], s0['score'])               # 탐색 보너스가 줄었다
+        self.assertEqual(h.nav.summary()['per_choice']['follow_route']['unknown'], 1)
+
+    def test_unknown_choice_is_not_untried_again(self):
+        h = new()                                               # 사전값 없음
+        h.repeat(11, route_visible=True)
+        s0, s1 = h.starts()[0], h.starts()[1]
+        self.assertEqual((s0['choice'], s0['why']), ('follow_route', 'untried'))
+        self.assertEqual((s1['choice'], s1['why']), ('explore_unvisited', 'untried'))   # follow_route는 미시도로 안 본다
+
+    def test_unknown_not_in_global_feedback(self):
+        holder = ['k1']
+        h = new(keyer=lambda s, n: holder[0])
+        h.step(route_visible=True)
+        holder[0] = 'k2'
+        h.repeat(10, route_visible=True)                        # k1의 follow_route가 모름으로 끝나고 k2에서 새로 고른다
+        s = h.starts()[1]
+        self.assertEqual((s['key'], s['choice'], s['why'], s['n']), ('k2', 'follow_route', 'untried', 0.0))
+
+    def test_known_commit_still_recorded_and_mean_matches_store(self):
+        mem = CountingMemory()
+        p = params(tabu_ms=0.0, cross_weight=0.0,
+                   priors={'follow_route': (2.0, 0.9), 'explore_unvisited': (1.0, -0.9), 'wait': (1.0, -0.9)})
+        h = new(p, memory=mem)
+        h.repeat(11, route_visible=True)                        # follow_route: 모름(기록 없음), 같은 선택지를 다시 고른다
+        h.step(body_failed=True, route_visible=True)            # follow_route: 몸통 실패 -1(알려진 결과, 기록)
+        e0, e1 = h.ends()[0], h.ends()[1]
+        self.assertEqual((e0['recorded'], e0['reward']), (False, None))
+        self.assertEqual((e1['choice'], e1['recorded'], e1['reward']), ('follow_route', True, -1.0))
+        self.assertEqual(mem.calls['record'], 1)
+        stats = mem.store.choice_stats('k:k')
+        self.assertEqual(stats['follow_route'].tried, 1)
+        rs = h.nav._keys['k'].run['follow_route']
+        self.assertEqual((rs.n, rs.nk), (2, 1))
+        self.assertAlmostEqual(rs.total / rs.nk, stats['follow_route'].mean_reward)    # 실행 안 평균 == 저장소 평균
+        s2 = h.starts()[2]
+        self.assertEqual((s2['choice'], s2['n']), ('follow_route', 4.0))
+        self.assertAlmostEqual(s2['mean'], (-1.0 + 2 * 0.9) / 3)    # 분모는 알려진 결과(1) + 사전값(2): 모름은 안 넣는다
+        d = h.nav.summary()['per_choice']['follow_route']
+        self.assertEqual((d['tried'], d['unknown'], d['fails']), (2, 1, 1))
+        s = h.nav.summary()
+        self.assertEqual((s['evaluated_commits'], s['unknown_ratio']), (2, 0.5))
 
 
 class MovingTest(unittest.TestCase):
