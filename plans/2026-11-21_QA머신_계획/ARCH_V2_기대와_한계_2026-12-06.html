@@ -1,0 +1,521 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SeungminQA gemini/arch-v2 적용 시 기대할 수 있는 것과 기대할 수 없는 것 (2026-12-06)</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#f6f7f5, #0f1211);
+  --card: light-dark(#ffffff, #171c1a);
+  --card2: light-dark(#f1f4f2, #1d2421);
+  --ink: light-dark(#151917, #e8eeeb);
+  --ink2: light-dark(#444e49, #b2bcb7);
+  --muted: light-dark(#67726c, #87948d);
+  --line: light-dark(#dce2de, #2b3430);
+  --ok: light-dark(#18794e, #4cc38a);
+  --ok-bg: light-dark(#e8f6ef, #132b20);
+  --bad: light-dark(#be2a22, #f07167);
+  --bad-bg: light-dark(#fdeceb, #331918);
+  --warn: light-dark(#9a6300, #e8b349);
+  --warn-bg: light-dark(#fef5e4, #302512);
+  --accent: light-dark(#22579c, #7cb2f8);
+  --accent-bg: light-dark(#eaf1fc, #18263b);
+  --sans: "Pretendard", "Malgun Gothic", system-ui, sans-serif;
+  --mono: "Cascadia Code", Consolas, ui-monospace, monospace;
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+* { box-sizing: border-box; min-width: 0; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 15px/1.65 var(--sans);
+}
+main { max-width: 1120px; margin: 0 auto; padding: 36px 24px 84px; display: grid; gap: 36px; }
+h1, h2, h3 { margin: 0; line-height: 1.3; }
+h1 { font-size: clamp(24px, 3.2vw, 34px); letter-spacing: -0.015em; }
+h2 { font-size: 20px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+h3 { font-size: 16px; }
+p { margin: 0; }
+code {
+  font: 12.5px var(--mono);
+  background: var(--card2);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+.topbar { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+.meta { color: var(--muted); font-size: 13px; display: flex; flex-wrap: wrap; gap: 6px 14px; }
+.btn {
+  font: 500 13px var(--sans);
+  padding: 6px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--ink);
+  cursor: pointer;
+}
+.btn:hover { border-color: var(--accent); }
+
+.verdict {
+  background: var(--accent-bg);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  border-left: 5px solid var(--accent);
+  border-radius: 10px;
+  padding: 18px 22px;
+  display: grid;
+  gap: 8px;
+}
+.verdict strong { color: var(--ink); }
+.verdict p { color: var(--ink2); }
+
+.tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.tile {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 14px 16px;
+  display: grid;
+  gap: 4px;
+}
+.tile .num { font: 700 24px/1.15 var(--mono); }
+.tile .num.ok { color: var(--ok); }
+.tile .num.bad { color: var(--bad); }
+.tile .num.warn { color: var(--warn); }
+.tile .num.acc { color: var(--accent); }
+.tile .lbl { font-weight: 600; font-size: 13.5px; }
+.tile .sub { color: var(--muted); font-size: 12.5px; line-height: 1.45; }
+
+.split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; align-items: start; }
+.col-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 12px 16px;
+  border-radius: 9px 9px 0 0;
+  font-weight: 700;
+  font-size: 16px;
+}
+.col-head.can { background: var(--ok-bg); color: var(--ok); border: 1px solid color-mix(in srgb, var(--ok) 35%, transparent); }
+.col-head.cannot { background: var(--bad-bg); color: var(--bad); border: 1px solid color-mix(in srgb, var(--bad) 35%, transparent); }
+
+.stack { display: grid; gap: 12px; margin-top: 12px; }
+.item {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 16px 18px;
+  display: grid;
+  gap: 8px;
+}
+.item.can { border-left: 4px solid var(--ok); }
+.item.cannot { border-left: 4px solid var(--bad); }
+.item-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+.item p, .item li { color: var(--ink2); font-size: 14px; }
+.item ul { margin: 0; padding-left: 18px; display: grid; gap: 4px; }
+.ev {
+  font: 12px/1.5 var(--mono);
+  color: var(--muted);
+  background: var(--card2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 7px 10px;
+}
+
+.badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font: 600 11.5px var(--mono);
+  white-space: nowrap;
+}
+.badge.ok { background: var(--ok-bg); color: var(--ok); }
+.badge.bad { background: var(--bad-bg); color: var(--bad); }
+.badge.warn { background: var(--warn-bg); color: var(--warn); }
+.badge.acc { background: var(--accent-bg); color: var(--accent); }
+
+.sec { display: grid; gap: 14px; }
+.panel { background: var(--card); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 13.8px; }
+th, td { padding: 10px 12px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+th { background: var(--card2); font-size: 12.5px; color: var(--muted); font-weight: 600; white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+
+.chart-box { padding: 18px 20px; display: grid; gap: 10px; }
+svg.bars { width: 100%; height: auto; display: block; }
+.note { color: var(--muted); font-size: 12.8px; }
+
+.foot {
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+  color: var(--muted);
+  font-size: 12.5px;
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+@media (max-width: 900px) {
+  .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .split { grid-template-columns: 1fr; }
+}
+</style>
+</head>
+<body>
+<main>
+
+<header class="sec">
+  <div class="topbar">
+    <div class="meta">
+      <span>작성일: 2026-12-06</span>
+      <span>기준 브랜치: <code>gemini/arch-v2</code> (<code>e527c1b</code>, <code>main 1585c65</code> 분기)</span>
+      <span>검증 상태: 오프라인 단위·통합 249/249 PASS · 실게임 0회(미실행)</span>
+    </div>
+    <button class="btn" id="themeBtn" type="button">테마 전환</button>
+  </div>
+  <h1><code>gemini/arch-v2</code> 적용 시 기대할 수 있는 것과 기대할 수 없는 것</h1>
+  <div class="verdict">
+    <p><strong>한 줄 결론:</strong> 이 전환은 <strong>“범용 QA 머신으로서의 구조적 건전성·제어 안정성·다중 게임 확장성·측정 자동화”</strong>를 즉시 확보해 주지만, <strong>“적 식별 지각 오탐 해소·게임 규칙의 의미 이해·학습형 월드모델·무설정 30분 실게임 완주”</strong>까지 자동으로 해결해 주지는 않는다.</p>
+    <p>즉, <strong>아키텍처 천장과 방법론적 부채를 걷어내는 토대</strong>이지, 실게임 지각 데이터 수집·파인튜닝·S0 보정을 건너뛰는 마법 스위치가 아니다.</p>
+  </div>
+</header>
+
+<section class="tiles" aria-label="핵심 실측 현황">
+  <div class="tile">
+    <div class="num ok">0 hits</div>
+    <div class="lbl">v2 범용 코어 게임 누출</div>
+    <div class="sub"><code>c5_audit --fail-on-leak</code> 기준 6개 모듈 2,572 SLOC 중 게임 특화 하드코딩 0건.</div>
+  </div>
+  <div class="tile">
+    <div class="num ok">249 / 249</div>
+    <div class="lbl">오프라인 단위·통합 시험</div>
+    <div class="sub">신규 7개 + 기존 회귀 5개 모듈 통과. 단, AP 창 제약으로 전체 5,479+ 스위트는 미실행.</div>
+  </div>
+  <div class="tile">
+    <div class="num warn">0 회</div>
+    <div class="lbl">실게임·GPU 검증 횟수</div>
+    <div class="sub"><code>heavy.lock</code>·AP 창으로 실게임 미실행. <code>l4d2</code>·<code>unload</code> 카드는 <code>verified: false</code>.</div>
+  </div>
+  <div class="tile">
+    <div class="num bad">0 줄</div>
+    <div class="lbl">학습형 월드모델·적 파인튜닝</div>
+    <div class="sub">잠재 예측기(S4)·적 탐지 파인튜닝·SLM 실시간 전술 판단은 이번 전환 범위에 미포함.</div>
+  </div>
+</section>
+
+<!-- Main Split: CAN vs CANNOT -->
+<section class="split" aria-label="기대 가능 vs 기대 불가">
+  <!-- LEFT: CAN EXPECT -->
+  <div>
+    <div class="col-head can">
+      <span>기대할 수 있는 부분 (CAN EXPECT)</span>
+      <span class="badge ok">구조·제어·QA 검증</span>
+    </div>
+    <div class="stack">
+      <article class="item can">
+        <div class="item-top">
+          <h3>1. 새 게임 추가 시 코어 오염 차단 및 C5 정량 증명</h3>
+          <span class="badge ok">즉시 확보</span>
+        </div>
+        <p><code>GamePlugin</code>·<code>PluginRegistry</code>와 <code>c5_audit --fail-on-leak</code>로 코어와 게임 확장의 경계를 강제할 수 있다. 실제로 L4D2(255줄)·UNLOAD(743줄) 카드가 코어 게임 특화 코드 0줄로 로드·검증을 통과했다.</p>
+        <div class="ev">근거: agent/plugins.py · agent/eval/c5_audit.py · qa/games/l4d2/gamecard.json</div>
+      </article>
+
+      <article class="item can">
+        <div class="item-top">
+          <h3>2. 전투 제어기의 구조적 충돌·발진 제거 및 아군/민간인 오사 차단</h3>
+          <span class="badge ok">구조 해결</span>
+        </div>
+        <p><code>ThreatServoCore</code> + <code>AsyncServoLoop</code>가 17개 <code>ReactiveFallback</code> 경쟁을 단일 소유권으로 대체한다. 10 Hz 탐지기 프레임 사이 <code>look_dx_total</code> 보상으로 이중 적분 오버슈트를 막고, 피치 강제 초기화(<code>_undo_pitch</code>) 없이 조준·스트레이프·발사를 동시에 수행한다.</p>
+        <ul>
+          <li><strong>4중 발사 안전 불변식:</strong> <code>policy == 'fight'</code>, <code>hostile_gate</code>, <code>target.hostile</code>, <code>ally_in_line</code> 억제.</li>
+          <li><strong>비안전 상태 즉시 차단:</strong> <code>forbidden</code>·비-<code>gameplay</code>·200 ms 눈멂 감지 시 즉시 무출력 및 서보 키 해제.</li>
+          <li><strong>이중 정책 재사용:</strong> <code>fight</code>(사이버펑크·L4D2)와 <code>evade</code>(UNLOAD 크리처 회피)를 동일 제어기로 운용.</li>
+        </ul>
+        <div class="ev">근거: agent/control/servo.py · agent/runtime/servo_leaves.py · test_servo.py (17/17 OK)</div>
+      </article>
+
+      <article class="item can">
+        <div class="item-top">
+          <h3>3. 미니맵 없는 게임·다층 공간의 범용 맴돌이 탈출</h3>
+          <span class="badge ok">메커니즘 확보</span>
+        </div>
+        <p><code>VisualTopoGraph</code> + <code>TopoMonitor</code>가 장소 벡터(DINOv2 또는 CPU 폴백)로 방문 노드를 기록하고, 신기함 저하 시 16×9 역깊이 격자의 개방도·수직 어포던스(상단 개방 − 하단 개방)와 BFS로 미탐색 프론티어로 이탈한다.</p>
+        <ul>
+          <li><code>QA_FLOOR_EXPLORE</code>·<code>upper_escape</code> 같은 특정 구간 땜질 없이 미니맵 없는 L4D2·UNLOAD에도 동일 적용.</li>
+          <li><code>gameplay</code> 가드·<code>min_step_ms=500</code>·회피 회전 보호로 비정상 화면 오염과 회전 덮어쓰기를 차단.</li>
+        </ul>
+        <div class="ev">근거: agent/world/topo_nav.py · agent/runtime/topo_leaves.py · test_topo_nav.py (15/15 OK)</div>
+      </article>
+
+      <article class="item can">
+        <div class="item-top">
+          <h3>4. 단일 체크포인트 병목 해소 및 C2·C3·C4 자동 집계</h3>
+          <span class="badge ok">운영 전환</span>
+        </div>
+        <p><code>suite.py</code>가 세이브포인트별로 실행을 격리해, 교전 1곳에서 크래시·끼임이 나도 나머지 세이브포인트의 커버리지(C4)와 결함 시그니처(C2)를 누락 없이 수집한다. 실제 <code>session.py</code>·<code>continuity.summarize()</code> 출력과 사람 리뷰 시간·정밀도(C3)를 자동 요약한다.</p>
+        <div class="ev">근거: agent/runtime/suite.py · test_suite.py · test_arch_v2_integration.py</div>
+      </article>
+
+      <article class="item can">
+        <div class="item-top">
+          <h3>5. UNLOAD 비정상 플레이(6종 탐침) 기반 실제 버그 유발</h3>
+          <span class="badge acc">S0 뒤 가동</span>
+        </div>
+        <p><code>probe/library.py</code>를 6종(<code>wall_rub</code>, <code>corner_wedge</code>, <code>jump_spam</code>, <code>interact_spam</code>, <code>drop_pickup_spam</code>, <code>door_wedge</code>)으로 확장해, 화물 끼임·문틈 충돌·드롭/픽업 반복 같은 물리 버그를 재현 입력과 함께 잡아내는 기반을 갖췄다.</p>
+        <div class="ev">근거: agent/probe/library.py · qa/games/unload/gamecard.json · test_multigame_cards.py</div>
+      </article>
+    </div>
+  </div>
+
+  <!-- RIGHT: CANNOT EXPECT -->
+  <div>
+    <div class="col-head cannot">
+      <span>기대할 수 없는 부분 (CANNOT EXPECT)</span>
+      <span class="badge bad">명확한 공학적 한계</span>
+    </div>
+    <div class="stack">
+      <article class="item cannot">
+        <div class="item-top">
+          <h3>1. 사이버펑크 전투 승리·미션 돌파의 즉각적 보장</h3>
+          <span class="badge bad">지각 병목 잔존</span>
+        </div>
+        <p><code>ThreatServo</code>는 <strong>제어기</strong>이지 <strong>적 식별 모델</strong>이 아니다. D60에서 확인된 RT-DETRv2-r18의 <strong>민간인 원시 오탐 31.9%</strong>와 원거리·가림 누락(재현율 76.8%)은 그대로 남아 있다.</p>
+        <ul>
+          <li><code>target.hostile</code>과 <code>hostile_gate</code>가 여전히 게임 HUD 적대 신호(조준선 빨강·해골 표시)에 의존하므로, 적 몸체 전용 파인튜닝 없이는 엄폐·저조도·민간인 혼재 교전의 천장이 남는다.</li>
+          <li>실게임 10 Hz 탐지·캡처 지연과 마우스 감도 오차는 오프라인 단위 테스트로 검증되지 않았다.</li>
+        </ul>
+        <div class="ev">근거: D60_결과_2026-12-06_1600.html §3 (오탐 31.9%, 재현율 76.8%)</div>
+      </article>
+
+      <article class="item cannot">
+        <div class="item-top">
+          <h3>2. 게임 규칙·퍼즐·계단/문의 의미론적 이해</h3>
+          <span class="badge bad">기하 단서 한계</span>
+        </div>
+        <p><code>VisualTopoGraph</code>의 수직 어포던스는 16×9 깊이 격자의 상·하단 개방도 차이라는 <strong>순수 기하 신호</strong>다. “잠긴 문 vs 열리는 문”, “엘리베이터 호출 버튼”, “NPC 대화를 마쳐야 문이 열림” 같은 게임 의미는 알지 못한다.</p>
+        <ul>
+          <li>계단 입구가 좁거나 막힌 것처럼 보이면 프론티어 점수가 낮아질 수 있고, 반대로 높은 천장·유리창을 오르막으로 오인할 가능성(추정)이 있다.</li>
+        </ul>
+        <div class="ev">근거: agent/world/topo_nav.py (analyze_depth_grid: 기하 깊이 차이만 계산)</div>
+      </article>
+
+      <article class="item cannot">
+        <div class="item-top">
+          <h3>3. 학습형 월드모델(S4)·온라인 학습·SLM 자율 전술</h3>
+          <span class="badge bad">미구현 범위</span>
+        </div>
+        <p>이번 브랜치에도 <strong>잠재 행동 조건 예측기(V-JEPA/DINOv2 기반 놀람 탐지, <code>45</code> §3)</strong>와 <strong>강화학습(RL)·모방학습(BC) 정책은 0줄</strong>이다. “AI가 플레이하며 스스로 학습해 강해진다”고 주장할 수 없다.</p>
+        <ul>
+          <li>로컬 SLM(<code>qwen3.5-4b</code>)의 실시간 전술 판단이나 새 게임 카드 자동 온보딩도 이번 전환에 포함되지 않았다.</li>
+        </ul>
+        <div class="ev">근거: research/decisions/0007-gemini-arch-v2-pivot.md · qa/agent/world/</div>
+      </article>
+
+      <article class="item cannot">
+        <div class="item-top">
+          <h3>4. L4D2·UNLOAD의 무설정 즉시 30분 무인 플레이</h3>
+          <span class="badge bad">S0 미수행</span>
+        </div>
+        <p>두 게임 카드 모두 <strong><code>verified: false</code></strong>이며 실게임 실행이 0회다. 다음 사전 작업 없이는 실제 30분 판정에 바로 투입할 수 없다.</p>
+        <ul>
+          <li><strong>상태 분류기 부재:</strong> 메뉴·사망·금지 화면의 <code>detect</code> 규칙·템플릿·kNN 라벨이 비어 있다. 특히 UNLOAD는 K1 분류기 없이 6종 탐침을 바로 켜면 메뉴/금지 화면에서 <code>interact</code>/<code>drop</code>이 오발화할 위험이 있다.</li>
+          <li><strong>미배선 카드 메타키:</strong> L4D2의 <code>build.launch_args</code>(<code>-insecure</code>), <code>control.ally_exclusion</code>(아군 윤곽선 색 지각기), <code>navigation.topo.ally_follow</code>는 선언만 되어 있고 런타임 실행 코드는 아직 연결되지 않았다.</li>
+        </ul>
+        <div class="ev">근거: qa/games/l4d2/gamecard.json · qa/games/unload/gamecard.json · code-reviewer P2</div>
+      </article>
+
+      <article class="item cannot">
+        <div class="item-top">
+          <h3>5. 기존 레거시 9,000줄의 자동 소멸 및 전체 회귀 보증</h3>
+          <span class="badge warn">단계적 정리 필요</span>
+        </div>
+        <p>기존 테스트 호환을 위해 <code>legacy_mission_bloat</code> 28개 파일(8,233 SLOC, 전체 프로덕션 SLOC의 21.1%)은 아직 삭제하지 않고 공존 상태다. 또한 AP 창 제약으로 전체 5,479+ 단위 시험과 GPU 동시 추론 프레임 영향은 아직 실측하지 않았다.</p>
+        <div class="ev">근거: c5_audit 출력 (legacy_mission_bloat 8,233 SLOC · v2_generic 2,572 SLOC)</div>
+      </article>
+    </div>
+  </div>
+</section>
+
+<!-- Visual Capability Matrix -->
+<section class="sec">
+  <h2>영역별 개선 폭과 잔여 공백 (코드·실측 기준 평가)</h2>
+  <div class="panel chart-box">
+    <svg class="bars" viewBox="0 0 920 265" role="img" aria-label="영역별 arch-v2 적용 전후 기대 수준 비교">
+      <g font-family="var(--sans)" font-size="13" fill="var(--ink)">
+        <text x="14" y="24" font-weight="700">평가 축</text>
+        <text x="275" y="24" font-weight="700" fill="var(--muted)">적용 후 구조적 준비도 (실게임 검증 전)</text>
+        <text x="735" y="24" font-weight="700" fill="var(--muted)">병목 성격</text>
+      </g>
+      <line x1="14" y1="36" x2="906" y2="36" stroke="var(--line)"/>
+
+      <!-- Row 1 -->
+      <g font-size="13">
+        <text x="14" y="64" fill="var(--ink)">코어-게임 분리 &amp; C5 감시</text>
+        <rect x="275" y="50" width="420" height="18" rx="4" fill="var(--card2)"/>
+        <rect x="275" y="50" width="378" height="18" rx="4" fill="var(--ok)"/>
+        <text x="703" y="64" font-family="var(--mono)" font-size="12" fill="var(--ok)">90%</text>
+        <text x="735" y="64" font-size="12.5" fill="var(--muted)">레거시 28파일 점진 이관만 남음</text>
+
+        <!-- Row 2 -->
+        <text x="14" y="102" fill="var(--ink)">전투 제어 안정성 (충돌·안전)</text>
+        <rect x="275" y="88" width="420" height="18" rx="4" fill="var(--card2)"/>
+        <rect x="275" y="88" width="336" height="18" rx="4" fill="var(--ok)"/>
+        <text x="703" y="102" font-family="var(--mono)" font-size="12" fill="var(--ok)">80%</text>
+        <text x="735" y="102" font-size="12.5" fill="var(--muted)">실게임 지연·감도 튜닝 필요</text>
+
+        <!-- Row 3 -->
+        <text x="14" y="140" fill="var(--ink)">3D 공간 맴돌이 탈출</text>
+        <rect x="275" y="126" width="420" height="18" rx="4" fill="var(--card2)"/>
+        <rect x="275" y="126" width="273" height="18" rx="4" fill="var(--accent)"/>
+        <text x="703" y="140" font-family="var(--mono)" font-size="12" fill="var(--accent)">65%</text>
+        <text x="735" y="140" font-size="12.5" fill="var(--muted)">기하 탐색 O / 문·규칙 의미 X</text>
+
+        <!-- Row 4 -->
+        <text x="14" y="178" fill="var(--ink)">다중 게임 QA (C2·C3·C4)</text>
+        <rect x="275" y="164" width="420" height="18" rx="4" fill="var(--card2)"/>
+        <rect x="275" y="164" width="252" height="18" rx="4" fill="var(--warn)"/>
+        <text x="703" y="178" font-family="var(--mono)" font-size="12" fill="var(--warn)">60%</text>
+        <text x="735" y="178" font-size="12.5" fill="var(--muted)">스위트·카드 O / S0·K1 미실측</text>
+
+        <!-- Row 5 -->
+        <text x="14" y="216" fill="var(--ink)">적 식별 지각 (민간인 분리)</text>
+        <rect x="275" y="202" width="420" height="18" rx="4" fill="var(--card2)"/>
+        <rect x="275" y="202" width="126" height="18" rx="4" fill="var(--bad)"/>
+        <text x="703" y="216" font-family="var(--mono)" font-size="12" fill="var(--bad)">30%</text>
+        <text x="735" y="216" font-size="12.5" fill="var(--muted)">파인튜닝·아군 색 지각기 필요</text>
+
+        <!-- Row 6 -->
+        <text x="14" y="254" fill="var(--ink)">학습형 월드모델 · SLM 자율화</text>
+        <rect x="275" y="240" width="420" height="18" rx="4" fill="var(--card2)"/>
+        <rect x="275" y="240" width="21" height="18" rx="4" fill="var(--bad)"/>
+        <text x="703" y="254" font-family="var(--mono)" font-size="12" fill="var(--bad)">5%</text>
+        <text x="735" y="254" font-size="12.5" fill="var(--muted)">S4 잠재 예측기·RL/BC 미착수</text>
+      </g>
+    </svg>
+    <p class="note">막대 비율은 코드 구현 완성도에 대한 공학적 추정치이며, 실게임 통과율이 아니다. 실게임 검증 전 모든 실전 항목은 미확정 상태다.</p>
+  </div>
+</section>
+
+<!-- Comparison Table: Before vs After -->
+<section class="sec">
+  <h2>기존 <code>main</code> 방식 대 <code>gemini/arch-v2</code> 구조 비교</h2>
+  <div class="panel table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>항목</th>
+          <th>기존 <code>main</code> (<code>1585c65</code>)</th>
+          <th><code>gemini/arch-v2</code> (<code>e527c1b</code>)</th>
+          <th>기대 효과 및 한계</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>확장 구조</strong></td>
+          <td><code>mission_*</code>·<code>route_*</code> 28파일(8,233 SLOC)이 코어에 직접 결합</td>
+          <td><code>GamePlugin</code> 레지스트리 + <code>c5_audit</code> 자동 누출 검사</td>
+          <td><span class="badge ok">기대 O</span> 신규 게임 코어 오염 0줄 강제 가능. 레거시 삭제는 후속 과제.</td>
+        </tr>
+        <tr>
+          <td><strong>전투 제어</strong></td>
+          <td>10 Hz BT 17개 <code>ReactiveFallback</code> 경합, <code>_undo_pitch</code> 초기화</td>
+          <td>30–60 Hz 비동기 PD 서보(<code>fight</code>/<code>evade</code>), 단일 소유권, <code>look_dx_total</code> 보상</td>
+          <td><span class="badge ok">기대 O</span> 제어 발진·오사 차단.<br><span class="badge bad">기대 X</span> 탐지기 오탐 31.9% 자체 해소.</td>
+        </tr>
+        <tr>
+          <td><strong>공간 탐색</strong></td>
+          <td>미니맵 전용 <code>upper_escape</code>·<code>QA_FLOOR_EXPLORE</code>(30초 6회 <code>route_end</code>)</td>
+          <td>시각 위상 그래프 + 16×9 깊이 수직 어포던스 + BFS 프론티어</td>
+          <td><span class="badge ok">기대 O</span> 미니맵 없는 3D 게임 맴돌이 탈출.<br><span class="badge bad">기대 X</span> 잠긴 문·퀘스트 규칙 이해.</td>
+        </tr>
+        <tr>
+          <td><strong>커버리지 &amp; 리뷰</strong></td>
+          <td>단일 세이브 반복, C3 검토 비용 미계측</td>
+          <td><code>suite.py</code> 세이브포인트 격리 실행 + C1~C4/C3 자동 집계</td>
+          <td><span class="badge ok">기대 O</span> 1개 구간 막힘과 무관한 커버리지 측정.<br><span class="badge warn">전제</span> 사용자 세이브 3~5개 + 사람 검토 1시간 필요.</td>
+        </tr>
+        <tr>
+          <td><strong>다중 게임</strong></td>
+          <td>사이버펑크 1종 집중 (UNLOAD 0회, L4D2 카드 없음)</td>
+          <td>L4D2(<code>fight</code>+4탐침)·UNLOAD(<code>evade</code>+6탐침) 카드 구비</td>
+          <td><span class="badge bad">기대 X</span> 즉시 무인 실행. S0 창/감도 확인 + K1 분류기 수집 필수.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- Verification Gates -->
+<section class="sec">
+  <h2>“기대 가능”을 “사실”로 확정하기 위한 실게임 검증 게이트 (19:30 이후)</h2>
+  <div class="panel table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>순서</th>
+          <th>검증 항목</th>
+          <th>통과 조건 (가설 입증)</th>
+          <th>실패 시 판정 (한계 확정)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>1</strong></td>
+          <td>전체 단위 시험 회귀</td>
+          <td>기존 5,479+건 + 신규 249건 전부 PASS (CPU 16–31 고정)</td>
+          <td><code>TrackingActuator</code> 락·<code>gamecard</code> 검증 호환 깨짐 즉시 수정</td>
+        </tr>
+        <tr>
+          <td><strong>2</strong></td>
+          <td>사이버펑크 로비 <code>topo_nav</code> 대조</td>
+          <td>동일 세이브 10분 × 2회에서 기존 <code>main</code> 대비 <code>position_stuck</code> 감소 및 새 구역 진입</td>
+          <td>깊이 수직 어포던스만으로 로비 계단 미발견 시 → 세이브포인트 분산(C4)으로 전환</td>
+        </tr>
+        <tr>
+          <td><strong>3</strong></td>
+          <td>사이버펑크 교전 <code>QA_SERVO=1</code> 대조</td>
+          <td>교전 5회 중 좌우 반전 감소, 민간인 오사 0건, 이긴 교전 증가</td>
+          <td>적 탐지 누락/오탐이 주원인이면 → 전투 프레임 500장 적 파인튜닝 착수</td>
+        </tr>
+        <tr>
+          <td><strong>4</strong></td>
+          <td>UNLOAD S0 + K1 + 6종 탐침</td>
+          <td>S0 통과·금지 화면 오분류 0건 확보 후 30분 탐침 실행, 정탐 1건+ 소스 원인 확인</td>
+          <td>분류기 미확보 시 탐침 활성화 금지 (안전 우선)</td>
+        </tr>
+        <tr>
+          <td><strong>5</strong></td>
+          <td>L4D2 <code>-insecure</code> S0 + 아군 색 지각기</td>
+          <td><code>-insecure</code> 수동/배선 확인, 아군 윤곽선 → <code>ally_boxes</code> 연결, 아군 오사 0</td>
+          <td>아군 식별 전에는 <code>control.servo.enabled: false</code> 유지</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<footer class="foot">
+  <span>근거: <code>gemini/arch-v2</code> <code>e527c1b</code> · <code>research/decisions/0007-gemini-arch-v2-pivot.md</code> · <code>D60_결과_2026-12-06_1600.html</code> · <code>c5_audit</code> 실측</span>
+  <span>SeungminQA Architecture Assessment · 2026-12-06</span>
+</footer>
+
+</main>
+<script>
+const root = document.documentElement;
+const btn = document.getElementById('themeBtn');
+btn.addEventListener('click', () => {
+  const cur = root.getAttribute('data-theme');
+  const next = cur === 'dark' ? 'light' : cur === 'light' ? '' : 'dark';
+  if (next) root.setAttribute('data-theme', next);
+  else root.removeAttribute('data-theme');
+  btn.textContent = next === 'dark' ? '테마: 다크' : next === 'light' ? '테마: 라이트' : '테마: 자동';
+});
+</script>
+</body>
+</html>
