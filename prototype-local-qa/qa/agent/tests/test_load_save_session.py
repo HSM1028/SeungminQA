@@ -338,21 +338,21 @@ class FailedTest(SessionCase):
 
 
 class StoppedTest(SessionCase):
-    def test_f8_during_the_pre_stage_is_stopped_with_load_save_failed(self):
+    def test_f8_during_the_pre_stage_is_stopped(self):
         r = self.run_fake(f8_after_clicks=1, load_save=NAME, load_save_time=TIME)
         self.assertEqual(r.game.agent_runs, 0)
         block = r.summary['load_save']
         self.assertEqual(block['result'], 'stopped')
         self.assertIn(block['reason'], ('stop_latched', 'stop'))
         self.assertEqual(block['counts']['mouse_left'], 1)     # 래치 뒤로는 더 안 누른다
-        self.assertEqual(r.summary['end_reason'], 'load_save_failed')
+        self.assertEqual(r.summary['end_reason'], 'stopped')       # 사람 정지는 불러오기 실패와 섞지 않는다
         self.assertIn(block.get('watch_reason'), (None, 'stopped'))
         self.assertGreaterEqual(r.game.released, 1)
         self.assertIn('stop_latched', r.kinds)
 
-    def test_stopped_exits_one_through_the_cli(self):
+    def test_stopped_exits_zero_through_the_cli(self):      # 기존 사람 정지(F8)와 같은 종료 코드
         r = self.run_fake(f8_after_clicks=1, argv=['--load-save', NAME, '--load-save-time', TIME])
-        self.assertEqual(r.code, 1)
+        self.assertEqual(r.code, 0)
 
 
 class VerifyOnlyTest(SessionCase):

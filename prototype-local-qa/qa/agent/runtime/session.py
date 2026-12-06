@@ -829,7 +829,7 @@ def run_session(opt: SessionOptions) -> dict:
                                              dry=opt.dry_input)
                 if ls_result.result != 'loaded':
                     ls_skipped_run = True
-                    ls_end_reason = 'load_save_verified' if ls_result.result == 'verified' else 'load_save_failed'
+                    ls_end_reason = {'verified': 'load_save_verified', 'stopped': 'stopped'}.get(ls_result.result, 'load_save_failed')
             if not ls_skipped_run:
                 agent.run(stop, opt.seconds)
         except KeyboardInterrupt:
