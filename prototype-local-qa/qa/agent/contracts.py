@@ -120,7 +120,7 @@ EVENT_DATA = {
     'recovery_end': 'class, ok, ms',
     'objective_start': 'id, type, text',
     'objective_done': 'id, ok, ms',
-    'objective_blocked': 'id, reason',
+    'objective_blocked': 'id, reason, drought_ms',
     'progress': 'signal, value',                           # 진행 사건
     'route': 'visible, angle, dist_px',                     # 미니맵 경로 관측(1초에 한 번)
     'route_stuck': 'count, still_ms, angle',

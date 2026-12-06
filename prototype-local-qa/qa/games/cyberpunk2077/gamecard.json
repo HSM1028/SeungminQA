@@ -1431,7 +1431,8 @@
       "roi": "quest",
       "stable_reads": 4,
       "min_change": 0.25,
-      "min_chars": 6
+      "min_chars": 6,
+      "blocked_ms": 120000
     },
     "marker": {
       "align_deg": 30,

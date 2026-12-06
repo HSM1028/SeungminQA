@@ -234,6 +234,14 @@ class MissionMonitor:
                 'min_chars': int(_num(quest.get('min_chars'), _DEFAULT_MIN_CHARS, 0)),
             }
         self._combat = self._section(card, 'combat_hud') is not None
+        blocked = quest.get('blocked_ms') if isinstance(quest, Mapping) else None
+        self._blocked_ms: Optional[float] = (       # 목표 진행 불가(U2): 카드 mission.quest.blocked_ms가 양수일 때만
+            float(blocked) if isinstance(blocked, (int, float)) and not isinstance(blocked, bool) and blocked > 0 else None)
+        self._blk_id: Optional[str] = None          # 진행 없는 시간을 세는 목표 id
+        self._blk_acc_ms = 0.0                      # 그 목표에서 진행 없이 쌓인 gameplay 시간(ms)
+        self._blk_prog: Any = None                  # 앞서 본 bb.last_progress_ns
+        self._blk_tick_ns: Optional[int] = None     # 앞 갱신 시각
+        self._blk_done = False                      # 이 목표에서 objective_blocked를 이미 냈다
         self._crouch = crouch_clause(mission)       # 자세 믿음(U8a): mission.crouch가 있을 때만
         gate = gate_clause(mission)                 # 입력 안전 문(U12): mission.safety_gate가 있을 때만
         self._gate = MissionGate(gate) if gate is not None else None
@@ -310,6 +318,8 @@ class MissionMonitor:
             self._input.update(bb, now_ns)          # 웅크리기 감시와 이 틱의 BT보다 먼저
         if self._quest is not None:
             self._update_quest(snap, now_ns, bb)
+        if self._blocked_ms is not None and bb is not None:
+            self._update_blocked(snap, now_ns, bb)
         if self._combat:
             self._update_combat(snap, now_ns, bb)
         if self._crouch is not None:
@@ -403,6 +413,38 @@ class MissionMonitor:
         self._emit(SRC, 'objective_start', {'id': oid, 'type': 'quest', 'text': text})
         self._emit(SRC, 'progress', {'signal': 'objective', 'value': self._n})
         bb.set('objective', {'id': oid, 'type': 'quest', 'text': text, 't_ns': now_ns})
+
+    # ------------------------------------------------------------ 목표 진행 불가
+
+    BLOCKED_STALE_MS = 2000.0
+    """프레임이 이보다 낡은 동안은 쌓지 않는다(캡처가 멎은 눈먼 상태)."""
+    BLOCKED_MAX_STEP_MS = 1000.0
+    """한 갱신에서 쌓는 시간의 상한(ms). 긴 정지(일시중지·프레임 끊김)가 한 번에 가뭄으로 쌓이지 않게 한다."""
+
+    def _update_blocked(self, snap: Mapping[str, Any], now_ns: int, bb) -> None:
+        """확정된 목표가 열린 채 진행 신호(bb.last_progress_ns, 진행 감시자의 v1 progress와 같은 원천) 없이 blocked_ms가
+        지나면 objective_blocked {id, reason: 'no_progress', drought_ms}를 가뭄마다 한 번 낸다(낸 뒤에는 진행이 다시 오거나 목표가 바뀔 때까지 다시 내지 않는다). gameplay이고 탐침 중이 아닌 시간만 쌓는다.
+        새 목표(id가 바뀜)이거나 진행이 오면 다시 0부터 센다."""
+        prev, self._blk_tick_ns = self._blk_tick_ns, now_ns
+        cur = self._cur
+        cid = cur.get('id') if isinstance(cur, Mapping) else None
+        prog = bb.get('last_progress_ns')
+        if cid is None or cid != self._blk_id:
+            self._blk_id, self._blk_acc_ms, self._blk_done, self._blk_prog = cid, 0.0, False, prog
+            return
+        if prog != self._blk_prog:
+            self._blk_prog, self._blk_acc_ms, self._blk_done = prog, 0.0, False   # 진행이 오면 다음 가뭄은 다시 한 번 낸다
+            return
+        gameplay = getattr(snap.get('belief'), 'state_class', None) == 'gameplay'
+        age = snap.get('frame_age_ms')
+        stale = isinstance(age, (int, float)) and not isinstance(age, bool) and age > self.BLOCKED_STALE_MS
+        if prev is None or not gameplay or snap.get('mode') == 'probe' or self._in_combat or stale:
+            return                                  # 전투 중(제자리 교전)·화면이 멎은 동안은 진행 없음으로 세지 않는다
+        self._blk_acc_ms += min(max(0.0, (now_ns - prev) / 1e6), self.BLOCKED_MAX_STEP_MS)
+        if self._blk_acc_ms >= self._blocked_ms and not self._blk_done:
+            self._blk_done = True
+            self._emit(SRC, 'objective_blocked', {'id': cid, 'reason': 'no_progress',
+                                                                'drought_ms': int(self._blk_acc_ms)})
 
     # ------------------------------------------------------------ 전투
 
