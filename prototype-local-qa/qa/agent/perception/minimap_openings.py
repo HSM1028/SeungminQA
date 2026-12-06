@@ -15,6 +15,12 @@
    그 사이에 벽 픽셀이 없으면 틈의 중심을 문으로 낸다.
 6. 같은 문이 둘로 잡히는 것은 merge_px 이내를 하나로 합친다. 화살표에서 가까운 순으로 max_openings개.
 
+7. 벽 사이 틈의 중심이 경로(노랑, 카드 route 색) 둘레 route_near_px 안이면 kind를 route_gap으로 바꾼다(길이 이미 지나는 곳. 새 방향이 아님).
+
+한계(24프레임 육안 대조, 12-06 073716·165319·170418): 검출 정밀도 약 18/20이지만 열린 곳의 재현율은 약 30~40%다.
+점선 문턱이 실제로 통과 가능한 문인지는 확인하지 못했다. 점선 상당수·희미한 틈을 놓친다. 그래서 신호는 '없음'이 흔하고,
+'있으면 우선하는 힌트'로만 써야 한다(없다고 열린 곳이 없는 것이 아니다).
+
 시험: python -m unittest agent.tests.test_minimap_openings
 """
 from __future__ import annotations
@@ -66,6 +72,9 @@ class OpeningParams:
     door_min_area: int
     door_fill: float
     icon_clear_px: int
+    route_hsv_lo: tuple = (10, 100, 150)
+    route_hsv_hi: tuple = (30, 255, 255)
+    route_near_px: int = 5
 
     @classmethod
     def from_spec(cls, spec: Mapping) -> "OpeningParams":
@@ -77,7 +86,9 @@ class OpeningParams:
                    float(spec['gap_min_px']), float(spec['gap_max_px']), float(spec['align_deg']),
                    float(spec['merge_px']), int(spec['max_openings']), int(spec['icon_min_px']),
                    float(spec['icon_fill']), tuple(int(v) for v in spec['door_box_px']), int(spec['door_min_area']),
-                   float(spec['door_fill']), int(spec['icon_clear_px']))
+                   float(spec['door_fill']), int(spec['icon_clear_px']),
+                   tuple(int(v) for v in spec['route']['hsv_lo']), tuple(int(v) for v in spec['route']['hsv_hi']),
+                   int(spec.get('route_near_px', 5)))
 
 
 @dataclass(frozen=True)
@@ -85,7 +96,7 @@ class Opening:
     bearing_deg: float     # 0 정면, + 오른쪽
     dist_px: float         # 화살표에서 ROI 픽셀
     width_px: float
-    kind: str              # dash(점선 문턱) | gap(벽 사이 틈)
+    kind: str              # dash(점선 문턱) | gap(벽 사이 틈) | door(문 상자) | route_gap(경로가 가로지르는 벽 틈)
     x: float               # ROI 픽셀 좌표
     y: float
 
@@ -237,8 +248,14 @@ def detect_openings(rgb: np.ndarray, roi: Sequence[float], *, params: OpeningPar
         if any(math.hypot(c[0] - k[0], c[1] - k[1]) <= params.merge_px for k in kept):
             continue
         kept.append(c)
+    # 경로(노랑)가 벽을 가로지르는 곳의 벽 틈은 길이 이미 지나가는 곳이라 새 방향이 아니다: route_gap으로 구분한다
+    route = cv2.dilate(_in_hsv(hsv, params.route_hsv_lo, params.route_hsv_hi).astype(np.uint8),
+                       np.ones((2 * params.route_near_px + 1,) * 2, np.uint8)) > 0
     out = []
     for x, y, width, kind in kept[:params.max_openings]:
+        if kind == 'gap' and route[min(max(int(round(y)), 0), route.shape[0] - 1),
+                                   min(max(int(round(x)), 0), route.shape[1] - 1)]:
+            kind = 'route_gap'
         dx, dy = x - arrow[0], y - arrow[1]
         out.append(Opening(float(math.degrees(math.atan2(dx, -dy))), float(math.hypot(dx, dy)), float(width), kind,
                            float(x), float(y)))
@@ -255,3 +272,21 @@ def make_signals(spec: Mapping, roi: Sequence[float]) -> Callable[[np.ndarray], 
         return {'minimap_openings': [{'bearing_deg': round(o.bearing_deg, 1), 'dist_px': round(o.dist_px, 1),
                                       'width_px': round(o.width_px, 1), 'kind': o.kind} for o in obs.openings]}
     return signals
+
+
+REQUIRED = ('wall_s_max', 'wall_v_lo', 'wall_v_hi', 'margin_px', 'arrow_clear_px', 'wall_min_extent_px', 'dash_link_px',
+            'dash_min_pieces', 'gap_min_px', 'gap_max_px', 'align_deg', 'merge_px', 'max_openings', 'icon_min_px',
+            'icon_fill', 'door_box_px', 'door_min_area', 'door_fill', 'icon_clear_px')
+
+
+def check(spec: Mapping) -> list[str]:
+    """카드 minimap_openings 절의 문제 목록(없으면 빈 목록)."""
+    return [f'{k}: 필요함' for k in REQUIRED if k not in spec]
+
+
+def build(spec: Mapping, card) -> Callable[[np.ndarray], dict]:
+    """등록표용: 화살표 색·경로 색·ROI는 카드의 perception.minimap_route에서 가져온다(없으면 ValueError)."""
+    route = card.minimap_route()
+    if route is None:
+        raise ValueError('minimap_openings에는 카드의 perception.minimap_route가 필요합니다')
+    return make_signals({**spec, 'arrow': route['arrow'], 'route': route['route']}, route['roi'])

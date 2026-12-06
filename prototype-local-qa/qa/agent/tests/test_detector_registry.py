@@ -18,7 +18,8 @@ CYBERPUNK = GAMES / 'cyberpunk2077' / 'gamecard.json'
 MOVED = ('enemy_marker', 'combat', 'hit_direction', 'quest_marker', 'marker_dist', 'minimap_route', 'hp_number', 'hp_bar',
          'burn_cue', 'ammo', 'weapon', 'skill', 'stance', 'prompts', 'prompt_cue', 'talk_cue', 'talk_sub')
 ORDER = ('weapon_name', 'gadget_ready', 'in_vehicle', 'ammo_mag', 'hit_direction_deg', 'stance', 'hp', 'burn_cue',
-         'hp_bar', 'talk_cue', 'talk_sub', 'prompt_cue', 'enemy_seen', 'combat', 'marker_seen', 'route_visible')
+         'hp_bar', 'talk_cue', 'talk_sub', 'prompt_cue', 'enemy_seen', 'combat', 'marker_seen', 'route_visible',
+         'minimap_openings')
 """사이버펑크 카드의 신호 함수가 도는 순서(함수마다 대표 키 하나). 단위 B 전 agent.py의 조립 순서와 같다."""
 
 
@@ -48,7 +49,8 @@ class CyberpunkCardTest(unittest.TestCase):
         for key in MOVED:
             self.assertIsInstance(card.data['perception'][key], dict, key)
             self.assertNotIn('detector', card.data['perception'][key])
-        self.assertNotIn('concepts', card.data['perception'])
+        self.assertEqual({c: [e['detector'] for e in s['detectors']] for c, s in card.data['perception']['concepts'].items()},
+                         {'route': ['minimap_openings']})                # 등록한 탐지기만 concepts에 남는다
         self.assertEqual(validate_card(raw), [])
         self.assertIn('concepts', raw['perception'])                     # 검증은 받은 객체를 바꾸지 않는다
 

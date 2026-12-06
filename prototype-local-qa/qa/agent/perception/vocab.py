@@ -73,6 +73,7 @@ SIGNALS: dict[str, Signal] = {
     'route_branches': _s('route', '경로 갈래'),
     'route_arrow': _s('route', '자기 화살표'),
     'route_thumb': _s('route', '미니맵 썸네일'),
+    'minimap_openings': _s('route', '미니맵 문 틈 목록[{bearing_deg, dist_px, width_px, kind(dash|gap|door|route_gap)}] 가까운 순. 없음(빈 목록)이 흔한 힌트'),
     'route_remaining': _s('route', '남은 경로(읽기만 약속, 지금 생산자 없음)'),
     # hp, ammo, weapon
     'hp': _s('hp', '체력 숫자(확정값), 모르면 None'),

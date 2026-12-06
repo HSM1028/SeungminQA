@@ -209,3 +209,14 @@ def _rtdetr_check(spec: dict) -> list[str]:
 
 
 register('rtdetr', ('enemy',), _rtdetr, _rtdetr_check)      # 사람 탐지기(main-perceive-d60). 조준 전용
+
+
+def _openings(spec: dict, card: Any) -> Callable:
+    return _mod('minimap_openings').build(spec, card)
+
+
+def _openings_check(spec: dict) -> list[str]:
+    return _mod('minimap_openings').check(spec)
+
+
+register('minimap_openings', ('route',), _openings, _openings_check)    # 미니맵 문 틈 방향. 신호만(행동 안 바꿈)
