@@ -120,11 +120,11 @@ class FloorAim:
         here = total / per_deg
         state = ctx.snap.get('upper_escape')
         hand = state.get('hand') if isinstance(state, dict) and state.get('hand') in (1, -1) else 1
-        seg = state.get('seg') if isinstance(state, dict) else None
-        if hand != self._hand or (isinstance(seg, int) and isinstance(self._seg, int) and seg < self._seg):
-            self._hand = hand                          # 손을 바꿨거나(floor_explore_switch) 벗어나기가 다시 시작됐다: 가 본 방위 기억을 비운다
+        episode = state.get('n') if isinstance(state, dict) else None
+        if hand != self._hand or episode != self._seg:
+            self._hand = hand                          # 손을 바꿨거나(floor_explore_switch) 새 벗어나기가 시작됐다: 가 본 방위 기억을 비운다
             self._memory.clear()
-        self._seg = seg
+        self._seg = episode
         angle = None
         view = ctx.snap.get('view')
         if isinstance(view, dict) and isinstance(view.get('t_ns'), int):

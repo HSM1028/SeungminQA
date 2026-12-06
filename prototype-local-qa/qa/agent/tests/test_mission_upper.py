@@ -327,6 +327,37 @@ class FloorUpTest(Harness, unittest.TestCase):
         self.assertFalse(self.state()['active'])
         self.assertEqual([d for k, d in self.events if k == 'upper_escape_end'][0]['reason'], 'objective_changed')
 
+    def test_unknown_or_missing_signal_releases_only_after_a_long_time(self):
+        for floor in ('unknown', None):
+            self.make({})
+            self.start()
+            self.hold(25_000, over=False, floor=floor, oid='q1')
+            self.assertTrue(self.state()['active'])
+            self.hold(6000, over=False, floor=floor, oid='q1')
+            self.assertFalse(self.state()['active'])
+
+    def test_up_between_unknowns_keeps_holding(self):
+        self.start()
+        for _ in range(10):
+            self.hold(20_000, over=False, floor='unknown', oid='q1')
+            self.hold(1000, over=False, floor='up', oid='q1')
+        self.assertTrue(self.state()['active'])
+
+    def test_release_does_not_restart_next_tick(self):
+        self.start()
+        self.hold(1000, over=False, floor='up', oid='q2')
+        self.assertFalse(self.state()['active'])
+        self.hold(2000, over=False, floor='up', oid='q2')
+        self.assertFalse(self.state()['active'])
+        self.assertEqual(self.kinds().count('floor_explore_start'), 1)
+
+    def test_objective_id_read_late_becomes_the_baseline(self):
+        self.hold(31_000, over=False, floor='up')              # id를 못 읽은 채 시작
+        self.hold(2000, over=False, floor='up', oid='q1')
+        self.assertTrue(self.state()['active'])
+        self.hold(1000, over=False, floor='up', oid='q2')
+        self.assertFalse(self.state()['active'])
+
     def test_nothing_new_areas_does_not_release(self):
         self.start()
         self.hold(200_000, over=False, floor='up', oid='q1', m=60)
