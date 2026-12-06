@@ -272,10 +272,10 @@ class CardTest(unittest.TestCase):
 
 
 class RouteLoopTest(UpperEscapeTest):
-    """QA_ROUTE_LOOP=1: 경로 끝(bb route_end n)이 30초 안에 6번 늘면 벗어나기를 켠다(경로가 보여도 걷는다). 기본은 꺼짐."""
+    """QA_FLOOR_EXPLORE=1: 경로 끝(bb route_end n)이 30초 안에 6번 늘면 벗어나기를 켠다(경로가 보여도 걷는다). 기본은 꺼짐."""
 
     def setUp(self) -> None:
-        patcher = mock.patch.dict(os.environ, {'QA_ROUTE_LOOP': '1'})
+        patcher = mock.patch.dict(os.environ, {'QA_FLOOR_EXPLORE': '1'})
         patcher.start()
         self.addCleanup(patcher.stop)
         super().setUp()
@@ -325,7 +325,7 @@ class RouteLoopTest(UpperEscapeTest):
         self.assertFalse(upper_escape_loop(SimpleNamespace(snap=self.bb.snapshot())))
 
     def test_off_by_default(self):
-        with mock.patch.dict(os.environ, {'QA_ROUTE_LOOP': '0'}):
+        with mock.patch.dict(os.environ, {'QA_FLOOR_EXPLORE': '0'}):
             self.make({})
             self.tick(over=False)
             self.loop(10, 3000)
@@ -335,9 +335,9 @@ class RouteLoopTest(UpperEscapeTest):
         data = json.loads((CARD_DIR / 'gamecard.json').read_text(encoding='utf-8'))
         card = GameCard.from_dict(data, CARD_DIR)
         pick = lambda: next(c for c in mission_library(card)['task_mission']['children'] if c['name'] == 'mission_upper')
-        self.assertEqual(pick()['children'][0]['children'][1]['name'], 'upper_route_gate')
-        with mock.patch.dict(os.environ, {'QA_ROUTE_LOOP': '0'}):
-            self.assertEqual(pick()['children'][0]['children'][1]['type'], 'Condition')
+        self.assertEqual(len(pick()['children'][0]['children']), 1)          # route_hidden 조건이 없다
+        with mock.patch.dict(os.environ, {'QA_FLOOR_EXPLORE': '0'}):
+            self.assertEqual(len(pick()['children'][0]['children']), 2)
 
 
 if __name__ == '__main__':

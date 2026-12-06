@@ -48,11 +48,11 @@ MEMORY = 8
 """기억하는 지난 방향 수."""
 MAX_STEP_MS = 1000
 """한 틱에 더하는 시간 상한(끊긴 동안은 세지 않는다)."""
-ENV_ROUTE_LOOP = 'QA_ROUTE_LOOP'
+ENV_ROUTE_LOOP = 'QA_FLOOR_EXPLORE'
 LOOP_ENDS = 6
 LOOP_WINDOW_MS = 30000
 LOOP_MAX_M = 100
-"""등 뒤 경로 고리(QA_ROUTE_LOOP=1일 때만, 기본 꺼짐): route 잎의 경로 끝(bb route_end n)이 LOOP_WINDOW_MS 안에 LOOP_ENDS번 늘면 벗어나기를 켠다.
+"""등 뒤 경로 고리(QA_FLOOR_EXPLORE=1일 때만, 기본 꺼짐): route 잎의 경로 끝(bb route_end n)이 LOOP_WINDOW_MS 안에 LOOP_ENDS번 늘면 벗어나기를 켠다.
 12-06 d60unstick30(20261206-073716) 1200초 뒤 10분: 경로가 등 뒤(-163/-135/-112)인데 3초 주기로 route_end→전환→좌우 돌기(합 0)가
 되풀이돼 걷는 키가 한 번도 안 눌렸다(route_end 10분에 약 200번, 다른 실행은 30분에 10~16번). 목표가 100 m 안이라 LoopHeading의 가까움 가드가 꺼져 있었다.
 신선한 확정 거리가 LOOP_MAX_M보다 멀면 LoopHeading 몫이라 켜지 않는다(거리를 못 읽으면 켠다). 켜진 동안은 경로가 보여도 걷는다(upper_escape.loop)."""
