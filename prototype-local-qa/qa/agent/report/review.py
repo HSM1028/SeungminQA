@@ -120,16 +120,23 @@ def pick_frames(folder: Path, data: dict) -> list[dict]:
         return []
     t0 = data['t0_ns']
     t1 = data.get('t1_ns') if isinstance(data.get('t1_ns'), int) else t0
-    out, seen = [], set()
+    out, seen = [], {}
     for label, base, offset in FRAME_POINTS:
         want = (t0 if base == 't0' else t1) + int(offset * 1e9)
         t, path = min(frames, key=lambda f: abs(f[0] - want))
+        near = abs(t - want) <= 1e9          # 기록 창이 짧아 그 시점 프레임이 없으면 그렇다고 적는다(브라우저 확인에서 발견)
+        text = (f'{label} ({(t - t0) / 1e9:+.1f}초)' if near
+                else f'{label}: 그 시점 프레임 없음, 가장 가까운 것 ({(t - t0) / 1e9:+.1f}초)')
         if path in seen:
+            if near and not seen[path][1]:   # 같은 프레임을 정확히 맞는 시점이 쓰면 그 시점 라벨이 이긴다
+                seen[path][0]['label'] = text
+                seen[path][1] = True
             continue
-        seen.add(path)
         src = _thumb(path)
         if src is not None:
-            out.append({'label': f'{label} ({(t - t0) / 1e9:+.1f}초)', 'src': src})
+            item = {'label': text, 'src': src}
+            seen[path] = [item, near]
+            out.append(item)
     return out
 
 
@@ -216,6 +223,7 @@ input[type=text]{font:inherit;width:100%;box-sizing:border-box;padding:6px}
 <h2 id="title"></h2>
 <div id="intro">
 <p>사건마다 프레임과 입력을 보고 <b>정탐</b>(QA가 봐야 할 진짜 문제), <b>오탐</b>, <b>판단 불가</b> 중 하나를 고릅니다.
+봇이 헤매거나 전투에서 죽어서 난 것은 게임 결함이 아니니 '오탐'을 누르고 메모에 '봇'이라고 적습니다(게임 자체의 크래시·끊김은 정탐).
 검토 시간은 사건이 화면에 있는 동안 자동으로 잽니다(다른 탭에 가면 멈춤). 단축키 1·2·3, 이동은 ← →.
 자리를 비우거나 다른 창을 볼 때는 꼭 '일시정지'를 누릅니다. 끝나면 '결과 파일 저장'을 누릅니다.</p>
 <p id="saved"></p>

@@ -65,6 +65,23 @@ class ReviewTest(unittest.TestCase):
         self.assertTrue(e['frames'][0]['src'].startswith('data:image/jpeg;base64,'))
         self.assertEqual(e['inputs'], ['-2.00초 · 의도 tap · f'])
 
+    def test_missing_moment_frame_is_labelled_as_nearest(self):
+        folder = make_incident(self.root, 's9', 'inc-77', 'crash', 100 * S)
+        for path in (folder / 'frames').glob('*.jpg'):
+            if int(path.name.split('_')[0]) < 100 * S:        # 발생 전 프레임이 없는 기록
+                path.unlink()
+        item = next(i for i in review.find_incidents([self.root]) if i['folder'].name == 'inc-77')
+        labels = [f['label'] for f in review.entry(item)['frames']]
+        self.assertEqual(labels, ['발생 시점 (+0.0초)', '끝 (+2.0초)'])      # +0초 프레임은 발생 시점이 정확히 맞으니 그 라벨
+
+        folder = make_incident(self.root, 's8', 'inc-78', 'crash', 100 * S)
+        for path in (folder / 'frames').glob('*.jpg'):
+            if int(path.name.split('_')[0]) <= 100 * S:       # 발생 2초 전·발생 시점 둘 다 없음, +2초가 가장 가까움
+                path.unlink()
+        item = next(i for i in review.find_incidents([self.root]) if i['folder'].name == 'inc-78')
+        labels = [f['label'] for f in review.entry(item)['frames']]
+        self.assertEqual(labels, ['끝 (+2.0초)'])        # 같은 프레임을 가리키는 세 시점 중 정확히 맞는 '끝'의 라벨만 남는다
+
     def test_page_is_self_contained_and_escapes_data(self):
         page, entries = review.build([self.root], self.root / 'out', count=4)
         text = page.read_text(encoding='utf-8')
