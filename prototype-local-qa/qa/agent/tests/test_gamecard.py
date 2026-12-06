@@ -860,7 +860,7 @@ class SaveLoadSectionTest(unittest.TestCase):
         spec = GameCard.from_dict(d).save_load()
         self.assertEqual(spec['start_states'], ['pause_menu', 'main_menu'])
         self.assertEqual(spec['keys'], ['mouse_left', 'down', 'escape'])
-        self.assertEqual(spec['max_down'], 0)                  # 사용자 답 전까지 0
+        self.assertEqual(spec['max_down'], 30)                 # 12-07 사용자 허용(load_list 안의 down만)
         self.assertEqual((spec['max_mouse_left'], spec['max_escape']), (2, 1))
         self.assertEqual(spec['after_click_states'], ['loading', 'press_continue'])
         self.assertIn('초기값', spec['note'])
