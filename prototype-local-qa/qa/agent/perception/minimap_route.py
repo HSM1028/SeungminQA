@@ -379,6 +379,83 @@ def threat_alerts(rgb: np.ndarray, roi: Sequence[float], arrow: Optional[tuple[f
     return float(np.degrees(np.arctan2(best[1], -best[2]))), best[0]
 
 
+FLOORS = ('up', 'down', 'same', 'unknown')
+TICK_SIDE = 4      # 갈매기표 띠 양옆으로 이만큼(px) 더 본다. 바깥에 화소가 있으면 갈매기표가 아니라 가로선 등이다
+NECK_TOL = 8       # 붙은 갈매기표의 가는 윗부분이 아이콘 몸통 가운데 x에서 벗어나도 되는 폭(px). 3이면 고리형 ^를 놓친다(저장 프레임 재측정)
+MERGED_EXTRA = 3   # 붙은 갈매기표의 가는 윗부분은 tick_rows 높이 + 이만큼(행)까지만(그보다 길면 경로선)
+
+
+def objective_floor(rgb: np.ndarray, roi: Sequence[float], *, hsv_lo: Sequence[int], hsv_hi: Sequence[int],
+                    icon_px: Sequence[int], narrow_w: int, merged_rows: int, tick_rows: Sequence[int],
+                    tick_mass: Sequence[int], gap_mass: int, far_rows: int, far_mass: int, dx_px: float,
+                    top_band: float, bottom_band: float) -> str:
+    """미니맵 목표 아이콘이 지금 층과 같은 층인지: 'up'(위층) / 'down'(아래층) / 'same' / 'unknown'.
+    게임은 다른 층의 목표 아이콘 바로 위(또는 아래)에 작은 갈매기표(^ / v)를 붙인다(실제 프레임: 12-06 실행 165319·073716·063535의
+    미니맵, 채운 '!' 아이콘과 고리 아이콘 모두 아이콘 위에 ^. 같은 층이면 갈매기표 없는 채운 '!' 아이콘: 034730 60~151초).
+    갈매기표는 미니맵이 돌아도 화면 위가 위다.
+    HSV [hsv_lo, hsv_hi] 마스크에서 위 top_band(시계·테두리)·아래 bottom_band(AREA 띠) 행을 빼고 연결 성분을 본다.
+    아이콘 성분: 가로·세로가 icon_px = (w_min, w_max, h_min, h_max) 안인 성분. 그 위에서
+    - 떨어진 갈매기표: 성분 위 tick_rows = (gap, 높이) 행 가운데 gap행은 비고(화소 gap_mass 이하; 아이콘 둥근 윗머리와 갈매기표를 가른다),
+      높이 행(성분 가운데 x에서 dx_px 안)에 화소가 tick_mass = (min, max)개, 그 위 far_rows행은 far_mass개 이하(길게 이어진 경로선을 거른다).
+    - 붙은 갈매기표: 성분의 맨 윗부분 행이 merged_rows행 넘고 (tick_rows 높이 + MERGED_EXTRA)행 이하로 narrow_w 이하로 가늘다
+      (아이콘 둥근 윗머리는 1~2행, 경로선은 더 길다). 그 가는 부분이 아이콘 몸통 가운데 x에서 NECK_TOL 안에 있어야 한다(비스듬히 붙은 경로선 제외).
+    둘 중 하나면 'up'. 성분 아래쪽에서 같은 모양(떨어진 것만)이면 'down'. 둘 다 없고 아이콘 성분이 있으면 'same', 없으면 'unknown'
+    (아이콘이 경로에 먹혔거나 미니맵 밖). 갈매기표 모양(쐐기)은 확인하지 않는다(덩어리 크기·위치·양옆이 빈 것만 본다).
+    한계: 경로선이 몸통 바로 위에서 짧게(merged_rows 초과 ~ tick 높이 + 3행) 곧게 붙으면 갈매기표로 읽힌다."""
+    h, w = rgb.shape[:2]
+    x0, y0, x1, y1 = int(roi[0] * w), int(roi[1] * h), int(roi[2] * w), int(roi[3] * h)
+    crop = np.ascontiguousarray(rgb[y0:y1, x0:x1, :3])
+    if crop.size == 0:
+        return 'unknown'
+    ch = crop.shape[0]
+    mask = _in_hsv(cv2.cvtColor(crop, cv2.COLOR_RGB2HSV), hsv_lo, hsv_hi).astype(np.uint8)
+    mask[:int(top_band * ch)] = 0
+    mask[int((1.0 - bottom_band) * ch):] = 0
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    imin_w, imax_w, imin_h, imax_h = icon_px
+    gap, tall = tick_rows
+    lo, hi = tick_mass
+    H = mask.shape[0]
+    found = False
+    down = False
+
+    def band(r0: int, r1: int, xa: int, xb: int) -> int:
+        r0, r1 = max(0, r0), min(H, r1)
+        return int(mask[r0:r1, xa:xb].sum()) if r1 > r0 else 0
+
+    for i in range(1, n):
+        sx, sy, sw, sh = (int(stats[i, k]) for k in (cv2.CC_STAT_LEFT, cv2.CC_STAT_TOP, cv2.CC_STAT_WIDTH, cv2.CC_STAT_HEIGHT))
+        if not (imin_w <= sw <= imax_w and imin_h <= sh <= imax_h):
+            continue
+        found = True
+        widths = (lab[sy:sy + sh, sx:sx + sw] == i).sum(axis=1)
+        lead = 0
+        while lead < len(widths) and widths[lead] <= narrow_w:
+            lead += 1
+        cx = sx + sw // 2
+        if merged_rows < lead <= tall + MERGED_EXTRA and lead < len(widths):
+            body = np.nonzero((lab[sy + lead:sy + sh, sx:sx + sw] == i).any(axis=0))[0]
+            neck = np.nonzero((lab[sy:sy + lead, sx:sx + sw] == i).any(axis=0))[0]
+            bc = sx + (int(body[0]) + int(body[-1]) + 1) / 2.0
+            if sx + int(neck[0]) >= bc - NECK_TOL and sx + int(neck[-1]) + 1 <= bc + NECK_TOL:
+                return 'up'
+        xa, xb = max(0, int(cx - dx_px)), int(cx + dx_px) + 1
+        bot = sy + sh
+        wa, wb = max(0, xa - TICK_SIDE), xb + TICK_SIDE
+        up_rows, dn_rows = (sy - gap - tall, sy - gap), (bot + gap, bot + gap + tall)
+        if (band(sy - gap, sy, xa, xb) <= gap_mass and lo <= band(*up_rows, xa, xb) <= hi
+                and band(up_rows[0] - far_rows, up_rows[0], xa, xb) <= far_mass
+                and band(*up_rows, wa, wb) - band(*up_rows, xa, xb) <= far_mass):
+            return 'up'
+        if (band(bot, bot + gap, xa, xb) <= gap_mass and lo <= band(*dn_rows, xa, xb) <= hi
+                and band(dn_rows[1], dn_rows[1] + far_rows, xa, xb) <= far_mass
+                and band(*dn_rows, wa, wb) - band(*dn_rows, xa, xb) <= far_mass):
+            down = True
+    if down:
+        return 'down'
+    return 'same' if found else 'unknown'
+
+
 def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
     """카드 perception.minimap_route spec(GameCard.minimap_route())로 프레임 -> 신호 dict 함수를 만든다.
 
@@ -389,11 +466,23 @@ def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
     카드에 threat가 있을 때만 threat_icon_bearing_deg(float 도 또는 None)·threat_icon_dist(float ROI 픽셀 또는 None)를 더한다
     (threat_icons 참고. 화살표를 못 찾았거나 아이콘이 없으면 둘 다 None. 화살표는 detect_route가 찾은 것을 그대로 쓴다).
     카드에 threat.alert가 있을 때만 threat_alert_bearing_deg·threat_alert_dist(가장 가까운 빨간 경보 표시. threat_alerts 참고. 없으면 둘 다 None)를 더한다.
+    카드에 floor가 있을 때만 objective_floor_raw(이 프레임의 'up'/'down'/'same'/'unknown', objective_floor 참고)와
+    objective_floor(최근 window개 읽기 가운데 unknown을 뺀 다수결: 한 값이 나머지보다 엄격히 많고 min_known개 이상이면 그 값, 아니면 'unknown')를 더한다.
+    objective_floor만 상태(읽기 기록)를 가진다.
     """
     roi = tuple(float(v) for v in spec['roi'])
     params = RouteParams.from_spec(spec)
     stall = spec.get('stall')
     threat = spec.get('threat')
+    floor = spec.get('floor')
+    if floor:
+        floor_args = dict(
+            hsv_lo=floor['hsv_lo'], hsv_hi=floor['hsv_hi'], icon_px=floor['icon_px'], narrow_w=int(floor['narrow_w']),
+            merged_rows=int(floor['merged_rows']), tick_rows=floor['tick_rows'], tick_mass=floor['tick_mass'],
+            gap_mass=int(floor['gap_mass']), far_rows=int(floor['far_rows']), far_mass=int(floor['far_mass']),
+            dx_px=float(floor['dx_px']), top_band=float(floor['top_band']), bottom_band=params.bottom_band)
+        floor_reads: deque = deque(maxlen=int(floor['window']))
+        floor_min_known = int(floor['min_known'])
 
     def signals(image: np.ndarray) -> dict:
         obs = detect_route(image, roi, params=params)
@@ -420,6 +509,13 @@ def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
                                     top_band=float(threat['top_band']), bottom_band=params.bottom_band)
                 out['threat_alert_bearing_deg'] = None if red is None else float(red[0])
                 out['threat_alert_dist'] = None if red is None else float(red[1])
+        if floor:
+            raw = objective_floor(image, roi, **floor_args)
+            floor_reads.append(raw)
+            counts = sorted(((floor_reads.count(f), f) for f in ('up', 'down', 'same')), reverse=True)
+            known = counts[0][0]
+            out['objective_floor_raw'] = raw
+            out['objective_floor'] = counts[0][1] if known >= floor_min_known and known > counts[1][0] else 'unknown'
         return out
 
     return signals

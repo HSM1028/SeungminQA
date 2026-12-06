@@ -73,6 +73,8 @@ SIGNALS: dict[str, Signal] = {
     'route_branches': _s('route', '경로 갈래'),
     'route_arrow': _s('route', '자기 화살표'),
     'route_thumb': _s('route', '미니맵 썸네일'),
+    'objective_floor': _s('route', "목표 아이콘의 층: 'up'(위층)·'down'·'same'·'unknown'(최근 읽기 다수결)"),
+    'objective_floor_raw': _s('route', "목표 아이콘 층의 한 프레임 읽기('up'·'down'·'same'·'unknown')"),
     'route_remaining': _s('route', '남은 경로(읽기만 약속, 지금 생산자 없음)'),
     # hp, ammo, weapon
     'hp': _s('hp', '체력 숫자(확정값), 모르면 None'),
