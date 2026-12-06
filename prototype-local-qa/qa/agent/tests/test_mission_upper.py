@@ -331,7 +331,7 @@ class FloorUpTest(Harness, unittest.TestCase):
         for floor in ('unknown', None):
             self.make({})
             self.start()
-            self.hold(25_000, over=False, floor=floor, oid='q1')
+            self.hold(115_000, over=False, floor=floor, oid='q1')
             self.assertTrue(self.state()['active'])
             self.hold(6000, over=False, floor=floor, oid='q1')
             self.assertFalse(self.state()['active'])
@@ -339,7 +339,7 @@ class FloorUpTest(Harness, unittest.TestCase):
     def test_up_between_unknowns_keeps_holding(self):
         self.start()
         for _ in range(10):
-            self.hold(20_000, over=False, floor='unknown', oid='q1')
+            self.hold(100_000, over=False, floor='unknown', oid='q1')
             self.hold(1000, over=False, floor='up', oid='q1')
         self.assertTrue(self.state()['active'])
 

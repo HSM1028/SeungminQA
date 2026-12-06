@@ -52,7 +52,7 @@ ENV_FLOOR_EXPLORE = 'QA_FLOOR_EXPLORE'
 FLOOR_ESCAPE_MS = 240_000
 FLOOR_UP_HOLD_MS = 30_000
 FLOOR_GONE_MS = 10_000
-FLOOR_UNKNOWN_MS = 30_000
+FLOOR_UNKNOWN_MS = 120_000
 """objective_floor가 same·down(^ 사라짐)이면 FLOOR_GONE_MS, unknown·없음이 이어지면 이만큼 지나야 해제한다(판독 흔들림에 일찍 풀리지 않게)."""
 LOOP_ENDS = 6
 LOOP_WINDOW_MS = 30000
