@@ -53,16 +53,19 @@ class Harness:
         self.total = 0
 
     def tick(self, over=True, m=None, y=0.05, edge='none', combat=False, state='gameplay', dt_ms=500, seen=True,
-             talk=False) -> None:
+             talk=False, floor=None, oid=None) -> None:
         self.t += dt_ms
         now = NOW + self.t * MS
         self.bb.set('belief', Belief(state, state, 0, 1, 1.0))
         self.bb.set('talk_hold', {'active': talk})
         self.bb.set('objective_dist', None if m is None else
                     {'m': m, 'stable_m': m, 'stable_t_ns': now, 't_ns': now, 'valid': True})
-        self.bb.set('obs', Observation(now, self.t, state, 1.0, {
-            'combat': combat, 'objective_close': True if over else None, 'marker_seen': seen, 'marker_edge': edge,
-            'marker_y': y}))
+        self.bb.set('objective', {'id': oid} if oid is not None else None)
+        sig = {'combat': combat, 'objective_close': True if over else None, 'marker_seen': seen, 'marker_edge': edge,
+               'marker_y': y}
+        if floor is not None:
+            sig['objective_floor'] = floor
+        self.bb.set('obs', Observation(now, self.t, state, 1.0, sig))
         self.u.update(self.bb.snapshot(), now, self.bb, look_total=self.total)
 
     def hold(self, ms, **kw) -> None:
@@ -270,6 +273,70 @@ class CardTest(unittest.TestCase):
                 data['mission']['upper_escape'] = bad
                 with self.assertRaises(ValueError):
                     GameCard.from_dict(data, CARD_DIR)
+
+
+class FloorUpTest(Harness, unittest.TestCase):
+    """QA_FLOOR_EXPLORE=1: objective_floor가 오래 'up'이면 켜고, ^가 떠 있는 동안은 상한에서도 route로 돌아가지 않고(손 바꿈) 층 변화·목표 변화로만 끝낸다."""
+
+    def setUp(self) -> None:
+        patcher = mock.patch.dict(os.environ, {'QA_FLOOR_EXPLORE': '1'})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.make({})
+
+    def start(self, **kw):
+        self.hold(31_000, over=False, floor='up', oid='q1', **kw)
+
+    def test_sustained_up_starts_floor_explore(self):
+        self.hold(25_000, over=False, floor='up', oid='q1')
+        self.assertIsNone(self.state())
+        self.hold(7000, over=False, floor='up', oid='q1')
+        self.assertTrue(self.state()['active'])
+        self.assertEqual(self.events[0], ('floor_explore_start', {'why': 'floor_up', 'm': None}))
+
+    def test_same_or_missing_signal_never_starts(self):
+        for floor in ('same', 'down', None):
+            self.make({})
+            self.hold(120_000, over=False, floor=floor)
+            self.assertIsNone(self.state())
+
+    def test_cap_while_up_switches_hand_instead_of_ending(self):
+        self.start()
+        self.assertEqual(self.state()['hand'], 1)
+        self.hold(241_000, over=False, floor='up', oid='q1')
+        self.assertTrue(self.state()['active'])
+        self.assertNotIn('upper_escape_end', self.kinds())
+        sw = [d for k, d in self.events if k == 'floor_explore_switch']
+        self.assertEqual(sw[0], {'reason': 'cap_up', 'from': 1, 'to': -1})
+        self.assertEqual(self.state()['hand'], -1)
+        self.hold(241_000, over=False, floor='up', oid='q1')
+        self.assertEqual(self.state()['hand'], 1)          # 다시 바뀐다
+
+    def test_release_only_when_up_is_gone_for_a_while(self):
+        self.start()
+        self.hold(5000, over=False, floor='same', oid='q1')
+        self.assertTrue(self.state()['active'])             # 잠깐 사라진 것은 해제 아님
+        self.hold(3000, over=False, floor='up', oid='q1')
+        self.hold(11_000, over=False, floor='same', oid='q1')
+        self.assertFalse(self.state()['active'])
+        self.assertEqual([d for k, d in self.events if k == 'upper_escape_end'][0]['reason'], 'floor_changed')
+
+    def test_objective_change_releases(self):
+        self.start()
+        self.hold(1000, over=False, floor='up', oid='q2')
+        self.assertFalse(self.state()['active'])
+        self.assertEqual([d for k, d in self.events if k == 'upper_escape_end'][0]['reason'], 'objective_changed')
+
+    def test_nothing_new_areas_does_not_release(self):
+        self.start()
+        self.hold(200_000, over=False, floor='up', oid='q1', m=60)
+        self.assertTrue(self.state()['active'])
+
+    def test_off_without_flag(self):
+        with mock.patch.dict(os.environ, {'QA_FLOOR_EXPLORE': '0'}):
+            self.make({})
+            self.hold(60_000, over=False, floor='up', oid='q1')
+            self.assertIsNone(self.state())
 
 
 class RouteLoopTest(Harness, unittest.TestCase):

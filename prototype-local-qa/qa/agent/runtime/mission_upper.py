@@ -50,6 +50,8 @@ MAX_STEP_MS = 1000
 """한 틱에 더하는 시간 상한(끊긴 동안은 세지 않는다)."""
 ENV_FLOOR_EXPLORE = 'QA_FLOOR_EXPLORE'
 FLOOR_ESCAPE_MS = 240_000
+FLOOR_UP_HOLD_MS = 30_000
+FLOOR_GONE_MS = 10_000
 LOOP_ENDS = 6
 LOOP_WINDOW_MS = 30000
 LOOP_MAX_M = 100
@@ -105,10 +107,17 @@ class UpperEscape:
         self._tried: list[int] = []
         self._n = 0
         self._loop_on = floor_explore_enabled()
+        self._snap: Mapping = {}
         self._end_n: Optional[int] = None              # 마지막으로 센 bb route_end n
         self._ends: deque = deque()                    # 경로 끝이 늘어난 시각(ns)
+        self._up_ms = 0.0                              # 지각 신호 objective_floor가 'up'이었던 시간(같음·아래면 0)
+        self._gone_ms = 0.0                            # 벗어나기 중 'up'이 아니었던 시간
+        self._hold_up = False                          # 이번 벗어나기는 'up'을 근거로 켜졌다(^가 있는 동안은 route로 돌아가지 않는다)
+        self._hand = 1                                 # 탐색 손(+1 오른쪽·-1 왼쪽 방향 선호, 상한에서 바꾼다)
+        self._obj_id = None                            # 벗어나기를 켤 때의 목표 id
 
     def update(self, snap: Mapping[str, Any], now_ns: int, bb, look_total: Optional[int] = None) -> None:
+        self._snap = snap
         obs = snap.get('obs')
         signals = getattr(obs, 'signals', None)
         if resolve(snap, 'belief.state_class') in RESET_CLASSES:      # 죽음·로딩 뒤에는 자리도 시점 기준도 달라진다
@@ -127,16 +136,32 @@ class UpperEscape:
         over = self._overhead(signals, m)
         if over:
             self._over_ns = now_ns
+        floor = signals.get('objective_floor') if self._loop_on else None
+        if floor == 'up':
+            self._up_ms, self._gone_ms = self._up_ms + dt, 0.0
+        elif floor in ('same', 'down'):
+            self._up_ms, self._gone_ms = 0.0, self._gone_ms + dt
         if self._left_ms > 0:
             self._sync_ends(bb)
             self._left_ms -= dt
             self._seg_left_ms -= dt
-            if self._left_ms <= 0:
+            if self._hold_up and self._gone_ms >= FLOOR_GONE_MS:
+                self._end(bb, 'floor_changed')                 # ^가 사라졌다(층이 바뀌었거나 목표가 같은 층이 됐다)
+            elif self._hold_up and self._obj_id is not None and self._objective_id(snap) not in (None, self._obj_id):
+                self._end(bb, 'objective_changed')
+            elif self._left_ms <= 0 and self._hold_up and floor != 'down' and self._gone_ms < FLOOR_GONE_MS:
+                self._switch(bb, look_total)                   # 상한이지만 ^가 떠 있다: route로 돌아가지 않고 반대 손으로 이어 간다
+            elif self._left_ms <= 0:
                 self._end(bb, 'timeout')
             elif self._seg_left_ms <= 0:
                 self._segment(bb, look_total)
             return
         if self._loop_on and self._route_loop(bb, now_ns, m, look_total):
+            return
+        if self._loop_on and self._up_ms >= FLOOR_UP_HOLD_MS:
+            self._up_ms = 0.0
+            self._n += 1
+            self._begin_floor(snap, bb, 'floor_up', m, look_total)
             return
         if self._over_ns is None or (now_ns - self._over_ns) / 1e6 > self._p['hold_ms']:
             self._stall_ms, self._min_m, self._close = 0.0, None, False
@@ -185,8 +210,32 @@ class UpperEscape:
         self._n += 1
         self._left_ms = self._p['escape_ms']
         self._emit(SRC, 'route_loop_start', {'ends': ends, 'window_ms': LOOP_WINDOW_MS, 'm': m})
+        self._hold_up = self._up_ms > 0
+        self._obj_id = self._objective_id(self._snap)
         self._segment(bb, look_total)
         return True
+
+    @staticmethod
+    def _objective_id(snap):
+        obj = snap.get('objective') if isinstance(snap, Mapping) else None
+        return obj.get('id') if isinstance(obj, Mapping) else None
+
+    def _begin_floor(self, snap, bb, why: str, m: Optional[int], look_total: int) -> None:
+        """objective_floor가 오래 'up'이라 벗어나기를 켠다(^가 있는 동안 route로 돌아가지 않는다)."""
+        self._left_ms = self._p['escape_ms']
+        self._hold_up, self._gone_ms, self._hand = True, 0.0, 1
+        self._obj_id = self._objective_id(snap)
+        self._emit(SRC, 'floor_explore_start', {'why': why, 'm': m})
+        self._segment(bb, look_total)
+
+    def _switch(self, bb, look_total: int) -> None:
+        """상한에 닿았지만 ^가 떠 있다: 탐색 손을 바꾸고 가 본 방위 기억을 비운 채 다시 시작한다."""
+        old = self._hand
+        self._hand = -old
+        self._tried = []
+        self._left_ms = self._p['escape_ms']
+        self._emit(SRC, 'floor_explore_switch', {'reason': 'cap_up', 'from': old, 'to': self._hand})
+        self._segment(bb, look_total)
 
     def _overhead(self, signals: Mapping[str, Any], m: Optional[int]) -> bool:
         y = signals.get('marker_y')
@@ -220,14 +269,15 @@ class UpperEscape:
         self._tried = (self._tried + [target])[-MEMORY:]
         self._seg += 1
         self._seg_left_ms = self._p['segment_ms']
-        bb.set('upper_escape', {'active': True, 'seg': self._seg, 'target': target})
+        bb.set('upper_escape', {'active': True, 'seg': self._seg, 'target': target, 'hand': self._hand})
         self._emit(SRC, 'upper_escape_seg', {'n': self._n, 'seg': self._seg, 'offset': offset})
 
     def _end(self, bb, reason: str) -> None:
         self._left_ms = 0.0
         self._ends.clear()
+        self._hold_up, self._gone_ms, self._hand, self._obj_id = False, 0.0, 1, None
         self._stall_ms, self._min_m, self._over_ns, self._close = 0.0, None, None, False
-        bb.set('upper_escape', {'active': False, 'seg': self._seg, 'target': None})
+        bb.set('upper_escape', {'active': False, 'seg': self._seg, 'target': None, 'hand': 1})
         self._emit(SRC, 'upper_escape_end', {'n': self._n, 'reason': reason})
 
     def stats(self) -> dict:

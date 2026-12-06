@@ -57,6 +57,11 @@ class ChooseTest(unittest.TestCase):
         second = choose_heading(cols(s), 0.0, [first])
         self.assertLess(first * second, 0)             # 반대쪽 개구부로 간다
 
+    def test_hand_breaks_ties_and_switch_clears_memory(self):
+        s = strips([2, 12])
+        self.assertGreater(choose_heading(cols(s), 0.0, [], 1), 0)
+        self.assertLess(choose_heading(cols(s), 0.0, [], -1), 0)
+
     def test_nothing_open_returns_none(self):
         self.assertIsNone(choose_heading(cols([0.1] * 16), 0.0, []))
         self.assertIsNone(choose_heading([], 0.0, []))
@@ -94,6 +99,17 @@ class AimTest(unittest.TestCase):
         self.assertEqual(leaf.tick(self.ctx(bb, act)), Status.SUCCESS)
         self.assertGreater(act.sent[-1].dx, 0)
         self.view(bb, strips([7, 1]))                  # 돈 뒤: 방금 간 방향이 정면, 다른 개구부는 왼쪽
+        leaf.tick(self.ctx(bb, act))
+        self.assertLess(act.sent[-1].dx, 0)
+
+    def test_hand_change_forgets_visited_bearings(self):
+        bb, act, leaf = Blackboard(), Actuator(), FloorAim()
+        self.view(bb, strips([2, 12]))
+        leaf.tick(self.ctx(bb, act))
+        self.assertGreater(act.sent[-1].dx, 0)
+        act.look_dx_total = 0
+        self.view(bb, strips([2, 12]))
+        bb.set('upper_escape', {'active': True, 'hand': -1})
         leaf.tick(self.ctx(bb, act))
         self.assertLess(act.sent[-1].dx, 0)
 

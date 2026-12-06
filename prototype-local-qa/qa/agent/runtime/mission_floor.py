@@ -31,6 +31,8 @@ OPEN_MIN = 0.45
 BLOCKED_TURN_DEG = 120.0
 NO_VIEW_TURN_DEG = 90.0
 VIEW_MAX_AGE_MS = 1500.0
+HAND_BIAS = 0.15
+"""탐색 손(+1 오른쪽·-1 왼쪽) 쪽 후보에 주는 가산 비율(최대). 상한에서 손을 바꾸면 반대쪽을 더 본다."""
 SMOOTH = 3
 """이웃 열 평균 폭(문 폭만 한 개구부가 한두 열이라 좁은 틈 하나가 이기지 않게)."""
 
@@ -57,7 +59,7 @@ def columns_from_view(view) -> list:
     return []
 
 
-def choose_heading(columns: Sequence, here_deg: float, memory: Sequence[float]) -> Optional[float]:
+def choose_heading(columns: Sequence, here_deg: float, memory: Sequence[float], hand: int = 1) -> Optional[float]:
     """columns(열마다 (화면 가운데 기준 각도(오른쪽 +), 트인 정도))에서 가장 점수가 높은 열의 각도를 돌려준다. 트인 곳이 없으면 None.
 
     점수 = 이웃 평균 트인 정도 x (1 - 벌점), 벌점은 지난 몸 방위(memory, 오래될수록 약함)와 here_deg + 각도의 차가 SAME_DEG 안일 때 생긴다.
@@ -78,7 +80,7 @@ def choose_heading(columns: Sequence, here_deg: float, memory: Sequence[float]) 
             near = _circle(here_deg + angle, past)
             if near < SAME_DEG:
                 pen = max(pen, PENALTY * (1.0 - near / SAME_DEG) * (1.0 - age / (MEMORY + 1)))
-        score = open_ * (1.0 - pen)
+        score = open_ * (1.0 - pen) * (1.0 + HAND_BIAS * hand * math.sin(math.radians(angle)))
         if best is None or score > best[0]:
             best = (score, angle, open_)
     if best is None or best[2] < OPEN_MIN:
@@ -92,6 +94,7 @@ class FloorAim:
     def __init__(self) -> None:
         self._memory: deque = deque(maxlen=MEMORY)     # 몸 방위(도, 시점 이동 누적값 기준)
         self._flip = 1
+        self._hand = 1
 
     def start(self, ctx) -> None:
         pass
@@ -103,13 +106,18 @@ class FloorAim:
         if not isinstance(total, int) or isinstance(total, bool) or per_deg <= 0:
             return Status.FAILURE
         here = total / per_deg
+        state = ctx.snap.get('upper_escape')
+        hand = state.get('hand') if isinstance(state, dict) and state.get('hand') in (1, -1) else 1
+        if hand != self._hand:                         # 손을 바꿨다(floor_explore_switch): 가 본 방위 기억을 비우고 새로 시작
+            self._hand = hand
+            self._memory.clear()
         angle = None
         view = ctx.snap.get('view')
         if isinstance(view, dict) and isinstance(view.get('t_ns'), int):
             age = (ctx.now_ns - view['t_ns']) / 1e6
             columns = columns_from_view(view) if -200.0 <= age <= VIEW_MAX_AGE_MS else []
             if columns:
-                angle = choose_heading(columns, here, list(self._memory))
+                angle = choose_heading(columns, here, list(self._memory), self._hand)
                 if angle is None:
                     angle = self._turn_blocked(here)
                 self._memory.append(here + angle)
