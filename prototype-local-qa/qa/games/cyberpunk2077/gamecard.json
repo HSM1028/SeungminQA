@@ -1425,8 +1425,17 @@
         "pitch_scale": 0.70
       },
       "tactical_reload": {
-        "frac": 0.35,
+        "frac": 0.40,
         "idle_ms": 1500
+      },
+      "reflex": {
+        "hit_min_deg": 45,
+        "hit_gap_ms": 1600,
+        "hit_hold_ms": 800,
+        "hit_target_ms": 700,
+        "breakaway_hp_hits": 4,
+        "breakaway_run_ms": 8000,
+        "breakaway_stall_max": 2
       },
       "visual_aim": {
         "enabled": true,

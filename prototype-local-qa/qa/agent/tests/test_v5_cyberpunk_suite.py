@@ -678,6 +678,133 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         cp_path = Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json'
         self.assertEqual(validate_card(json.loads(cp_path.read_text(encoding='utf-8'))), [])
 
+    def test_v59_doorway_relocate_and_flank_combat_reflexes(self) -> None:
+        from agent.runtime.mission_breakaway import CombatBreakaway, breakaway_ready
+        from agent.runtime.mission_hitturn import hit_turn_ready
+        from agent.runtime.mission_relocate import CombatRelocate
+        from agent.runtime.mission_skill import combat_skill
+        from agent.tests.test_mission_relocate import LCard
+
+        # 1) Mid-strafe doorway capture stops 'd' and immediately chains into 'w' forward
+        rc = LCard()
+        rc._mission['retreat'] = {
+            'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000,
+            'relocate': {'stall_ms': 3000, 'strafe_ms': 1000, 'advance_ms': 2000},
+        }
+        rig = Rig(rc)
+        rig.observe(100, combat=True, hp=180, reticle_state='cyan')
+        t0 = rig.make_ctx().now_ns
+        rig.bb.set('combat_since_ns', t0)
+        rig.bb.set('front_blocked', True)
+        rig.bb.set('side_open_left', 0.0)
+        rig.bb.set('side_open_right', 0.96)
+        rig.bb.set('view', {'t_ns': t0, 'strips': [0.0] * 11 + [1.0] * 5})
+        rel = CombatRelocate()
+        rel.start(rig.make_ctx())
+        rig.advance(100)
+        rel.tick(rig.make_ctx())
+        self.assertTrue(any(i.kind == 'hold' and i.key == 'd' for i in rig.sent))
+        # At +250ms, new depth view reveals the wide-open doorway center (like 080714 t=134.2s!)
+        rig.sent.clear()
+        rig.advance(200)
+        t_open = rig.make_ctx().now_ns
+        rig.bb.set('front_blocked', False)
+        rig.bb.set('view', {'t_ns': t_open, 'strips': [0.0, 0.0] + [0.9] * 14})
+        self.assertIs(rel.tick(rig.make_ctx()), Status.RUNNING)
+        self.assertTrue(any(i.kind == 'release' and i.key == 'd' for i in rig.sent))
+        self.assertTrue(any(i.kind == 'hold' and i.key == 'w' for i in rig.sent))
+
+        # 2) Oscillation breaker (a -> d -> a while front_blocked): half-step strafe then chains 'w'
+        rig_o = Rig(rc)
+        rig_o.observe(100, combat=True, hp=180, reticle_state='cyan')
+        t_ep = rig_o.make_ctx().now_ns
+        rig_o.bb.set('combat_since_ns', t_ep)
+        rig_o.bb.set('front_blocked', True)
+        rig_o.bb.set('view', {'t_ns': t_ep, 'strips': [0.0] * 16})
+        rig_o.bb.set('_relocate_osc', {'episode': t_ep, 'last_key': 'd', 'osc': 1, 'last_end_ns': t_ep})
+        rig_o.bb.set('side_open_left', 0.98)
+        rig_o.bb.set('side_open_right', 0.0)
+        ro = CombatRelocate()
+        ro.start(rig_o.make_ctx())
+        self.assertLess(ro._ms, 600)
+        self.assertTrue(ro._chain_advance)
+        rig_o.advance(500)
+        rig_o.sent.clear()
+        self.assertIs(ro.tick(rig_o.make_ctx()), Status.RUNNING)
+        self.assertTrue(any(i.kind == 'hold' and i.key == 'w' for i in rig_o.sent))
+
+        # 3) Breakaway does NOT preempt active red-reticle fire, and aborts early on stuck_v5 + hit
+        bc = LCard()
+        bc._mission['retreat'] = {
+            'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000,
+            'breakaway': {'near_m': 80, 'run_ms': 8000, 'hp_hits': 2, 'max_per_combat': 2, 'stall_max': 2},
+        }
+        brig = Rig(bc)
+        brig.observe(100, combat=True, hp=180, reticle_state='red', route_visible=True, route_bearing=10.0)
+        tb = brig.make_ctx().now_ns
+        brig.bb.set('combat_since_ns', tb)
+        brig.bb.set('objective_dist', {'stable_m': 35, 'stable_t_ns': tb})
+        brig.bb.set('combat_fire_ns', tb)
+        brig.bb.set('hit_ns', tb + 1)
+        breakaway_ready(brig.make_ctx())
+        brig.advance(200)
+        brig.observe(0, combat=True, hp=170, reticle_state='red', route_visible=True, route_bearing=10.0)
+        brig.bb.set('hit_ns', brig.make_ctx().now_ns)
+        self.assertFalse(breakaway_ready(brig.make_ctx()))  # suppressed while shooting red!
+        brig.observe(0, combat=True, hp=170, reticle_state='cyan', route_visible=True, route_bearing=10.0)
+        self.assertTrue(breakaway_ready(brig.make_ctx()))
+        ba = CombatBreakaway()
+        ba.start(brig.make_ctx())
+        brig.advance(1600)
+        brig.observe(0, combat=True, hp=150, reticle_state='cyan', route_visible=True, route_bearing=10.0)
+        brig.bb.set('hit_ns', brig.make_ctx().now_ns)
+        brig.bb.set('stuck_v5', {'t_ns': brig.make_ctx().now_ns, 'p_stuck': 0.95, 'p_false_freeze': 0.0, 'streak_ms': 2000.0})
+        self.assertIs(ba.tick(brig.make_ctx()), Status.FAILURE)
+        self.assertTrue(any(k == 'breakaway_end' and d.get('reason') == 'stalled' for _, k, d in brig.events))
+
+        # 4) Rear flank hit_turn bypasses stale target_ms when reticle is cyan + strong rear hit
+        hc = FakeCard(hit_turn={'min_deg': 45, 'streak': 2, 'gap_ms': 1600, 'hold_ms': 800, 'target_ms': 700, 'gain': 0.5, 'behind_gain': 1.0})
+        hr = Rig(hc)
+        hr.observe(100, combat=True, hp=120, reticle_state='cyan', hit_direction_deg=-160.0)
+        th = hr.make_ctx().now_ns
+        obs_h = hr.bb.get('obs')
+        hr.bb.set('combat_target_ns', th - 200_000_000)
+        hr.bb.set('hit_ns', th - 100_000_000)
+        hr.bb.set('hit_dir_streak', {'n': 2, 'sign': -1, 'deg': -160.0, 'behind_n': 2, 'frame_id': obs_h.frame_id, 'recent_ns': [th - 200_000_000, th]})
+        self.assertTrue(hit_turn_ready(hr.make_ctx()))
+
+        # 5) Rear/flank ambush dodge fires without forward near depth
+        sc = LCard()
+        sc._mission['skill'] = {'dodge': {'key': 'ctrl', 'tap_ms': 80, 'move_ms': 250, 'cooldown_ms': 3500, 'hit_ms': 2000}}
+        sr = Rig(sc)
+        sr.observe(100, combat=True, hp=140, weapon_drawn=True, hit_direction_deg=115.0)
+        sr.bb.set('hit_ns', sr.make_ctx().now_ns - 200_000_000)
+        sr.bb.set('front_blocked', False)
+        sr.bb.set('view', {'t_ns': sr.make_ctx().now_ns})
+        combat_skill(sr.make_ctx())
+        self.assertTrue(any(i.kind == 'tap' and i.key == 'ctrl' for i in sr.sent))
+        self.assertTrue(any(i.kind == 'hold' and i.key == 'a' for i in sr.sent))  # hit from right -> dash left!
+
+        # 6) ADS cooldown prevents immediate re-engage right after too_close release
+        ac = FakeCard(ads={'enabled': True, 'key': 'mouse_right', 'min_dist_m': 6.0, 'release_dist_m': 4.2, 'align_deg': 16.0})
+        ar = Rig(ac)
+        ar.observe(100, combat=True, enemy_seen=True, enemy_yaw=2.0, hp=180, weapon_class='pistol')
+        ar.bb.set('threat_dist_m', 10.0)
+        ar.bb.set('threat_dist_band', 'mid')
+        ar.bb.set('view', {'t_ns': ar.make_ctx().now_ns})
+        self.assertTrue(ads_engage(ar.make_ctx(), yaw_deg=2.0, aligned_ok=True))
+        ar.bb.set('threat_dist_m', 2.5)
+        ar.bb.set('threat_dist_band', 'near')
+        self.assertFalse(ads_engage(ar.make_ctx(), yaw_deg=2.0, aligned_ok=True))  # releases 'too_close'
+        ar.advance(200)
+        ar.bb.set('threat_dist_m', 10.0)
+        ar.bb.set('threat_dist_band', 'mid')
+        ar.bb.set('view', {'t_ns': ar.make_ctx().now_ns})
+        self.assertFalse(ads_engage(ar.make_ctx(), yaw_deg=2.0, aligned_ok=True))  # still inside 600ms cooldown
+        ar.advance(500)
+        ar.bb.set('view', {'t_ns': ar.make_ctx().now_ns})
+        self.assertTrue(ads_engage(ar.make_ctx(), yaw_deg=2.0, aligned_ok=True))
+
 
 if __name__ == '__main__':
     unittest.main()

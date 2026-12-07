@@ -64,6 +64,11 @@ MARKER_ALIGN_DEG = 10.0                               # 마커가 이 안이면 
 BLOCKED_FLIP_MS = 300                                 # 옆걸음을 누른 뒤 이만큼 지나서도 막혔으면 반대쪽으로
 TARGET_DEFER_MAX_MS = 2000                            # 대상 문이 stall_ms 뒤로 relocate를 미룰 수 있는 최대 시간(U7 3, 리뷰 P1: 쏘지 못하는 대상에 영영 서지 않게)
 SIDE_MARGIN = 0.2                                     # 좌우 트임 차이가 이 이상일 때만 깊이로 방향을 고른다(route_leaves.SIDE_MARGIN과 같다)
+DOOR_CAPTURE_MIN_MS = 180.0                           # 옆걸음 시작 후 최소 이 시간 뒤부터 중앙 출입구 열림 감지(v5.9)
+DOOR_CENTER_OPEN_MIN = 0.50                           # view.strips 중앙 구간 평균이 이 이상이면 문/틈 진입으로 본다
+OSC_HALF_STEP_FRAC = 0.42                             # a<->d 핑퐁 시 문 중앙에 멈추기 위한 반걸음 비율
+CHAIN_BLOCKED_STOP_MS = 600.0                         # 연쇄 전진 중 막힘이 이만큼 이어지면 조기 종료
+_OSC_BB_KEY = '_relocate_osc'
 
 
 def _relocate_spec(ctx) -> Optional[dict]:
@@ -96,6 +101,59 @@ def _depth_signals(ctx) -> tuple:
     """(front_blocked, side_open_left, side_open_right). 깊이 신호가 없거나 낡았으면 (None, None, None)."""
     cues = depth_cues(ctx.snap, ctx.now_ns)
     return cues['front_blocked'], cues['side_open_left'], cues['side_open_right']
+
+
+def _view_t_ns(ctx) -> Optional[float]:
+    v = ctx.snap.get('view')
+    t = v.get('t_ns') if isinstance(v, dict) else None
+    return float(t) if _finite(t) else None
+
+
+def _center_opening_deg(ctx) -> Optional[float]:
+    """Return gentle horizontal centering angle (deg) when ``view.strips`` shows a genuinely open center doorway."""
+    v = ctx.snap.get('view')
+    strips = v.get('strips') if isinstance(v, dict) else None
+    if not isinstance(strips, (list, tuple)) or len(strips) < 6:
+        return None
+    vals = [float(x) for x in strips if _finite(x)]
+    if len(vals) != len(strips):
+        return None
+    n = len(vals)
+    lo, hi = n // 3, max(n // 3 + 1, (2 * n + 2) // 3)
+    center_mean = sum(vals[lo:hi]) / max(1, hi - lo)
+    if center_mean < DOOR_CENTER_OPEN_MIN:
+        return None
+    # Smooth 3-tap peak index inside the open doorway
+    best_i, best_s = n // 2, -1.0
+    for i in range(n):
+        l_v = vals[max(0, i - 1)]
+        r_v = vals[min(n - 1, i + 1)]
+        sc = 0.25 * l_v + 0.50 * vals[i] + 0.25 * r_v
+        if sc > best_s:
+            best_s, best_i = sc, i
+    card = ctx.services.get('card') if isinstance(getattr(ctx, 'services', None), dict) else None
+    hfov = 80.0
+    if card is not None and callable(getattr(card, 'camera', None)):
+        hv = (card.camera() or {}).get('hfov_deg')
+        if _finite(hv) and 20.0 <= float(hv) <= 140.0:
+            hfov = float(hv)
+    rel = ((best_i + 0.5) / n - 0.5) * hfov
+    return max(-25.0, min(25.0, rel))
+
+
+def _osc_state(ctx, episode: int) -> dict:
+    raw = ctx.bb.get(_OSC_BB_KEY)
+    if not isinstance(raw, dict) or raw.get('episode') != episode:
+        return {'episode': episode, 'last_key': None, 'osc': 0, 'last_end_ns': None}
+    out = dict(raw)
+    last_end = out.get('last_end_ns')
+    if _finite(last_end):
+        for k in ('combat_fire_ns', 'aim_good_ns'):
+            ts = ctx.bb.get(k)
+            if _finite(ts) and float(ts) > float(last_end):
+                out.update(last_key=None, osc=0)
+                break
+    return out
 
 
 def _open_side(left, right) -> Optional[str]:
@@ -170,16 +228,37 @@ class CombatRelocate:
         src = 'alt'
         if kind == 'advance' and blocked is True:         # 앞이 막혔으면 벽에 w를 누르지 않고 옆걸음으로 대신한다(U7)
             kind, src = 'strafe', 'depth'
+        self._chain_advance = False
+        self._in_chained_advance = False
+        self._chain_blocked_ms = 0.0
+        self._last_tick_ns = ctx.now_ns
+        self._started_blocked = (blocked is True)
+        self._start_view_t = _view_t_ns(ctx)
+        self._advance_ms = float(relocate['advance_ms'])
+        self._budget_ms = float(relocate_ms(relocate)) - 250.0
+        self._orig_kind = kind
+        self._orig_key: Optional[str] = None
+        self._open_hint_side: Optional[str] = None
         if kind == 'strafe':
             self._names = ('left', 'right') if state['strafes'] % 2 == 0 else ('right', 'left')
             side = _open_side(side_l, side_r)
             if side is not None:                          # 트인 쪽 먼저(U7), 반대쪽은 막혀 바꿀 때
                 self._names = (side, 'left' if side == 'right' else 'right')
+                self._open_hint_side = side
                 src = 'depth'
             key = _key(ctx, self._names[0])
+            self._orig_key = key
             self._ms = relocate['strafe_ms']
+            # v5.9: Break left<->right doorway jamb ping-pong (a->d->a while front_blocked):
+            # take a centered half-step into the opening, then chain straight into forward advance!
+            osc = _osc_state(ctx, episode)
+            if (blocked is True and key is not None and osc['last_key'] is not None
+                    and key != osc['last_key'] and osc['osc'] >= 1):
+                self._ms = max(220, int(round(relocate['strafe_ms'] * OSC_HALF_STEP_FRAC)))
+                self._chain_advance = True
         else:
             key = _key(ctx, 'forward')
+            self._orig_key = key
             self._ms = relocate['advance_ms']
         if key is None:
             return
@@ -206,11 +285,48 @@ class CombatRelocate:
                                           'side_l': side_l, 'side_r': side_r, 'front_blocked': blocked})
         stand_before_move(ctx)                             # 웅크렸으면 첫 이동 키보다 먼저 일어선다(U8a)
 
+    def _enter_chained_advance(self, ctx, align_deg: Optional[float] = None) -> bool:
+        """Stop peeking strafe once inside an opening (or after half-step) and push forward through it."""
+        fwd = _key(ctx, 'forward')
+        if fwd is None:
+            return False
+        total_ms = (ctx.now_ns - self._t0) / 1e6
+        rem_budget = max(0.0, self._budget_ms - total_ms)
+        adv_ms = min(self._advance_ms, rem_budget)
+        if adv_ms < 250.0:
+            return False
+        if self._key is not None:
+            ctx.actuator.send(Intent('release', key=self._key, tag='relocate'))
+        self._kind = 'advance'
+        self._key = fwd
+        self._ms = adv_ms
+        self._move_t0 = ctx.now_ns
+        self._chain_advance = False
+        self._in_chained_advance = True
+        self._chain_blocked_ms = 0.0
+        turn_deg = 0.0
+        if align_deg is not None and abs(align_deg) >= 6.0:
+            turn_deg = max(-25.0, min(25.0, float(align_deg)))
+        else:
+            sigs = _signals(ctx)
+            rb = sigs.get('route_bearing') if sigs.get('route_visible') is True else None
+            mb = sigs.get('marker_bearing') if sigs.get('marker_seen') is True else None
+            cand = mb if _finite(mb) and abs(float(mb)) <= 45.0 else (rb if _finite(rb) and abs(float(rb)) <= 55.0 else None)
+            if cand is not None and abs(float(cand)) > MARKER_ALIGN_DEG:
+                turn_deg = max(-35.0, min(35.0, float(cand) * 0.7))
+        if abs(turn_deg) >= 6.0:
+            units = look_units(ctx.services.get('card'), turn_deg * _config(ctx)['turn_gain'])
+            if units != 0:
+                _send_look(ctx, units)
+        return True
+
     def tick(self, ctx) -> Status:
         if not self._active:
             return self._result
         if not _can_fire(ctx) or _hp_dead(ctx):
             return self._finish(ctx, 'combat_off', FAILURE)
+        dt_ms = min(500.0, max(0.0, (ctx.now_ns - self._last_tick_ns) / 1e6))
+        self._last_tick_ns = ctx.now_ns
         if self._phase == 'turn':
             if not _send_look(ctx, look_units(ctx.services.get('card'), self._bearing * _config(ctx)['turn_gain'])):
                 return self._finish(ctx, 'refused', FAILURE)
@@ -218,8 +334,32 @@ class CombatRelocate:
             self._move_t0 = ctx.now_ns
             return RUNNING
         elapsed = (ctx.now_ns - self._move_t0) / 1e6
+        # v5.9 Layer 1: Mid-strafe doorway capture — stop immediately when peeking out reveals
+        # an open center doorway (instead of overshooting straight behind the opposite doorjamb!).
+        if self._kind == 'strafe' and self._started_blocked and elapsed >= DOOR_CAPTURE_MIN_MS:
+            vt = _view_t_ns(ctx)
+            if vt is not None and vt != self._start_view_t:
+                cur_blk, _, _ = _depth_signals(ctx)
+                open_deg = _center_opening_deg(ctx) if cur_blk is False else None
+                if cur_blk is False and open_deg is not None:
+                    if self._enter_chained_advance(ctx, align_deg=open_deg):
+                        elapsed = 0.0
+        if self._in_chained_advance:
+            if ctx.bb.get('blocked') is True:
+                self._chain_blocked_ms += dt_ms
+                if self._chain_blocked_ms >= CHAIN_BLOCKED_STOP_MS:
+                    return self._finish(ctx, 'done', SUCCESS)
+            else:
+                self._chain_blocked_ms = max(0.0, self._chain_blocked_ms - dt_ms)
         if elapsed >= self._ms:
-            return self._finish(ctx, 'done', SUCCESS)
+            # v5.9 Layer 2: After an oscillation-breaker half-step, push forward through the gap!
+            if self._kind == 'strafe' and self._chain_advance:
+                if self._enter_chained_advance(ctx, align_deg=_center_opening_deg(ctx)):
+                    elapsed = 0.0
+                else:
+                    return self._finish(ctx, 'done', SUCCESS)
+            else:
+                return self._finish(ctx, 'done', SUCCESS)
         if (self._kind == 'strafe' and not self._flipped and elapsed >= BLOCKED_FLIP_MS
                 and ctx.bb.get('blocked') is True):
             other = _key(ctx, self._names[1])
@@ -248,7 +388,19 @@ class CombatRelocate:
         if reason != 'halted':                        # 다른 가지가 끊은 옮기기는 진척이 아니고, 수도 올리지 않는다(다시 같은 것을 한다)
             state['last_end_ns'] = ctx.now_ns
             state['n'] += 1
-            state['strafes'] += self._kind == 'strafe'
+            state['strafes'] += self._orig_kind == 'strafe'
+            osc = _osc_state(ctx, self._episode)
+            if self._orig_kind == 'strafe' and not self._in_chained_advance and self._orig_key is not None:
+                if osc['last_key'] is not None and self._orig_key != osc['last_key']:
+                    osc['osc'] = int(osc.get('osc', 0)) + 1
+                else:
+                    osc['osc'] = 0
+                osc['last_key'] = self._orig_key
+            else:
+                osc['last_key'] = None
+                osc['osc'] = 0
+            osc['last_end_ns'] = ctx.now_ns
+            ctx.bb.set(_OSC_BB_KEY, osc)
         ctx.bb.set('combat_relocate', state)
         ctx.emit('bt', 'relocate_end', {'reason': reason, 'ms': int((ctx.now_ns - self._t0) / 1e6),
                                         'flipped': self._flipped})

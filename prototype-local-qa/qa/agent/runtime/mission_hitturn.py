@@ -86,13 +86,14 @@ def _spec(ctx) -> Optional[dict]:
     if not isinstance(clause, dict):
         return None
     streak = clause.get('streak', DEFAULT_STREAK)
+    rfx = combat.get('reflex') if isinstance(combat.get('reflex'), dict) else {}
     return {
-        'min_deg': _pos(clause, 'min_deg', DEFAULT_MIN_DEG),
+        'min_deg': _pos(rfx, 'hit_min_deg', _pos(clause, 'min_deg', DEFAULT_MIN_DEG)),
         'streak': int(streak) if _finite(streak) and streak >= 1 and streak == int(streak) else DEFAULT_STREAK,
-        'gap_ms': _pos(clause, 'gap_ms', DEFAULT_GAP_MS),
-        'hold_ms': _pos(clause, 'hold_ms', DEFAULT_HOLD_MS),
+        'gap_ms': _pos(rfx, 'hit_gap_ms', _pos(clause, 'gap_ms', DEFAULT_GAP_MS)),
+        'hold_ms': _pos(rfx, 'hit_hold_ms', _pos(clause, 'hold_ms', DEFAULT_HOLD_MS)),
         'gain': _pos(clause, 'gain', DEFAULT_GAIN),
-        'target_ms': _pos(clause, 'target_ms', DEFAULT_TARGET_MS),
+        'target_ms': _pos(rfx, 'hit_target_ms', _pos(clause, 'target_ms', DEFAULT_TARGET_MS)),
         'behind_gain': _pos(clause, 'behind_gain', DEFAULT_BEHIND_GAIN),
         'scan_gap_ms': _pos(clause, 'scan_gap_ms', DEFAULT_SCAN_GAP_MS),
     }
@@ -144,18 +145,26 @@ CYAN_HIT_FRESH_MS = 2500.0
 
 
 def _front_cover_blocked(ctx) -> bool:
-    """True when the front target just ended on cyan (cover-blocked), reticle is still cyan,
-    no shot fired since, and the player took fresh HP damage (lets hit_turn face a flanker)."""
+    """True when the front view is cover-blocked (cyan reticle), no recent shot landed,
+    and the player took fresh HP damage (lets hit_turn snap to a flanker/rear attacker)."""
     if _signals(ctx).get('reticle_state') != 'cyan':
         return False
-    cyan_end = ctx.bb.get('combat_cyan_end_ns')
-    if not (_finite(cyan_end) and 0 <= (ctx.now_ns - cyan_end) / 1e6 <= CYAN_COVER_BYPASS_MS):
+    hit_ns = ctx.bb.get('hit_ns')
+    if not (_finite(hit_ns) and 0 <= (ctx.now_ns - hit_ns) / 1e6 <= CYAN_HIT_FRESH_MS):
         return False
     fire_ns = ctx.bb.get('combat_fire_ns')
-    if _finite(fire_ns) and fire_ns >= cyan_end:
-        return False
-    hit_ns = ctx.bb.get('hit_ns')
-    return _finite(hit_ns) and 0 <= (ctx.now_ns - hit_ns) / 1e6 <= CYAN_HIT_FRESH_MS
+    cyan_end = ctx.bb.get('combat_cyan_end_ns')
+    if _finite(cyan_end) and 0 <= (ctx.now_ns - cyan_end) / 1e6 <= CYAN_COVER_BYPASS_MS:
+        if not (_finite(fire_ns) and fire_ns >= cyan_end):
+            return True
+    # v5.9: Strong rear/flank hit (|deg| >= 100) while reticle is stuck cyan and no shot in 1s
+    streak = ctx.bb.get('hit_dir_streak')
+    deg = streak.get('deg') if isinstance(streak, dict) else None
+    if (_finite(deg) and abs(float(deg)) >= 100.0
+            and (ctx.now_ns - hit_ns) / 1e6 <= 1200.0
+            and not (_finite(fire_ns) and (ctx.now_ns - fire_ns) / 1e6 <= 1000.0)):
+        return True
+    return False
 
 
 def _turn_deg(ctx, spec: Optional[dict]) -> Optional[float]:

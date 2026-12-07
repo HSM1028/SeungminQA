@@ -139,20 +139,36 @@ def _aim(ctx, align_deg: float) -> Optional[tuple]:
 def _dodge(ctx, spec: dict, reads: list) -> Optional[tuple]:
     """(먼저 누를 방향 키, 사건 data). 문이 닫혔거나 방향 조작이 카드에 없으면 None."""
     hit = ctx.bb.get('hit_ns')
-    if not _finite(hit) or not 0 <= (ctx.now_ns - hit) / 1e6 <= spec['hit_ms'] or not _twice(reads, _near):
+    if not _finite(hit):
+        return None
+    hit_age_ms = (ctx.now_ns - hit) / 1e6
+    if not 0 <= hit_age_ms <= spec['hit_ms']:
+        return None
+    near_ok = _twice(reads, _near)
+    # v5.9: Forward depth cannot see a rear/flank melee attacker — also allow dodge on fresh
+    # side/rear hit arc (|hit_direction_deg| >= 75) while respecting the same 3.5s cooldown.
+    hd = _signals(ctx).get('hit_direction_deg')
+    flank_hit = _finite(hd) and abs(float(hd)) >= 75.0 and hit_age_ms <= min(spec['hit_ms'], 1200.0)
+    if not (near_ok or flank_hit):
         return None
     if ctx.bb.get('crouched') is True or _signals(ctx).get('stance') == 'crouch':   # 웅크린 채로는 ctrl을 누르지 않는다
         return None
     if _moving(ctx):                                  # 자리 옮기기·물러나기·돌파의 이동과 섞지 않는다
         return None
     cues = depth.depth_cues(ctx.snap, ctx.now_ns)
+    if not near_ok and cues['front_blocked'] is True:
+        return None
     left, right = cues['side_open_left'], cues['side_open_right']
-    name = _open_side(left, right) or 'back'
+    name = _open_side(left, right)
+    if name is None and flank_hit:
+        name = 'left' if float(hd) > 0.0 else 'right'
+    name = name or 'back'
     key = _key(ctx, name)
     if key is None:
         return None
-    return key, {'dir': name, 'hit_ms': int((ctx.now_ns - hit) / 1e6), 'side_l': left, 'side_r': right,
-                 'dist_m': reads[-1]['dist']}
+    dist_val = reads[-1]['dist'] if reads else None
+    return key, {'dir': name, 'hit_ms': int(hit_age_ms), 'side_l': left, 'side_r': right,
+                 'dist_m': dist_val}
 
 
 def _special(ctx, spec: dict, reads: list) -> Optional[tuple]:

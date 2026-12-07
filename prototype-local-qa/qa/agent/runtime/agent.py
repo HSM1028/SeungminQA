@@ -524,6 +524,21 @@ class Agent:
             lmem = self.bb.get('_locked_prompt_mem')
             if lmem is not None and callable(getattr(lmem, 'clear', None)):
                 lmem.clear()
+        if self.vision_bus is not None and belief.state_class == 'gameplay':
+            aff_cur = snap.get('affordance')
+            aff_t = getattr(aff_cur, 't_ns', None) if aff_cur is not None else None
+            if (isinstance(aff_t, (int, float)) and 0.0 <= (now - float(aff_t)) / 1e6 <= 800.0
+                    and (now - getattr(self, '_last_aff_hint_ns', 0)) >= 1_000_000_000):
+                probs = getattr(aff_cur, 'probs', None)
+                if probs is not None and getattr(probs, 'shape', None) == (16, 4):
+                    self._last_aff_hint_ns = now
+                    self.emit('vision', 'affordance_hint', {
+                        'conf': round(float(aff_cur.confidence), 3),
+                        'walk': [round(float(v), 2) for v in probs[:, 0]],
+                        'climb': [round(float(v), 2) for v in probs[:, 1]],
+                        'trap': [round(float(v), 2) for v in probs[:, 2]],
+                        'head': [round(float(v), 2) for v in probs[:, 3]],
+                    })
         if self._stuck_v5 is not None:
             if belief.state_class != 'gameplay':
                 self._stuck_v5.reset()

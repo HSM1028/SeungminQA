@@ -28,6 +28,7 @@ DEFAULT_MIN_DIST_M = 6.0
 DEFAULT_RELEASE_DIST_M = 4.2
 DEFAULT_ALIGN_DEG = 18.0
 DEFAULT_LOST_RELEASE_MS = 550.0
+REENGAGE_CLOSE_GAP_MS = 600.0
 DEFAULT_TURN_SCALE = 0.65
 DEFAULT_PITCH_SCALE = 0.70
 NON_RANGED_CLASSES = frozenset({'melee', 'unarmed', 'blade', 'blunt', 'fists', 'knife', 'none'})
@@ -210,6 +211,10 @@ def ads_engage(ctx, *, yaw_deg: float, aligned_ok: bool = True) -> bool:
     else:
         if not aligned_ok or abs(float(yaw_deg)) > spec['align_deg']:
             return False
+        # v5.9: Avoid <100ms micro-ADS flashes when a melee charger hovers around min_dist_m
+        if st.get('last_reason') == 'too_close' and _finite(st.get('last_release_ns')):
+            if 0.0 <= (ctx.now_ns - float(st['last_release_ns'])) / 1e6 < REENGAGE_CLOSE_GAP_MS:
+                return False
         if band == 'near':
             return False
         if dm is not None:

@@ -215,7 +215,22 @@ def _values(section: Any) -> dict:
 def _config_values(ctx) -> Optional[dict]:
     spec = _spec(ctx)
     section = spec.get('breakaway') if spec is not None else None
-    return _values(section) if isinstance(section, dict) else None
+    if not isinstance(section, dict):
+        return None
+    out = _values(section)
+    card = ctx.services.get('card') if isinstance(getattr(ctx, 'services', None), Mapping) else None
+    mission_fn = getattr(card, 'mission', None)
+    mission = mission_fn() if callable(mission_fn) else None
+    combat = mission.get('combat') if isinstance(mission, dict) else None
+    rfx = combat.get('reflex') if isinstance(combat, dict) and isinstance(combat.get('reflex'), dict) else None
+    if rfx is not None:
+        if _finite(rfx.get('breakaway_run_ms')) and float(rfx['breakaway_run_ms']) > 0:
+            out['run_ms'] = float(rfx['breakaway_run_ms'])
+        if _is_int(rfx.get('breakaway_hp_hits')) and rfx['breakaway_hp_hits'] >= 1:
+            out['hp_hits'] = int(rfx['breakaway_hp_hits'])
+        if _is_int(rfx.get('breakaway_stall_max')) and rfx['breakaway_stall_max'] >= 1:
+            out['stall_max'] = int(rfx['breakaway_stall_max'])
+    return out
 
 
 def _state(ctx, episode: int) -> dict:
@@ -268,7 +283,16 @@ def _why(ctx, state: dict, cfg: dict) -> Optional[str]:
     if state['count'] >= cfg['max_per_combat'] or since_ms < cfg['gap_ms']:
         return None
     if len(state['hits']) >= cfg['hp_hits']:
-        return 'hp'
+        # Never turn back on an enemy while actively landing shots on a live red reticle (v5.9)
+        sigs = _signals(ctx)
+        fire_ns = ctx.bb.get('combat_fire_ns')
+        actively_hitting = (
+            sigs.get('reticle_state') == 'red'
+            and _finite(fire_ns)
+            and 0 <= (ctx.now_ns - float(fire_ns)) / 1e6 <= 1000.0
+        )
+        if not actively_hitting:
+            return 'hp'
     flag = ctx.bb.get('breakaway')
     deaths = flag.get('objective_deaths') if isinstance(flag, dict) else None
     if _is_int(deaths) and deaths >= cfg['min_deaths']:
@@ -383,6 +407,12 @@ class CombatBreakaway:
         self._jump_next = True                            # 다음 막힘은 점프(점프 키가 있을 때)
         self._free_ref: Optional[int] = None              # 재무장 뒤 안 막힘(False)이 끊김 없이 이어지기 시작한 시각
         self._last_side: Optional[str] = None
+        self._why: Optional[str] = why
+        hp0 = _signals(ctx).get('hp')
+        self._start_hp: Optional[float] = float(hp0) if _finite(hp0) else None
+        h0 = ctx.bb.get('hit_ns')
+        self._last_hit_ns: Optional[float] = float(h0) if _finite(h0) else None
+        self._hits_during = 0
         self._active = True
         ctx.bb.set('breakthrough', {'active': True, 'until_ns': int(ctx.now_ns) + int((cfg['run_ms'] + 1000) * 1e6)})
         ctx.emit('bt', 'breakaway_start', {'n': state['n'], 'why': why, 'bearing': _route_bearing(_signals(ctx)),
@@ -406,6 +436,29 @@ class CombatBreakaway:
         left_ms = self._cfg['run_ms'] - (ctx.now_ns - self._t0) / 1e6
         if left_ms <= 0:
             return self._finish(ctx, 'done', SUCCESS)
+        # v5.9: Track fresh hits taken during breakaway; abort early if wedged while taking fire
+        # so hit_turn / dodge / engage can fight back instead of staring into a wall getting shot!
+        cur_hit = ctx.bb.get('hit_ns')
+        if _finite(cur_hit) and (self._last_hit_ns is None or float(cur_hit) > self._last_hit_ns):
+            self._last_hit_ns = float(cur_hit)
+            if float(cur_hit) > self._t0:
+                self._hits_during += 1
+        elapsed_ms = (ctx.now_ns - self._t0) / 1e6
+        if self._why != 'close' and elapsed_ms >= 1500.0 and self._hits_during >= 1:
+            sv = ctx.snap.get('stuck_v5')
+            if isinstance(sv, Mapping):
+                st_t = sv.get('t_ns')
+                ps = sv.get('p_stuck')
+                pf = sv.get('p_false_freeze', 0.0)
+                st_ms = sv.get('streak_ms', 0.0)
+                if (_finite(st_t) and _finite(ps) and _finite(pf) and _finite(st_ms)
+                        and 0.0 <= (ctx.now_ns - float(st_t)) / 1e6 <= 1000.0
+                        and float(ps) >= 0.70 and float(st_ms) >= 1500.0 and float(pf) < 0.50):
+                    return self._finish(ctx, 'stalled', FAILURE)
+            cur_hp = _signals(ctx).get('hp')
+            hp_lost = (self._start_hp - float(cur_hp)) if (self._start_hp is not None and _finite(cur_hp)) else 0.0
+            if (self._strafes + self._jumps) >= 2 and (self._hits_during >= 2 or hp_lost >= 25.0):
+                return self._finish(ctx, 'stalled', FAILURE)
         reason = self._follow(ctx) or self._move(ctx, left_ms)
         if reason is not None:
             return self._finish(ctx, reason, FAILURE)

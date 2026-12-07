@@ -1426,6 +1426,15 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                     if 'frac' in tr and (not _num(tr['frac']) or not 0 < tr['frac'] <= 0.8):
                         out.append(f'{w}.combat.tactical_reload.frac: 0 초과 0.8 이하 숫자여야 함')
                     pos('combat.tactical_reload', tr, 'idle_ms', False)
+            rfx = sec.get('reflex')
+            if rfx is not None:
+                if not isinstance(rfx, dict):
+                    out.append(f'{w}.combat.reflex: 객체여야 함')
+                else:
+                    for k in ('hit_min_deg', 'hit_gap_ms', 'hit_hold_ms', 'hit_target_ms', 'breakaway_run_ms'):
+                        pos('combat.reflex', rfx, k, False)
+                    for k in ('breakaway_hp_hits', 'breakaway_stall_max'):
+                        pos('combat.reflex', rfx, k, True)
             va = sec.get('visual_aim')
             if va is not None:
                 if not isinstance(va, dict):
