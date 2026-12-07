@@ -1388,6 +1388,12 @@ def visual_aim_ready(ctx) -> bool:
     bb = getattr(ctx, 'bb', None)
     if bb is None:
         return False
+    # v5.11: Never preempt an active combat movement leaf (relocate/retreat/breakaway) with an
+    # aim-only visual tracking tick (prevents 100 ms strafe micro-halts seen in Round A).
+    for mv_key in ('combat_relocate', 'combat_retreat', 'combat_breakaway'):
+        mv_st = bb.get(mv_key)
+        if isinstance(mv_st, dict) and mv_st.get('running') is True:
+            return False
     # Only bridge right after verified enemy/fire/hit evidence (check real bb keys!)
     recent_ok = False
     eng = _state(ctx)

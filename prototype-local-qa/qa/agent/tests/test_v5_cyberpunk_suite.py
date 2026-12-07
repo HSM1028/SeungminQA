@@ -972,6 +972,100 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
             self.assertIn(out_rl.best_action, ACTIONS)
             self.assertAlmostEqual(sum(out_rl.probs.values()), 1.0, places=4)
 
+    def test_v511_relocate_route_wall_escape_radar_alert_and_score_expiry(self) -> None:
+        from agent.metrics.naturalness_score import score_events
+        from agent.runtime.mission_hitturn import radar_turn_ready, turn_to_radar
+        from agent.runtime.mission_relocate import CombatRelocate
+        from agent.tests.test_mission_relocate import LCard
+
+        # 1) naturalness_score expires un-released hold intents (e.g. dodge 250ms hold)
+        evs = [
+            {'t_ns': 0, 'kind': 'belief_change', 'data': {'to': 'gameplay'}},
+            {'t_ns': 100_000_000, 'kind': 'intent', 'data': {'kind': 'hold', 'key': 's', 'ms': 250}},
+            # Move at +150ms (inside 250ms lease -> overlap!)
+            {'t_ns': 250_000_000, 'kind': 'intent', 'data': {'kind': 'move', 'dx': 100, 'dy': 0}},
+            # Moves long after lease expired (must NOT count as moving!)
+            {'t_ns': 2_000_000_000, 'kind': 'intent', 'data': {'kind': 'move', 'dx': 100, 'dy': 0}},
+            {'t_ns': 3_000_000_000, 'kind': 'intent', 'data': {'kind': 'move', 'dx': 100, 'dy': 0}},
+            {'t_ns': 4_000_000_000, 'kind': 'intent', 'data': {'kind': 'move', 'dx': 100, 'dy': 0}},
+        ]
+        sc = score_events(evs)
+        self.assertAlmostEqual(sc['raw']['move_turn_overlap_ratio'], 0.25, places=3)
+
+        # 2) visual_aim_ready does NOT preempt active combat_relocate
+        vc = FakeCard(align_deg=5, visual_aim={'enabled': True, 'min_prob': 0.72, 'streak': 1, 'max_age_ms': 500, 'bridge_ms': 1500})
+        vr = Rig(vc)
+        vr.observe(200, combat=True, enemy_seen=False, enemy_chevron=False, hp=150)
+        tv = vr.make_ctx().now_ns
+        vr.bb.set('combat_seen_ns', tv - 100_000_000)
+        vr.bb.set('visual_aim', {'t_ns': tv, 'frame_id': 9, 'prob': 0.92, 'yaw_deg': 12.0, 'pitch_deg': 0.0})
+        vr.bb.set('combat_relocate', {'running': True})
+        self.assertFalse(visual_aim_ready(vr.make_ctx()))
+        vr.bb.set('combat_relocate', {'running': False})
+        self.assertTrue(visual_aim_ready(vr.make_ctx()))
+
+        # 3) CombatRelocate in subgoal mode prefers walkable route_bearing over wall-piercing marker_bearing,
+        #    and escapes after >=2 wall-blocked strafes by turning smoothly toward route_bearing
+        rc = LCard()
+        rc._mission['retreat'] = {
+            'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000,
+            'relocate': {'stall_ms': 1500, 'strafe_ms': 800, 'advance_ms': 1200},
+        }
+        rr = Rig(rc)
+        rr.observe(200, combat=True, hp=160, marker_seen=True, marker_bearing=180.0, route_visible=True, route_bearing=-55.0)
+        tr = rr.make_ctx().now_ns
+        rr.bb.set('combat_since_ns', tr - 4_000_000_000)
+        rr.bb.set('combat_relocate', {'episode': tr - 4_000_000_000, 'n': 1, 'strafes': 1, 'running': False, 'last_end_ns': None})
+        rr.bb.set('front_blocked', False)
+        rr.bb.set('view', {'t_ns': tr})
+        base_r = rr.make_ctx()
+        ctx_sg = TickContext(rr.bb, base_r.snap, tr, base_r.actuator, base_r.emit, {**base_r.services, 'subgoal_monitor': object()})
+        rel_r = CombatRelocate()
+        rel_r.start(ctx_sg)
+        st_r = [d for _, k, d in rr.events if k == 'relocate_start']
+        self.assertEqual(st_r[-1]['kind'], 'advance')
+        self.assertAlmostEqual(st_r[-1]['bearing'], -55.0, places=1)  # NOT 180.0!
+
+        # Wall-stare escape when front_blocked=True and wall_strafes >= 2
+        rr2 = Rig(rc)
+        rr2.observe(200, combat=True, hp=140, route_visible=True, route_bearing=-72.0)
+        tr2 = rr2.make_ctx().now_ns
+        ep2 = tr2 - 5_000_000_000
+        rr2.bb.set('combat_since_ns', ep2)
+        rr2.bb.set('front_blocked', True)
+        rr2.bb.set('view', {'t_ns': tr2})
+        rr2.bb.set('_relocate_osc', {'episode': ep2, 'last_key': 'a', 'osc': 0, 'wall_strafes': 2, 'last_end_ns': tr2 - 100})
+        base_w = rr2.make_ctx()
+        ctx_w = TickContext(rr2.bb, base_w.snap, tr2, base_w.actuator, base_w.emit, {**base_w.services, 'subgoal_monitor': object()})
+        rel_w = CombatRelocate()
+        rel_w.start(ctx_w)
+        st_w = [d for _, k, d in rr2.events if k == 'relocate_start']
+        self.assertEqual(st_w[-1]['kind'], 'advance')
+        self.assertAlmostEqual(st_w[-1]['bearing'], -72.0, places=1)
+        self.assertTrue(rel_w._in_chained_advance)
+
+        # 4) radar_turn reads active red threat_alert + enforces anti-spin repeat window on occluded bearing
+        card_a = FakeCard(
+            hit_turn={'min_deg': 60, 'streak': 2, 'gap_ms': 2000, 'hold_ms': 1200, 'gain': 0.5, 'behind_gain': 1.0, 'target_ms': 1000},
+            reflex={'radar_turn': True, 'radar_min_deg': 45, 'radar_max_dist': 48, 'radar_gap_ms': 2000, 'radar_gain': 0.85, 'radar_target_ms': 1100},
+        )
+        ra = Rig(card_a)
+        ra.observe(2000, combat=True, enemy_seen=False, hp=160, reticle_state='cyan',
+                   threat_alert_bearing_deg=-105.0, threat_alert_dist=22.0,
+                   threat_icon_bearing_deg=80.0, threat_icon_dist=26.0)
+        self.assertTrue(radar_turn_ready(ra.make_ctx()))
+        self.assertIs(turn_to_radar(ra.make_ctx()), Status.SUCCESS)
+        rev = [d for _, k, d in ra.events if k == 'radar_turn'][-1]
+        self.assertAlmostEqual(rev['deg'], -105.0, places=1)
+        # At +2500ms (> gap_ms=2000, < 4500ms repeat guard), identical occluded bearing -100 is suppressed!
+        ra.observe(2500, combat=True, enemy_seen=False, hp=160, reticle_state='cyan',
+                   threat_alert_bearing_deg=-100.0, threat_alert_dist=22.0)
+        self.assertFalse(radar_turn_ready(ra.make_ctx()))
+        # Different bearing (+95) passes!
+        ra.observe(100, combat=True, enemy_seen=False, hp=160, reticle_state='cyan',
+                   threat_alert_bearing_deg=95.0, threat_alert_dist=22.0)
+        self.assertTrue(radar_turn_ready(ra.make_ctx()))
+
 
 if __name__ == '__main__':
     unittest.main()

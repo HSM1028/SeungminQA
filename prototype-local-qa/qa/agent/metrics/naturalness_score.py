@@ -30,8 +30,17 @@ def score_events(events: Iterable[Mapping[str, Any]], *, units_per_degree: float
     if not evs:
         return {'total': 0.0, 'breakdown': {}, 'raw': {'events': 0}}
 
-    held: set[str] = set()
+    held_until_ns: dict[str, int] = {}
     belief = 'unknown'
+
+    def _moving_at(ts: int | None) -> bool:
+        if ts is None:
+            return bool(held_until_ns.keys() & MOVE_KEYS)
+        for mk in MOVE_KEYS:
+            exp = held_until_ns.get(mk)
+            if exp is not None and exp > ts:
+                return True
+        return False
     t0: int | None = None
     t_last: int | None = None
     gameplay_s = 0.0
@@ -73,7 +82,7 @@ def score_events(events: Iterable[Mapping[str, Any]], *, units_per_degree: float
                     gameplay_s += dt
                     if in_turn_search:
                         turn_search_s += dt
-                    if slm_in_flight > 0 and not (held & MOVE_KEYS):
+                    if slm_in_flight > 0 and not _moving_at(t):
                         vlm_wait_s += dt
             last_t = t
 
@@ -83,23 +92,30 @@ def score_events(events: Iterable[Mapping[str, Any]], *, units_per_degree: float
             belief = str(d.get('to') or d.get('state_class') or belief)
             if belief in ('death', 'dead'):
                 deaths += 1
-                held.clear()
+                held_until_ns.clear()
         elif k == 'intent':
             ik = d.get('kind')
             key = str(d.get('key') or '')
             tag = str(d.get('tag') or '')
             if ik == 'hold' and key:
-                held.add(key)
+                raw_ms = d.get('ms')
+                dur_ms = float(raw_ms) if isinstance(raw_ms, (int, float)) and raw_ms > 0 else 6000.0
+                dur_ms = min(dur_ms, 6000.0)
+                if isinstance(t, int):
+                    until = t + int(dur_ms * 1_000_000)
+                    held_until_ns[key] = max(held_until_ns.get(key, 0), until)
+                else:
+                    held_until_ns[key] = 10**30
             elif ik == 'release' and key:
-                held.discard(key)
+                held_until_ns.pop(key, None)
             elif ik == 'release_all':
-                held.clear()
+                held_until_ns.clear()
             elif ik == 'move':
                 dx = float(d.get('dx') or 0.0)
                 if dx != 0.0 and belief in ('gameplay', 'holocall') and isinstance(t, int):
                     b_id = t // 50_000_000
                     prev_dx, prev_mv = dx_buckets.get(b_id, (0.0, False))
-                    dx_buckets[b_id] = (prev_dx + dx, prev_mv or bool(held & MOVE_KEYS))
+                    dx_buckets[b_id] = (prev_dx + dx, prev_mv or _moving_at(t))
             elif ik == 'tap' and key == 'f':
                 prompt_presses += 1
             elif ik == 'tap' and tag == 'reload':

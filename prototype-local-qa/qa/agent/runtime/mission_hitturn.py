@@ -78,12 +78,14 @@ DEFAULT_BEHIND_GAIN = 1.0
 DEFAULT_SCAN_GAP_MS = 6000.0
 RETURN_DEG = 30.0                                    # 새 피격 없이 다시 돌려면 마지막 돌기 각과 이만큼(원형 차이) 달라야 한다
 SMOOTH_CHUNK_UNITS = 280
-DEFAULT_RADAR_MIN_DEG = 40.0
-DEFAULT_RADAR_MAX_DIST = 36.0
-DEFAULT_RADAR_GAP_MS = 1800.0
+DEFAULT_RADAR_MIN_DEG = 45.0
+DEFAULT_RADAR_MAX_DIST = 48.0
+DEFAULT_RADAR_GAP_MS = 2200.0
 DEFAULT_RADAR_GAIN = 0.85
-DEFAULT_RADAR_TARGET_MS = 1200.0
+DEFAULT_RADAR_TARGET_MS = 1100.0
 RADAR_FIRE_QUIET_MS = 1000.0
+RADAR_REPEAT_WINDOW_MS = 4500.0
+RADAR_REPEAT_DEG = 25.0
 
 
 def _send_turn(ctx, units: int) -> bool:
@@ -284,14 +286,21 @@ def _radar_target(ctx, spec: Optional[dict]) -> Optional[tuple[float, float]]:
     fire_ns = ctx.bb.get('combat_fire_ns')
     if _finite(fire_ns) and (ctx.now_ns - float(fire_ns)) < RADAR_FIRE_QUIET_MS * 1_000_000:
         return None
-    deg = sigs.get('threat_icon_bearing_deg')
-    dist = sigs.get('threat_icon_dist')
-    if not (_finite(deg) and _finite(dist)):
+    # v5.11: Check BOTH live red alerted hostiles (threat_alert) and beige icons (threat_icon).
+    # In active combat most hostiles render as red threat_alert markers; prefer alert within 8 px tie.
+    cands: list[tuple[float, int, float, float]] = []
+    for prio, (bk, dk) in enumerate((('threat_alert_bearing_deg', 'threat_alert_dist'),
+                                     ('threat_icon_bearing_deg', 'threat_icon_dist'))):
+        b_raw, d_raw = sigs.get(bk), sigs.get(dk)
+        if _finite(b_raw) and _finite(d_raw):
+            df = float(d_raw)
+            bf = ((float(b_raw) + 180.0) % 360.0) - 180.0
+            if 0.0 <= df <= spec['max_dist'] and abs(bf) >= spec['min_deg']:
+                cands.append((df - (8.0 if prio == 0 else 0.0), prio, bf, df))
+    if not cands:
         return None
-    deg_f = ((float(deg) + 180.0) % 360.0) - 180.0
-    dist_f = float(dist)
-    if abs(deg_f) < spec['min_deg'] or dist_f > spec['max_dist'] or dist_f < 0.0:
-        return None
+    cands.sort(key=lambda item: (item[0], item[1]))
+    _, _, deg_f, dist_f = cands[0]
     obs = ctx.snap.get('obs')
     obs_t = getattr(obs, 't_ns', None)
     last_r = ctx.bb.get('combat_radar_turn')
@@ -303,8 +312,14 @@ def _radar_target(ctx, spec: Optional[dict]) -> Optional[tuple[float, float]]:
     if edges and _finite(obs_t) and float(obs_t) <= max(edges) + LOOK_SETTLE_MS * 1_000_000:
         return None
     if last_r_ns is not None:
+        since_r_ms = (ctx.now_ns - float(last_r_ns)) / 1e6
         gap = spec['scan_gap_ms'] if _route_scanning(ctx) else spec['gap_ms']
-        if (ctx.now_ns - float(last_r_ns)) / 1e6 < gap:
+        if since_r_ms < gap:
+            return None
+        # Anti-spin: avoid repeatedly turning toward the exact same wall-occluded minimap bearing
+        hit = ctx.bb.get('hit_ns')
+        fresh_hit = _finite(hit) and float(hit) > float(last_r_ns) + LOOK_SETTLE_MS * 1_000_000
+        if not fresh_hit and since_r_ms < RADAR_REPEAT_WINDOW_MS and _angle_diff(deg_f, last_r.get('deg')) < RADAR_REPEAT_DEG:
             return None
     if not turn_allowed(ctx, deg_f * spec['gain']):
         return None
