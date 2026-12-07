@@ -119,10 +119,10 @@ def _tap_ms(ctx, name: str) -> int:
     return int(ms) if isinstance(ms, (int, float)) and not isinstance(ms, bool) else DEFAULT_TAP_MS
 
 
-def _tap(ctx, name: str, key: str) -> bool:
-    """대화 키(안내·선택)를 탭한다. 보냈으면 bb.talk_pressed_ns에 지금 시각을 쓴다(TalkHold가 대화 유지를 시작한다)."""
+def _tap(ctx, name: str, key: str, *, start_talk_hold: bool = True) -> bool:
+    """안내·선택 키를 탭한다. 대화 선택지/레거시 안내일 때만 bb.talk_pressed_ns를 써 TalkHold(10s 대기)를 켠다."""
     ok = bool(ctx.actuator.send(Intent('tap', key=key, ms=_tap_ms(ctx, name), tag=name)))
-    if ok:
+    if ok and start_talk_hold:
         ctx.bb.set('talk_pressed_ns', ctx.now_ns)
     return ok
 
@@ -149,13 +149,57 @@ def _is_blocked(ctx, norm: str) -> bool:
     return (until is not None and ctx.now_ns < until) or _talk_blocked(ctx, norm)
 
 
+def _locked_memory(ctx):
+    mem = ctx.bb.get('_locked_prompt_mem') if getattr(ctx, 'bb', None) is not None else None
+    if mem is None:
+        from agent.perception.prompt_classifier import LockedPromptMemory
+        mem = LockedPromptMemory()
+        if getattr(ctx, 'bb', None) is not None:
+            ctx.bb.set('_locked_prompt_mem', mem)
+    return mem
+
+
 def _usable_text(ctx, cfg: dict, entry: Optional[dict]) -> Optional[str]:
-    """누를 만한 안내면 그 정규화 글자, 아니면 None(길이·deny·allow·차단을 본다)."""
+    """누를 만한 안내면 그 정규화 글자, 아니면 None(길이·deny·allow·차단·opt-in 의미 분류를 본다)."""
     if entry is None:
         return None
-    norm = _norm(entry.get('text', ''))
-    if (_chars(norm) < _num(cfg, 'min_chars', MIN_CHARS) or _denied(norm, cfg)
-            or not _allowed(norm, cfg) or _is_blocked(ctx, norm)):
+    raw_text = str(entry.get('text', ''))
+    norm = _norm(raw_text)
+    if _chars(norm) < _num(cfg, 'min_chars', MIN_CHARS) or _denied(norm, cfg) or _is_blocked(ctx, norm):
+        return None
+    if cfg.get('semantic') is True:
+        from agent.perception.prompt_classifier import classify_prompt
+        obj = ctx.snap.get('objective') if isinstance(ctx.snap, dict) else None
+        qtext = str(obj.get('text') or '') if isinstance(obj, dict) else ''
+        if not qtext and isinstance(ctx.snap.get('text'), dict):
+            qentry = ctx.snap['text'].get('quest')
+            qtext = str(qentry.get('text') if isinstance(qentry, dict) else (qentry or ''))
+        verdict = classify_prompt(
+            raw_text,
+            quest_text=qtext,
+            extra_allow=cfg.get('allow') or (),
+            extra_deny=cfg.get('deny') or (),
+        )
+        card = ctx.services.get('card') if isinstance(ctx.services, dict) else None
+        upd = float(((card.control('look') or {}).get('units_per_degree') if card else None) or 18.95)
+        yaw = (float(getattr(ctx.actuator, 'look_dx_total', 0) or 0.0) / max(1.0, upd)) % 360.0
+        vis = ctx.snap.get('vision') if isinstance(ctx.snap, dict) else None
+        cvec = getattr(vis, 'cls_vec', None)
+        mem = _locked_memory(ctx)
+        if verdict.category == 'locked_or_blocked':
+            ttl = _num(cfg, 'locked_block_ms', 120_000.0)
+            added = mem.mark_locked(yaw, ctx.now_ns, label=verdict.matched_term, cls_vec=cvec, ttl_ms=ttl)
+            if added:
+                ctx.emit('bt', 'prompt_locked_skip', {'text': norm[:48], 'reason': verdict.reason})
+            return None
+        if not verdict.allow_press:
+            return None
+        if mem.is_locked(yaw, ctx.now_ns, cls_vec=cvec):
+            return None
+        if getattr(ctx, 'bb', None) is not None:
+            ctx.bb.set('_last_prompt_category', verdict.category)
+        return norm
+    if not _allowed(norm, cfg):
         return None
     return norm
 
@@ -209,6 +253,24 @@ def prompt_cue_near(ctx) -> bool:
     m = dist.get('stable_m') if isinstance(dist, dict) else None
     if not isinstance(m, int) or isinstance(m, bool) or m > cue_m:
         return False
+    # v5.3: If semantic mode is on and fresh OCR text says this prompt is locked/vehicle_trap, block cue bypass!
+    if cfg.get('semantic') is True:
+        entry = _prompt_entry(ctx, cfg)
+        if entry is not None:
+            raw_t = str(entry.get('text', ''))
+            if _chars(_norm(raw_t)) >= _num(cfg, 'min_chars', MIN_CHARS):
+                from agent.perception.prompt_classifier import classify_prompt
+                obj = ctx.snap.get('objective') if isinstance(ctx.snap, dict) else None
+                qtext = str(obj.get('text') or '') if isinstance(obj, dict) else ''
+                v = classify_prompt(raw_t, quest_text=qtext, extra_allow=cfg.get('allow') or (), extra_deny=cfg.get('deny') or ())
+                if v.category in ('locked_or_blocked', 'vehicle_trap'):
+                    return False
+        card = ctx.services.get('card') if isinstance(ctx.services, dict) else None
+        upd = float(((card.control('look') or {}).get('units_per_degree') if card else None) or 18.95)
+        yaw = (float(getattr(ctx.actuator, 'look_dx_total', 0) or 0.0) / max(1.0, upd)) % 360.0
+        vis = ctx.snap.get('vision') if isinstance(ctx.snap, dict) else None
+        if _locked_memory(ctx).is_locked(yaw, ctx.now_ns, cls_vec=getattr(vis, 'cls_vec', None)):
+            return False
     return not _is_blocked(ctx, _cue_key(cfg, obs))
 
 
@@ -339,7 +401,14 @@ class PressPrompt:
         return self._press(ctx, self._text)
 
     def _press(self, ctx, norm: str) -> Status:
-        if prompt_block(ctx) is not None or not _tap(ctx, self._name, self._key):
+        # In semantic mode, ONLY dialogue prompts trigger TalkHold's 10s stand-still confirmation;
+        # world interacts (Open / Jack In / Pick Up / Elevator) execute without 10s freezes or 60-300s bans.
+        is_talk = True
+        if isinstance(self._cfg, dict) and self._cfg.get('semantic') is True:
+            cat = ctx.bb.get('_last_prompt_category') if getattr(ctx, 'bb', None) is not None else None
+            if cat == 'mission_interact':
+                is_talk = False
+        if prompt_block(ctx) is not None or not _tap(ctx, self._name, self._key, start_talk_hold=is_talk):
             return self._end(FAILURE)
         self._pressed = True
         self._text = norm

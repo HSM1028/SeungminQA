@@ -1355,8 +1355,10 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                     out.append(f'{w}.prompt.{k}: 비어 있지 않은 문자열의 목록이어야 함')
             for k in ('min_chars', 'tries'):
                 pos(name, sec, k, True)
-            for k in ('fresh_ms', 'retry_ms', 'block_ms', 'cue_m'):
+            for k in ('fresh_ms', 'retry_ms', 'block_ms', 'cue_m', 'locked_block_ms'):
                 pos(name, sec, k, False)
+            if 'semantic' in sec and not isinstance(sec['semantic'], bool):
+                out.append(f'{w}.prompt.semantic: 불리언이어야 함')
             if sec.get('cue_m') is not None and (not isinstance(perception, dict) or perception.get('prompt_cue') is None):
                 out.append(f'{w}.prompt.cue_m: perception.prompt_cue가 필요함')
             cx = sec.get('cue_x')
@@ -1403,6 +1405,39 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                         out.append(f'{w}.combat.fire_hold.ms: 100..280이어야 함')
                     if 'recoil_deg_per_s' in fh and (not _num(fh['recoil_deg_per_s']) or not 0 < fh['recoil_deg_per_s'] <= 40):
                         out.append(f'{w}.combat.fire_hold.recoil_deg_per_s: 0 초과 40 이하 숫자여야 함')
+            ads = sec.get('ads')
+            if ads is not None:
+                if not isinstance(ads, dict):
+                    out.append(f'{w}.combat.ads: 객체여야 함')
+                else:
+                    if 'enabled' in ads and not isinstance(ads['enabled'], bool):
+                        out.append(f'{w}.combat.ads.enabled: 불리언이어야 함')
+                    if 'key' in ads and ads['key'] != 'mouse_right':
+                        out.append(f'{w}.combat.ads.key: "mouse_right"만 가능함')
+                    if 'lease_ms' in ads and (not _num(ads['lease_ms']) or not 100 <= ads['lease_ms'] <= 280):
+                        out.append(f'{w}.combat.ads.lease_ms: 100..280이어야 함(감시기 500ms 한도 여유)')
+                    for k in ('min_dist_m', 'release_dist_m', 'align_deg', 'lost_release_ms', 'turn_scale', 'pitch_scale'):
+                        pos('combat.ads', ads, k, False)
+            tr = sec.get('tactical_reload')
+            if tr is not None:
+                if not isinstance(tr, dict):
+                    out.append(f'{w}.combat.tactical_reload: 객체여야 함')
+                else:
+                    if 'frac' in tr and (not _num(tr['frac']) or not 0 < tr['frac'] <= 0.8):
+                        out.append(f'{w}.combat.tactical_reload.frac: 0 초과 0.8 이하 숫자여야 함')
+                    pos('combat.tactical_reload', tr, 'idle_ms', False)
+            va = sec.get('visual_aim')
+            if va is not None:
+                if not isinstance(va, dict):
+                    out.append(f'{w}.combat.visual_aim: 객체여야 함')
+                else:
+                    if 'enabled' in va and not isinstance(va['enabled'], bool):
+                        out.append(f'{w}.combat.visual_aim.enabled: 불리언이어야 함')
+                    if 'min_prob' in va and (not _num(va['min_prob']) or not 0 < va['min_prob'] <= 1):
+                        out.append(f'{w}.combat.visual_aim.min_prob: 0 초과 1 이하 숫자여야 함')
+                    pos('combat.visual_aim', va, 'streak', True)
+                    for k in ('max_age_ms', 'bridge_ms', 'max_yaw_deg', 'gain'):
+                        pos('combat.visual_aim', va, k, False)
             sv = sec.get('survive')
             if sv is not None:                                  # 도는 교전 붙들기(U8c): 절이 있으면 켠다
                 if not isinstance(sv, dict):
@@ -1548,8 +1583,10 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                 else:
                     if 'key' in rl and rl['key'] != 'r':
                         out.append(f'{w}.weapon.reload.key: "r"만 가능함')
-                    for k in ('gap_ms', 'tap_ms'):
+                    for k in ('gap_ms', 'tap_ms', 'tactical_idle_ms'):
                         pos('weapon.reload', rl, k, False)
+                    if 'tactical_frac' in rl and (not _num(rl['tactical_frac']) or not 0 < rl['tactical_frac'] <= 0.8):
+                        out.append(f'{w}.weapon.reload.tactical_frac: 0 초과 0.8 이하 숫자여야 함')
                     if 'mag_max' in rl and (not _int(rl['mag_max']) or rl['mag_max'] < 0):
                         out.append(f'{w}.weapon.reload.mag_max: 0 이상 정수여야 함')
         elif name == 'upper_escape':

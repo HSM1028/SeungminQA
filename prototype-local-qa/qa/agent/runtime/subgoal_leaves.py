@@ -26,6 +26,12 @@ import numpy as np
 
 from agent.bt.registry import HOLD_LEASE_MS, Registry
 from agent.contracts import Blackboard, Emit, Intent, Status, null_emit, resolve
+from agent.control.smooth_motor import (
+    SmoothLookState,
+    corner_slide_direction,
+    send_smooth_look,
+    smooth_turn_step_deg,
+)
 from agent.runtime.leaves import DEFAULT_LOOK, DEFAULT_TAP_MS, _key, _send_look, look_units
 from agent.slm.subgoal_v4 import COMMIT_MAX_S, COMMIT_MIN_S, plan_visual_subgoal
 from agent.world.subgoal_memory import (
@@ -47,19 +53,30 @@ from agent.world.subgoal_memory import (
 SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
 SRC = 'subgoal'
 ENV_SUBGOAL = 'QA_SUBGOAL'
+ENV_VLM_MODE = 'QA_VLM_MODE'  # 'hybrid' (default) | 'emergency' | 'always'
 
 SUBGOAL_SUBTREE_TIMEOUT_MS = 30_000
 MAX_TURN_STEP_DEG = 35.0
 ALIGN_START_DEG = 18.0
 ALIGN_STOP_DEG = 34.0
-ALIGN_SPRINT_DEG = 12.0
+MOVE_WHILE_TURN_DEG = 38.0
+ALIGN_SPRINT_DEG = 14.0
 TURN_SEARCH_DONE_DEG = 12.0
 TURN_SEARCH_SETTLE_MS = 400.0
 TURN_SEARCH_VLM_WAIT_MS = 3_400.0
 TURN_SEARCH_MIN_STEP_DEG = 55.0
 TURN_SEARCH_MAX_STREAK = 4
 SIDESTEP_TRIGGER_MS = 1_100.0
+CORNER_SLIDE_TRIGGER_MS = 350.0
 SIDESTEP_HOLD_MS = 450.0
+BACKSTEP_HOLD_MS = 280.0
+LOW_HEADROOM_CEIL_THRESH = 0.92
+AFFORDANCE_MAX_AGE_MS = 600.0
+AFFORDANCE_WALK_MIN = 0.62
+AFFORDANCE_CLIMB_MIN = 0.72
+AFFORDANCE_CLIMB_SOLO_MIN = 0.84
+EMERGENCY_VLM_CONF_THRESH = 0.55
+EMERGENCY_VLM_STALL_MS = 10_000.0
 MANTLE_SECOND_TAP_MS = 320.0
 MANTLE_BURST_COOLDOWN_MS = 1_400.0
 MANTLE_TAP_HOLD_MS = 120
@@ -330,6 +347,10 @@ class SubgoalMonitor:
         self._pending_req_depth: Optional[DepthSectors] = None
         self._last_vlm_req_ns: Optional[int] = None
         self._turn_search_streak: int = 0
+        self._recent_blocked_streak: int = 0
+        self._last_progress_ns: Optional[int] = None
+        self._last_aff_emit_ns: Optional[int] = None
+        self.plans_affordance = 0
 
         # Counters
         self.plans_started = 0
@@ -368,6 +389,9 @@ class SubgoalMonitor:
         self._pending_req_side = None
         self._pending_req_depth = None
         self._turn_search_streak = 0
+        self._recent_blocked_streak = 0
+        self._last_progress_ns = None
+        self._last_aff_emit_ns = None
         self._last_trapped = False
         self._last_trap_reason = ''
         self._last_overhead_mode = False
@@ -579,6 +603,10 @@ class SubgoalMonitor:
             self.elevation_up = False
             self.memory.clear()
             self.trap.clear_trap()
+            self._turn_search_streak = 0
+            self._recent_blocked_streak = 0
+            self._last_progress_ns = now_ns
+            self._emit(SRC, 'mission_phase', {'objective_id': obj_id, 'reason': 'objective_changed'})
 
         # 0. Update multi-frame UI elevation up-chevron (^) detector
         elev_up = self._update_chevron(snap, now_ns, signals)
@@ -678,6 +706,7 @@ class SubgoalMonitor:
         was_yaw = self.plan.target_world_yaw
         self.memory.mark_failed(was_yaw, now_ns)
         self.plans_blocked += 1
+        self._recent_blocked_streak += 1
         self._finish_plan('blocked', now_ns)
         self._pending_ticket = -1  # drop any in-flight VLM verdict captured on the old blocked heading
         self._last_vlm_req_ns = None
@@ -1003,8 +1032,12 @@ class SubgoalMonitor:
         self._plan_best_marker_y = marker_y
         self._plan_climb_extended = False
         self.plans_started += 1
+        if self._last_progress_ns is None:
+            self._last_progress_ns = now_ns
         if source.startswith('vlm'):
             self.plans_vlm += 1
+        elif source == 'affordance':
+            pass
         else:
             self.plans_fallback += 1
         self._emit(SRC, 'subgoal_start', {
@@ -1026,6 +1059,11 @@ class SubgoalMonitor:
             return
         if progressed:
             self.plans_progressed += 1
+            self._recent_blocked_streak = 0
+            self._last_progress_ns = now_ns
+        elif self._plan_room_shifted:
+            self._recent_blocked_streak = 0
+            self._last_progress_ns = now_ns
         ms = max(0.0, (now_ns - plan.created_ns) / 1e6)
         self._emit(SRC, 'subgoal_end', {
             'id': plan.subgoal_id,
@@ -1043,6 +1081,26 @@ class SubgoalMonitor:
         self._plan_best_marker_y = None
         self._plan_climb_extended = False
 
+    def _fresh_affordance(self, snap: Mapping[str, Any], now_ns: int) -> Any:
+        aff = snap.get('affordance') if isinstance(snap, Mapping) else None
+        if aff is None:
+            return None
+        t_ns = getattr(aff, 't_ns', None)
+        if not isinstance(t_ns, (int, float)) or (now_ns - float(t_ns)) / 1e6 > AFFORDANCE_MAX_AGE_MS:
+            return None
+        if self._last_aff_emit_ns is None or (now_ns - self._last_aff_emit_ns) / 1e6 >= 1_000.0:
+            self._last_aff_emit_ns = now_ns
+            probs = getattr(aff, 'probs', None)
+            if probs is not None and getattr(probs, 'shape', None) == (16, 4):
+                self._emit(SRC, 'affordance_hint', {
+                    'conf': round(float(aff.confidence), 3),
+                    'walk': [round(float(v), 2) for v in probs[:, 0]],
+                    'climb': [round(float(v), 2) for v in probs[:, 1]],
+                    'trap': [round(float(v), 2) for v in probs[:, 2]],
+                    'head': [round(float(v), 2) for v in probs[:, 3]],
+                })
+        return aff
+
     def _start_fallback_plan(
         self,
         *,
@@ -1055,6 +1113,54 @@ class SubgoalMonitor:
         overhead_mode: bool,
         trap_reason: str,
     ) -> SubgoalPlan:
+        # v5.1: Prefer <1ms 16-column SpatialAffordanceHead when confident and non-blocked.
+        aff = self._fresh_affordance(snap, now_ns)
+        if aff is not None:
+            # Note: summarize_affordance() already discounts low_headroom & closed_trap per column,
+            # so off-center climb/exit columns stay selectable even if center cols are blocked!
+            if overhead_mode or self.elevation_up:
+                cdeg = getattr(aff, 'best_climb_deg', None)
+                cscore = float(getattr(aff, 'best_climb_score', 0.0))
+                depth_agrees = (depth is None or depth.upper_climbable or cscore >= AFFORDANCE_CLIMB_SOLO_MIN)
+                if cdeg is not None and cscore >= AFFORDANCE_CLIMB_MIN and depth_agrees:
+                    cyaw = (float(current_yaw) + float(cdeg)) % 360.0
+                    if not self.memory.is_blocked(cyaw, now_ns):
+                        self.plans_affordance += 1
+                        return self._activate_plan(
+                            goal_kind='parkour_climb',
+                            target_world_yaw=cyaw,
+                            commit_s=min(self.cfg.default_commit_s, CLIMB_COMMIT_MAX_S),
+                            climb_taps=2,
+                            crouch=False,
+                            source='affordance',
+                            reason=f'{trap_reason}:affordance_climb_{cscore:.2f}',
+                            now_ns=now_ns,
+                            snap=snap,
+                            stable_m=stable_m,
+                            marker_y=marker_y,
+                            overhead_mode=overhead_mode,
+                        )
+            wdeg = getattr(aff, 'best_walk_deg', None)
+            wscore = float(getattr(aff, 'best_walk_score', 0.0))
+            if wdeg is not None and wscore >= AFFORDANCE_WALK_MIN:
+                wyaw = (float(current_yaw) + float(wdeg)) % 360.0
+                if not self.memory.is_blocked(wyaw, now_ns):
+                    self.plans_affordance += 1
+                    return self._activate_plan(
+                        goal_kind='walk_through_exit',
+                        target_world_yaw=wyaw,
+                        commit_s=self.cfg.default_commit_s,
+                        climb_taps=0,
+                        crouch=False,
+                        source='affordance',
+                        reason=f'{trap_reason}:affordance_open_{wscore:.2f}',
+                        now_ns=now_ns,
+                        snap=snap,
+                        stable_m=stable_m,
+                        marker_y=marker_y,
+                        overhead_mode=overhead_mode,
+                    )
+
         prefer_yaw: Optional[float] = None
         if (overhead_mode or self.elevation_up) and (stable_m is None or stable_m <= 25):
             obs = snap.get('obs') if isinstance(snap, Mapping) else None
@@ -1114,6 +1220,21 @@ class SubgoalMonitor:
             return
         if self._last_vlm_req_ns is not None and (now_ns - self._last_vlm_req_ns) / 1e6 < self.cfg.vlm_min_gap_ms:
             return
+        # v5.6: In 'emergency' mode, skip slow VLM calls while the fast v5.1 AffordanceHead is confident and progressing.
+        vlm_mode = os.environ.get(ENV_VLM_MODE, 'hybrid').strip().lower()
+        if vlm_mode == 'emergency':
+            if self._last_progress_ns is None:
+                self._last_progress_ns = now_ns
+            aff = self._fresh_affordance(snap, now_ns)
+            stalled_long = (now_ns - self._last_progress_ns) / 1e6 >= EMERGENCY_VLM_STALL_MS
+            if (
+                aff is not None
+                and float(getattr(aff, 'confidence', 0.0)) >= EMERGENCY_VLM_CONF_THRESH
+                and self._recent_blocked_streak < 3
+                and not stalled_long
+                and (self.plan is None or self.plan.source == 'affordance')
+            ):
+                return
         img = _latest_image(snap, self._frame_source)
         if img is None:
             return
@@ -1227,7 +1348,7 @@ class SubgoalMonitor:
 
             should_apply = (
                 self.plan is None
-                or self.plan.source == 'depth_fallback'
+                or self.plan.source in ('depth_fallback', 'affordance')
                 or (
                     self.plan.goal_kind == 'turn_search'
                     and angle_diff_deg(current_yaw, self._pending_req_yaw) <= 35.0
@@ -1433,6 +1554,7 @@ class SubgoalMonitor:
             'chevron_up_hits': self.chevron_up_hits,
             'plans_started': self.plans_started,
             'plans_vlm': self.plans_vlm,
+            'plans_affordance': self.plans_affordance,
             'plans_fallback': self.plans_fallback,
             'plans_blocked': self.plans_blocked,
             'plans_progressed': self.plans_progressed,
@@ -1483,6 +1605,9 @@ class ExecuteSubgoal:
         self._sidestep_key: Optional[str] = None
         self._sidestep_rem_ms: float = 0.0
         self._sidestep_used: bool = False
+        self._backstep_rem_ms: float = 0.0
+        self._backstep_used: bool = False
+        self._look_state = SmoothLookState()
         self._walking_aligned: bool = False
         self._burst_step: int = 0
         self._last_jump_ns: Optional[int] = None
@@ -1499,6 +1624,9 @@ class ExecuteSubgoal:
         self._sidestep_key = None
         self._sidestep_rem_ms = 0.0
         self._sidestep_used = False
+        self._backstep_rem_ms = 0.0
+        self._backstep_used = False
+        self._look_state.reset()
         self._walking_aligned = False
         self._burst_step = 0
         self._last_stag_sample_ns = None
@@ -1514,6 +1642,14 @@ class ExecuteSubgoal:
             ctx.actuator.send(Intent('release', key=self._sidestep_key, tag='subgoal'))
             self._sidestep_key = None
         self._sidestep_rem_ms = 0.0
+        if self._backstep_rem_ms > 0.0:
+            # Watchdog guard (P0-3): never emit an explicit 's' release intent outside gameplay;
+            # the short 280ms lease auto-releases on the OS actuator / release_all cleanly.
+            if resolve(ctx.snap, 'belief.state_class') == 'gameplay':
+                bk = _key(ctx, 'back')
+                if bk:
+                    ctx.actuator.send(Intent('release', key=bk, tag='subgoal'))
+            self._backstep_rem_ms = 0.0
         if self._holding_fwd:
             fk = _key(ctx, 'forward')
             if fk:
@@ -1598,8 +1734,9 @@ class ExecuteSubgoal:
         dt_ms = 0.0 if self._last_ns is None else min(max((now_ns - self._last_ns) / 1e6, 0.0), 500.0)
         self._last_ns = now_ns
 
-        # Plan switched cleanly
+        # Plan switched cleanly — release any residual sidestep/backstep keys first (P1-7a)
         if plan.subgoal_id != self._active_id:
+            self._release_move(ctx)
             self._active_id = plan.subgoal_id
             self._blocked_ms = 0.0
             self._stagnant_ms = 0.0
@@ -1608,6 +1745,9 @@ class ExecuteSubgoal:
             self._probe_wait_ms = 0.0
             self._sidestep_used = False
             self._sidestep_rem_ms = 0.0
+            self._backstep_used = False
+            self._backstep_rem_ms = 0.0
+            self._look_state.reset()
             self._walking_aligned = False
             self._burst_step = 0
             self._last_jump_ns = None
@@ -1627,14 +1767,17 @@ class ExecuteSubgoal:
         err_deg = wrap_deg(plan.target_world_yaw - cur_yaw)
         depth = depth_open_sectors(ctx.snap.get('view'), now_ns=now_ns, default_hfov=_card_hfov(card))
 
-        # Mode A: turn_search — rotate cleanly to scan a new direction, settle, then atomically advance
+        # Mode A: turn_search — rotate smoothly via velocity-profiled S-curve, settle, then advance
         if plan.goal_kind == 'turn_search':
             self._release_move(ctx)
             if abs(err_deg) > TURN_SEARCH_DONE_DEG:
-                step = max(-MAX_TURN_STEP_DEG, min(MAX_TURN_STEP_DEG, err_deg * 0.7))
+                step = smooth_turn_step_deg(
+                    err_deg, self._look_state, now_ns=now_ns, dt_ms=max(25.0, dt_ms or 100.0),
+                    max_vel_deg=min(MAX_TURN_STEP_DEG, 29.0), max_accel_deg=18.0, gain=0.68,
+                )
                 units = look_units(card, step)
                 if units != 0:
-                    _send_look(ctx, units)
+                    send_smooth_look(ctx.actuator, units, tag='look', max_chunk=280, max_parts=3)
                 self._settle_ms = 0.0
                 return RUNNING
             self._settle_ms += dt_ms
@@ -1657,25 +1800,80 @@ class ExecuteSubgoal:
                 return RUNNING if monitor.plan is not None else SUCCESS
             return RUNNING
 
-        # Mode B: committed locomotion with yaw alignment hysteresis (prevents w down/up chattering)
-        stop_thresh = ALIGN_STOP_DEG if self._walking_aligned else ALIGN_START_DEG
+        # Mode B: committed locomotion with smooth curve steering (move-while-turning when open!)
+        open_curve = (
+            plan.goal_kind in ('walk_through_exit', 'climb_stairs')
+            and depth is not None
+            and depth.center_open >= 0.48
+            and not depth.front_blocked
+        )
+        stop_thresh = (
+            MOVE_WHILE_TURN_DEG if open_curve
+            else (ALIGN_STOP_DEG if self._walking_aligned else ALIGN_START_DEG)
+        )
         if abs(err_deg) > stop_thresh:
             self._release_move(ctx)
-            step = max(-MAX_TURN_STEP_DEG, min(MAX_TURN_STEP_DEG, err_deg * 0.65))
+            step = smooth_turn_step_deg(
+                err_deg, self._look_state, now_ns=now_ns, dt_ms=max(25.0, dt_ms or 100.0),
+                max_vel_deg=min(MAX_TURN_STEP_DEG, 28.0), max_accel_deg=16.0, gain=0.62,
+            )
             units = look_units(card, step)
             if units != 0:
-                _send_look(ctx, units)
+                send_smooth_look(ctx.actuator, units, tag='look', max_chunk=280, max_parts=3)
             return RUNNING
 
         self._walking_aligned = True
 
-        # Aligned: gentle heading-hold + bounded doorway centering
-        steer_deg = err_deg * 0.4
+        # v5.0: Low-headroom overhead duct/beam guard (with freshness check on affordance)
+        aff_snap = ctx.snap.get('affordance')
+        aff_fresh = (
+            aff_snap is not None
+            and isinstance(getattr(aff_snap, 't_ns', None), (int, float))
+            and (now_ns - float(aff_snap.t_ns)) / 1e6 <= AFFORDANCE_MAX_AGE_MS
+        )
+        low_headroom_now = (
+            (depth is not None and depth.ceiling_close >= LOW_HEADROOM_CEIL_THRESH)
+            or (aff_fresh and getattr(aff_snap, 'hazard_front', False) is True)
+        )
+        if self._backstep_rem_ms > 0.0:
+            self._backstep_rem_ms = max(0.0, self._backstep_rem_ms - dt_ms)
+            bk = _key(ctx, 'back')
+            if bk and resolve(ctx.snap, 'belief.state_class') == 'gameplay':
+                if self._backstep_rem_ms > 0.0:
+                    ctx.actuator.send(Intent('hold', key=bk, ms=int(BACKSTEP_HOLD_MS), tag='subgoal'))
+                    return RUNNING
+                ctx.actuator.send(Intent('release', key=bk, tag='subgoal'))
+
+        # Trigger one-shot backstep escape BEFORE emitting forward/jump when already blocked under a ceiling beam
+        view_pre = ctx.snap.get('view')
+        pre_blocked = (
+            ctx.snap.get('blocked') is True
+            or ctx.snap.get('motion_stalled') is True
+            or (isinstance(view_pre, Mapping) and view_pre.get('motion_stalled') is True)
+        )
+        if (
+            low_headroom_now
+            and (pre_blocked or self._blocked_ms >= 300.0 or self._stagnant_ms >= 600.0)
+            and not self._backstep_used
+            and self._backstep_rem_ms <= 0.0
+            and resolve(ctx.snap, 'belief.state_class') == 'gameplay'
+        ):
+            bk = _key(ctx, 'back')
+            if bk:
+                self._release_move(ctx)
+                if ctx.actuator.send(Intent('hold', key=bk, ms=int(BACKSTEP_HOLD_MS), tag='subgoal')):
+                    self._backstep_rem_ms = BACKSTEP_HOLD_MS
+                    self._backstep_used = True
+                    ctx.emit(SRC, 'headroom_backstep', {'ceil': round(depth.ceiling_close, 2) if depth else None})
+                    return RUNNING
+
+        # Aligned: gentle smooth heading-hold + bounded doorway centering
+        steer_deg = err_deg * (0.45 if open_curve else 0.40)
         if depth is not None and plan.goal_kind in ('walk_through_exit', 'climb_stairs'):
             asym = depth.right_open - depth.left_open
             if abs(asym) >= 0.12:
                 steer_deg += max(-8.0, min(8.0, asym * 10.0))
-        if abs(steer_deg) >= 3.0:
+        if abs(steer_deg) >= 2.5:
             step = max(-18.0, min(18.0, steer_deg))
             units = look_units(card, step)
             if units != 0:
@@ -1705,9 +1903,10 @@ class ExecuteSubgoal:
                 ctx.actuator.send(Intent('release', key=sk, tag='subgoal'))
                 self._holding_sprint = False
 
-        # Tight mantle / double-jump burst for parkour_climb (320ms gap between 2 taps, 1.4s between bursts)
+        # Tight mantle / double-jump burst for parkour_climb (ALWAYS suppressed under low overhead beam!)
         jk = _key(ctx, 'jump')
-        if jk:
+        suppress_jump = low_headroom_now
+        if jk and not suppress_jump:
             since_jump = 1e9 if self._last_jump_ns is None else (now_ns - self._last_jump_ns) / 1e6
             if plan.goal_kind == 'parkour_climb' or plan.climb_taps > 0:
                 taps_per_burst = max(1, min(2, plan.climb_taps or 2))
@@ -1747,7 +1946,7 @@ class ExecuteSubgoal:
         else:
             self._blocked_ms = max(0.0, self._blocked_ms - dt_ms * 1.5)
 
-        # Brief one-shot sidestep around thin vertical posts/corners before aborting the subgoal
+        # Brief one-shot sidestep / fast doorway corner slide before aborting the subgoal
         if self._sidestep_rem_ms > 0.0 and self._sidestep_key:
             self._sidestep_rem_ms = max(0.0, self._sidestep_rem_ms - dt_ms)
             if self._sidestep_rem_ms > 0.0:
@@ -1758,7 +1957,11 @@ class ExecuteSubgoal:
         elif (
             physically_blocked
             and not self._sidestep_used
-            and self._blocked_ms >= SIDESTEP_TRIGGER_MS
+            and self._blocked_ms >= (
+                CORNER_SLIDE_TRIGGER_MS
+                if (depth is not None and corner_slide_direction(depth.left_open, depth.right_open) is not None)
+                else SIDESTEP_TRIGGER_MS
+            )
             and plan.goal_kind in ('walk_through_exit', 'climb_stairs', 'parkour_climb')
         ):
             want_side = 'left' if (depth is not None and depth.left_open >= depth.right_open) else 'right'

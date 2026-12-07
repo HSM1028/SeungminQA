@@ -156,6 +156,7 @@ class DepthSectors:
     upper_climbable: bool
     hfov_deg: float
     climb_rel_deg: float = 0.0
+    ceiling_close: float = 0.0
 
 
 def depth_open_sectors(
@@ -230,6 +231,8 @@ def depth_open_sectors(
             if 'front_blocked' not in view:
                 front_blocked = center_open < 0.38
 
+            top_r = max(1, min(2, rows // 4))
+            ceiling_close = float(np.median(arr[:top_r, c_left:c_right]))
             return DepthSectors(
                 left_open=left_open,
                 center_open=center_open,
@@ -240,6 +243,7 @@ def depth_open_sectors(
                 upper_climbable=upper_climbable,
                 hfov_deg=hfov_deg,
                 climb_rel_deg=climb_rel_deg,
+                ceiling_close=ceiling_close,
             )
 
     strips = view.get('strips')

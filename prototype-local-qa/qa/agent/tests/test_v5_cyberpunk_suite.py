@@ -1,0 +1,605 @@
+"""Comprehensive unit tests for arch-v5.0 -> v5.7 (Cyberpunk 2077 understanding & natural play).
+
+Verifies:
+  - v5.0 VisionBus (mock encoder + micro-head dispatch + lazy init) & low-headroom ceiling guard
+  - v5.1 SpatialAffordanceHead feature extraction, 16-col summary, save/load, promotion gate, and SubgoalMonitor wiring
+  - v5.2 SmoothMotor exact-sum S-curve invariance, velocity ramp/damping, move-while-turning, corner slide
+  - v5.3 PromptClassifier (mission_interact / dialogue / locked / vehicle_trap / quest-vehicle override) + LockedPromptMemory
+  - v5.4 VisualEnemyAim (strict=True v38 load when present + Tier-3 aim-only bridge: NEVER fires!)
+  - v5.5 MissionAds (mouse_right engage/release verified against REAL input_watchdog.Watch!), tactical reload, per-slot recoil EMA
+  - v5.6 TemporalStuckHead (save/load + real stuck_head_v5.pt check when present + emergency VLM gate + outcome-verified distiller)
+  - v5.7 NaturalnessScorecard + objective-change SubgoalMonitor reset + video.py 16-col heatmap overlay
+"""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import numpy as np
+
+from agent.bt import TickContext
+from agent.contracts import Blackboard, Frame, Observation, Status
+from agent.control.smooth_motor import (
+    SmoothLookState,
+    corner_slide_direction,
+    plan_scurve_units,
+    send_smooth_look,
+    smooth_turn_step_deg,
+)
+from agent.eval.distill_affordance_v5 import mine_verified_session_samples
+from agent.eval.train_affordance_v5 import check_promotion_gate
+from agent.metrics.naturalness_score import score_events
+from agent.perception.affordance_head import (
+    SpatialAffordanceHead,
+    compute_auroc,
+    extract_depth_col_features,
+    extract_dino_col_bands,
+    make_affordance_module,
+    summarize_affordance,
+)
+from agent.perception.prompt_classifier import LockedPromptMemory, classify_prompt, roi_red_locked
+from agent.perception.stuck_head import (
+    STEP_DIM,
+    StuckWindowTracker,
+    TemporalStuckHead,
+    encode_step,
+    make_stuck_module,
+)
+from agent.perception.vision_bus import VisionBus, default_models_dir, merge_lora_checkpoint
+from agent.perception.visual_enemy_aim import SpatialEnemyAimHead, _make_spatial_aim_module
+from agent.report.video import _HudState, _draw_overlay
+from agent.runtime.mission_ads import ads_active, ads_clause, ads_engage, ads_guard, ads_look_scale, ads_release
+from agent.runtime.mission_combat import EngageEnemy, track_visual_aim, visual_aim_ready
+from agent.runtime.mission_firehold import fire_hold_guard
+from agent.runtime.mission_leaves import PressPrompt, prompt_cue_near, prompt_usable
+from agent.runtime.mission_weapon import reload_ready
+from agent.runtime.subgoal_leaves import ExecuteSubgoal, SubgoalMonitor
+from agent.spikes.input_watchdog import Watch
+from agent.tests.test_mission_combat import FakeCard, Rig
+from agent.tests.test_mission_firehold import HoldRig, hold_card
+from agent.tests.test_v4_subgoal import FakeAdvisor, FakeClock, FakeFrameSource, SimGame, _img
+from agent.timeline.bus import TimelineBus
+from agent.timeline.schema import make_event, validate_event
+from agent.world.gamecard import GameCard, validate_card
+from agent.world.subgoal_memory import DepthSectors, depth_open_sectors
+
+
+class V5VisionAndAffordanceTest(unittest.TestCase):
+    def test_lora_merge_exact_math_and_vision_bus_step(self) -> None:
+        import torch
+        import torch.nn as nn
+
+        base_lin = nn.Linear(8, 12, bias=False)
+        with torch.no_grad():
+            base_lin.weight.copy_(torch.eye(12, 8))
+        orig_w = base_lin.weight.detach().clone()
+        la = torch.randn(4, 8)
+        lb = torch.randn(12, 4)
+        mod = nn.Module()
+        mod.qkv = base_lin
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / 'test.lora.pt'
+            torch.save({
+                'format': 'local_vision_lora_v1',
+                'config': {'rank': 4, 'alpha': 8.0, 'layers': {'qkv': {'rank': 4, 'alpha': 8.0}}},
+                'state_dict': {'qkv.lora_A': la, 'qkv.lora_B': lb},
+            }, p)
+            info = merge_lora_checkpoint(mod, p)
+        self.assertEqual(info['merged_layers'], 1)
+        expected = orig_w + (lb @ la) * (8.0 / 4.0)
+        self.assertTrue(torch.allclose(mod.qkv.weight, expected, atol=1e-5))
+
+        # VisionBus runs synchronous step_once with fake encoder & attached CPU micro-heads
+        clock = FakeClock()
+        class _StaticFrameSource:
+            def __init__(self, img):
+                self.fid = 1
+                self.img = img
+            def latest(self):
+                return Frame(self.fid, clock(), self.img)
+        src = _StaticFrameSource(_img(80))
+        bb = Blackboard({'view': {'t_ns': clock(), 'grid': [[0.4] * 16 for _ in range(9)], 'hfov_deg': 80.0}})
+        def fake_enc(crop):
+            return {
+                'cls': np.ones((1, 384), dtype=np.float32) / np.sqrt(384.0),
+                'patches': np.zeros((1, 16, 16, 384), dtype=np.float16),
+            }
+        bus = VisionBus(src, bb, clock=clock, encoder_fn=fake_enc, adapter_tag='unit_test')
+        bus._aff_head = SpatialAffordanceHead(net=make_affordance_module(), device='cpu')
+        bus._aim_head = SpatialEnemyAimHead(net=_make_spatial_aim_module(), device='cpu')
+        self.assertTrue(bus.step_once())
+        self.assertFalse(bus.step_once())  # same frame_id skipped
+        src.fid = 2
+        clock.advance(1500)  # stale view (>1000ms) falls back to vision-only depth=None cleanly
+        self.assertTrue(bus.step_once())
+        self.assertEqual(bb.get('vision').cls_vec.shape, (384,))
+        self.assertEqual(bb.get('affordance').probs.shape, (16, 4))
+        self.assertIn('prob', bb.get('visual_aim'))
+
+    def test_affordance_features_summary_roundtrip_and_gate(self) -> None:
+        patches = np.random.RandomState(0).randn(16, 16, 384).astype(np.float16)
+        bands = extract_dino_col_bands(patches)
+        self.assertEqual(bands.shape, (16, 3, 384))
+        dc_none = extract_depth_col_features(None)
+        self.assertEqual(dc_none.shape, (16, 24))
+        self.assertEqual(float(dc_none.sum()), 0.0)
+        grid = np.full((9, 16), 0.3, dtype=np.float32)
+        grid[0:2, 6:10] = 1.2
+        dc = extract_depth_col_features(grid)
+        self.assertGreater(float(dc[7, 23]), float(dc[1, 23]))  # ceiling closeness higher at center
+
+        # DepthSectors exposes ceiling_close cleanly
+        ds = depth_open_sectors({'grid': grid.tolist(), 'hfov_deg': 80.0})
+        assert ds is not None
+        self.assertGreaterEqual(ds.ceiling_close, 1.1)
+
+        probs = np.zeros((16, 4), dtype=np.float32)
+        probs[2:5, 1] = 0.90   # clear climb step on left
+        probs[6:10, 3] = 0.85  # low headroom hazard at center
+        probs[12:15, 0] = 0.88 # open passage on right
+        amap = summarize_affordance(probs, t_ns=100, hfov_deg=80.0)
+        self.assertTrue(amap.hazard_front)
+        assert amap.best_climb_deg is not None and amap.best_climb_deg < -15.0
+        assert amap.best_walk_deg is not None and amap.best_walk_deg > 15.0
+
+        head = SpatialAffordanceHead(net=make_affordance_module(), device='cpu', metadata={'tag': 'rt'})
+        with tempfile.TemporaryDirectory() as td:
+            p = head.save(Path(td) / 'aff.pt')
+            reloaded = SpatialAffordanceHead.load(p, device='cpu')
+        self.assertEqual(reloaded.metadata['tag'], 'rt')
+        self.assertEqual(reloaded.predict(patches, grid).probs.shape, (16, 4))
+
+        # Pure-NumPy AUROC & promotion non-regression gate
+        self.assertAlmostEqual(compute_auroc([0, 0, 1, 1], [0.1, 0.2, 0.8, 0.9]), 1.0)
+        good_rep = {
+            'holdout_fused': {
+                'mean_auroc': 0.91, 'mean_f1': 0.80,
+                'per_channel': {
+                    'open_passage': {'auroc': 0.92}, 'climb_step': {'auroc': 0.88}, 'closed_trap': {'auroc': 0.90},
+                },
+                'peak_col_mae': {'climb_step': 0.9},
+            },
+            'holdout_vision_only': {'mean_auroc': 0.84},
+        }
+        self.assertEqual(check_promotion_gate(good_rep)[0], True)
+        worse_rep = json.loads(json.dumps(good_rep))
+        worse_rep['holdout_fused']['mean_auroc'] = 0.86
+        self.assertFalse(check_promotion_gate(worse_rep, prev_report=good_rep)[0])
+
+    def test_real_checkpoints_load_strict_when_present(self) -> None:
+        mdir = default_models_dir('cyberpunk2077')
+        if (mdir / 'visual_enemy_aim_v38.pt').is_file():
+            aim = SpatialEnemyAimHead.load(mdir / 'visual_enemy_aim_v38.pt', device='cpu')
+            out = aim.predict(np.zeros((16, 16, 384), dtype=np.float32))
+            self.assertTrue(0.0 <= out['prob'] <= 1.0)
+        if (mdir / 'affordance_head_v5.pt').is_file():
+            aff = SpatialAffordanceHead.load(mdir / 'affordance_head_v5.pt', device='cpu')
+            out = aff.predict(np.zeros((16, 16, 384), dtype=np.float32), None)
+            self.assertEqual(out.probs.shape, (16, 4))
+        if (mdir / 'stuck_head_v5.pt').is_file():
+            stk = TemporalStuckHead.load(mdir / 'stuck_head_v5.pt')
+            p = stk.predict(np.zeros((20, STEP_DIM), dtype=np.float32))
+            self.assertTrue(0.0 <= p.p_stuck_physical <= 1.0)
+
+
+class V5MotorPromptAndSubgoalTest(unittest.TestCase):
+    def _card(self) -> GameCard:
+        cp_path = Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json'
+        return GameCard.from_dict(json.loads(cp_path.read_text(encoding='utf-8')))
+
+    def test_smooth_motor_exact_sum_and_ramp(self) -> None:
+        for val in (0, 1, -1, 150, -240, 501, -999, 1137, -1411):
+            chunks = plan_scurve_units(val, max_chunk=240, max_parts=4)
+            self.assertEqual(sum(chunks), val)
+        st = SmoothLookState()
+        s1 = smooth_turn_step_deg(90.0, st, dt_ms=100.0, max_vel_deg=28.0, max_accel_deg=14.0)
+        s2 = smooth_turn_step_deg(76.0, st, dt_ms=100.0, max_vel_deg=28.0, max_accel_deg=14.0)
+        self.assertGreater(s2, s1)
+        self.assertLessEqual(s2, 28.0 + 1e-6)
+        # P1-8: long dt_ms gap must never exceed max_vel_deg per tick
+        s_gap = smooth_turn_step_deg(120.0, SmoothLookState(), dt_ms=500.0, max_vel_deg=28.0, max_accel_deg=14.0)
+        self.assertLessEqual(s_gap, 28.0 + 1e-6)
+        self.assertEqual(corner_slide_direction(0.20, 0.72), 'right')
+        self.assertEqual(corner_slide_direction(0.75, 0.25), 'left')
+        self.assertIsNone(corner_slide_direction(0.50, 0.55))
+
+        clock = FakeClock()
+        sim = SimGame(clock)
+        sent = send_smooth_look(sim, 713, dy=0, max_chunk=240, max_parts=4)
+        self.assertEqual(sent, 713)
+        self.assertEqual(sum(i.dx for i in sim.intents), 713)
+
+    def test_prompt_classifier_and_locked_memory(self) -> None:
+        self.assertTrue(classify_prompt('[F] Open').allow_press)
+        self.assertEqual(classify_prompt('[F] Jack In').category, 'mission_interact')
+        self.assertEqual(classify_prompt('[F] Call Elevator').category, 'mission_interact')
+        self.assertEqual(classify_prompt('[F] Continue conversation').category, 'dialogue_choice')
+        self.assertFalse(classify_prompt('[BODY 10] Force Open').allow_press)
+        self.assertEqual(classify_prompt('Locked (Unpowered)').category, 'locked_or_blocked')
+        self.assertFalse(classify_prompt('[F] Ride', quest_text='Find the van in the lobby.').allow_press)
+        self.assertTrue(classify_prompt('[F] Drive', quest_text='Drive to the garage.').allow_press)
+        self.assertFalse(classify_prompt('[F] Open', red_locked_hint=True).allow_press)
+        # P1-6: word boundaries & compound nouns must not false-block valid prompts
+        self.assertTrue(classify_prompt('[F] Override').allow_press)
+        self.assertEqual(classify_prompt('[F] Override').category, 'mission_interact')
+        self.assertTrue(classify_prompt('[F] Take Hard Drive').allow_press)
+        self.assertEqual(classify_prompt('[F] Take Hard Drive').category, 'mission_interact')
+        self.assertTrue(classify_prompt('[F] Pick Up Body').allow_press)
+        self.assertEqual(classify_prompt('[F] Pick Up Body').category, 'mission_interact')
+
+        red_img = np.zeros((20, 40, 3), dtype=np.uint8)
+        red_img[:, :15, 0] = 230
+        self.assertTrue(roi_red_locked(red_img))
+
+        mem = LockedPromptMemory(ttl_ms=60_000.0)
+        v1 = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        v2 = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+        mem.mark_locked(90.0, 0, label='locked', cls_vec=v1)
+        self.assertTrue(mem.is_locked(95.0, 10_000_000_000, cls_vec=v1))
+        self.assertFalse(mem.is_locked(95.0, 10_000_000_000, cls_vec=v2))  # different room -> not blocked!
+
+        # Semantic prompt_usable integrates cleanly with mission_leaves
+        card = self._card()
+        bb = Blackboard({})
+        events = []
+        sim = SimGame(FakeClock())
+        belief = SimpleNamespace(state_class='gameplay', version=1)
+        obs = Observation(1000, 1, 'gameplay', 0.9, {'combat': False})
+        ctx_open = TickContext(bb, {'belief': belief, 'obs': obs, 'text': {'prompt': {'text': '[F] Jack In', 't_ns': 1000}},
+                                    'objective': {'text': 'Find the van in the lobby.'}}, 1000, sim,
+                               lambda s, k, d: events.append((s, k, d)), {'card': card})
+        self.assertTrue(prompt_usable(ctx_open))
+        ctx_lock = TickContext(bb, {'belief': belief, 'obs': obs, 'text': {'prompt': {'text': 'Locked [TECH 12]', 't_ns': 1000}},
+                                    'objective': {'text': 'Find the van in the lobby.'}}, 1000, sim,
+                               lambda s, k, d: events.append((s, k, d)), {'card': card})
+        self.assertFalse(prompt_usable(ctx_lock))
+        self.assertEqual(sum(1 for _, k, _ in events if k == 'prompt_locked_skip'), 1)
+        # P1-6: repeated check at the same yaw/scene must NOT spam prompt_locked_skip
+        self.assertFalse(prompt_usable(ctx_lock))
+        self.assertEqual(sum(1 for _, k, _ in events if k == 'prompt_locked_skip'), 1)
+
+        # P1-6: prompt_cue_near blocked when fresh OCR says locked_or_blocked
+        obs_cue = Observation(1000, 1, 'gameplay', 0.9, {'combat': False, 'prompt_cue': True, 'prompt_cue_x': 0.5, 'prompt_cue_y': 0.5})
+        ctx_cue = TickContext(
+            Blackboard({}),
+            {
+                'belief': belief, 'obs': obs_cue,
+                'objective_dist': {'stable_m': 2},
+                'text': {'prompt': {'text': 'Locked [TECH 12]', 't_ns': 1000}},
+                'objective': {'text': 'Find the van.'},
+            },
+            1000, sim, lambda *a: None, {'card': card},
+        )
+        self.assertFalse(prompt_cue_near(ctx_cue))
+
+        # P1-6: PressPrompt on mission_interact must NOT set talk_pressed_ns (no 10s TalkHold freeze),
+        # while dialogue_choice MUST set talk_pressed_ns.
+        for label, expect_talk in (('[F] Jack In', False), ('[F] Talk', True)):
+            pbb = Blackboard({})
+            pclk = FakeClock()
+            psim = SimGame(pclk)
+            pp = PressPrompt()
+            pobs = Observation(pclk(), 1, 'gameplay', 0.9, {'combat': False})
+            pp.start(TickContext(pbb, {'belief': belief, 'obs': pobs}, pclk(), psim, lambda *a: None, {'card': card}))
+            pclk.advance(100)
+            psnap = {
+                'belief': belief,
+                'obs': Observation(pclk(), 2, 'gameplay', 0.9, {'combat': False}),
+                'text': {'prompt': {'text': label, 't_ns': pclk()}},
+                'objective': {'text': 'Inspect area.'},
+            }
+            pp.tick(TickContext(pbb, psnap, pclk(), psim, lambda *a: None, {'card': card}))
+            if expect_talk:
+                self.assertIsNotNone(pbb.get('talk_pressed_ns'), label)
+            else:
+                self.assertIsNone(pbb.get('talk_pressed_ns'), label)
+
+    def test_subgoal_affordance_emergency_vlm_headroom_and_objective_reset(self) -> None:
+        card = self._card()
+        clock = FakeClock()
+        adv = FakeAdvisor()
+        src = FakeFrameSource(clock, _img(30))
+        mon = SubgoalMonitor(card, advisor=adv, frame_source=src)
+        bb = Blackboard({})
+        belief = SimpleNamespace(state_class='gameplay', version=1)
+        obs = Observation(clock(), 1, 'gameplay', 0.9, {'marker_seen': False, 'route_visible': False})
+
+        probs = np.zeros((16, 4), dtype=np.float32)
+        probs[11:14, 0] = 0.92
+        amap = summarize_affordance(probs, t_ns=clock(), hfov_deg=80.0)
+        snap = {'belief': belief, 'obs': obs, 'affordance': amap, 'objective': {'id': 1, 'text': 'Find van'}}
+        plan = mon._start_fallback_plan(
+            snap=snap, now_ns=clock(), current_yaw=0.0, depth=None,
+            stable_m=15, marker_y=0.4, overhead_mode=False, trap_reason='test',
+        )
+        self.assertEqual(plan.source, 'affordance')
+        self.assertEqual(plan.goal_kind, 'walk_through_exit')
+
+        # Emergency VLM mode skips slow VLM calls while affordance is confident and unblocked
+        with mock.patch.dict(os.environ, {'QA_VLM_MODE': 'emergency'}):
+            mon._maybe_request_vlm(
+                snap=snap, now_ns=clock(), current_yaw=0.0, depth=None,
+                stable_m=15, marker_y=0.4, overhead_mode=False, trap_reason='test',
+            )
+            self.assertEqual(len(adv.requests), 0)
+
+        # Low-headroom backstep triggers without pressing space when pinched under overhead ceiling beam
+        sim = SimGame(clock)
+        mon._activate_plan(
+            goal_kind='parkour_climb', target_world_yaw=0.0, commit_s=8,
+            climb_taps=2, crouch=False, source='affordance', reason='test_ceil',
+            now_ns=clock(), snap=snap, stable_m=10, marker_y=0.2, overhead_mode=True,
+        )
+        act = ExecuteSubgoal()
+        ceil_grid = [[1.3] * 16, [1.2] * 16] + [[0.4] * 16 for _ in range(7)]
+        ctx = TickContext(bb, {'belief': belief, 'obs': obs, 'blocked': True, 'view': {'grid': ceil_grid, 'hfov_deg': 80.0}},
+                          clock(), sim, lambda *a: None, {'card': card, 'subgoal_monitor': mon})
+        act.start(ctx)
+        act._blocked_ms = 500.0
+        clock.advance(100)
+        act.tick(TickContext(bb, {'belief': belief, 'obs': obs, 'blocked': True, 'view': {'grid': ceil_grid, 'hfov_deg': 80.0}},
+                             clock(), sim, lambda *a: None, {'card': card, 'subgoal_monitor': mon}))
+        self.assertTrue(any(i.kind == 'hold' and i.key == 's' for i in sim.intents))
+        self.assertFalse(any(i.key == 'space' for i in sim.intents))
+
+        # P0-3: halt() outside gameplay MUST NOT emit explicit 's' release intent (Watchdog rule)
+        w = Watch()
+        self.assertIsNone(w.feed({'t_ns': 0, 'kind': 'belief_change', 'data': {'from': 'unknown', 'to': 'gameplay'}}))
+        self.assertIsNone(w.feed({'t_ns': 50_000_000, 'kind': 'intent', 'data': {'kind': 'hold', 'key': 's', 'ms': 280, 'tag': 'subgoal'}}))
+        sim.intents.clear()
+        act._backstep_rem_ms = 200.0
+        pause_belief = SimpleNamespace(state_class='pause', version=2)
+        pause_obs = Observation(clock(), 2, 'pause', 0.95, {})
+        self.assertIsNone(w.feed({'t_ns': 100_000_000, 'kind': 'belief_change', 'data': {'from': 'gameplay', 'to': 'pause'}}))
+        act.halt(TickContext(bb, {'belief': pause_belief, 'obs': pause_obs}, clock(), sim, lambda *a: None, {'card': card, 'subgoal_monitor': mon}))
+        self.assertFalse(any(i.kind == 'release' and i.key == 's' for i in sim.intents))
+        for it in sim.intents:
+            self.assertIsNone(w.feed({'t_ns': 100_000_000, 'kind': 'intent', 'data': {'kind': it.kind, 'key': it.key, 'ms': it.ms, 'tag': it.tag}}))
+
+        # Objective ID transition clears stale blacklists and turn_search_streak
+        mon.memory.mark_failed(45.0, clock())
+        mon._turn_search_streak = 3
+        mon.update(snap, clock(), bb, look_total=0)
+        snap2 = {'belief': belief, 'obs': obs, 'objective': {'id': 2, 'text': 'Connect to the van'}}
+        clock.advance(200)
+        mon.update(snap2, clock(), bb, look_total=0)
+        self.assertFalse(mon.memory.is_blocked(45.0, clock()))
+        self.assertEqual(mon._turn_search_streak, 0)
+
+
+class V5CombatStuckAndShowcaseTest(unittest.TestCase):
+    def test_ads_guard_passes_real_input_watchdog(self) -> None:
+        card = FakeCard(ads={'enabled': True, 'key': 'mouse_right', 'min_dist_m': 6.0,
+                             'release_dist_m': 4.2, 'align_deg': 16.0, 'turn_scale': 0.65, 'pitch_scale': 0.70})
+        # P0-2: lease_ms is capped to <=280ms and gamecard validation rejects >280ms
+        self.assertEqual(ads_clause({'ads': {'lease_ms': 999}})['lease_ms'], 280)
+        cp_path = Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json'
+        bad_card = json.loads(cp_path.read_text(encoding='utf-8'))
+        bad_card['mission']['combat']['ads']['lease_ms'] = 350
+        self.assertTrue(any('lease_ms' in e for e in validate_card(bad_card)))
+
+        rig = Rig(card)
+        watch = Watch()
+        def feed_ev(kind, data, t_ns):
+            err = watch.feed({'kind': kind, 'data': data, 't_ns': t_ns})
+            self.assertIsNone(err, f'Watchdog violation: {err}')
+
+        feed_ev('belief_change', {'from': 'unknown', 'to': 'gameplay'}, 0)
+        feed_ev('combat_start', {}, 10_000_000)
+        rig.observe(100, combat=True, enemy_seen=True, enemy_yaw=4.0, enemy_pitch=0.0, hp=180, weapon_class='pistol')
+        # No depth -> blind ADS refused
+        self.assertFalse(ads_engage(rig.make_ctx(), yaw_deg=4.0, aligned_ok=True))
+        # Stale view -> ADS refused
+        rig.bb.set('threat_dist_m', 12.0)
+        rig.bb.set('threat_dist_band', 'mid')
+        rig.bb.set('view', {'t_ns': rig.make_ctx().now_ns - 2_000_000_000})
+        self.assertFalse(ads_engage(rig.make_ctx(), yaw_deg=4.0, aligned_ok=True))
+        # Fresh view + top-level DepthPerception keys -> ADS engages cleanly
+        rig.bb.set('view', {'t_ns': rig.make_ctx().now_ns})
+        ctx = rig.make_ctx()
+        self.assertTrue(ads_engage(ctx, yaw_deg=4.0, aligned_ok=True))
+        self.assertTrue(ads_active(ctx))
+        self.assertEqual(ads_look_scale(ctx), (0.65, 0.70))
+        for it in rig.sent:
+            feed_ev('intent', {'kind': it.kind, 'key': it.key, 'ms': it.ms, 'tag': it.tag}, ctx.now_ns)
+        rig.sent.clear()
+
+        # Combat drops -> ads_guard releases IMMEDIATELY (100ms << 500ms watchdog limit!)
+        rig.observe(100, combat=False, enemy_seen=False, hp=180)
+        ctx2 = rig.make_ctx()
+        feed_ev('combat_end', {}, ctx2.now_ns)
+        self.assertIs(ads_guard(ctx2), Status.FAILURE)
+        self.assertFalse(ads_active(ctx2))
+        self.assertTrue(any(i.kind == 'release' and i.key == 'mouse_right' for i in rig.sent))
+        for it in rig.sent:
+            feed_ev('intent', {'kind': it.kind, 'key': it.key, 'ms': it.ms, 'tag': it.tag}, ctx2.now_ns)
+        feed_ev('session_end', {}, ctx2.now_ns + 100_000_000)
+
+        # P0-2: EngageEnemy.halt() releases mouse_right even when interrupted mid-combat
+        rig2 = Rig(card)
+        rig2.observe(100, combat=True, enemy_seen=True, enemy_yaw=4.0, enemy_pitch=0.0, hp=180, weapon_class='pistol')
+        rig2.bb.set('threat_dist_m', 12.0)
+        rig2.bb.set('threat_dist_band', 'mid')
+        rig2.bb.set('view', {'t_ns': rig2.make_ctx().now_ns})
+        eng = EngageEnemy()
+        eng.start(rig2.make_ctx())
+        eng.tick(rig2.make_ctx())
+        self.assertTrue(ads_active(rig2.make_ctx()))
+        rig2.sent.clear()
+        eng.halt(rig2.make_ctx())
+        self.assertFalse(ads_active(rig2.make_ctx()))
+        self.assertTrue(any(i.kind == 'release' and i.key == 'mouse_right' for i in rig2.sent))
+
+    def test_visual_aim_tier3_is_strictly_aim_only_and_tactical_reload_and_recoil_ema(self) -> None:
+        # Tier-3 visual aim bridges dropped HUD marker without EVER firing (using real bb['combat_seen_ns'])
+        card = FakeCard(align_deg=5, max_pitch_deg=3.0, keep_pitch_in_combat=True, pitch_scale=1.0,
+                        visual_aim={'enabled': True, 'min_prob': 0.72, 'streak': 2, 'max_age_ms': 500, 'bridge_ms': 1500})
+        rig = Rig(card)
+        rig.observe(100, combat=True, enemy_seen=False, enemy_chevron=False, hp=150)
+        rig.bb.set('combat_seen_ns', rig.make_ctx().now_ns - 300_000_000)
+        rig.bb.set('visual_aim', {'t_ns': rig.make_ctx().now_ns, 'frame_id': 1, 'prob': 0.85, 'yaw_deg': 14.0, 'pitch_deg': 10.0})
+        self.assertFalse(visual_aim_ready(rig.make_ctx()))  # streak 1 < 2
+        rig.observe(100, combat=True, enemy_seen=False, enemy_chevron=False, hp=150)
+        rig.bb.set('visual_aim', {'t_ns': rig.make_ctx().now_ns, 'frame_id': 2, 'prob': 0.85, 'yaw_deg': 14.0, 'pitch_deg': 10.0})
+        self.assertTrue(visual_aim_ready(rig.make_ctx()))
+        rig.sent.clear()
+        self.assertIs(track_visual_aim(rig.make_ctx()), Status.SUCCESS)
+        self.assertTrue(any(i.kind == 'move' and i.dx > 0 for i in rig.sent))
+        self.assertFalse(any(i.key == 'mouse_left' for i in rig.sent))  # NEVER fires!
+        # P1-2: pitch clamped to max_pitch_deg (3.0 deg * 10 units/deg = 30) & duplicate frame_id rejected
+        self.assertLessEqual(sum(abs(i.dy) for i in rig.sent if i.kind == 'move'), 30)
+        self.assertFalse(visual_aim_ready(rig.make_ctx()))  # duplicate frame_id 2 blocked
+        rig.observe(100, combat=True, enemy_seen=False, enemy_chevron=False, hp=150)  # only 100ms < 180ms settle guard
+        rig.bb.set('visual_aim', {'t_ns': rig.make_ctx().now_ns, 'frame_id': 3, 'prob': 0.85, 'yaw_deg': 14.0, 'pitch_deg': 0.0})
+        self.assertFalse(visual_aim_ready(rig.make_ctx()))
+
+        # Tactical reload reads mission.combat.tactical_reload (leaving weapon.reload exact 4 keys!)
+        rcard = FakeCard(tactical_reload={'frac': 0.35, 'idle_ms': 1500})
+        rcard._mission['weapon'] = {'reload': {'key': 'r', 'gap_ms': 3000, 'tap_ms': 80, 'mag_max': 0}}
+        rr = Rig(rcard)
+        rr.observe(100, combat=False, hp=150, ammo_mag=20, ammo_reserve=100)
+        rr.bb.set('ammo_confirmed', {'mag': 20, 'reserve': 100, 't_ns': rr.make_ctx().now_ns})
+        self.assertFalse(reload_ready(rr.make_ctx()))  # full mag, records peak=20
+        rr.observe(2000, combat=False, hp=150, ammo_mag=6, ammo_reserve=100)
+        rr.bb.set('ammo_confirmed', {'mag': 6, 'reserve': 100, 't_ns': rr.make_ctx().now_ns})
+        self.assertTrue(reload_ready(rr.make_ctx()))  # 6 <= 7 (35% of 20) out of combat!
+        # In-combat tactical reload requires top-level bb['at_cover'] = True
+        rr.observe(200, combat=True, hp=150, ammo_mag=6, ammo_reserve=100, reticle_state='white')
+        rr.bb.set('ammo_confirmed', {'mag': 6, 'reserve': 100, 't_ns': rr.make_ctx().now_ns})
+        rr.bb.set('at_cover', False)
+        self.assertFalse(reload_ready(rr.make_ctx()))
+        rr.bb.set('at_cover', True)
+        self.assertTrue(reload_ready(rr.make_ctx()))
+
+        # fire_hold_guard uses per-slot combat_recoil_ema when populated (100ms * 16 deg/s * 10 units/deg = 16)
+        hr = HoldRig(hold_card({'ms': 270, 'gap_ms': 150, 'recoil_deg_per_s': 6.0}, pitch_scale=1.0))
+        hr.bb.set('combat_weapon', {'slot': '2'})
+        hr.bb.set('combat_recoil_ema', {'2': 16.0})
+        hr.start_reticle()
+        hr.advance(100)
+        hr.see(0, enemy_seen=False)
+        hr.sent.clear()
+        fire_hold_guard(hr.make_ctx())
+        dy_high = sum(i.dy for i in hr.sent if i.kind == 'move')
+        self.assertEqual(dy_high, 16)
+
+        # P1-3: Bidirectional online recoil EMA updates only on fire_hold burst & decreases on negative kick
+        ecard = hold_card({'ms': 270, 'gap_ms': 150, 'recoil_deg_per_s': 8.0}, pitch_scale=1.0, keep_pitch_in_combat=True)
+        er = Rig(ecard)
+        er.observe(100, combat=True, enemy_seen=True, enemy_yaw=0.0, enemy_pitch=0.0, hp=150)
+        eng = EngageEnemy()
+        eng.start(er.make_ctx())
+        er.bb.set('combat_weapon', {'slot': '1'})
+        er.bb.set('combat_recoil_ema', {'1': 10.0})
+        t0 = er.make_ctx().now_ns
+        eng._prev_target_obs = (t0, 0.0, 0.0, 0, t0, 0)
+        er.observe(150, combat=True, enemy_seen=True, enemy_yaw=0.0, enemy_pitch=-4.0, hp=150)
+        er.bb.set('combat_fire_ns', er.make_ctx().now_ns - 50_000_000)
+        # Without fire_hold burst -> unchanged
+        eng._credit_recoil(er.make_ctx(), 0.0, -4.0)
+        self.assertEqual(er.bb.get('combat_recoil_ema')['1'], 10.0)
+        # With fire_hold burst & negative kick (-4 deg overcompensation) -> EMA decreases!
+        eng._prev_target_obs = (t0, 0.0, 0.0, 0, t0, 0)
+        er.bb.set('fire_hold', {'active': True, 'ms': 180})
+        eng._credit_recoil(er.make_ctx(), 0.0, -4.0)
+        self.assertLess(er.bb.get('combat_recoil_ema')['1'], 10.0)
+        self.assertGreaterEqual(er.bb.get('combat_recoil_ema')['1'], 4.0)  # >= 0.5x base (8.0)
+
+    def test_stuck_head_naturalness_score_distiller_and_video_overlay(self) -> None:
+        stk = TemporalStuckHead(net=make_stuck_module())
+        with tempfile.TemporaryDirectory() as td:
+            p = stk.save(Path(td) / 'stk.pt')
+            stk2 = TemporalStuckHead.load(p)
+        tracker = StuckWindowTracker(stk2)
+        for i in range(12):
+            pred = tracker.push(encode_step(move_key=True, fwd_key=True, motion=0.001), i * 100_000_000)
+        assert pred is not None
+        self.assertTrue(0.0 <= pred.p_stuck_physical <= 1.0)
+
+        # Naturalness scorecard penalizes giant snaps & long stationary scan vs smooth run
+        smooth_evs = [
+            {'t_ns': 0, 'kind': 'belief_change', 'data': {'to': 'gameplay'}},
+            {'t_ns': 100_000_000, 'kind': 'intent', 'data': {'kind': 'hold', 'key': 'w'}},
+            {'t_ns': 200_000_000, 'kind': 'intent', 'data': {'kind': 'move', 'dx': 190}},
+            {'t_ns': 300_000_000, 'kind': 'intent', 'data': {'kind': 'move', 'dx': 190}},
+            {'t_ns': 400_000_000, 'kind': 'intent', 'data': {'kind': 'move', 'dx': 190}},
+            {'t_ns': 500_000_000, 'kind': 'intent', 'data': {'kind': 'move', 'dx': 190}},
+            {'t_ns': 600_000_000, 'kind': 'intent', 'data': {'kind': 'move', 'dx': 190}},
+            {'t_ns': 5_000_000_000, 'kind': 'intent', 'data': {'kind': 'release', 'key': 'w'}},
+        ]
+        choppy_evs = [
+            {'t_ns': 0, 'kind': 'belief_change', 'data': {'to': 'gameplay'}},
+            {'t_ns': 100_000_000, 'kind': 'subgoal_start', 'data': {'kind': 'turn_search', 'source': 'vlm'}},
+            {'t_ns': 200_000_000, 'kind': 'intent', 'data': {'kind': 'move', 'dx': 700}},
+            {'t_ns': 300_000_000, 'kind': 'intent', 'data': {'kind': 'move', 'dx': 700}},
+            {'t_ns': 400_000_000, 'kind': 'intent', 'data': {'kind': 'move', 'dx': 700}},
+            {'t_ns': 500_000_000, 'kind': 'intent', 'data': {'kind': 'move', 'dx': 700}},
+            {'t_ns': 600_000_000, 'kind': 'intent', 'data': {'kind': 'move', 'dx': 700}},
+            {'t_ns': 5_000_000_000, 'kind': 'subgoal_end', 'data': {'result': 'superseded'}},
+        ]
+        self.assertGreater(score_events(smooth_evs)['total'], score_events(choppy_evs)['total'] + 30.0)
+
+        # P1-8: splitting a 700-unit snap inside the same 50ms bucket MUST NOT game snap_ge30_ratio
+        split_evs = [
+            {'t_ns': 0, 'kind': 'belief_change', 'data': {'to': 'gameplay'}},
+            {'t_ns': 100_000_000, 'kind': 'intent', 'data': {'kind': 'move', 'dx': 175}},
+            {'t_ns': 105_000_000, 'kind': 'intent', 'data': {'kind': 'move', 'dx': 175}},
+            {'t_ns': 110_000_000, 'kind': 'intent', 'data': {'kind': 'move', 'dx': 175}},
+            {'t_ns': 115_000_000, 'kind': 'intent', 'data': {'kind': 'move', 'dx': 175}},
+            {'t_ns': 200_000_000, 'kind': 'objective_start', 'data': {'id': 2}},
+            {'t_ns': 300_000_000, 'kind': 'slm_request', 'data': {'id': 1}},
+            {'t_ns': 400_000_000, 'kind': 'slm_timeout', 'data': {'id': 1}},
+            {'t_ns': 2_000_000_000, 'kind': 'session_end', 'data': {'reason': 'done'}},
+        ]
+        split_sc = score_events(split_evs)
+        self.assertEqual(split_sc['raw']['snap_ge30_ratio'], 1.0)
+        self.assertGreaterEqual(split_sc['raw']['quest_changes'], 1)
+        self.assertLessEqual(split_sc['raw']['stationary_vlm_wait_s'], 0.2)
+
+        # P0-1: All 9 v5 event kinds validate cleanly through real TimelineBus (invalid == 0)
+        v5_kinds = (
+            'affordance_hint', 'headroom_backstep', 'mission_phase',
+            'vision_bus_ready', 'visual_aim_track', 'ads_start',
+            'ads_end', 'prompt_locked_skip', 'stuck_v5_alert',
+        )
+        t_val = [100]
+        def _tclk():
+            t_val[0] += 10
+            return t_val[0]
+        bus = TimelineBus(session='v5_test', clock=_tclk)
+        sub = bus.subscribe('v5_test')
+        for k in v5_kinds:
+            self.assertIsNone(validate_event(make_event(1, 'bt', k, 'v5_test', {})))
+            bus.emit('bt', k, {})
+        self.assertEqual(bus.invalid, 0)
+        self.assertEqual([ev['kind'] for ev in sub.drain()], list(v5_kinds))
+
+        # Holdout sessions are NEVER mined by distiller
+        self.assertEqual(mine_verified_session_samples(Path('sqa-hub-mission_v4-20261208-053804')), [])
+
+        # Video overlay renders bottom 16-column affordance bar + ADS/VIS/SG badges cleanly
+        hud = _HudState()
+        hud.apply({'kind': 'subgoal_start', 'data': {'kind': 'parkour_climb', 'source': 'affordance'}})
+        hud.apply({'kind': 'ads_start', 'data': {}})
+        hud.apply({'kind': 'visual_aim_track', 'data': {'prob': 0.88, 'yaw': -6.0}})
+        hud.apply({'kind': 'affordance_hint', 'data': {
+            'walk': [0.8] * 8 + [0.1] * 8, 'climb': [0.1] * 8 + [0.9] * 8,
+            'trap': [0.05] * 16, 'head': [0.05] * 16,
+        }})
+        frame = np.zeros((360, 640, 3), dtype=np.uint8)
+        rendered = _draw_overlay(frame, 'cp2077_v5', 12.3, hud)
+        self.assertEqual(rendered.shape, frame.shape)
+        self.assertGreater(int(rendered[-5:, :, :].sum()), 0)
+
+        # Real cyberpunk2077/gamecard.json validates cleanly with all v5 keys
+        cp_path = Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json'
+        self.assertEqual(validate_card(json.loads(cp_path.read_text(encoding='utf-8'))), [])
+
+
+if __name__ == '__main__':
+    unittest.main()

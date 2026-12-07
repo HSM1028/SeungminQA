@@ -747,6 +747,7 @@ def run_session(opt: SessionOptions) -> dict:
         'recorder': recorder.stats() if recorder is not None else None,
         'incidents': bundles,
         'metrics': continuity.summarize(events),
+        'naturalness': _naturalness_summary(events, card),
         'perf': perf_report(events),
         'prior': _prior_summary(opt, agent, saved),
         'incident_stats': pipeline.stats(),           # R0의 탐지기 가동 표가 읽는다(받은 사건 수, 판정 수, 후보, 억제, 오류)
@@ -757,6 +758,16 @@ def run_session(opt: SessionOptions) -> dict:
     summary['r0'] = _render_r0(out, notes)
     _write_summary(out, summary)
     return summary
+
+
+def _naturalness_summary(events: list, card: Any) -> dict:
+    try:
+        from agent.metrics.naturalness_score import score_events
+        look = (card.control('look') if card is not None and callable(getattr(card, 'control', None)) else None) or {}
+        upd = float(look.get('units_per_degree') or 18.95)
+        return score_events(events, units_per_degree=upd)
+    except Exception as ex:
+        return {'error': f'{type(ex).__name__}: {ex}'}
 
 
 def _write_summary(out: Path, summary: dict) -> None:

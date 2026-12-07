@@ -166,6 +166,22 @@ def _apply_hold_recoil(ctx, state: dict) -> None:
     rate = recoil_deg_per_s(combat)
     if rate <= 0.0 or _input_rest(ctx) or not _frame_fresh(ctx):
         return
+    # v5.5: Apply online per-slot recoil EMA learned from residual _credit_recoil observations when present.
+    bb = getattr(ctx, 'bb', None)
+    if bb is not None:
+        ema_map = bb.get('combat_recoil_ema')
+        if isinstance(ema_map, dict):
+            wstate = bb.get('combat_weapon')
+            mstate = bb.get('combat_weapon_melee')
+            slot_src = wstate if isinstance(wstate, dict) else (mstate if isinstance(mstate, dict) else {})
+            if isinstance(wstate, dict) and isinstance(mstate, dict):
+                wl = wstate.get('last_ns') or -1
+                ml = mstate.get('last_ns') or -1
+                slot_src = mstate if ml > wl else wstate
+            slot = str(slot_src.get('slot', '1'))
+            ema_val = ema_map.get(slot)
+            if _finite(ema_val) and 2.5 <= float(ema_val) <= 20.0:
+                rate = float(ema_val)
     last_ns = state.get('recoil_ns', state.get('t0_ns'))
     if not _finite(last_ns):
         return
@@ -183,7 +199,11 @@ def _apply_hold_recoil(ctx, state: dict) -> None:
 
 
 def fire_hold_guard(ctx) -> Status:
-    """누르는 중이면 놓을 이유를 보고 놓거나, 아니면 bb.combat_fire_ns를 지금으로 둔다. 늘 FAILURE(곁가지)."""
+    """누르는 중이면 놓을 이유를 보고 놓거나, 아니면 bb.combat_fire_ns를 지금으로 둔다. 늘 FAILURE(곁가지).
+    opt-in ADS(mouse_right)가 켜져 있으면 매 틱 해제 가드도 함께 실행해 BT 가지 순서를 보존한다."""
+    from agent.runtime.mission_ads import ads_active, ads_guard
+    if ads_active(ctx):
+        ads_guard(ctx)
     if not pressing(ctx):
         return FAILURE
     state = _state(ctx)

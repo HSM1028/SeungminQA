@@ -98,9 +98,23 @@ def _reload_spec(ctx) -> Optional[dict]:
     if not isinstance(clause, dict):
         return None
     mag_max = clause.get('mag_max', DEFAULT_MAG_MAX)
+    tac_raw = clause.get('tactical_frac')
+    tac_idle = _pos(clause, 'tactical_idle_ms', 1500.0)
+    # Also read opt-in mission.combat.tactical_reload so mission.weapon.reload keeps its exact 4-key contract
+    if tac_raw is None:
+        card = ctx.services.get('card') if isinstance(getattr(ctx, 'services', None), dict) else None
+        mission = card.mission() if (card is not None and callable(getattr(card, 'mission', None))) else None
+        csec = mission.get('combat') if isinstance(mission, dict) else None
+        tsec = csec.get('tactical_reload') if isinstance(csec, dict) else None
+        if isinstance(tsec, dict):
+            tac_raw = tsec.get('frac')
+            tac_idle = _pos(tsec, 'idle_ms', tac_idle)
+    tac_frac = float(tac_raw) if _finite(tac_raw) and 0.0 < float(tac_raw) <= 0.8 else 0.0
     return {'key': RELOAD_KEY, 'gap_ms': _pos(clause, 'gap_ms', DEFAULT_RELOAD_GAP_MS),
             'tap_ms': int(_pos(clause, 'tap_ms', DEFAULT_TAP_MS)),
-            'mag_max': mag_max if _finite(mag_max) and mag_max >= 0 else DEFAULT_MAG_MAX}
+            'mag_max': mag_max if _finite(mag_max) and mag_max >= 0 else DEFAULT_MAG_MAX,
+            'tactical_frac': tac_frac,
+            'tactical_idle_ms': tac_idle}
 
 
 def _episode(ctx) -> Optional[int]:
@@ -290,12 +304,43 @@ def reload_ready(ctx) -> bool:
     if spec is None or not _in_gameplay(ctx) or _hp_dead(ctx) or not _frame_fresh(ctx):
         return False
     conf = _confirmed(ctx)
-    if conf is None or conf['mag'] > spec['mag_max'] or conf['reserve'] <= 0:
+    if conf is None or conf['reserve'] <= 0:
+        return False
+    signals = _signals(ctx)
+    # Track highest observed magazine size per weapon slot for opt-in tactical reloads (v5.5)
+    need_reload = conf['mag'] <= spec['mag_max']
+    if not need_reload and spec['tactical_frac'] > 0.0 and conf['mag'] > 0:
+        wstate = ctx.bb.get('combat_weapon')
+        mstate = ctx.bb.get(MELEE_BB_KEY)
+        slot_src = wstate if isinstance(wstate, dict) else (mstate if isinstance(mstate, dict) else {})
+        if isinstance(wstate, dict) and isinstance(mstate, dict):
+            slot_src = mstate if (mstate.get('last_ns') or -1) > (wstate.get('last_ns') or -1) else wstate
+        slot = str(slot_src.get('slot', '1'))
+        ep = _episode(ctx)
+        peaks_box = ctx.bb.get('weapon_mag_peaks')
+        if not isinstance(peaks_box, dict) or peaks_box.get('_ep') != ep:
+            peaks: dict[str, Any] = {'_ep': ep}
+        else:
+            peaks = dict(peaks_box)
+        prev_peak = int(peaks.get(slot, 0) or 0)
+        cur_mag = int(conf['mag'])
+        if cur_mag > prev_peak:
+            peaks[slot] = cur_mag
+            ctx.bb.set('weapon_mag_peaks', peaks)
+            prev_peak = cur_mag
+        if prev_peak >= 4 and cur_mag <= max(2, int(prev_peak * spec['tactical_frac'])):
+            in_combat = signals.get('combat') is True
+            snap = ctx.snap if isinstance(ctx.snap, dict) else {}
+            at_cover = (snap.get('at_cover') is True) or (ctx.bb.get('at_cover') is True)
+            last_fire = ctx.bb.get('combat_fire_ns')
+            idle_ok = (not _finite(last_fire)) or ((ctx.now_ns - float(last_fire)) / 1e6 >= spec['tactical_idle_ms'])
+            if (not in_combat and idle_ok) or (in_combat and at_cover and signals.get('reticle_state') != 'red' and idle_ok):
+                need_reload = True
+    if not need_reload:
         return False
     until = ctx.bb.get('ammo_reload_until_ns')
     if _finite(until) and ctx.now_ns < until:
         return False
-    signals = _signals(ctx)
     if signals.get('ammo_mag') != conf['mag'] or signals.get('ammo_reserve') != conf['reserve']:
         return False
     last = ctx.bb.get('ammo_reload')

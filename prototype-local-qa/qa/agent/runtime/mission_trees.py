@@ -100,8 +100,10 @@ def mission_library(card, subgoal: Optional[bool] = None) -> dict[str, dict]:
     branches = []
     weapon = _weapon_branches(spec)
     combat = spec.get('combat')
-    if isinstance(combat, dict) and isinstance(combat.get('fire_hold'), dict):   # 발사 누름 감시(U10): 어느 가지보다 앞, 늘 FAILURE
+    if isinstance(combat, dict) and isinstance(combat.get('fire_hold'), dict):   # 발사 누름 감시(U10) + ADS 해제 가드 동시 실행
         branches.append(guard('mission_fire_hold', cond('fire_hold_enabled'), act('fire_hold_guard')))
+    elif subgoal is True and isinstance(combat, dict) and isinstance(combat.get('ads'), dict) and combat['ads'].get('enabled') is not False:
+        branches.append(guard('mission_ads_guard', cond('ads_enabled'), act('ads_guard')))
     if 'stealth' in spec:                                     # tap_crouch는 늘 FAILURE라 뒤 가지(경로 따라가기)를 끊지 않는다
         branches.append(guard('mission_crouch', cond('crouch_due'), act('tap_crouch')))
     if 'combat' not in spec:                                  # 재장전은 전투 신호가 필요 없다: 전투 가지가 없어도 웅크리기 뒤에서 돈다
@@ -131,6 +133,9 @@ def mission_library(card, subgoal: Optional[bool] = None) -> dict[str, dict]:
                                   timeout(engage_ms + 500, act('engage_chevron'))))
         if spec['combat'].get('reticle_red') is not None:        # 해골·갈매기표 없이 조준선 빨강만으로 쏜다(U5c, 청록이면 조건이 거짓)
             branches.append(guard('mission_reticle_red', cond('reticle_red_ready'), act('fire_reticle_red')))
+        if subgoal is True and isinstance(spec['combat'].get('visual_aim'), dict) and spec['combat']['visual_aim'].get('enabled') is not False:
+            # v5.4 Tier-3 보조 시각 추적(aim-only, 발사 금지): QA_SUBGOAL 모드에서 HUD 마커 소실 직후 조준 연속성 유지
+            branches.append(guard('mission_visual_aim', cond('visual_aim_ready'), act('track_visual_aim')))
         if spec['combat'].get('hit_turn') is not None:           # 맞은 쪽으로 돌고(U4b) 돈 뒤 잠깐 선다: 교전·빨강 발사 뒤, 나머지 전투 가지 앞
             branches.append(guard('mission_hit_turn', cond('hit_turn_ready'), act('turn_to_hit')))
             branches.append(guard('mission_hit_hold', cond('hit_turn_holding'), act('noop')))

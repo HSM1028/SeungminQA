@@ -144,7 +144,8 @@ from typing import Any, Optional
 from agent.bt.registry import Registry
 from agent.contracts import MAX_MOVE, MOUSE_KEYS, Intent, Status, resolve
 from agent.runtime.leaves import _send_look, look_units
-from agent.runtime.mission_firehold import (fire_hold_clause, note_tap, pressing, register_firehold_leaves, release_hold,
+from agent.runtime.mission_firehold import (fire_hold_clause, note_tap, pressing, recoil_deg_per_s,
+                                             register_firehold_leaves, release_hold,
                                             since_end_ms, start_hold)
 from agent.runtime.mission_gate import fire_block
 from agent.runtime.mission_steer import LOOK_SETTLE_MS
@@ -1065,6 +1066,32 @@ class EngageEnemy:
                     if applied > 0.0:
                         self._pitch_deg = new_deg
                         self._pitch_units -= int(round(applied * per_unit))
+                # v5.5: Bidirectional online per-slot recoil EMA (only after fire_hold bursts, bounded [0.5x, 1.5x] base)
+                if bb is not None and dt_ms >= 80.0 and -8.0 <= kick_deg <= RECOIL_KICK_MAX_DEG and abs(kick_deg) >= RECOIL_KICK_MIN_DEG:
+                    fh_st = bb.get('fire_hold')
+                    fh_end = fh_st.get('end_ns') if isinstance(fh_st, dict) else None
+                    from_burst = isinstance(fh_st, dict) and (
+                        fh_st.get('active') is True
+                        or (_finite(fh_end) and 0.0 <= (ctx.now_ns - float(fh_end)) / 1e6 <= RECOIL_OBS_MAX_MS and fh_st.get('ms', 0) >= 100)
+                    )
+                    base_rate = recoil_deg_per_s(
+                        (ctx.services.get('card').mission() or {}).get('combat')
+                        if ctx.services.get('card') is not None else None
+                    )
+                    if from_burst and base_rate > 0.0:
+                        wstate = bb.get('combat_weapon')
+                        mstate = bb.get('combat_weapon_melee')
+                        slot_src = wstate if isinstance(wstate, dict) else (mstate if isinstance(mstate, dict) else {})
+                        if isinstance(wstate, dict) and isinstance(mstate, dict):
+                            slot_src = mstate if (mstate.get('last_ns') or -1) > (wstate.get('last_ns') or -1) else wstate
+                        slot = str(slot_src.get('slot', '1'))
+                        lo_r = max(2.5, base_rate * 0.5)
+                        hi_r = min(18.0, base_rate * 1.5)
+                        ema_map = dict(bb.get('combat_recoil_ema') or {})
+                        prev_rate = float(ema_map.get(slot, base_rate))
+                        obs_rate = max(lo_r, min(hi_r, prev_rate + kick_deg * 0.35))
+                        ema_map[slot] = round(0.75 * prev_rate + 0.25 * obs_rate, 2)
+                        bb.set('combat_recoil_ema', ema_map)
         self._prev_target_obs = (ctx.now_ns, yaw, pitch, self._pitch_units, cur_fire, cur_dx)
 
     def _judge(self, ctx, signals) -> bool:
@@ -1091,6 +1118,9 @@ class EngageEnemy:
         self._publish(ctx, '')
         self._last_aligned = abs(yaw) <= cfg['align_deg'] and abs(pitch) <= cfg['align_deg']
         self._last_fine = abs(yaw) <= _fine_deg(cfg) and abs(pitch) <= _fine_deg(cfg)
+        # v5.5: Opt-in ADS (mouse_right) engage for steady mid/far ranged locks (auto-released by ads_guard)
+        from agent.runtime.mission_ads import ads_engage
+        ads_engage(ctx, yaw_deg=yaw, aligned_ok=(abs(yaw) <= max(cfg['align_deg'] * 3.0, 16.0)))
         if not self._last_aligned:
             return self._turn(ctx, yaw, pitch)
         if state == 'cyan' or (state != 'red' and _cyan_held(ctx)):   # 표적이 조준선 근처일 때 본 청록만 잠근다(먼 표적으로 돌기 전 배경 청록은 표적과 무관): 잎이 낸 회전으로는 안 풀린다
@@ -1155,9 +1185,11 @@ class EngageEnemy:
         """시점을 한 번 돌린다. 입력이 거절되면 False. 실제로 move를 보냈는지는 self._turn_sent에 둔다."""
         self._turn_sent = False
         cfg, card = self._cfg, ctx.services['card']
+        from agent.runtime.mission_ads import ads_look_scale
+        t_scale, p_scale = ads_look_scale(ctx)
         limit = cfg['max_pitch_deg']
-        target = max(-limit, min(limit, self._pitch_deg + pitch * cfg['turn_gain']))
-        dx = look_units(card, yaw * cfg['turn_gain'])
+        target = max(-limit, min(limit, self._pitch_deg + pitch * cfg['turn_gain'] * p_scale))
+        dx = look_units(card, yaw * cfg['turn_gain'] * t_scale)
         dy = int(round(look_units(card, target - self._pitch_deg) * cfg['pitch_scale']))
         dy = max(-MAX_MOVE, min(MAX_MOVE, dy))
         if _input_rest(ctx):                               # 입력 거절이 이어지면 세로 조준은 쉰다(U8c)
@@ -1200,6 +1232,9 @@ class EngageEnemy:
             ctx.bb.set('combat_pitch_owner', None)
         if not superseded and release_hold(ctx, 'engage_end'):  # 누르는 중이면 여기서 놓는다(U10)
             self._pressed = False
+        if not superseded:
+            from agent.runtime.mission_ads import ads_release
+            ads_release(ctx, reason)
         if self._pressed and not superseded:
             ctx.actuator.send(Intent('release', key=cfg['fire_key'], tag='fire'))
         self._pressed = False
@@ -1316,6 +1351,142 @@ class EngageChevron(EngageEnemy):
             'reticle': signals.get('reticle_state') if isinstance(signals.get('reticle_state'), str) else 'none'})
 
 
+def _visual_aim_spec(ctx) -> Optional[dict]:
+    card = ctx.services.get('card') if isinstance(getattr(ctx, 'services', None), dict) else None
+    mission = card.mission() if (card is not None and callable(getattr(card, 'mission', None))) else None
+    combat = mission.get('combat') if isinstance(mission, dict) else None
+    raw = combat.get('visual_aim') if isinstance(combat, dict) else None
+    if not isinstance(raw, dict) or raw.get('enabled') is False:
+        return None
+    return {
+        'min_prob': float(_pos(raw, 'min_prob', 0.72)),
+        'streak': max(1, int(_pos(raw, 'streak', 2))),
+        'max_age_ms': float(_pos(raw, 'max_age_ms', 500.0)),
+        'bridge_ms': float(_pos(raw, 'bridge_ms', 1500.0)),
+        'max_yaw_deg': float(_pos(raw, 'max_yaw_deg', 48.0)),
+        'gain': max(0.1, min(1.0, float(_pos(raw, 'gain', 0.55)))),
+    }
+
+
+def visual_aim_ready(ctx) -> bool:
+    """v5.4 Tier-3 aim-only bridge: track visual_enemy_aim_v38 when HUD markers briefly drop in combat.
+
+    NEVER fires a shot; firing stays gated on live red reticle (fire_reticle_red / fire_hold).
+    """
+    spec = _visual_aim_spec(ctx)
+    cfg = _config(ctx)
+    if spec is None or cfg is None or not _can_steer(ctx) or _hp_dead(ctx) or _ammo_empty(ctx):
+        return False
+    signals = _signals(ctx)
+    if signals.get('combat') is not True or signals.get('in_vehicle') is True:
+        return False
+    if signals.get('enemy_seen') is True or signals.get('enemy_chevron') is True:
+        return False
+    from agent.runtime.mission_weapon import weapon_switch_settling
+    if weapon_switch_settling(ctx):
+        return False
+    bb = getattr(ctx, 'bb', None)
+    if bb is None:
+        return False
+    # Only bridge right after verified enemy/fire/hit evidence (check real bb keys!)
+    recent_ok = False
+    eng = _state(ctx)
+    ts_cands = [
+        bb.get('combat_seen_ns'), bb.get('combat_target_ns'),
+        bb.get('combat_fire_ns'), bb.get('hit_ns'), bb.get('aim_good_ns'),
+        eng.get('last_seen_ns'), eng.get('chevron_seen_ns'),
+    ]
+    for ts in ts_cands:
+        if _finite(ts) and 0.0 <= (ctx.now_ns - float(ts)) / 1e6 <= spec['bridge_ms']:
+            recent_ok = True
+            break
+    if not recent_ok:
+        bb.set('_vis_aim_track', {'fid': None, 'n': 0})
+        return False
+    va = ctx.snap.get('visual_aim') if isinstance(ctx.snap, dict) else None
+    if not isinstance(va, dict):
+        va = bb.get('visual_aim')
+    if not isinstance(va, dict):
+        return False
+    vt = va.get('t_ns')
+    if not _finite(vt) or (ctx.now_ns - float(vt)) / 1e6 > spec['max_age_ms']:
+        return False
+    fid = va.get('frame_id')
+    # Prevent multi-tick spinning on the exact same 8 Hz visual_aim frame or before look settles
+    if fid is not None and bb.get('_vis_aim_last_fid') == fid:
+        return False
+    last_ns = bb.get('_vis_aim_last_ns')
+    if _finite(last_ns) and 0.0 <= (ctx.now_ns - float(last_ns)) / 1e6 < 180.0:
+        return False
+    prob = va.get('prob')
+    yaw = va.get('yaw_deg')
+    if not (_finite(prob) and _finite(yaw)) or float(prob) < spec['min_prob']:
+        bb.set('_vis_aim_track', {'fid': fid, 'n': 0})
+        return False
+    tr = bb.get('_vis_aim_track')
+    if isinstance(tr, dict) and tr.get('fid') == fid:
+        n = int(tr.get('n', 1))
+    else:
+        n = (int(tr.get('n', 0)) + 1) if isinstance(tr, dict) else 1
+        bb.set('_vis_aim_track', {'fid': fid, 'n': n})
+    if n < spec['streak']:
+        return False
+    return cfg['align_deg'] * 0.8 <= abs(float(yaw)) <= spec['max_yaw_deg']
+
+
+def track_visual_aim(ctx) -> Status:
+    """Instant aim-only tracking step toward Tier-3 visual enemy prediction (zero firing).
+
+    Deduplicated per ``frame_id`` with a 180 ms settle guard, clamped to ``max_pitch_deg``,
+    and recorded via ``_note_pitch`` so rejected vertical moves are refunded accurately.
+    """
+    spec = _visual_aim_spec(ctx)
+    cfg = _config(ctx)
+    if spec is None or cfg is None or not visual_aim_ready(ctx):
+        return FAILURE
+    bb = ctx.bb
+    va = (ctx.snap.get('visual_aim') if isinstance(ctx.snap, dict) else None) or bb.get('visual_aim')
+    if not isinstance(va, dict):
+        return FAILURE
+    yaw = float(va.get('yaw_deg', 0.0))
+    pitch = float(va.get('pitch_deg', 0.0)) if _finite(va.get('pitch_deg')) else 0.0
+    card = ctx.services['card']
+    dx = look_units(card, yaw * spec['gain'])
+    st = dict(_state(ctx))
+    per_unit = look_units(card, 1.0) * cfg['pitch_scale']
+    cur_units = int(st.get('combat_pitch_units') or 0) if cfg['keep_pitch_in_combat'] else int(st.get('pitch_pending_units') or 0)
+    max_units = int(round(abs(per_unit) * cfg['max_pitch_deg'])) if abs(per_unit) > 1e-6 else 0
+    dp_deg = max(-4.0, min(4.0, pitch * 0.35))
+    raw_dy = 0 if _input_rest(ctx) else int(round(look_units(card, dp_deg) * cfg['pitch_scale']))
+    if max_units > 0:
+        clamped_total = max(-max_units, min(max_units, cur_units + raw_dy))
+        dy = clamped_total - cur_units
+    else:
+        dy = 0
+    dy = max(-MAX_MOVE, min(MAX_MOVE, dy))
+    if dx == 0 and dy == 0:
+        return FAILURE
+    if not _send_look(ctx, dx, dy):
+        return FAILURE
+    bb.set('_vis_aim_last_fid', va.get('frame_id'))
+    bb.set('_vis_aim_last_ns', ctx.now_ns)
+    if dy != 0:
+        _note_pitch(ctx, dy)
+        if cfg['keep_pitch_in_combat']:
+            st['combat_pitch_units'] = cur_units + dy
+        else:
+            st['pitch_pending_units'] = cur_units + dy
+        bb.set('combat_engage', st)
+    ctx.emit('bt', 'visual_aim_track', {
+        'prob': round(float(va.get('prob', 0.0)), 3),
+        'yaw': round(yaw, 1),
+        'pitch': round(pitch, 1),
+        'dx': dx,
+        'dy': dy,
+    })
+    return SUCCESS
+
+
 def register_combat_leaves(registry: Registry) -> None:
     registry.register_condition('enemy_engageable', enemy_engageable)
     registry.register_action('engage_enemy', EngageEnemy)
@@ -1327,6 +1498,11 @@ def register_combat_leaves(registry: Registry) -> None:
     registry.register_action('turn_to_cover', turn_to_cover, instant=True)
     registry.register_condition('reticle_red_ready', reticle_red_ready)
     registry.register_action('fire_reticle_red', fire_reticle_red, instant=True)
+    registry.register_condition('visual_aim_ready', visual_aim_ready)
+    registry.register_action('track_visual_aim', track_visual_aim, instant=True)
+    from agent.runtime.mission_ads import ads_enabled, ads_guard
+    registry.register_condition('ads_enabled', ads_enabled)
+    registry.register_action('ads_guard', ads_guard, instant=True)
     register_firehold_leaves(registry)
     from agent.runtime.mission_retreat import register_retreat_leaves     # mission_retreat이 이 모듈을 가져오므로 늦게 가져온다
     register_retreat_leaves(registry)

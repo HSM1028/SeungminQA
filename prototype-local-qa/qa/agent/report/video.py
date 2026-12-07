@@ -99,6 +99,11 @@ class _HudState:
         self.bumps: int = 0
         self.servo_active: bool = False
         self.servo_status: str = 'OFF'
+        self.subgoal_label: str = '-'
+        self.ads_on: bool = False
+        self.slm_busy: bool = False
+        self.vis_aim_label: str = ''
+        self.aff_cols: Optional[dict[str, list[float]]] = None
 
     def apply(self, ev: dict[str, Any]) -> None:
         kind = ev.get('kind')
@@ -175,6 +180,31 @@ class _HudState:
                 self.servo_status = f'IDLE({reason}, {steps}st)'
             else:
                 self.servo_status = f'IDLE({reason})'
+        elif kind == 'subgoal_start':
+            gk = str(data.get('kind') or '?')
+            src = str(data.get('source') or '')
+            self.subgoal_label = f'{gk}[{src}]'
+        elif kind == 'subgoal_end':
+            self.subgoal_label = '-'
+        elif kind == 'ads_start':
+            self.ads_on = True
+        elif kind == 'ads_end':
+            self.ads_on = False
+        elif kind == 'slm_request':
+            self.slm_busy = True
+        elif kind in ('slm_response', 'slm_rejected', 'slm_timeout'):
+            self.slm_busy = False
+        elif kind == 'visual_aim_track':
+            p = data.get('prob')
+            y = data.get('yaw')
+            self.vis_aim_label = f'VIS({p:.2f},{y:+.0f}d)' if (_is_num(p) and _is_num(y)) else 'VIS'
+        elif kind == 'combat_end':
+            self.ads_on = False
+            self.vis_aim_label = ''
+        elif kind == 'affordance_hint':
+            wk, cl, tr, hd = data.get('walk'), data.get('climb'), data.get('trap'), data.get('head')
+            if all(isinstance(v, list) and len(v) == 16 for v in (wk, cl, tr, hd)):
+                self.aff_cols = {'walk': wk, 'climb': cl, 'trap': tr, 'head': hd}
 
 
 def _draw_overlay(
@@ -231,12 +261,19 @@ def _draw_overlay(
     ]
     line2_parts = [
         (f'BUMPS:{hud.bumps}', (110, 185, 255) if hud.bumps > 0 else (200, 205, 210)),
+        (f'SG:{_ascii_clean(hud.subgoal_label, 28)}', (130, 240, 220) if hud.subgoal_label != '-' else (175, 180, 190)),
         (
-            f'SERVO:{_ascii_clean(hud.servo_status, 24)}',
+            f'SERVO:{_ascii_clean(hud.servo_status, 20)}',
             (95, 120, 255) if hud.servo_active else (185, 195, 205),
         ),
-        (f'SEM:{_ascii_clean(hud.semantic_hint, 52)}', (245, 215, 120)),
+        (f'SEM:{_ascii_clean(hud.semantic_hint, 40)}', (245, 215, 120)),
     ]
+    if hud.ads_on:
+        line1_parts.append(('ADS', (80, 220, 255)))
+    if hud.vis_aim_label:
+        line1_parts.append((hud.vis_aim_label, (120, 150, 255)))
+    if hud.slm_busy:
+        line1_parts.append(('VLM*', (100, 230, 255)))
 
     def _draw_row(parts: list[tuple[str, tuple[int, int, int]]], y: int) -> None:
         x = x_pad
@@ -256,6 +293,28 @@ def _draw_overlay(
 
     _draw_row(line1_parts, y1)
     _draw_row(line2_parts, y2)
+
+    # v5.7 Showcase bottom 16-column Spatial Affordance heatmap bar (only drawn when present)
+    if hud.aff_cols is not None and h >= 120 and w >= 160:
+        strip_h = max(10, min(18, int(round(h * 0.022))))
+        y0 = h - strip_h
+        base_reg = out[y0:h, 0:w].astype(np.float32)
+        bar = np.zeros_like(base_reg)
+        wk, cl, tr, hd = hud.aff_cols['walk'], hud.aff_cols['climb'], hud.aff_cols['trap'], hud.aff_cols['head']
+        for c in range(16):
+            x0 = int(round(c * w / 16.0))
+            x1 = int(round((c + 1) * w / 16.0))
+            vals = [(float(wk[c]), (80, 220, 90)), (float(cl[c]), (50, 220, 255)),
+                    (float(tr[c]), (60, 75, 240)), (float(hd[c]), (220, 80, 220))]
+            best_v, bgr = max(vals, key=lambda kv: kv[0])
+            gain = max(0.12, min(1.0, best_v))
+            bar[:, x0:x1, 0] = bgr[0] * gain
+            bar[:, x0:x1, 1] = bgr[1] * gain
+            bar[:, x0:x1, 2] = bgr[2] * gain
+        out[y0:h, 0:w] = (base_reg * 0.45 + bar * 0.55).clip(0, 255).astype(np.uint8)
+        for c in range(1, 16):
+            xg = int(round(c * w / 16.0))
+            cv2.line(out, (xg, y0), (xg, h - 1), (30, 30, 35), 1)
     return out
 
 

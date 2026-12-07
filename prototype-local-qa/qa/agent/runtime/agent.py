@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import threading
+from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 from agent.bt import BehaviorTree, TickContext, default_registry, load_tree, validate_tree
@@ -102,7 +103,8 @@ class Agent:
                  ocr: Any = None, depth: Any = None, place: Any = None, marker_ocr: Any = None,
                  prior: Optional[Mapping[str, Any]] = None, strategy: Any = None,
                  plugin_registry: Optional[PluginRegistry] = None,
-                 subgoal: Optional[bool] = None, subgoal_advisor: Any = None) -> None:
+                 subgoal: Optional[bool] = None, subgoal_advisor: Any = None,
+                 vision_bus: Any = None) -> None:
         """depth: 화면 탐색(map.explorer가 visual)이거나 월드모델을 켜고 카드에 perception.depth 절이 있을 때의 깊이 지각. None이면 카드로 스스로 만들고,
         False면 만들지 않고, 객체면 그것을 쓴다(start·stop·stats·available을 가진 것). 그 밖의 구성에서는 쓰지 않는다.
         place: 돌아온 곳 확인(map.loop)을 켠 카드일 때의 장소 지각. depth와 같은 규약이고,
@@ -185,6 +187,18 @@ class Agent:
 
         self.stuck = StuckMonitor(card)
         self._subgoal_stuck_since_ns: Optional[int] = None
+        self._stuck_v5: Any = None
+        self._stuck_v5_prev_dx: int = 0
+        self._stuck_v5_prev_thumb: Optional[str] = None
+        self._stuck_v5_alert_ns: int = 0
+        self._stuck_v5_ckpt: Optional[Path] = None
+        if self._subgoal_on and world_model:
+            from agent.perception.vision_bus import default_models_dir
+            gid = str(getattr(card, 'game', '') or card.data.get('game', '') or '').strip()
+            if gid:
+                cand_stk = default_models_dir(gid) / 'stuck_head_v5.pt'
+                if cand_stk.is_file():
+                    self._stuck_v5_ckpt = cand_stk
         self.bump = BumpMonitor(card)
         self.recovery = RecoveryMonitor(card, emit)
         self.progress = ProgressMonitor(card, emit)
@@ -340,6 +354,28 @@ class Agent:
                                              hz=loop_cfg['hz'], clock=clock)
             elif place is not False:
                 self.place = place
+        # 공용 시각 백본 + 경량 판정 헤드 버스(v5.0: DINOv2+LoRA 1회 forward -> vision/affordance/visual_aim)
+        # 생성만으로는 가중치를 올리지 않으며 run()의 비동기 스레드에서만 로드한다.
+        self.vision_bus: Any = None
+        if vision_bus is not False:
+            if vision_bus is not None:
+                self.vision_bus = vision_bus
+            elif self._subgoal_on and world_model:
+                from agent.perception.vision_bus import VisionBus, default_models_dir, vision_bus_enabled
+                if vision_bus_enabled(default=True):
+                    game_id = str(getattr(card, 'game', '') or card.data.get('game', '') or '').strip()
+                    if game_id:
+                        mdir = default_models_dir(game_id)
+                        if mdir.is_dir() and (
+                            (mdir / 'active_adapter.json').is_file()
+                            or (mdir / 'affordance_head_v5.pt').is_file()
+                            or (mdir / 'visual_enemy_aim_v38.pt').is_file()
+                        ):
+                            self.vision_bus = VisionBus(
+                                source, self.bb, models_dir=mdir,
+                                hfov_deg=float(card.camera().get('hfov_deg', 80.0)),
+                                clock=clock, emit=emit,
+                            )
         # 빠른 지각 신호: 카드가 고른 탐지기(perception.registry). 앞에 두어 호출자의 신호가 덮어쓸 수 있다
         route_spec, marker_spec = card.minimap_route(), card.quest_marker()
         self.route_stats: Optional[dict] = {} if route_spec is not None else None
@@ -481,6 +517,67 @@ class Agent:
             else:
                 self._subgoal_stuck_since_ns = None
         self.bb.set('stuck', stuck)
+        if belief.state_class in ('death', 'dead', 'loading'):
+            # Reset per-life recoil EMA and locked-prompt memory on death/load transitions
+            if self.bb.get('combat_recoil_ema') is not None:
+                self.bb.set('combat_recoil_ema', {})
+            lmem = self.bb.get('_locked_prompt_mem')
+            if lmem is not None and callable(getattr(lmem, 'clear', None)):
+                lmem.clear()
+        if self._stuck_v5 is not None:
+            if belief.state_class != 'gameplay':
+                self._stuck_v5.reset()
+                self._stuck_v5_prev_thumb = None
+            else:
+                from agent.perception.stuck_head import encode_step
+                from agent.world.subgoal_memory import depth_open_sectors, thumb_diff
+                obs_s = getattr(snap.get('obs'), 'signals', None) or {}
+                held_now = self.actuator.held(now)
+                cur_dx = int(getattr(self.actuator, 'look_dx_total', 0) or 0)
+                cur_dy = int(getattr(self.actuator, 'look_dy_total', 0) or 0)
+                ddx = abs(cur_dx - self._stuck_v5_prev_dx)
+                ddy = abs(cur_dy - getattr(self, '_stuck_v5_prev_dy', 0))
+                self._stuck_v5_prev_dx = cur_dx
+                self._stuck_v5_prev_dy = cur_dy
+                rt = obs_s.get('route_thumb')
+                td = float(getattr(self, '_stuck_v5_td', 0.0)) * 0.85
+                if isinstance(rt, str) and rt:
+                    if self._stuck_v5_prev_thumb is not None:
+                        dval = thumb_diff(self._stuck_v5_prev_thumb, rt)
+                        if dval is not None:
+                            td = float(dval)
+                    self._stuck_v5_prev_thumb = rt
+                self._stuck_v5_td = td
+                ds = depth_open_sectors(snap.get('view'), now_ns=now)
+                fb_val = snap.get('front_blocked')
+                slm_busy = bool(self.subgoal is not None and self.subgoal.vlm_busy())
+                svec = encode_step(
+                    move_key=bool(held_now & {'w', 'a', 's', 'd'}),
+                    fwd_key=('w' in held_now),
+                    jump_tap=('space' in held_now),
+                    abs_dx=ddx,
+                    abs_dy=ddy,
+                    motion=float(obs_s.get('self_motion') or 0.0) if isinstance(obs_s.get('self_motion'), (int, float)) else 0.0,
+                    thumb_delta=td,
+                    front_blocked=bool(fb_val) if isinstance(fb_val, bool) else (bool(ds.front_blocked) if ds is not None else False),
+                    ceiling_close=0.0,  # kept aligned with offline timeline training distribution
+                    slm_waiting=slm_busy,
+                )
+                sp = self._stuck_v5.push(svec, now)
+                if sp is not None:
+                    self.bb.set('stuck_v5', {
+                        't_ns': now,
+                        'p_stuck': round(sp.p_stuck_physical, 3),
+                        'p_false_freeze': round(sp.p_false_freeze, 3),
+                        'streak_ms': round(self._stuck_v5.stuck_streak_ms, 1),
+                    })
+                    if self._stuck_v5.stuck_streak_ms >= 3_000.0 and (now - self._stuck_v5_alert_ns) >= 5_000_000_000:
+                        self._stuck_v5_alert_ns = now
+                        self.emit('runtime', 'stuck_v5_alert', {
+                            'p_stuck': round(sp.p_stuck_physical, 3),
+                            'p_false_freeze': round(sp.p_false_freeze, 3),
+                            'streak_ms': round(self._stuck_v5.stuck_streak_ms, 1),
+                        })
         self.bb.set('blocked', self.bump.update(snap, self.actuator, now))
         self.progress.update(snap, self.actuator, now)
         self.bb.set('last_progress_ns', self.progress.last_progress_ns)
@@ -533,6 +630,19 @@ class Agent:
                 self._depth_started = True
             if self.place is not None:
                 self.place.start()
+            if self.vision_bus is not None:
+                self.vision_bus.start()
+            if self._stuck_v5 is None and self._stuck_v5_ckpt is not None:
+                # Load lightweight CPU checkpoint on a daemon thread so run() never stalls or eats t_end (I1)
+                ckpt_ref = self._stuck_v5_ckpt
+                def _load_stuck_bg() -> None:
+                    try:
+                        from agent.perception.stuck_head import StuckWindowTracker, TemporalStuckHead
+                        self._stuck_v5 = StuckWindowTracker(TemporalStuckHead.load(ckpt_ref))
+                    except Exception as ex:
+                        self.monitor_errors += 1
+                        self.last_monitor_error = f'stuck_v5: {type(ex).__name__}: {ex}'
+                threading.Thread(target=_load_stuck_bg, name='stuck-v5-load', daemon=True).start()
         try:
             next_ns = self.clock()
             while not stop.is_set():
@@ -563,6 +673,8 @@ class Agent:
                 self.depth.stop()
             if self.place is not None:
                 self.place.stop()
+            if self.vision_bus is not None:
+                self.vision_bus.stop()
         if self._own_subgoal_advisor and self._subgoal_advisor is not None:
             try:
                 self._subgoal_advisor.stop()
@@ -602,6 +714,7 @@ class Agent:
             'marker_dist': self.marker_dist.stats() if self.marker_dist is not None else None,
             'depth_perception': self.depth.stats() if self.depth is not None else None,
             'place_perception': self.place.stats() if self.place is not None else None,
+            'vision_bus': self.vision_bus.stats() if self.vision_bus is not None else None,
             'goal': self.bb.get('goal'),
             'bumps': self.bump.count,
             'goal_done': self.bb.get('goal_done'),

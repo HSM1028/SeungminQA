@@ -88,6 +88,9 @@ EVENT_KINDS = frozenset({
     'topo_node_new', 'topo_loop_enter', 'topo_loop_exit',
     # 계층적 시각 서브목표 커밋(agent.world.subgoal_memory, agent.runtime.subgoal_leaves)
     'subgoal_start', 'subgoal_end', 'subgoal_vlm_plan',
+    'affordance_hint', 'headroom_backstep', 'mission_phase',
+    # v5 공용 시각 버스·보조 조준·ADS·상호작용·끼임 판정
+    'vision_bus_ready', 'visual_aim_track', 'ads_start', 'ads_end', 'prompt_locked_skip', 'stuck_v5_alert',
     # 컷신 건너뛰기 효과 없음: 분류 의심(gameplay 행동 트리에 제어를 넘긴다)
     'cutscene_skip_ineffective',
     # 타임라인 자체
@@ -249,6 +252,15 @@ EVENT_DATA = {
     'door_seen': 'node, bearing, width',               # 탐색(D1)이 문을 봤다. bearing은 정면 기준 도, width는 화면 폭 비율(0..1)
     'text_read': 'roi, text, ms',                          # OCR이 읽은 글자. 바뀔 때만 낸다
     'objective_dist': 'm, raw, t_ns',                      # 목표 마커 아래 거리 글자가 같은 값으로 두 번 읽혀 확정값이 바뀌었다(src perception). m은 미터, t_ns는 확정한 프레임 시각. 바뀔 때만 낸다
+    'affordance_hint': 'conf, walk, climb, trap, head',    # v5.1 16열 공간 어포던스 요약(1 Hz 이하)
+    'headroom_backstep': 'ceil',                           # v5.0 저천장 끼임 회피 후진 시작
+    'mission_phase': 'objective_id, reason',               # v5.7 목표 전환에 따른 탐색 상태 초기화
+    'vision_bus_ready': 'adapter, heads, hz',              # v5.0 공용 DINOv2+LoRA 워커 준비 완료
+    'visual_aim_track': 'prob, yaw, pitch, dx, dy',        # v5.4 Tier-3 보조 시각 추적(aim-only)
+    'ads_start': 'yaw, dist_m, band',                      # v5.5 전투 ADS(mouse_right) 시작
+    'ads_end': 'reason, ms',                               # v5.5 전투 ADS(mouse_right) 해제
+    'prompt_locked_skip': 'text, reason',                  # v5.3 잠긴/차단된 상호작용 안내 블랙리스트
+    'stuck_v5_alert': 'p_stuck, p_false_freeze, streak_ms',# v5.6 2초 시계열 물리 끼임 경보
     'drop': 'subscriber, count',
 }
 
