@@ -55,6 +55,9 @@ ALIGN_STOP_DEG = 34.0
 ALIGN_SPRINT_DEG = 12.0
 TURN_SEARCH_DONE_DEG = 12.0
 TURN_SEARCH_SETTLE_MS = 400.0
+TURN_SEARCH_VLM_WAIT_MS = 3_000.0
+SIDESTEP_TRIGGER_MS = 1_100.0
+SIDESTEP_HOLD_MS = 450.0
 MANTLE_SECOND_TAP_MS = 320.0
 MANTLE_BURST_COOLDOWN_MS = 1_400.0
 MANTLE_TAP_HOLD_MS = 120
@@ -457,11 +460,13 @@ class SubgoalMonitor:
         current_yaw = _yaw_from_look_total(self._card, look_total)
         depth = depth_open_sectors(snap.get('view'), now_ns=now_ns, default_hfov=_card_hfov(self._card))
 
-        # Pause cleanly during non-gameplay, combat, or talk_hold
-        if state_cls != 'gameplay' or not isinstance(signals, Mapping) or in_combat or talk_active:
-            self._drain_advisor()
+        # Pause cleanly during non-gameplay, combat, talk_hold, or root unstuck ladder execution
+        stuck_active = bool(bb.get('stuck') is True or snap.get('stuck') is True)
+        if state_cls != 'gameplay' or not isinstance(signals, Mapping) or in_combat or talk_active or stuck_active:
+            if not stuck_active:
+                self._drain_advisor()
             self.trap.update(snap, now_ns, bumps=bumps, subgoal_running=(self.plan is not None))
-            return self._publish(bb, now_ns, False, '')
+            return self._publish(bb, now_ns, False, 'unstuck' if stuck_active else '')
 
         # Track objective ID changes
         obj = snap.get('objective')
@@ -647,6 +652,8 @@ class SubgoalMonitor:
         if self.plan is None or self.plan.subgoal_id != subgoal_id:
             return
         overhead_mode = self.plan.overhead_mode or self._last_overhead_mode
+        if current_yaw is not None:
+            self.memory.mark_scanned(current_yaw, now_ns)
         self._finish_plan('scanned', now_ns)
         self._last_vlm_req_ns = None
         if current_yaw is not None and self._last_trapped:
@@ -898,7 +905,20 @@ class SubgoalMonitor:
         overhead_mode: bool,
         trap_reason: str,
     ) -> SubgoalPlan:
-        target_yaw, goal_kind, reason = self.memory.pick_next_heading(current_yaw, depth, now_ns)
+        prefer_yaw: Optional[float] = None
+        if (overhead_mode or self.elevation_up) and (stable_m is None or stable_m <= 25):
+            obs = snap.get('obs') if isinstance(snap, Mapping) else None
+            sigs = getattr(obs, 'signals', None) if obs is not None else None
+            if isinstance(sigs, Mapping):
+                if sigs.get('marker_seen') is True and sigs.get('marker_edge') == 'behind':
+                    prefer_yaw = (float(current_yaw) + 180.0) % 360.0
+                elif sigs.get('route_visible') is True and _is_finite(sigs.get('route_bearing')):
+                    rb = float(sigs['route_bearing'])
+                    if abs(rb) >= 110.0:
+                        prefer_yaw = (float(current_yaw) + rb) % 360.0
+        target_yaw, goal_kind, reason = self.memory.pick_next_heading(
+            current_yaw, depth, now_ns, prefer_yaw_deg=prefer_yaw,
+        )
         commit_s = self.cfg.turn_search_commit_s if goal_kind == 'turn_search' else self.cfg.default_commit_s
         climb_taps = 2 if goal_kind == 'parkour_climb' else 0
         return self._activate_plan(
@@ -1163,6 +1183,9 @@ class ExecuteSubgoal:
         self._crouched: bool = False
         self._holding_fwd: bool = False
         self._holding_sprint: bool = False
+        self._sidestep_key: Optional[str] = None
+        self._sidestep_rem_ms: float = 0.0
+        self._sidestep_used: bool = False
         self._walking_aligned: bool = False
         self._burst_step: int = 0
         self._last_jump_ns: Optional[int] = None
@@ -1176,6 +1199,9 @@ class ExecuteSubgoal:
         self._settle_ms = 0.0
         self._probe_vlm_requested = False
         self._probe_wait_ms = 0.0
+        self._sidestep_key = None
+        self._sidestep_rem_ms = 0.0
+        self._sidestep_used = False
         self._walking_aligned = False
         self._burst_step = 0
         self._last_stag_sample_ns = None
@@ -1187,6 +1213,10 @@ class ExecuteSubgoal:
             if sk:
                 ctx.actuator.send(Intent('release', key=sk, tag='subgoal'))
             self._holding_sprint = False
+        if self._sidestep_key:
+            ctx.actuator.send(Intent('release', key=self._sidestep_key, tag='subgoal'))
+            self._sidestep_key = None
+        self._sidestep_rem_ms = 0.0
         if self._holding_fwd:
             fk = _key(ctx, 'forward')
             if fk:
@@ -1279,6 +1309,8 @@ class ExecuteSubgoal:
             self._settle_ms = 0.0
             self._probe_vlm_requested = False
             self._probe_wait_ms = 0.0
+            self._sidestep_used = False
+            self._sidestep_rem_ms = 0.0
             self._walking_aligned = False
             self._burst_step = 0
             self._last_jump_ns = None
@@ -1310,8 +1342,8 @@ class ExecuteSubgoal:
                 return RUNNING
             self._settle_ms += dt_ms
             if self._settle_ms >= TURN_SEARCH_SETTLE_MS:
-                # On an elevated climb_probe, hold still while the VLM analyzes the fresh aligned
-                # lateral view so we never sprint blindly off the shelf into depth_fallback!
+                # Hold calmly while the VLM analyzes the aligned view (never sprint off an elevated
+                # shelf or spin back-and-forth during cold-start VLM latency; tick stays non-blocking).
                 if plan.reason.startswith('climb_probe:'):
                     if not self._probe_vlm_requested:
                         self._probe_vlm_requested = True
@@ -1320,6 +1352,9 @@ class ExecuteSubgoal:
                     if monitor.vlm_busy() and self._probe_wait_ms < CLIMB_PROBE_VLM_WAIT_MS:
                         self._probe_wait_ms += dt_ms
                         return RUNNING
+                elif monitor.vlm_busy() and self._probe_wait_ms < TURN_SEARCH_VLM_WAIT_MS:
+                    self._probe_wait_ms += dt_ms
+                    return RUNNING
                 monitor.report_scanned(
                     plan.subgoal_id, now_ns, snap=ctx.snap, current_yaw=cur_yaw, depth=depth,
                 )
@@ -1416,6 +1451,27 @@ class ExecuteSubgoal:
         else:
             self._blocked_ms = max(0.0, self._blocked_ms - dt_ms * 1.5)
 
+        # Brief one-shot sidestep around thin vertical posts/corners before aborting the subgoal
+        if self._sidestep_rem_ms > 0.0 and self._sidestep_key:
+            self._sidestep_rem_ms = max(0.0, self._sidestep_rem_ms - dt_ms)
+            if self._sidestep_rem_ms > 0.0:
+                ctx.actuator.send(Intent('hold', key=self._sidestep_key, ms=HOLD_LEASE_MS, tag='subgoal'))
+            else:
+                ctx.actuator.send(Intent('release', key=self._sidestep_key, tag='subgoal'))
+                self._sidestep_key = None
+        elif (
+            physically_blocked
+            and not self._sidestep_used
+            and self._blocked_ms >= SIDESTEP_TRIGGER_MS
+            and plan.goal_kind in ('walk_through_exit', 'climb_stairs', 'parkour_climb')
+        ):
+            want_side = 'left' if (depth is not None and depth.left_open >= depth.right_open) else 'right'
+            skey = _key(ctx, want_side) or _key(ctx, 'right' if want_side == 'left' else 'left')
+            if skey and ctx.actuator.send(Intent('hold', key=skey, ms=HOLD_LEASE_MS, tag='subgoal')):
+                self._sidestep_key = skey
+                self._sidestep_rem_ms = SIDESTEP_HOLD_MS
+                self._sidestep_used = True
+
         abort_limit = monitor.cfg.blocked_abort_ms * (1.8 if plan.goal_kind == 'parkour_climb' else 1.0)
         stagnant_abort = self._update_stagnation(ctx, monitor, now_ns, dt_ms, cur_yaw)
         if plan.goal_kind == 'parkour_climb' and (now_ns - plan.created_ns) / 1e6 < 4_500.0:
@@ -1444,6 +1500,8 @@ class ExecuteSubgoal:
         self._settle_ms = 0.0
         self._probe_vlm_requested = False
         self._probe_wait_ms = 0.0
+        self._sidestep_used = False
+        self._sidestep_rem_ms = 0.0
         self._burst_step = 0
         self._stag_hist.clear()
 

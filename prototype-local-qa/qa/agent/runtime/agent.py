@@ -184,6 +184,7 @@ class Agent:
         self.tree = BehaviorTree(load_tree(root_spec, registry, library))
 
         self.stuck = StuckMonitor(card)
+        self._subgoal_stuck_since_ns: Optional[int] = None
         self.bump = BumpMonitor(card)
         self.recovery = RecoveryMonitor(card, emit)
         self.progress = ProgressMonitor(card, emit)
@@ -466,6 +467,18 @@ class Agent:
         if over == 'stuck':
             self.stuck.give_up(now)
             stuck = False
+        # Under QA_SUBGOAL=1, cap each blind unstuck burst to ~8.5s (1 ladder cycle) then yield 15s
+        # to visual subgoal recovery so unstuck never starves subgoal_commit for 60s.
+        if self._subgoal_on:
+            if stuck:
+                if self._subgoal_stuck_since_ns is None:
+                    self._subgoal_stuck_since_ns = now
+                elif (now - self._subgoal_stuck_since_ns) / 1e6 >= 8_500.0:
+                    self.stuck.give_up(now, quiet_ms=15_000.0)
+                    self._subgoal_stuck_since_ns = None
+                    stuck = False
+            else:
+                self._subgoal_stuck_since_ns = None
         self.bb.set('stuck', stuck)
         self.bb.set('blocked', self.bump.update(snap, self.actuator, now))
         self.progress.update(snap, self.actuator, now)

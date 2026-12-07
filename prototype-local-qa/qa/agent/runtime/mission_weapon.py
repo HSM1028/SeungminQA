@@ -60,6 +60,7 @@ MELEE_BB_KEY = 'combat_weapon_melee'
 MELEE_NO_HUD_MS = 2500.0
 MELEE_AMMO_RECENT_MS = 5000.0
 MELEE_RETRY_GAP_MS = 4000.0
+MELEE_NONE_GRACE_MS = 1200.0
 MELEE_MAX_CYCLES = 2
 SWITCH_SETTLE_MS = 600.0
 DEFAULT_WAIT_MS = 1500.0
@@ -219,13 +220,16 @@ def _melee_switch_ready(ctx, spec: dict, episode: int) -> bool:
             return True
         return False
     need_wait = max(spec['wait_ms'], MELEE_RETRY_GAP_MS) if state['tries'] == n_keys else spec['wait_ms']
-    if (ctx.now_ns - last) / 1e6 < need_wait:
+    elapsed_ms = (ctx.now_ns - last) / 1e6
+    if elapsed_ms < need_wait:
         return False
     if is_non_ranged:
         return True
     if _both_int(pair):
         return pair[0] == 0 and pair[1] == 0
-    return wcls is None
+    # Guard against 1-frame weapon_class=None flicker long after a ranged weapon was already equipped:
+    # bare wcls=None only continues cycling inside the immediate post-switch verification window.
+    return wcls is None and elapsed_ms <= need_wait + MELEE_NONE_GRACE_MS
 
 
 def weapon_switch_settling(ctx, window_ms: float = SWITCH_SETTLE_MS) -> bool:

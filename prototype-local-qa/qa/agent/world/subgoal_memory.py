@@ -271,12 +271,14 @@ def depth_open_sectors(
 class FailedHeadingMemory:
     """Tracks recently failed world-yaw sectors so exploration systematically tries new exits."""
 
-    def __init__(self, sector_deg: float = 45.0, ttl_ms: float = 90_000.0) -> None:
+    def __init__(self, sector_deg: float = 45.0, ttl_ms: float = 90_000.0, scan_ttl_ms: float = 25_000.0) -> None:
         self.sector_deg = max(15.0, min(90.0, float(sector_deg)))
         self.num_sectors = max(4, int(round(360.0 / self.sector_deg)))
         self.ttl_ns = int(max(1_000.0, float(ttl_ms)) * 1e6)
+        self.scan_ttl_ns = int(max(1_000.0, float(scan_ttl_ms)) * 1e6)
         self._expiry: dict[int, int] = {}
         self._counts: dict[int, int] = {}
+        self._scanned_ns: dict[int, int] = {}
         self._last_chosen_sector: Optional[int] = None
 
     def sector_of(self, world_yaw_deg: float) -> int:
@@ -291,6 +293,20 @@ class FailedHeadingMemory:
         for s in expired:
             self._expiry.pop(s, None)
             self._counts.pop(s, None)
+        old_scans = [s for s, t in self._scanned_ns.items() if now_ns - t >= self.scan_ttl_ns]
+        for s in old_scans:
+            self._scanned_ns.pop(s, None)
+
+    def mark_scanned(self, world_yaw_deg: float, now_ns: int) -> int:
+        """Record that a yaw sector was recently visually scanned so turn_search sweeps full 360 deg."""
+        self._prune(now_ns)
+        sec = self.sector_of(world_yaw_deg)
+        self._scanned_ns[sec] = now_ns
+        return sec
+
+    def was_scanned_recently(self, world_yaw_deg: float, now_ns: int) -> bool:
+        self._prune(now_ns)
+        return self.sector_of(world_yaw_deg) in self._scanned_ns
 
     def mark_failed(self, world_yaw_deg: float, now_ns: int) -> int:
         self._prune(now_ns)
@@ -315,6 +331,7 @@ class FailedHeadingMemory:
     def clear(self) -> None:
         self._expiry.clear()
         self._counts.clear()
+        self._scanned_ns.clear()
         self._last_chosen_sector = None
 
     def pick_next_heading(
@@ -322,6 +339,8 @@ class FailedHeadingMemory:
         current_yaw_deg: float,
         depth: Optional[DepthSectors],
         now_ns: int,
+        *,
+        prefer_yaw_deg: Optional[float] = None,
     ) -> tuple[float, str, str]:
         """Pick a non-blacklisted heading using depth openings first, then unexplored sectors.
 
@@ -334,6 +353,19 @@ class FailedHeadingMemory:
             for sec, _ in ordered[: max(1, self.num_sectors // 2)]:
                 self._expiry.pop(sec, None)
                 self._counts.pop(sec, None)
+
+        # 0. When a close overhead objective lies in a preferred unscanned/unblocked sector
+        # (e.g. behind the player on spawn), scan that direction first before walking outward.
+        if prefer_yaw_deg is not None and _is_finite(prefer_yaw_deg):
+            pref = float(prefer_yaw_deg) % 360.0
+            pref_sec = self.sector_of(pref)
+            if (
+                pref_sec not in self._expiry
+                and pref_sec not in self._scanned_ns
+                and angle_diff_deg(pref, current_yaw_deg) >= 50.0
+            ):
+                self._last_chosen_sector = pref_sec
+                return pref, 'turn_search', f'toward_overhead_sector_{pref_sec}'
 
         # 1. Check visible climbable ledge or open depth passage if not blacklisted.
         if depth is not None:
@@ -367,9 +399,18 @@ class FailedHeadingMemory:
                 min_fail_dist = min(angle_diff_deg(center, self.sector_center(fs)) for fs in self._expiry)
             else:
                 min_fail_dist = 180.0
-            # Slight penalty for immediately re-picking the last chosen sector
-            repeat_pen = -30.0 if s == self._last_chosen_sector else 0.0
-            score = min_fail_dist + turn_bonus + repeat_pen
+            # Penalize recently scanned sectors so turn_search sweeps full 360 deg instead of oscillating 0 <-> 90
+            repeat_pen = -35.0 if s == self._last_chosen_sector else 0.0
+            scan_t = self._scanned_ns.get(s)
+            if scan_t is not None:
+                freshness = max(0.0, 1.0 - (now_ns - scan_t) / float(self.scan_ttl_ns))
+                scan_pen = -85.0 * (0.4 + 0.6 * freshness)
+            else:
+                scan_pen = 0.0
+            pref_bonus = 0.0
+            if prefer_yaw_deg is not None and _is_finite(prefer_yaw_deg):
+                pref_bonus = 30.0 * (1.0 - angle_diff_deg(center, float(prefer_yaw_deg)) / 180.0)
+            score = min_fail_dist + turn_bonus + repeat_pen + scan_pen + pref_bonus
             if score > best_score:
                 best_score = score
                 best_sec = s

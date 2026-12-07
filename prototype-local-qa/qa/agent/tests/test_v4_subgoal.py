@@ -898,6 +898,124 @@ class SubgoalRuntimeAndActionTest(unittest.TestCase):
         assert mon.plan is not None
         self.assertFalse(mon.plan.reason.startswith('climb_probe:'))
 
+    def test_v45_weapon_flicker_360_scan_prefer_behind_and_unstuck_pause(self) -> None:
+        from agent.runtime.agent import Agent
+        from agent.tests.test_mission_weapon import WeaponRig, taps
+        from agent.world.subgoal_memory import DepthSectors
+
+        # 1. Weapon flicker long after equipping pistol must NOT switch off dual pistols
+        rig = WeaponRig()
+        rig.observe(0, weapon_class='melee', weapon_drawn=True)
+        self.assertEqual(taps(rig.switch()[1]), [('tap', '1', 'weapon')])
+        # Pistol confirmed for 25s
+        rig.observe(1500, weapon_class='pistol', weapon_drawn=True, ammo_mag=None, ammo_reserve=None)
+        self.assertFalse(rig.sw_ready())
+        rig.observe(25_000, weapon_class=None, weapon_drawn=True, ammo_mag=None, ammo_reserve=None)
+        self.assertFalse(rig.sw_ready())  # 1-frame None flicker ignored after verification window!
+        # Explicit melee reading STILL triggers immediate switch even 26s later
+        rig.observe(100, weapon_class='melee', weapon_drawn=True, ammo_mag=None, ammo_reserve=None)
+        self.assertTrue(rig.sw_ready())
+        self.assertEqual(taps(rig.switch()[1]), [('tap', '2', 'weapon')])
+        # Untemplated empty slot (wcls=None) INSIDE post-switch grace window still cycles
+        rig.observe(1500, weapon_class=None, weapon_drawn=True, ammo_mag=None, ammo_reserve=None)
+        self.assertTrue(rig.sw_ready())
+
+        # 2. FailedHeadingMemory sweeps distinct sectors instead of 0 <-> 90 ping-pong
+        clock = FakeClock()
+        mem = FailedHeadingMemory(sector_deg=45.0, ttl_ms=90_000.0, scan_ttl_ms=25_000.0)
+        cur = 0.0
+        seen_sectors = set()
+        for _ in range(4):
+            mem.mark_scanned(cur, clock())
+            yaw, kind, _ = mem.pick_next_heading(cur, None, clock())
+            seen_sectors.add(mem.sector_of(yaw))
+            cur = yaw
+            clock.advance(800)
+        self.assertGreaterEqual(len(seen_sectors), 4)
+
+        # 3. Close overhead target behind player scans 180 deg back inside FIRST
+        mem2 = FailedHeadingMemory()
+        yaw, kind, why = mem2.pick_next_heading(0.0, None, clock(), prefer_yaw_deg=180.0)
+        self.assertEqual(kind, 'turn_search')
+        self.assertAlmostEqual(yaw, 180.0, delta=0.5)
+        self.assertIn('toward_overhead', why)
+
+        # 4. SubgoalMonitor pauses cleanly (no VLM spam or plan expiry) while bb.stuck is True
+        belief = SimpleNamespace(state_class='gameplay', version=1)
+        card = self._card()
+        src = FakeFrameSource(clock, _img(20))
+        adv = FakeAdvisor()
+        mon = SubgoalMonitor(card, advisor=adv, frame_source=src)
+        bb = Blackboard({'stuck': True})
+        mon._activate_plan(
+            goal_kind='walk_through_exit', target_world_yaw=10.0, commit_s=6,
+            climb_taps=0, crouch=False, source='depth_fallback', reason='test',
+            now_ns=clock(), snap={}, stable_m=10, marker_y=0.1, overhead_mode=True,
+        )
+        pid = mon.plan.subgoal_id
+        clock.advance(10_000)
+        obs = Observation(clock(), 1, 'gameplay', 0.9, {'route_visible': True})
+        res = mon.update({'belief': belief, 'obs': obs, 'stuck': True}, clock(), bb, look_total=0)
+        self.assertEqual(res['trap_reason'], 'unstuck')
+        self.assertEqual(len(adv.requests), 0)
+        self.assertIsNotNone(mon.plan)
+        assert mon.plan is not None
+        self.assertEqual(mon.plan.subgoal_id, pid)
+
+        # 5. ExecuteSubgoal holds calmly during regular turn_search while VLM is busy
+        game = SimGame(clock)
+        upd = float(card.control('look')['units_per_degree'])
+        bb.set('stuck', False)
+        mon._last_trapped = True
+        mon._activate_plan(
+            goal_kind='turn_search', target_world_yaw=90.0, commit_s=6,
+            climb_taps=0, crouch=False, source='depth_fallback', reason='overhead:sector_2',
+            now_ns=clock(), snap={}, stable_m=10, marker_y=0.1, overhead_mode=True,
+        )
+        ts_id = mon.plan.subgoal_id
+        adv._busy = True
+        game.look_dx_total = int(round(90.0 * upd))
+        act = ExecuteSubgoal()
+        ctx0 = TickContext(bb, {'belief': belief, 'obs': obs, 'blocked': False}, clock(), game,
+                           lambda *a: None, {'card': card, 'subgoal_monitor': mon})
+        act.start(ctx0)
+        for _ in range(8):
+            clock.advance(100)
+            act.tick(TickContext(bb, {'belief': belief, 'obs': obs, 'blocked': False}, clock(), game,
+                                 lambda *a: None, {'card': card, 'subgoal_monitor': mon}))
+        self.assertEqual(mon.plan.subgoal_id, ts_id)
+
+        # 6. ExecuteSubgoal emits one-shot sidestep when physically blocked >= 1.1s then releases
+        mon._activate_plan(
+            goal_kind='walk_through_exit', target_world_yaw=0.0, commit_s=10,
+            climb_taps=0, crouch=False, source='vlm', reason='door',
+            now_ns=clock(), snap={}, stable_m=10, marker_y=0.1, overhead_mode=True,
+        )
+        game.look_dx_total = 0
+        game.intents.clear()
+        view_left = {'t_ns': clock(), 'strips': [0.9, 0.2, 0.2], 'hfov_deg': 80.0}
+        for _ in range(18):
+            clock.advance(100)
+            view_left['t_ns'] = clock()
+            act.tick(TickContext(bb, {'belief': belief, 'obs': obs, 'blocked': True, 'view': view_left},
+                                 clock(), game, lambda *a: None, {'card': card, 'subgoal_monitor': mon}))
+        left_key = card.control('left')['key']
+        self.assertTrue(any(i.kind == 'hold' and i.key == left_key for i in game.intents))
+        self.assertTrue(any(i.kind == 'release' and i.key == left_key for i in game.intents))
+
+        # 7. Agent under subgoal=True yields stuck back to subgoal_commit after 8.5s
+        c2 = FakeClock()
+        agent = Agent(card, FakeFrameSource(c2, _img(5)), SimGame(c2),
+                      classifier=FakeClassifier(), clock=c2, subgoal=True, inline_perception=True)
+        agent.stuck.stuck = True
+        agent._subgoal_stuck_since_ns = c2()
+        b_obj = SimpleNamespace(state='gameplay', state_class='gameplay', confidence=0.95, version=1)
+        o2 = Observation(c2(), 1, 'gameplay', 0.95, {'motion': 0.0, 'route_visible': True})
+        c2.advance(9_000)
+        agent._monitors({'belief': b_obj, 'obs': o2}, b_obj, c2())
+        self.assertFalse(agent.bb.get('stuck'))
+        agent.shutdown()
+
 
 if __name__ == '__main__':
     unittest.main()
