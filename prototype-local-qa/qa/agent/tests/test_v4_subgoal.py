@@ -706,6 +706,198 @@ class SubgoalRuntimeAndActionTest(unittest.TestCase):
         self.assertEqual(len(jump_times), 2)
         self.assertLessEqual(jump_times[1] - jump_times[0], 450.0)
 
+    def test_v44_melee_weapon_switch_settle_and_gate(self) -> None:
+        from agent.runtime.mission_gate import fire_block
+        from agent.runtime.mission_weapon import MELEE_BB_KEY, weapon_switch_settling
+        from agent.tests.test_mission_weapon import WeaponRig, taps
+
+        # 1. Explicit melee weapon in combat cycles 1 -> 2 -> 3 and stops when ranged weapon appears
+        rig = WeaponRig()
+        rig.observe(0, weapon_class='melee', weapon_drawn=True, ammo_mag=None, ammo_reserve=None)
+        self.assertTrue(rig.sw_ready())
+        status, sent = rig.switch()
+        self.assertIs(status, Status.FAILURE)
+        self.assertEqual(taps(sent), [('tap', '1', 'weapon')])
+        self.assertEqual(rig.kinds('weapon_switch'), [{'from': '3', 'to': '1', 'mag': None, 'reserve': None}])
+        self.assertIsNone(rig.bb.get('combat_weapon'))
+        self.assertEqual(rig.bb.get(MELEE_BB_KEY)['tries'], 1)
+        self.assertTrue(weapon_switch_settling(rig.make_ctx()))
+
+        # Still settling inside wait_ms (1500ms) -> do not tap again
+        rig.observe(700, weapon_class='melee', weapon_drawn=True, ammo_mag=None, ammo_reserve=None)
+        self.assertFalse(weapon_switch_settling(rig.make_ctx()))
+        self.assertFalse(rig.sw_ready())
+
+        # After wait_ms, still melee -> try slot 2
+        rig.observe(800, weapon_class='melee', weapon_drawn=True, ammo_mag=None, ammo_reserve=None)
+        self.assertTrue(rig.sw_ready())
+        self.assertEqual(taps(rig.switch()[1]), [('tap', '2', 'weapon')])
+
+        # Slot 2 equips ranged weapon with ammo -> stops switching immediately
+        rig.observe(1500, weapon_class='pistol', weapon_drawn=True, ammo_mag=32, ammo_reserve=179)
+        self.assertFalse(rig.sw_ready())
+
+        # Confirmed ranged weapon class also stops switching even during transient ammo OCR drop
+        rig.observe(100, weapon_class='pistol', weapon_drawn=True, ammo_mag=None, ammo_reserve=None)
+        self.assertFalse(rig.sw_ready())
+
+        # Later in the SAME combat, if slot 2 runs dry (0, 0), empty-ammo switch starts from '2' -> taps '3'
+        rig.ammo(0, 0, weapon_class='pistol', weapon_drawn=True)
+        self.assertTrue(rig.sw_ready())
+        self.assertEqual(taps(rig.switch()[1]), [('tap', '3', 'weapon')])
+
+        # 2. Never switches outside combat or when dead
+        for kw in ({'combat': False}, {'hp': 0}):
+            r2 = WeaponRig()
+            r2.observe(0, weapon_class='melee', weapon_drawn=True, **kw)
+            self.assertFalse(r2.sw_ready())
+
+        # 3. Persistent melee across all 3 slots runs Cycle 2 after MELEE_RETRY_GAP_MS (4000ms), then stops
+        r3 = WeaponRig()
+        r3.observe(0, weapon_class='melee', weapon_drawn=True)
+        pressed = []
+        for dt in (0, 1500, 1500):
+            if dt:
+                r3.observe(dt, weapon_class='melee', weapon_drawn=True)
+            pressed.extend(i.key for i in r3.switch()[1])
+        self.assertEqual(pressed, ['1', '2', '3'])
+        r3.observe(3999, weapon_class='melee', weapon_drawn=True)
+        self.assertFalse(r3.sw_ready())
+        r3.observe(1, weapon_class='melee', weapon_drawn=True)
+        self.assertTrue(r3.sw_ready())
+        for dt in (0, 1500, 1500):
+            if dt:
+                r3.observe(dt, weapon_class='melee', weapon_drawn=True)
+            pressed.extend(i.key for i in r3.switch()[1])
+        self.assertEqual(pressed, ['1', '2', '3', '1', '2', '3'])
+        r3.observe(20_000, weapon_class='melee', weapon_drawn=True)
+        self.assertFalse(r3.sw_ready())
+
+        # 4. Untemplated melee fallback (weapon_class=None, weapon_drawn=True, no ammo HUD) waits 2500ms
+        r4 = WeaponRig()
+        r4.observe(0, weapon_drawn=True, ammo_mag=None, ammo_reserve=None)
+        self.assertFalse(r4.sw_ready())
+        r4.observe(2499, weapon_drawn=True, ammo_mag=None, ammo_reserve=None)
+        self.assertFalse(r4.sw_ready())
+        r4.observe(1, weapon_drawn=True, ammo_mag=None, ammo_reserve=None)
+        self.assertTrue(r4.sw_ready())
+        # Recent ammo confirmation blocks untemplated fallback (prevents false switch during reload flicker)
+        r4.confirm(12, 40, t_ms=r4.t_ms - 1000)
+        self.assertFalse(r4.sw_ready())
+
+        # 5. safety_gate does not falsely block a confirmed drawn melee weapon as reticle_unknown
+        r5 = WeaponRig()
+        r5.card._mission['safety_gate'] = {'unknown_rest_ms': 3000}
+        r5.observe(5000, weapon_class='melee', weapon_drawn=True, reticle_state='unknown')
+        r5.bb.set('safety_gate', {'unknown_since_ns': 0, 'in_vehicle': False, 'in_vehicle_until_ns': int(1e12),
+                                  'weapon_drawn': True, 'weapon_drawn_until_ns': int(1e12)})
+        self.assertIsNone(fire_block(r5.make_ctx()))
+        # Still blocks if on a vehicle!
+        r5.bb.set('safety_gate', {'unknown_since_ns': 0, 'in_vehicle': True, 'in_vehicle_until_ns': int(1e12)})
+        self.assertEqual(fire_block(r5.make_ctx()), 'in_vehicle')
+
+    def test_v44_elevated_climb_lateral_probe_no_sprint_and_no_false_room_shift(self) -> None:
+        from agent.world.subgoal_memory import DepthSectors
+
+        belief = SimpleNamespace(state_class='gameplay', version=1)
+        clock = FakeClock()
+        card = self._card()
+        src = FakeFrameSource(clock, _img(15))
+        adv = FakeAdvisor()
+        mon = SubgoalMonitor(card, advisor=adv, frame_source=src)
+        bb = Blackboard({})
+        mon._last_trapped = True
+        mon._last_overhead_mode = True
+        mon._elev_up_until_ns = clock() + 60_000_000_000
+        mon.elevation_up = True
+
+        # 1. plan_visual_subgoal includes elevated_climb and objective_side
+        _, user_text, _, _ = plan_visual_subgoal(
+            objective='Reach upper platform', dist_m=10, overhead_goal=True,
+            elevated_climb=True, objective_side='right', trap_reason='climb_probe:lateral_left',
+        )
+        self.assertIn('"elevated_climb": true', user_text)
+        self.assertIn('"objective_side": "right"', user_text)
+
+        # 2. parkour_climb must NOT mark room_shifted or clear FailedHeadingMemory when facing a wall
+        mon.memory.mark_failed(90.0, clock())
+        mon._activate_plan(
+            goal_kind='parkour_climb', target_world_yaw=325.0, commit_s=10,
+            climb_taps=2, crouch=False, source='vlm', reason='climb shelf',
+            now_ns=clock(), snap={}, stable_m=10, marker_y=0.58, overhead_mode=True,
+        )
+        obs0 = Observation(clock(), 1, 'gameplay', 0.9, {'route_visible': True, 'marker_seen': True, 'marker_edge': 'right'})
+        mon._check_active_plan({'belief': belief, 'obs': obs0}, clock(), 325.0, obs0.signals, None, 10, 0.58)
+        src.image = _img(210)
+        clock.advance(3_500)
+        mon._check_active_plan({'belief': belief, 'obs': obs0}, clock(), 325.0, obs0.signals, None, 10, 0.58)
+        self.assertFalse(mon._plan_room_shifted)
+        self.assertTrue(mon.memory.is_blocked(90.0, clock()))
+
+        # 3. ExecuteSubgoal must NOT sprint (shift) during parkour_climb
+        game = SimGame(clock)
+        upd = float(card.control('look')['units_per_degree'])
+        game.look_dx_total = int(round(325.0 * upd))
+        act = ExecuteSubgoal()
+        ctx_c = TickContext(bb, {'belief': belief, 'obs': obs0, 'blocked': False}, clock(), game,
+                            lambda *a: None, {'card': card, 'subgoal_monitor': mon})
+        act.start(ctx_c)
+        clock.advance(100)
+        act.tick(TickContext(bb, {'belief': belief, 'obs': obs0, 'blocked': False}, clock(), game,
+                             lambda *a: None, {'card': card, 'subgoal_monitor': mon}))
+        self.assertFalse(any(i.kind == 'hold' and i.key == 'shift' for i in game.intents))
+
+        # 4. Blocked parkour_climb enters lateral climb_probe (-68 deg left when left is closer) instead of 180 reversal
+        depth_left_crate = DepthSectors(
+            left_open=0.20, center_open=0.25, right_open=0.70,
+            best_rel_deg=25.0, best_open=0.70, front_blocked=True, upper_climbable=False, hfov_deg=80.0,
+        )
+        mon.report_blocked(mon.plan.subgoal_id, clock(), snap={}, current_yaw=325.0, depth=depth_left_crate)
+        assert mon.plan is not None
+        self.assertEqual(mon.plan.goal_kind, 'turn_search')
+        self.assertEqual(mon.plan.reason, 'climb_probe:lateral_left')
+        self.assertAlmostEqual(mon.plan.target_world_yaw, (325.0 - 68.0) % 360.0, delta=0.5)
+
+        # 5. Mid-rotation turn_search must NOT waste a VLM call before aligning on the new direction
+        req_before = len(adv.requests)
+        clock.advance(100)
+        mon.update({'belief': belief, 'obs': obs0}, clock(), bb, look_total=int(round(325.0 * upd)))
+        self.assertEqual(len(adv.requests), req_before)
+
+        # 6. Once aligned & settled on climb_probe, ExecuteSubgoal requests VLM and holds still while busy
+        game.look_dx_total = int(round(mon.plan.target_world_yaw * upd))
+        probe_id = mon.plan.subgoal_id
+        for _ in range(6):
+            clock.advance(100)
+            prev = len(game.intents)
+            act.tick(TickContext(bb, {'belief': belief, 'obs': obs0, 'blocked': False}, clock(), game,
+                                 lambda *a: None, {'card': card, 'subgoal_monitor': mon}))
+            self.assertFalse(any(i.kind == 'hold' and i.key == 'w' for i in game.intents[prev:]))
+        self.assertEqual(len(adv.requests), req_before + 1)
+        self.assertEqual(mon.plan.subgoal_id, probe_id)  # Still waiting cleanly, did NOT sprint off shelf!
+
+        # 7. Second blocked parkour_climb probes opposite lateral side (+78 deg right)
+        mon._activate_plan(
+            goal_kind='parkour_climb', target_world_yaw=257.0, commit_s=8,
+            climb_taps=2, crouch=False, source='vlm', reason='climb left crate',
+            now_ns=clock(), snap={}, stable_m=10, marker_y=0.58, overhead_mode=True,
+        )
+        mon.report_blocked(mon.plan.subgoal_id, clock(), snap={}, current_yaw=257.0, depth=depth_left_crate)
+        assert mon.plan is not None
+        self.assertEqual(mon.plan.goal_kind, 'turn_search')
+        self.assertEqual(mon.plan.reason, 'climb_probe:lateral_right')
+        self.assertAlmostEqual(mon.plan.target_world_yaw, (325.0 + 78.0) % 360.0, delta=0.5)
+
+        # 8. Third blocked parkour_climb exits lateral probe loop to normal heading exploration
+        mon._activate_plan(
+            goal_kind='parkour_climb', target_world_yaw=43.0, commit_s=8,
+            climb_taps=2, crouch=False, source='vlm', reason='climb right side',
+            now_ns=clock(), snap={}, stable_m=10, marker_y=0.58, overhead_mode=True,
+        )
+        mon.report_blocked(mon.plan.subgoal_id, clock(), snap={}, current_yaw=43.0, depth=depth_left_crate)
+        assert mon.plan is not None
+        self.assertFalse(mon.plan.reason.startswith('climb_probe:'))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -46,6 +46,7 @@ hold, F)는 쓰지 않는다. 두 잎 모두 탭을 보낸 뒤에도 늘 FAILURE
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, Optional
 
 from agent.contracts import Intent, Status
@@ -54,6 +55,13 @@ from agent.runtime.mission_combat import _can_fire, _finite, _frame_fresh, _hp_d
 SUCCESS, FAILURE = Status.SUCCESS, Status.FAILURE
 
 SWITCH_KEYS = ('1', '2', '3')
+NON_RANGED_CLASSES = frozenset({'melee', 'knife', 'blade', 'blunt', 'fists', 'unarmed'})
+MELEE_BB_KEY = 'combat_weapon_melee'
+MELEE_NO_HUD_MS = 2500.0
+MELEE_AMMO_RECENT_MS = 5000.0
+MELEE_RETRY_GAP_MS = 4000.0
+MELEE_MAX_CYCLES = 2
+SWITCH_SETTLE_MS = 600.0
 DEFAULT_WAIT_MS = 1500.0
 DEFAULT_TAP_MS = 80.0
 RELOAD_KEY = 'r'
@@ -107,11 +115,39 @@ def _confirmed(ctx) -> Optional[dict]:
     return None
 
 
+def _norm_weapon_class(val: Any) -> Optional[str]:
+    if not isinstance(val, str):
+        return None
+    s = val.strip().lower()
+    return s or None
+
+
+def _is_ranged_equipped(signals: Any, pair: Optional[tuple]) -> bool:
+    """True when the current slot is a usable ranged weapon (non-empty ammo HUD or confirmed ranged class)."""
+    if pair is not None and _both_int(pair):
+        return not (pair[0] == 0 and pair[1] == 0)
+    wcls = _norm_weapon_class(signals.get('weapon_class') if isinstance(signals, Mapping) else None)
+    return wcls is not None and wcls not in NON_RANGED_CLASSES and wcls != 'unknown'
+
+
+def _melee_state(ctx, spec: dict, episode: int) -> dict:
+    """Track non-ranged combat weapon cycling separately so bb['combat_weapon'] schema stays exact.
+    Initializes slot to keys[-1] so the first switch tries keys[0] ('1', primary ranged slot)."""
+    state = ctx.bb.get(MELEE_BB_KEY)
+    if not isinstance(state, dict) or state.get('episode') != episode:
+        return {'episode': episode, 'slot': spec['keys'][-1], 'tries': 0, 'last_ns': None}
+    return dict(state)
+
+
 def _state(ctx, spec: dict, episode: int) -> dict:
     """지금 전투의 바꾸기 기록. 다른 전투의 기록이면 새로 시작한다(슬롯은 keys[0]을 들고 있다고 본다)."""
     state = ctx.bb.get('combat_weapon')
     if not isinstance(state, dict) or state.get('episode') != episode:
-        return {'episode': episode, 'slot': spec['keys'][0], 'tries': 0, 'last_ns': None}
+        start_slot = spec['keys'][0]
+        mstate = ctx.bb.get(MELEE_BB_KEY)
+        if isinstance(mstate, dict) and mstate.get('episode') == episode and mstate.get('slot') in spec['keys']:
+            start_slot = mstate['slot']
+        return {'episode': episode, 'slot': start_slot, 'tries': 0, 'last_ns': None}
     return dict(state)
 
 
@@ -138,13 +174,8 @@ def _new_empty_read(ctx, last_ns: Any, conf: dict) -> bool:
     return pair is not None
 
 
-def weapon_switch_ready(ctx) -> bool:
-    """카드에 mission.weapon.switch가 있고, 탄약 없음 확정 + 전투 신호 True인 게임 화면 + 체력 0 아님이고, 이 전투에서 keys 수만큼 안 눌렀고,
-    앞 바꾸기가 없었으면 신선한 프레임의 지금 신호가 (0, 0)이고, 있었으면 wait_ms가 지나 새 읽기가 여전히 쏠 수 없음이다."""
-    spec, episode = _switch_spec(ctx), _episode(ctx)
-    if spec is None or episode is None or ctx.bb.get('ammo_empty') is not True:
-        return False
-    if not _can_fire(ctx) or _hp_dead(ctx):
+def _empty_switch_ready(ctx, spec: dict, episode: int) -> bool:
+    if ctx.bb.get('ammo_empty') is not True:
         return False
     state = _state(ctx, spec, episode)
     if state['tries'] >= len(spec['keys']):
@@ -157,18 +188,91 @@ def weapon_switch_ready(ctx) -> bool:
     return (conf is not None and (ctx.now_ns - last) / 1e6 >= spec['wait_ms'] and _new_empty_read(ctx, last, conf))
 
 
+def _melee_switch_ready(ctx, spec: dict, episode: int) -> bool:
+    """Switch off a melee/no-ammo weapon in active combat until a ranged slot with ammo is equipped."""
+    if ctx.bb.get('ammo_empty') is True:
+        return False
+    pair = _fresh_pair(ctx)
+    if pair is None:
+        return False
+    signals = _signals(ctx)
+    if _is_ranged_equipped(signals, pair):
+        return False
+    state = _melee_state(ctx, spec, episode)
+    n_keys = len(spec['keys'])
+    if state['tries'] >= n_keys * MELEE_MAX_CYCLES:
+        return False
+    wcls = _norm_weapon_class(signals.get('weapon_class'))
+    is_non_ranged = wcls in NON_RANGED_CLASSES
+    last = state.get('last_ns')
+    if not _finite(last):
+        if _both_int(pair):
+            return False
+        if is_non_ranged:
+            return True
+        if signals.get('weapon_drawn') is True and wcls is None and pair[0] is None and pair[1] is None:
+            if (ctx.now_ns - episode) / 1e6 < MELEE_NO_HUD_MS:
+                return False
+            conf = _confirmed(ctx)
+            if conf is not None and _finite(conf.get('t_ns')) and (ctx.now_ns - conf['t_ns']) / 1e6 < MELEE_AMMO_RECENT_MS:
+                return False
+            return True
+        return False
+    need_wait = max(spec['wait_ms'], MELEE_RETRY_GAP_MS) if state['tries'] == n_keys else spec['wait_ms']
+    if (ctx.now_ns - last) / 1e6 < need_wait:
+        return False
+    if is_non_ranged:
+        return True
+    if _both_int(pair):
+        return pair[0] == 0 and pair[1] == 0
+    return wcls is None
+
+
+def weapon_switch_settling(ctx, window_ms: float = SWITCH_SETTLE_MS) -> bool:
+    """True shortly after a weapon-switch key tap so skills do not interrupt the equip animation."""
+    bb = getattr(ctx, 'bb', None)
+    if bb is None:
+        return False
+    for key in ('combat_weapon', MELEE_BB_KEY):
+        state = bb.get(key)
+        if isinstance(state, dict) and _finite(state.get('last_ns')):
+            elapsed = (ctx.now_ns - state['last_ns']) / 1e6
+            if 0.0 <= elapsed < window_ms:
+                return True
+    return False
+
+
+def weapon_switch_ready(ctx) -> bool:
+    """카드에 mission.weapon.switch가 있고, 전투 신호 True인 게임 화면 + 체력 0 아님이며:
+    (a) 탄약 없음 확정(ammo_empty) 상태에서 keys 수만큼 아직 안 눌렀거나,
+    (b) 근접/비원거리 무기(weapon_class in NON_RANGED_CLASSES) 또는 탄약 HUD 없는 무기 지속 장착 상태다."""
+    spec, episode = _switch_spec(ctx), _episode(ctx)
+    if spec is None or episode is None:
+        return False
+    if not _can_fire(ctx) or _hp_dead(ctx):
+        return False
+    return _empty_switch_ready(ctx, spec, episode) or _melee_switch_ready(ctx, spec, episode)
+
+
 def switch_weapon(ctx) -> Status:
     """다음 슬롯 키를 탭한다(문은 weapon_switch_ready와 같다). 수·시각을 먼저 기록해 거절돼도 되풀이하지 않는다.
     사건 weapon_switch{from, to, mag, reserve}. 탭을 보낸 뒤에도 늘 FAILURE다(곁가지: 뒤 가지의 지속형 잎을 끊지 않는다)."""
-    if not weapon_switch_ready(ctx):
-        return FAILURE
     spec, episode = _switch_spec(ctx), _episode(ctx)
-    state = _state(ctx, spec, episode)
+    if spec is None or episode is None or not _can_fire(ctx) or _hp_dead(ctx):
+        return FAILURE
+    if _empty_switch_ready(ctx, spec, episode):
+        bb_key = 'combat_weapon'
+        state = _state(ctx, spec, episode)
+    elif _melee_switch_ready(ctx, spec, episode):
+        bb_key = MELEE_BB_KEY
+        state = _melee_state(ctx, spec, episode)
+    else:
+        return FAILURE
     keys = spec['keys']
     slot = state['slot']
     target = keys[(keys.index(slot) + 1) % len(keys)] if slot in keys else keys[0]
     state.update(slot=target, tries=state['tries'] + 1, last_ns=ctx.now_ns)
-    ctx.bb.set('combat_weapon', state)
+    ctx.bb.set(bb_key, state)
     conf = _confirmed(ctx) or {}
     if ctx.actuator.send(Intent('tap', key=target, ms=spec['tap_ms'], tag='weapon')):
         ctx.emit('bt', 'weapon_switch', {'from': slot, 'to': target, 'mag': conf.get('mag'), 'reserve': conf.get('reserve')})

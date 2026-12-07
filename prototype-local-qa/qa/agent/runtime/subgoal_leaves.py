@@ -59,6 +59,12 @@ MANTLE_SECOND_TAP_MS = 320.0
 MANTLE_BURST_COOLDOWN_MS = 1_400.0
 MANTLE_TAP_HOLD_MS = 120
 CLIMB_PROTECT_MS = 5_500.0
+CLIMB_ELEVATED_HOLD_MS = 12_000.0
+CLIMB_SLOW_HOLD_MS = 4_000.0
+CLIMB_PROBE_FIRST_DEG = 68.0
+CLIMB_PROBE_SECOND_DEG = 78.0
+CLIMB_PROBE_MAX = 2
+CLIMB_PROBE_VLM_WAIT_MS = 2_200.0
 VAULT_JUMP_GAP_MS = 2_200.0
 DESC_SAMPLE_MS = 500.0
 CHEVRON_SAMPLE_MS = 400.0
@@ -261,6 +267,7 @@ class SubgoalMonitor:
         self.plan: Optional[SubgoalPlan] = None
         self._next_id = 1
         self._plan_start_desc = None
+        self._plan_start_thumb: Optional[str] = None
         self._plan_aligned_ns: Optional[int] = None
         self._plan_max_desc_shift = 0.0
         self._plan_room_shifted = False
@@ -268,6 +275,12 @@ class SubgoalMonitor:
         self._floor_drop_streak = 0
         self._plan_best_marker_y: Optional[float] = None
         self._plan_climb_extended = False
+        self._last_climb_ns: Optional[int] = None
+        self._last_vault_ns: Optional[int] = None
+        self._climb_probe_idx: int = 0
+        self._climb_probe_first_sign: float = -1.0
+        self._climb_anchor_yaw: Optional[float] = None
+        self._last_marker_side: Optional[str] = None
         self._last_obj_id: Any = None
         self._last_trapped = False
         self._last_trap_reason = ''
@@ -307,6 +320,7 @@ class SubgoalMonitor:
     def reset(self) -> None:
         self.plan = None
         self._plan_start_desc = None
+        self._plan_start_thumb = None
         self._plan_aligned_ns = None
         self._plan_max_desc_shift = 0.0
         self._plan_room_shifted = False
@@ -314,6 +328,12 @@ class SubgoalMonitor:
         self._floor_drop_streak = 0
         self._plan_best_marker_y = None
         self._plan_climb_extended = False
+        self._last_climb_ns = None
+        self._last_vault_ns = None
+        self._climb_probe_idx = 0
+        self._climb_probe_first_sign = -1.0
+        self._climb_anchor_yaw = None
+        self._last_marker_side = None
         self._pending_ticket = None
         self._last_trapped = False
         self._last_trap_reason = ''
@@ -323,6 +343,68 @@ class SubgoalMonitor:
         self.elevation_up = False
         self.trap.reset()
         self.memory.clear()
+
+    def note_vault(self, now_ns: int) -> None:
+        """Record a vault/mantle jump so elevated climb pacing and lateral probing stay active."""
+        self._last_vault_ns = now_ns
+        self._last_climb_ns = now_ns
+
+    def recently_vaulted(self, now_ns: int) -> bool:
+        return self._last_vault_ns is not None and (now_ns - self._last_vault_ns) / 1e6 <= CLIMB_SLOW_HOLD_MS
+
+    def is_elevated_climb(self, now_ns: int) -> bool:
+        if self.plan is not None and self.plan.goal_kind == 'parkour_climb':
+            return True
+        if self.plan is not None and self.plan.reason.startswith('climb_probe:'):
+            return True
+        return self._last_climb_ns is not None and (now_ns - self._last_climb_ns) / 1e6 <= CLIMB_ELEVATED_HOLD_MS
+
+    def vlm_busy(self) -> bool:
+        return self._advisor is not None and callable(getattr(self._advisor, 'busy', None)) and bool(self._advisor.busy())
+
+    def request_probe_vlm(
+        self,
+        *,
+        snap: Mapping[str, Any],
+        now_ns: int,
+        current_yaw: float,
+        depth: Optional[DepthSectors],
+    ) -> bool:
+        """Issue an immediate fresh-view VLM request after a turn_search/climb_probe finishes aligning."""
+        if self._advisor is None or self.vlm_busy():
+            return False
+        self._last_vlm_req_ns = None
+        before = self.vlm_requests
+        overhead = (self.plan.overhead_mode if self.plan is not None else False) or self._last_overhead_mode or self.elevation_up
+        reason = self.plan.reason if self.plan is not None else (self._last_trap_reason or 'climb_probe')
+        self._maybe_request_vlm(
+            snap=snap,
+            now_ns=now_ns,
+            current_yaw=current_yaw,
+            depth=depth,
+            stable_m=self._last_stable_m,
+            marker_y=self._last_marker_y,
+            overhead_mode=overhead,
+            trap_reason=reason,
+        )
+        return self.vlm_requests > before
+
+    @staticmethod
+    def _marker_side(signals: Mapping[str, Any]) -> Optional[str]:
+        if signals.get('marker_seen') is not True:
+            return None
+        edge = signals.get('marker_edge')
+        if edge in ('left', 'right', 'behind'):
+            return str(edge)
+        mx = signals.get('marker_x')
+        if _is_finite(mx):
+            val = float(mx)
+            if val < 0.35:
+                return 'left'
+            if val > 0.65:
+                return 'right'
+            return 'center'
+        return None
 
     def _update_chevron(self, snap: Mapping[str, Any], now_ns: int, signals: Mapping[str, Any]) -> bool:
         if self._last_chev_ns is None or (now_ns - self._last_chev_ns) / 1e6 >= CHEVRON_SAMPLE_MS:
@@ -420,10 +502,13 @@ class SubgoalMonitor:
         self._last_overhead_mode = overhead_mode
         self._last_stable_m = trap_state.stable_m
         self._last_marker_y = trap_state.marker_y
+        mside = self._marker_side(signals)
+        if mside is not None:
+            self._last_marker_side = mside
 
         # 3. Monitor active subgoal lifecycle (early success, altitude extension, room shift, divergence, timeout)
         if self.plan is not None:
-            self._check_active_plan(snap, now_ns, current_yaw, signals, trap_state.stable_m, trap_state.marker_y)
+            self._check_active_plan(snap, now_ns, current_yaw, signals, depth, trap_state.stable_m, trap_state.marker_y)
 
         # 4. If trapped and no active subgoal, commit immediately via depth fallback + request VLM
         if self.plan is None and is_trapped:
@@ -437,19 +522,26 @@ class SubgoalMonitor:
                 overhead_mode=overhead_mode,
                 trap_reason=trap_reason,
             )
-            self._maybe_request_vlm(
-                snap=snap,
-                now_ns=now_ns,
-                current_yaw=current_yaw,
-                depth=depth,
-                stable_m=trap_state.stable_m,
-                marker_y=trap_state.marker_y,
-                overhead_mode=overhead_mode,
-                trap_reason=trap_reason,
-            )
+            # Only request VLM right away when facing forward; turn_search requests AFTER finishing rotation
+            if self.plan is None or self.plan.goal_kind != 'turn_search':
+                self._maybe_request_vlm(
+                    snap=snap,
+                    now_ns=now_ns,
+                    current_yaw=current_yaw,
+                    depth=depth,
+                    stable_m=trap_state.stable_m,
+                    marker_y=trap_state.marker_y,
+                    overhead_mode=overhead_mode,
+                    trap_reason=trap_reason,
+                )
         elif self.plan is not None:
             remaining_ms = (self.plan.commit_until_ns - now_ns) / 1e6
-            if self.plan.source == 'depth_fallback' or remaining_ms <= 3_000.0:
+            # Never waste a VLM call mid-rotation during turn_search (wait until aligned on the new view!)
+            rotating_scan = (
+                self.plan.goal_kind == 'turn_search'
+                and angle_diff_deg(current_yaw, self.plan.target_world_yaw) > TURN_SEARCH_DONE_DEG
+            )
+            if not rotating_scan and (self.plan.source == 'depth_fallback' or remaining_ms <= 3_000.0):
                 self._maybe_request_vlm(
                     snap=snap,
                     now_ns=now_ns,
@@ -478,11 +570,59 @@ class SubgoalMonitor:
         if self.plan is None or self.plan.subgoal_id != subgoal_id:
             return
         overhead_mode = self.plan.overhead_mode or self._last_overhead_mode
-        self.memory.mark_failed(self.plan.target_world_yaw, now_ns)
+        was_climb = self.plan.goal_kind == 'parkour_climb'
+        was_yaw = self.plan.target_world_yaw
+        self.memory.mark_failed(was_yaw, now_ns)
         self.plans_blocked += 1
         self._finish_plan('blocked', now_ns)
         self._last_vlm_req_ns = None
         if current_yaw is not None and self._last_trapped:
+            # When an elevated parkour_climb hits a vertical wall, probe laterally in place
+            # (-68/+78 deg) instead of immediately reversing 180 deg and jumping back down!
+            if was_climb and (overhead_mode or self.elevation_up) and self._climb_probe_idx < CLIMB_PROBE_MAX:
+                self._last_climb_ns = now_ns
+                anchor = self._climb_anchor_yaw if self._climb_anchor_yaw is not None else was_yaw
+                self._climb_anchor_yaw = anchor
+                if self._climb_probe_idx == 0:
+                    if depth is not None and depth.upper_climbable and abs(depth.climb_rel_deg) >= 18.0:
+                        probe_yaw = (float(current_yaw) + depth.climb_rel_deg) % 360.0
+                        sign = -1.0 if depth.climb_rel_deg < 0 else 1.0
+                        side_tag = 'ledge_left' if sign < 0 else 'ledge_right'
+                    else:
+                        # Prefer side with adjacent closer structure to step up onto while elevation_up
+                        if depth is not None and abs(depth.left_open - depth.right_open) >= 0.05:
+                            sign = -1.0 if depth.left_open < depth.right_open else 1.0
+                        elif self._last_marker_side == 'right':
+                            sign = 1.0
+                        else:
+                            sign = -1.0
+                        probe_yaw = (float(anchor) + sign * CLIMB_PROBE_FIRST_DEG) % 360.0
+                        side_tag = 'lateral_left' if sign < 0 else 'lateral_right'
+                    self._climb_probe_first_sign = sign
+                else:
+                    sign = -self._climb_probe_first_sign
+                    probe_yaw = (float(anchor) + sign * CLIMB_PROBE_SECOND_DEG) % 360.0
+                    side_tag = 'lateral_left' if sign < 0 else 'lateral_right'
+                self._climb_probe_idx += 1
+                if not self.memory.is_blocked(probe_yaw, now_ns):
+                    self._activate_plan(
+                        goal_kind='turn_search',
+                        target_world_yaw=probe_yaw,
+                        commit_s=self.cfg.turn_search_commit_s,
+                        climb_taps=0,
+                        crouch=False,
+                        source='depth_fallback',
+                        reason=f'climb_probe:{side_tag}',
+                        now_ns=now_ns,
+                        snap=snap or {},
+                        stable_m=self._last_stable_m,
+                        marker_y=self._last_marker_y,
+                        overhead_mode=overhead_mode,
+                    )
+                    return
+            if was_climb:
+                self._climb_probe_idx = 0
+                self._climb_anchor_yaw = None
             self._start_fallback_plan(
                 snap=snap or {},
                 now_ns=now_ns,
@@ -538,6 +678,7 @@ class SubgoalMonitor:
         now_ns: int,
         current_yaw: float,
         signals: Mapping[str, Any],
+        depth: Optional[DepthSectors],
         stable_m: Optional[int],
         marker_y: Optional[float],
     ) -> None:
@@ -608,12 +749,15 @@ class SubgoalMonitor:
                 self._finish_plan('diverged', now_ns)
                 return
 
-        # Periodic visual descriptor shift check ONLY AFTER aligned (never count in-place turning!)
+        # Periodic visual descriptor shift check ONLY AFTER aligned (never count in-place turning
+        # or pressing face-first against a wall/shelf during parkour_climb!)
         aligned = angle_diff_deg(current_yaw, plan.target_world_yaw) <= 22.0
         if plan.goal_kind != 'turn_search' and aligned:
+            cur_thumb = signals.get('route_thumb') if isinstance(signals.get('route_thumb'), str) else None
             if self._plan_aligned_ns is None:
                 self._plan_aligned_ns = now_ns
                 self._plan_start_desc = fast_scene_descriptor(_latest_image(snap, self._frame_source))
+                self._plan_start_thumb = cur_thumb or None
                 self._last_desc_ns = now_ns
             elif self._last_desc_ns is None or (now_ns - self._last_desc_ns) / 1e6 >= DESC_SAMPLE_MS:
                 self._last_desc_ns = now_ns
@@ -626,10 +770,16 @@ class SubgoalMonitor:
                         if dist > self._plan_max_desc_shift:
                             self._plan_max_desc_shift = dist
                         walked_ms = (now_ns - self._plan_aligned_ns) / 1e6
+                        td = thumb_diff(cur_thumb, self._plan_start_thumb)
+                        moved_ok = td is None or td >= self.cfg.stagnation_thumb_min
+                        not_wall_hug = depth is None or not depth.front_blocked
                         if (
-                            not self._plan_room_shifted
+                            plan.goal_kind != 'parkour_climb'
+                            and not self._plan_room_shifted
                             and walked_ms >= 3_000.0
                             and dist >= self.cfg.room_shift_dist
+                            and moved_ok
+                            and not_wall_hug
                         ):
                             self._plan_room_shifted = True
                             self.room_shifts += 1
@@ -681,7 +831,13 @@ class SubgoalMonitor:
             overhead_mode=bool(overhead_mode),
         )
         self.plan = plan
+        if goal_kind == 'parkour_climb':
+            self._last_climb_ns = now_ns
+        elif not str(reason).startswith('climb_probe:'):
+            self._climb_probe_idx = 0
+            self._climb_anchor_yaw = None
         self._plan_start_desc = None
+        self._plan_start_thumb = None
         self._plan_aligned_ns = None
         self._plan_max_desc_shift = 0.0
         self._plan_room_shifted = False
@@ -724,6 +880,7 @@ class SubgoalMonitor:
         })
         self.plan = None
         self._plan_start_desc = None
+        self._plan_start_thumb = None
         self._plan_aligned_ns = None
         self._floor_drop_streak = 0
         self._plan_best_marker_y = None
@@ -802,6 +959,8 @@ class SubgoalMonitor:
             objective=obj_text,
             dist_m=stable_m,
             overhead_goal=overhead_mode or self.elevation_up,
+            elevated_climb=self.is_elevated_climb(now_ns),
+            objective_side=self._last_marker_side,
             trap_reason=reason_tag,
             avoid_relative_deg=avoid_rel,
             depth_sectors=depth_dict,
@@ -999,6 +1158,8 @@ class ExecuteSubgoal:
         self._blocked_ms: float = 0.0
         self._stagnant_ms: float = 0.0
         self._settle_ms: float = 0.0
+        self._probe_vlm_requested: bool = False
+        self._probe_wait_ms: float = 0.0
         self._crouched: bool = False
         self._holding_fwd: bool = False
         self._holding_sprint: bool = False
@@ -1013,6 +1174,8 @@ class ExecuteSubgoal:
         self._blocked_ms = 0.0
         self._stagnant_ms = 0.0
         self._settle_ms = 0.0
+        self._probe_vlm_requested = False
+        self._probe_wait_ms = 0.0
         self._walking_aligned = False
         self._burst_step = 0
         self._last_stag_sample_ns = None
@@ -1114,6 +1277,8 @@ class ExecuteSubgoal:
             self._blocked_ms = 0.0
             self._stagnant_ms = 0.0
             self._settle_ms = 0.0
+            self._probe_vlm_requested = False
+            self._probe_wait_ms = 0.0
             self._walking_aligned = False
             self._burst_step = 0
             self._last_jump_ns = None
@@ -1145,6 +1310,16 @@ class ExecuteSubgoal:
                 return RUNNING
             self._settle_ms += dt_ms
             if self._settle_ms >= TURN_SEARCH_SETTLE_MS:
+                # On an elevated climb_probe, hold still while the VLM analyzes the fresh aligned
+                # lateral view so we never sprint blindly off the shelf into depth_fallback!
+                if plan.reason.startswith('climb_probe:'):
+                    if not self._probe_vlm_requested:
+                        self._probe_vlm_requested = True
+                        if monitor.request_probe_vlm(snap=ctx.snap, now_ns=now_ns, current_yaw=cur_yaw, depth=depth):
+                            return RUNNING
+                    if monitor.vlm_busy() and self._probe_wait_ms < CLIMB_PROBE_VLM_WAIT_MS:
+                        self._probe_wait_ms += dt_ms
+                        return RUNNING
                 monitor.report_scanned(
                     plan.subgoal_id, now_ns, snap=ctx.snap, current_yaw=cur_yaw, depth=depth,
                 )
@@ -1181,10 +1356,12 @@ class ExecuteSubgoal:
             if ctx.actuator.send(Intent('hold', key=fk, ms=HOLD_LEASE_MS, tag='subgoal')):
                 self._holding_fwd = True
 
-        # Sprint when standing & aligned (also helps clear ledge momentum during approach)
+        # Sprint when standing & aligned on normal locomotion — never sprint during parkour_climb
+        # or immediately after vaulting onto a narrow elevated crate/shelf (prevents overshooting off the edge)
         want_sprint = (
             not self._crouched
-            and plan.goal_kind in ('walk_through_exit', 'climb_stairs', 'parkour_climb')
+            and plan.goal_kind in ('walk_through_exit', 'climb_stairs')
+            and not (plan.overhead_mode and monitor.recently_vaulted(now_ns))
             and abs(err_deg) <= ALIGN_SPRINT_DEG
             and (depth is None or not depth.front_blocked)
         )
@@ -1219,6 +1396,7 @@ class ExecuteSubgoal:
             ):
                 if ctx.actuator.send(Intent('tap', key=jk, ms=MANTLE_TAP_HOLD_MS, tag='subgoal_vault')):
                     self._last_jump_ns = now_ns
+                    monitor.note_vault(now_ns)
 
         # Dual early blocked detection (allow slightly more grace during active parkour_climb bursts)
         view = ctx.snap.get('view')
@@ -1264,6 +1442,8 @@ class ExecuteSubgoal:
         self._blocked_ms = 0.0
         self._stagnant_ms = 0.0
         self._settle_ms = 0.0
+        self._probe_vlm_requested = False
+        self._probe_wait_ms = 0.0
         self._burst_step = 0
         self._stag_hist.clear()
 

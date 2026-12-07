@@ -97,10 +97,17 @@ def _trigger_reason(state: Mapping, now_ns: int) -> Optional[str]:
     return None
 
 
+_NON_RANGED_CLASSES = frozenset({'melee', 'knife', 'blade', 'blunt', 'fists', 'unarmed'})
+
+
 def _fire_reason(spec: dict, state: Mapping, signals: Mapping, now_ns: int) -> Optional[str]:
     reason = _trigger_reason(state, now_ns)
     if reason is not None:
         return reason
+    wcls = signals.get('weapon_class')
+    if (isinstance(wcls, str) and wcls.strip().lower() in _NON_RANGED_CLASSES
+            and signals.get('weapon_drawn') is True):
+        return None
     since = state.get('unknown_since_ns')
     if (_finite(since) and (now_ns - since) / 1e6 > spec['unknown_rest_ms']
             and signals.get('reticle_state') not in ('red', 'cyan')):

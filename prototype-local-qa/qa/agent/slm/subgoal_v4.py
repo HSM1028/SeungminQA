@@ -41,6 +41,8 @@ def plan_visual_subgoal(
     objective: str = '',
     dist_m: Optional[int] = None,
     overhead_goal: bool = False,
+    elevated_climb: bool = False,
+    objective_side: Optional[str] = None,
     trap_reason: str = '',
     avoid_relative_deg: Sequence[int] = (),
     depth_sectors: Optional[Mapping[str, Any]] = None,
@@ -56,12 +58,17 @@ def plan_visual_subgoal(
         'Pick ONE concrete visible path to make real navigation progress right now. '
         'CRITICAL: Do NOT pick closed doors, closed double doors with glass windows, flat blank walls, or doorways blocked by '
         'stacked boxes/debris — only pick genuinely OPEN passages, corridors, ramps, stairs, ladders, or climbable ledges. '
-        'CLIMBING CAPABILITY: The player CAN jump and mantle/vault onto waist-to-head-high walls, crates, metal shelving racks, '
+        'CLIMBING CAPABILITY: The player CAN jump and mantle/vault onto waist-to-head-high walls, crates, stepped shelving racks, '
         'scaffolding, dumpsters, boxes, railings, ledges, and vertical ladders using "parkour_climb" (set climb_taps=2). '
+        'Only pick stepped climbable objects with open space/headroom above them — aim target_x at the CENTER of the climbable crate/ledge, '
+        'NOT at an empty wall gap beside it and NOT at a flat tall back-walled storage shelf packed tight to the ceiling. '
         'If overhead_goal is true, the objective is on a HIGHER floor above you: '
-        'FIRST inspect for any visible staircase/ramp ("climb_stairs"), ladder, stacked crates, shelving rack, scaffolding, '
-        'or climbable ledge/wall leading upward ("parkour_climb", climb_taps=2) and prefer climbing directly upward if available. '
+        'FIRST inspect for any visible staircase/ramp ("climb_stairs"), ladder, stacked crates, stepped rack with hazard stripes or clear top, '
+        'scaffolding, or climbable ledge leading upward ("parkour_climb", climb_taps=2) and prefer climbing directly upward if available. '
         'Otherwise pick a genuinely open exit doorway/corridor ("walk_through_exit") to leave this room and find stairs. '
+        'If elevated_climb is true, you ALREADY climbed onto a crate or intermediate shelf tier: '
+        'do NOT walk back off toward the lower floor unless dead-ended; instead prefer "parkour_climb" onto the next higher stacked crate/platform, '
+        'or turn/jump across onto an adjacent upper-floor walkway/mezzanine (check objective_side for which direction the upper target lies). '
         'Avoid directions listed in avoid_relative_deg (degrees from screen center: negative is left, positive is right). '
         'If avoid_relative_deg includes an angle near 0 (within -25..25 degrees) or the front view looks blocked/closed, '
         'choose "turn_search" to turn significantly left or right and inspect a different part of the room. '
@@ -125,6 +132,8 @@ def plan_visual_subgoal(
         'objective': str(objective or '')[:120],
         'dist_m': int(dist_m) if _is_plain_int(dist_m) else None,
         'overhead_goal': bool(overhead_goal),
+        'elevated_climb': bool(elevated_climb),
+        'objective_side': str(objective_side) if objective_side in ('left', 'right', 'center', 'behind') else None,
         'trap_reason': str(trap_reason or '')[:40],
         'avoid_relative_deg': clean_avoid,
         'depth': sectors_summary,

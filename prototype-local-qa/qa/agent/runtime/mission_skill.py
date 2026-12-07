@@ -188,6 +188,9 @@ def _gate_open(ctx) -> bool:
     """공통 문(모듈 설명)."""
     if _config(ctx) is None or not _can_fire(ctx) or not _frame_fresh(ctx) or _hp_dead(ctx):
         return False
+    from agent.runtime.mission_weapon import weapon_switch_settling
+    if weapon_switch_settling(ctx):
+        return False
     signals = _signals(ctx)
     return signals.get('in_vehicle') is not True and signals.get('weapon_drawn') is not False
 
