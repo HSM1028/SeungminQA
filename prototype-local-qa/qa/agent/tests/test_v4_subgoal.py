@@ -436,6 +436,150 @@ class SubgoalRuntimeAndActionTest(unittest.TestCase):
         hits = c5_audit.check_core_leakage(v4_files)
         self.assertEqual(hits, [], f'C5 core leakage found: {hits}')
 
+    def test_superseded_no_progress_blacklists_and_shifts_vlm(self) -> None:
+        clock = FakeClock()
+        card = self._card()
+        static_img = _img(42)
+        src = FakeFrameSource(clock, static_img)
+        adv = FakeAdvisor()
+        mon = SubgoalMonitor(card, advisor=adv, frame_source=src, config=SubgoalConfig(no_route_trigger_ms=500.0))
+        bb = Blackboard({})
+        belief = SimpleNamespace(state_class='gameplay', version=1)
+
+        # Activate a VLM plan at yaw=60 deg (commit_s=6)
+        now = clock()
+        mon._activate_plan(
+            goal_kind='walk_through_exit', target_world_yaw=60.0, commit_s=6,
+            climb_taps=0, crouch=False, source='vlm', reason='closed door',
+            now_ns=now, snap={}, stable_m=10, marker_y=0.1, overhead_mode=True,
+        )
+        # Advance 4.5s while aligned at yaw=60 (look_total=600 at 10 units/deg) with static scene -> near expiry triggers VLM pre-fetch
+        for _ in range(9):
+            clock.advance(500)
+            now = clock()
+            obs = Observation(now, 1, 'gameplay', 0.9, {'route_visible': False})
+            mon.update({'belief': belief, 'obs': obs}, now, bb, look_total=600)
+
+        self.assertEqual(len(adv.requests), 1)
+        # VLM stubbornly picks the exact same closed door straight ahead (target_x=0.5 -> yaw=60)
+        adv.push_result({
+            'goal_kind': 'walk_through_exit', 'target_x': 0.5, 'commit_s': 10,
+            'climb_taps': 0, 'crouch': False, 'reason': 'same closed door',
+        })
+        clock.advance(200)
+        now = clock()
+        obs = Observation(now, 2, 'gameplay', 0.9, {'route_visible': False})
+        mon.update({'belief': belief, 'obs': obs}, now, bb, look_total=600)
+
+        # Old heading 60 deg MUST be blacklisted and new plan shifted away!
+        self.assertTrue(mon.memory.is_blocked(60.0, now))
+        self.assertIsNotNone(mon.plan)
+        assert mon.plan is not None
+        self.assertEqual(mon.plan.source, 'vlm_shifted')
+        self.assertGreater(abs(((mon.plan.target_world_yaw - 60.0 + 180.0) % 360.0) - 180.0), 30.0)
+
+    def test_visual_stagnation_aborts_crouched_and_transitions_atomically(self) -> None:
+        clock = FakeClock()
+        card = self._card()
+        game = SimGame(clock)
+        mon = SubgoalMonitor(card, config=SubgoalConfig(stagnation_abort_ms=1_500.0, blocked_abort_ms=10_000.0))
+        mon._last_trapped = True
+        mon._last_trap_reason = 'overhead_marker'
+        bb = Blackboard({})
+        belief = SimpleNamespace(state_class='gameplay', version=1)
+        now = clock()
+        mon._activate_plan(
+            goal_kind='walk_through_exit', target_world_yaw=0.0, commit_s=14,
+            climb_taps=0, crouch=False, source='vlm', reason='glass door',
+            now_ns=now, snap={}, stable_m=10, marker_y=0.1, overhead_mode=True,
+        )
+        first_id = mon.plan.subgoal_id
+        act = ExecuteSubgoal()
+        static_thumb = '0' * 128 + '1' * 128
+        obs = Observation(now, 1, 'gameplay', 0.9, {'route_visible': True, 'route_thumb': static_thumb})
+        ctx = TickContext(bb, {'belief': belief, 'obs': obs, 'blocked': False}, now, game, lambda *a: None,
+                          {'card': card, 'subgoal_monitor': mon})
+        act.start(ctx)
+
+        # Tick for 4.5s (45 ticks x 100ms) with blocked=False, front_blocked=False, static route_thumb
+        for i in range(45):
+            clock.advance(100)
+            now = clock()
+            obs = Observation(now, i + 2, 'gameplay', 0.9, {'route_visible': True, 'route_thumb': static_thumb})
+            ctx = TickContext(bb, {'belief': belief, 'obs': obs, 'blocked': False}, now, game, lambda *a: None,
+                              {'card': card, 'subgoal_monitor': mon})
+            st = act.tick(ctx)
+            self.assertEqual(st, Status.RUNNING)  # atomic transition: never drops to follow_route!
+            if mon.plan is not None and mon.plan.subgoal_id != first_id:
+                break
+
+        self.assertTrue(mon.memory.is_blocked(0.0, now))
+        self.assertIsNotNone(mon.plan)
+        assert mon.plan is not None
+        self.assertNotEqual(mon.plan.subgoal_id, first_id)
+
+    def test_input_rest_freezes_monitor_and_prevents_vlm_spam(self) -> None:
+        clock = FakeClock()
+        card = self._card()
+        src = FakeFrameSource(clock, _img(7))
+        adv = FakeAdvisor()
+        mon = SubgoalMonitor(card, advisor=adv, frame_source=src, config=SubgoalConfig(no_route_trigger_ms=500.0))
+        bb = Blackboard({'input_rest': True})
+        belief = SimpleNamespace(state_class='gameplay', version=1)
+        now = clock()
+        mon._activate_plan(
+            goal_kind='walk_through_exit', target_world_yaw=45.0, commit_s=12,
+            climb_taps=0, crouch=False, source='vlm', reason='exit',
+            now_ns=now, snap={}, stable_m=15, marker_y=0.3, overhead_mode=False,
+        )
+        clock.advance(200)
+        now = clock()
+        obs = Observation(now, 1, 'gameplay', 0.9, {'route_visible': False})
+        mon.update({'belief': belief, 'obs': obs, 'input_rest': True}, now, bb, look_total=0)
+
+        self.assertIsNone(mon.plan)
+        self.assertFalse(mon.memory.is_blocked(45.0, now))  # must NOT blacklist on operator_pause!
+        self.assertEqual(len(adv.requests), 0)
+
+    def test_yaw_hysteresis_prevents_w_chattering_and_motion_stall_traps(self) -> None:
+        clock = FakeClock()
+        card = self._card()
+        game = SimGame(clock)
+        mon = SubgoalMonitor(card)
+        bb = Blackboard({})
+        belief = SimpleNamespace(state_class='gameplay', version=1)
+        now = clock()
+        mon._activate_plan(
+            goal_kind='walk_through_exit', target_world_yaw=0.0, commit_s=14,
+            climb_taps=0, crouch=False, source='vlm', reason='corridor',
+            now_ns=now, snap={}, stable_m=20, marker_y=0.4, overhead_mode=False,
+        )
+        act = ExecuteSubgoal()
+        obs = Observation(now, 1, 'gameplay', 0.9, {'route_visible': True})
+        ctx = TickContext(bb, {'belief': belief, 'obs': obs, 'blocked': False}, now, game, lambda *a: None,
+                          {'card': card, 'subgoal_monitor': mon})
+        act.start(ctx)
+        act.tick(ctx)
+        self.assertTrue(act._holding_fwd)
+
+        # Small yaw drift to 24 deg (> ALIGN_START_DEG 18 but < ALIGN_STOP_DEG 34) MUST keep holding w!
+        game.look_dx_total = 240  # 24 deg at 10 units/deg
+        clock.advance(100)
+        ctx2 = TickContext(bb, {'belief': belief, 'obs': obs, 'blocked': False}, clock(), game, lambda *a: None,
+                           {'card': card, 'subgoal_monitor': mon})
+        act.tick(ctx2)
+        self.assertTrue(act._holding_fwd)
+        self.assertEqual([i for i in game.intents if i.kind == 'release' and i.key == 'w'], [])
+
+        # TrapDetector: motion_stalled for 4.5s triggers reason='motion_stall'
+        td = TrapDetector(SubgoalConfig(motion_stall_trigger_ms=4_000.0))
+        for i in range(6):
+            t = i * 1_000_000_000
+            o = Observation(t, i, 'gameplay', 0.9, {'route_visible': True})
+            st = td.update({'belief': belief, 'obs': o, 'view': {'motion_stalled': True}}, t)
+        self.assertTrue(st.trapped)
+        self.assertEqual(st.reason, 'motion_stall')
+
 
 if __name__ == '__main__':
     unittest.main()

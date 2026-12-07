@@ -95,6 +95,7 @@ class SubgoalConfig:
     bump_window_ms: float = 20_000.0
     bump_count: int = 4
     no_route_trigger_ms: float = 2_500.0
+    motion_stall_trigger_ms: float = 4_000.0
     dist_stall_ms: float = 15_000.0
     dist_stall_max_m: int = 60
     dist_fresh_ms: float = 10_000.0
@@ -107,6 +108,9 @@ class SubgoalConfig:
     default_commit_s: int = 14
     turn_search_commit_s: int = 6
     blocked_abort_ms: float = 2_500.0
+    stagnation_abort_ms: float = 2_500.0
+    stagnation_thumb_min: float = 0.14
+    stagnation_desc_min: float = 0.05
     vlm_min_gap_ms: float = 5_000.0
 
 
@@ -368,6 +372,7 @@ class TrapDetector:
         self._over_last_ns: Optional[int] = None
         self._overhead_ms: float = 0.0
         self._no_route_ms: float = 0.0
+        self._motion_stall_ms: float = 0.0
         self._dist_stall_ms: float = 0.0
         self._best_m: Optional[int] = None
         self._last_obj_id: Any = None
@@ -384,6 +389,7 @@ class TrapDetector:
         self._over_last_ns = None
         self._overhead_ms = 0.0
         self._no_route_ms = 0.0
+        self._motion_stall_ms = 0.0
         self._dist_stall_ms = 0.0
         self._best_m = None
         if not keep_obj_id:
@@ -399,6 +405,7 @@ class TrapDetector:
     def clear_trap(self) -> None:
         """Clear current trap latches after a successful escape/progress event."""
         self._overhead_ms = 0.0
+        self._motion_stall_ms = 0.0
         self._dist_stall_ms = 0.0
         self._route_end_times.clear()
         self._bump_times.clear()
@@ -496,11 +503,18 @@ class TrapDetector:
         else:
             self._dist_stall_ms = 0.0
 
-        # 4. Route-end oscillation & repeated bumps (only counted when not already executing a subgoal)
+        # 4. Route-end oscillation, bumps, & view.motion_stalled (only counted when not already executing a subgoal)
+        view = snap.get('view')
         if subgoal_running:
             self._sync_counters(snap, bumps)
+            self._motion_stall_ms = 0.0
         else:
             self._record_counters(snap, bumps, now_ns)
+            view_stalled = isinstance(view, Mapping) and view.get('motion_stalled') is True
+            if view_stalled:
+                self._motion_stall_ms += dt_ms
+            else:
+                self._motion_stall_ms = 0.0
 
         # 5. UpperEscape bridge
         ue = snap.get('upper_escape')
@@ -521,6 +535,9 @@ class TrapDetector:
         elif len(self._bump_times) >= self.cfg.bump_count:
             reason = 'bump_loop'
             overhead_mode = bool(self._overhead_ms > 0.0)
+        elif self._motion_stall_ms >= self.cfg.motion_stall_trigger_ms:
+            reason = 'motion_stall'
+            overhead_mode = bool(self._overhead_ms > 0.0 or (stable_m is not None and stable_m <= self.cfg.overhead_max_m))
         elif self._dist_stall_ms >= self.cfg.dist_stall_ms:
             reason = 'dist_stall'
             overhead_mode = bool(self._overhead_ms > 0.0 or (stable_m is not None and stable_m <= self.cfg.overhead_max_m))

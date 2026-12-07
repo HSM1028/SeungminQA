@@ -1,18 +1,21 @@
-"""Hierarchical Visual Subgoal Commitment runtime monitor and BT leaves (v4).
+"""Hierarchical Visual Subgoal Commitment runtime monitor and BT leaves (v4.1).
 
 Game-agnostic (C5-clean) single-owner navigation override when 2D minimap routing
-is trapped (e.g., multi-floor overhead objective, 2D GPS oscillation, or missing
-route). Combines:
+is trapped (e.g., multi-floor overhead objective, 2D GPS oscillation, motion stall,
+or missing route). Combines:
 - Non-blocking async VLM visual subgoal planning (agent.slm.subgoal_v4)
 - Instant deterministic depth-based fallback (I1: tick never blocks on VLM)
-- World-yaw FailedHeadingMemory to avoid repeating blocked walls/exits
-- Persistent ExecuteSubgoal BT action with closed-loop yaw alignment, gentle
-  doorway centering, parkour jump taps, safe crouch cleanup, and fast blocked abort.
+- World-yaw FailedHeadingMemory (updated on blocked, expired, and no-progress supersede)
+- Operator-pause / not-foreground freeze via bb.input_rest
+- Persistent ExecuteSubgoal BT action with aligned yaw hysteresis, gentle doorway
+  centering, parkour jump taps, safe crouch cleanup, and dual physical + visual
+  stagnation abort with atomic subgoal transition.
 """
 from __future__ import annotations
 
 import math
 import os
+from collections import deque
 from collections.abc import Mapping
 from typing import Any, Optional
 
@@ -41,13 +44,16 @@ ENV_SUBGOAL = 'QA_SUBGOAL'
 
 SUBGOAL_SUBTREE_TIMEOUT_MS = 30_000
 MAX_TURN_STEP_DEG = 35.0
-ALIGN_WALK_DEG = 18.0
+ALIGN_START_DEG = 18.0
+ALIGN_STOP_DEG = 34.0
 ALIGN_SPRINT_DEG = 12.0
 TURN_SEARCH_DONE_DEG = 12.0
 TURN_SEARCH_SETTLE_MS = 400.0
 PARKOUR_JUMP_GAP_MS = 1_200.0
 VAULT_JUMP_GAP_MS = 2_500.0
 DESC_SAMPLE_MS = 500.0
+STAG_SAMPLE_MS = 250.0
+STAG_LAG_MS = 2_000.0
 FLOOR_DROP_Y = 0.36
 FLOOR_DROP_STREAK = 3
 
@@ -100,6 +106,17 @@ def _latest_image(snap: Mapping[str, Any], frame_source: Any) -> Any:
     return None
 
 
+def _thumb_diff(a: Any, b: Any) -> Optional[float]:
+    if not isinstance(a, str) or not isinstance(b, str) or not a or len(a) != len(b):
+        return None
+    total = 0
+    for ca, cb in zip(a, b):
+        if not ('0' <= ca <= '9' and '0' <= cb <= '9'):
+            return None
+        total += abs(ord(ca) - ord(cb))
+    return total / float(len(a))
+
+
 class SubgoalMonitor:
     """Tick-thread coordinator for trap detection, VLM subgoal requests, and commitment."""
 
@@ -125,11 +142,17 @@ class SubgoalMonitor:
         self.plan: Optional[SubgoalPlan] = None
         self._next_id = 1
         self._plan_start_desc = None
+        self._plan_aligned_ns: Optional[int] = None
         self._plan_max_desc_shift = 0.0
         self._plan_room_shifted = False
         self._last_desc_ns: Optional[int] = None
         self._floor_drop_streak = 0
         self._last_obj_id: Any = None
+        self._last_trapped = False
+        self._last_trap_reason = ''
+        self._last_overhead_mode = False
+        self._last_stable_m: Optional[int] = None
+        self._last_marker_y: Optional[float] = None
 
         # Pending async VLM request metadata
         self._pending_ticket: Optional[int] = None
@@ -156,11 +179,15 @@ class SubgoalMonitor:
     def reset(self) -> None:
         self.plan = None
         self._plan_start_desc = None
+        self._plan_aligned_ns = None
         self._plan_max_desc_shift = 0.0
         self._plan_room_shifted = False
         self._last_desc_ns = None
         self._floor_drop_streak = 0
         self._pending_ticket = None
+        self._last_trapped = False
+        self._last_trap_reason = ''
+        self._last_overhead_mode = False
         self.trap.reset()
         self.memory.clear()
 
@@ -180,6 +207,7 @@ class SubgoalMonitor:
         in_combat = isinstance(signals, Mapping) and signals.get('combat') is True
         talk_hold = snap.get('talk_hold')
         talk_active = isinstance(talk_hold, Mapping) and talk_hold.get('active') is True
+        input_rest = bool(bb.get('input_rest') is True or snap.get('input_rest') is True)
 
         # Reset completely on death/loading
         if state_cls in RESET_CLASSES:
@@ -188,6 +216,14 @@ class SubgoalMonitor:
             self._drain_advisor()
             self.reset()
             return self._publish(bb, now_ns, False, '')
+
+        # Freeze cleanly when operator is intervening or window is not foreground
+        if input_rest:
+            if self.plan is not None:
+                self._finish_plan('operator_pause', now_ns)
+            self._drain_advisor()
+            self._last_trapped = False
+            return self._publish(bb, now_ns, False, 'input_rest')
 
         current_yaw = _yaw_from_look_total(self._card, look_total)
         depth = depth_open_sectors(snap.get('view'), now_ns=now_ns, default_hfov=_card_hfov(self._card))
@@ -215,10 +251,15 @@ class SubgoalMonitor:
 
         # 2. Update deterministic trap detector
         trap_state = self.trap.update(snap, now_ns, bumps=bumps, subgoal_running=(self.plan is not None))
+        self._last_trapped = trap_state.trapped
+        self._last_trap_reason = trap_state.reason
+        self._last_overhead_mode = trap_state.overhead_mode
+        self._last_stable_m = trap_state.stable_m
+        self._last_marker_y = trap_state.marker_y
 
         # 3. Monitor active subgoal lifecycle (early success, room shift, divergence, timeout)
         if self.plan is not None:
-            self._check_active_plan(snap, now_ns, signals, trap_state.stable_m, trap_state.marker_y)
+            self._check_active_plan(snap, now_ns, current_yaw, signals, trap_state.stable_m, trap_state.marker_y)
 
         # 4. If trapped and no active subgoal, commit immediately via depth fallback + request VLM
         if self.plan is None and trap_state.trapped:
@@ -258,26 +299,80 @@ class SubgoalMonitor:
 
         return self._publish(bb, now_ns, trap_state.trapped, trap_state.reason)
 
-    def report_blocked(self, subgoal_id: int, now_ns: int) -> None:
-        """Abort the active subgoal early after sustained physical blockage and blacklist its heading."""
+    def report_blocked(
+        self,
+        subgoal_id: int,
+        now_ns: int,
+        *,
+        snap: Optional[Mapping[str, Any]] = None,
+        current_yaw: Optional[float] = None,
+        depth: Optional[DepthSectors] = None,
+    ) -> None:
+        """Abort the active subgoal early after sustained blockage, blacklist its heading,
+        and atomically pick the next non-blacklisted subgoal if still trapped.
+        """
         if self.plan is None or self.plan.subgoal_id != subgoal_id:
             return
+        overhead_mode = self.plan.overhead_mode or self._last_overhead_mode
         self.memory.mark_failed(self.plan.target_world_yaw, now_ns)
         self.plans_blocked += 1
         self._finish_plan('blocked', now_ns)
+        self._last_vlm_req_ns = None
+        if current_yaw is not None and self._last_trapped:
+            self._start_fallback_plan(
+                snap=snap or {},
+                now_ns=now_ns,
+                current_yaw=current_yaw,
+                depth=depth,
+                stable_m=self._last_stable_m,
+                marker_y=self._last_marker_y,
+                overhead_mode=overhead_mode,
+                trap_reason=self._last_trap_reason or 'blocked_retry',
+            )
 
-    def report_scanned(self, subgoal_id: int, now_ns: int) -> None:
+    def report_scanned(
+        self,
+        subgoal_id: int,
+        now_ns: int,
+        *,
+        snap: Optional[Mapping[str, Any]] = None,
+        current_yaw: Optional[float] = None,
+        depth: Optional[DepthSectors] = None,
+    ) -> None:
         """Complete a turn_search subgoal after aligning and settling on the new view."""
         if self.plan is None or self.plan.subgoal_id != subgoal_id:
             return
+        overhead_mode = self.plan.overhead_mode or self._last_overhead_mode
         self._finish_plan('scanned', now_ns)
-        # Allow an immediate VLM request on the freshly scanned view
         self._last_vlm_req_ns = None
+        if current_yaw is not None and self._last_trapped:
+            self._start_fallback_plan(
+                snap=snap or {},
+                now_ns=now_ns,
+                current_yaw=current_yaw,
+                depth=depth,
+                stable_m=self._last_stable_m,
+                marker_y=self._last_marker_y,
+                overhead_mode=overhead_mode,
+                trap_reason=self._last_trap_reason or 'post_scan',
+            )
+            if snap is not None:
+                self._maybe_request_vlm(
+                    snap=snap,
+                    now_ns=now_ns,
+                    current_yaw=current_yaw,
+                    depth=depth,
+                    stable_m=self._last_stable_m,
+                    marker_y=self._last_marker_y,
+                    overhead_mode=overhead_mode,
+                    trap_reason=self._last_trap_reason or 'post_scan',
+                )
 
     def _check_active_plan(
         self,
         snap: Mapping[str, Any],
         now_ns: int,
+        current_yaw: float,
         signals: Mapping[str, Any],
         stable_m: Optional[int],
         marker_y: Optional[float],
@@ -321,34 +416,39 @@ class SubgoalMonitor:
                 self._finish_plan('diverged', now_ns)
                 return
 
-        # Periodic visual descriptor shift check for room transition
-        if self._last_desc_ns is None or (now_ns - self._last_desc_ns) / 1e6 >= DESC_SAMPLE_MS:
-            self._last_desc_ns = now_ns
-            img = _latest_image(snap, self._frame_source)
-            desc = fast_scene_descriptor(img)
-            if desc is not None:
-                if self._plan_start_desc is None:
-                    self._plan_start_desc = desc
-                else:
-                    dist = descriptor_distance(self._plan_start_desc, desc)
-                    if dist > self._plan_max_desc_shift:
-                        self._plan_max_desc_shift = dist
-                    elapsed_ms = (now_ns - plan.created_ns) / 1e6
-                    if (
-                        not self._plan_room_shifted
-                        and elapsed_ms >= 3_000.0
-                        and dist >= self.cfg.room_shift_dist
-                    ):
-                        self._plan_room_shifted = True
-                        self.room_shifts += 1
-                        self.memory.clear()
+        # Periodic visual descriptor shift check ONLY AFTER aligned (never count in-place turning!)
+        aligned = angle_diff_deg(current_yaw, plan.target_world_yaw) <= 22.0
+        if plan.goal_kind != 'turn_search' and aligned:
+            if self._plan_aligned_ns is None:
+                self._plan_aligned_ns = now_ns
+                self._plan_start_desc = fast_scene_descriptor(_latest_image(snap, self._frame_source))
+                self._last_desc_ns = now_ns
+            elif self._last_desc_ns is None or (now_ns - self._last_desc_ns) / 1e6 >= DESC_SAMPLE_MS:
+                self._last_desc_ns = now_ns
+                desc = fast_scene_descriptor(_latest_image(snap, self._frame_source))
+                if desc is not None:
+                    if self._plan_start_desc is None:
+                        self._plan_start_desc = desc
+                    else:
+                        dist = descriptor_distance(self._plan_start_desc, desc)
+                        if dist > self._plan_max_desc_shift:
+                            self._plan_max_desc_shift = dist
+                        walked_ms = (now_ns - self._plan_aligned_ns) / 1e6
+                        if (
+                            not self._plan_room_shifted
+                            and walked_ms >= 3_000.0
+                            and dist >= self.cfg.room_shift_dist
+                        ):
+                            self._plan_room_shifted = True
+                            self.room_shifts += 1
+                            self.memory.clear()
 
         # Timeout
         if now_ns >= plan.commit_until_ns:
             if (
                 plan.goal_kind != 'turn_search'
                 and not self._plan_room_shifted
-                and self._plan_max_desc_shift < 0.14
+                and self._plan_max_desc_shift < 0.16
             ):
                 self.memory.mark_failed(plan.target_world_yaw, now_ns)
             self.plans_expired += 1
@@ -389,10 +489,11 @@ class SubgoalMonitor:
             overhead_mode=bool(overhead_mode),
         )
         self.plan = plan
-        self._plan_start_desc = fast_scene_descriptor(_latest_image(snap, self._frame_source))
+        self._plan_start_desc = None
+        self._plan_aligned_ns = None
         self._plan_max_desc_shift = 0.0
         self._plan_room_shifted = False
-        self._last_desc_ns = now_ns
+        self._last_desc_ns = None
         self._floor_drop_streak = 0
         self.plans_started += 1
         if source.startswith('vlm'):
@@ -429,6 +530,7 @@ class SubgoalMonitor:
         })
         self.plan = None
         self._plan_start_desc = None
+        self._plan_aligned_ns = None
         self._floor_drop_streak = 0
 
     def _start_fallback_plan(
@@ -558,9 +660,21 @@ class SubgoalMonitor:
             crouch = bool(data['crouch'])
             reason = str(data['reason'])
 
+            # Before superseding a long-running plan that made no visual progress, blacklist its heading!
+            should_apply = (
+                self.plan is None
+                or self.plan.source == 'depth_fallback'
+                or (self.plan.commit_until_ns - now_ns) / 1e6 <= 3_500.0
+            )
+            just_failed_yaw: Optional[float] = None
+            if should_apply and self.plan is not None and self.plan.goal_kind != 'turn_search':
+                elapsed_ms = (now_ns - self.plan.created_ns) / 1e6
+                if elapsed_ms >= 4_000.0 and not self._plan_room_shifted and self._plan_max_desc_shift < 0.16:
+                    self.memory.mark_failed(self.plan.target_world_yaw, now_ns)
+                    just_failed_yaw = self.plan.target_world_yaw
+
             if goal_kind == 'turn_search':
                 if angle_diff_deg(current_yaw, self._pending_req_yaw) > 55.0:
-                    # Already turned significantly since this screenshot was taken; skip stale turn_search.
                     continue
                 turn_sign = -1.0 if target_x < 0.5 else 1.0
                 cand_yaw = (self._pending_req_yaw + turn_sign * 105.0) % 360.0
@@ -573,9 +687,12 @@ class SubgoalMonitor:
                 rel_deg = (target_x - 0.5) * self._pending_req_hfov
                 target_yaw = (self._pending_req_yaw + rel_deg) % 360.0
                 source = 'vlm'
+                same_as_failed = (
+                    just_failed_yaw is not None and angle_diff_deg(target_yaw, just_failed_yaw) < 30.0
+                )
                 if (
                     goal_kind not in ('parkour_climb', 'crouch_through')
-                    and self.memory.is_blocked(target_yaw, now_ns)
+                    and (self.memory.is_blocked(target_yaw, now_ns) or same_as_failed)
                 ):
                     target_yaw, goal_kind, shift_why = self.memory.pick_next_heading(current_yaw, depth, now_ns)
                     reason = f'avoided_failed:{shift_why}'
@@ -593,12 +710,6 @@ class SubgoalMonitor:
                 'reason': reason,
             })
 
-            # Apply if no plan active, or upgrading a depth_fallback, or current plan nearly done
-            should_apply = (
-                self.plan is None
-                or self.plan.source == 'depth_fallback'
-                or (self.plan.commit_until_ns - now_ns) / 1e6 <= 3_500.0
-            )
             if should_apply:
                 self._activate_plan(
                     goal_kind=goal_kind,
@@ -651,9 +762,11 @@ class SubgoalMonitor:
 
 
 def subgoal_active(ctx) -> bool:
-    """True when a committed v4 subgoal owns navigation (never during combat/talk/non-gameplay)."""
+    """True when a committed v4 subgoal owns navigation (never during combat/talk/pause/non-gameplay)."""
     monitor = ctx.services.get('subgoal_monitor')
     if monitor is None or monitor.plan is None:
+        return False
+    if ctx.snap.get('input_rest') is True:
         return False
     if resolve(ctx.snap, 'belief.state_class') != 'gameplay':
         return False
@@ -673,17 +786,25 @@ class ExecuteSubgoal:
         self._active_id: int = 0
         self._last_ns: Optional[int] = None
         self._blocked_ms: float = 0.0
+        self._stagnant_ms: float = 0.0
         self._settle_ms: float = 0.0
         self._crouched: bool = False
         self._holding_fwd: bool = False
         self._holding_sprint: bool = False
+        self._walking_aligned: bool = False
         self._climb_taps_done: int = 0
         self._last_jump_ns: Optional[int] = None
+        self._last_stag_sample_ns: Optional[int] = None
+        self._stag_hist: deque[tuple[int, float, Optional[str], Any]] = deque(maxlen=24)
 
     def start(self, ctx) -> None:
         self._last_ns = ctx.now_ns
         self._blocked_ms = 0.0
+        self._stagnant_ms = 0.0
         self._settle_ms = 0.0
+        self._walking_aligned = False
+        self._last_stag_sample_ns = None
+        self._stag_hist.clear()
 
     def _release_move(self, ctx) -> None:
         if self._holding_sprint:
@@ -696,6 +817,7 @@ class ExecuteSubgoal:
             if fk:
                 ctx.actuator.send(Intent('release', key=fk, tag='subgoal'))
             self._holding_fwd = False
+        self._walking_aligned = False
 
     def _ensure_crouch(self, ctx, want: bool) -> None:
         if want == self._crouched:
@@ -713,9 +835,57 @@ class ExecuteSubgoal:
         if ctx.actuator.send(Intent('tap', key=ck, ms=max(DEFAULT_TAP_MS, 100), tag='subgoal_crouch')):
             self._crouched = want
 
+    def _update_stagnation(
+        self,
+        ctx,
+        monitor: SubgoalMonitor,
+        now_ns: int,
+        dt_ms: float,
+        cur_yaw: float,
+    ) -> bool:
+        """Detect zero real movement while holding forward (works even crouched/facing glass doors)."""
+        if self._last_stag_sample_ns is None or (now_ns - self._last_stag_sample_ns) / 1e6 >= STAG_SAMPLE_MS:
+            self._last_stag_sample_ns = now_ns
+            obs = ctx.snap.get('obs')
+            signals = getattr(obs, 'signals', None) if obs is not None else None
+            thumb = signals.get('route_thumb') if isinstance(signals, Mapping) else None
+            desc = None
+            if not isinstance(thumb, str) or not thumb:
+                img = _latest_image(ctx.snap, ctx.services.get('frame_source'))
+                desc = fast_scene_descriptor(img)
+            self._stag_hist.append((now_ns, cur_yaw, thumb if isinstance(thumb, str) else None, desc))
+
+        # Find oldest sample at least STAG_LAG_MS ago
+        ref = None
+        for item in self._stag_hist:
+            if (now_ns - item[0]) / 1e6 >= STAG_LAG_MS:
+                ref = item
+            else:
+                break
+        if ref is None or not self._stag_hist:
+            return False
+
+        cur = self._stag_hist[-1]
+        if angle_diff_deg(cur[1], ref[1]) > 22.0:
+            self._stagnant_ms = max(0.0, self._stagnant_ms - dt_ms)
+            return False
+
+        stagnant_now = False
+        td = _thumb_diff(cur[2], ref[2])
+        if td is not None:
+            stagnant_now = td < monitor.cfg.stagnation_thumb_min
+        elif cur[3] is not None and ref[3] is not None:
+            stagnant_now = descriptor_distance(cur[3], ref[3]) < monitor.cfg.stagnation_desc_min
+
+        if stagnant_now:
+            self._stagnant_ms += dt_ms
+        else:
+            self._stagnant_ms = max(0.0, self._stagnant_ms - dt_ms * 1.5)
+        return self._stagnant_ms >= monitor.cfg.stagnation_abort_ms
+
     def tick(self, ctx) -> Status:
         monitor: Optional[SubgoalMonitor] = ctx.services.get('subgoal_monitor')
-        if monitor is None or monitor.plan is None:
+        if monitor is None or monitor.plan is None or ctx.snap.get('input_rest') is True:
             self._release_move(ctx)
             self._ensure_crouch(ctx, False)
             self._active_id = 0
@@ -731,9 +901,13 @@ class ExecuteSubgoal:
         if plan.subgoal_id != self._active_id:
             self._active_id = plan.subgoal_id
             self._blocked_ms = 0.0
+            self._stagnant_ms = 0.0
             self._settle_ms = 0.0
+            self._walking_aligned = False
             self._climb_taps_done = 0
             self._last_jump_ns = None
+            self._last_stag_sample_ns = None
+            self._stag_hist.clear()
             if not plan.crouch and self._crouched:
                 self._ensure_crouch(ctx, False)
 
@@ -748,7 +922,7 @@ class ExecuteSubgoal:
         err_deg = wrap_deg(plan.target_world_yaw - cur_yaw)
         depth = depth_open_sectors(ctx.snap.get('view'), now_ns=now_ns, default_hfov=_card_hfov(card))
 
-        # Mode A: turn_search — rotate cleanly to scan a new direction, settle, then finish
+        # Mode A: turn_search — rotate cleanly to scan a new direction, settle, then atomically advance
         if plan.goal_kind == 'turn_search':
             self._release_move(ctx)
             if abs(err_deg) > TURN_SEARCH_DONE_DEG:
@@ -760,19 +934,23 @@ class ExecuteSubgoal:
                 return RUNNING
             self._settle_ms += dt_ms
             if self._settle_ms >= TURN_SEARCH_SETTLE_MS:
-                monitor.report_scanned(plan.subgoal_id, now_ns)
-                self._active_id = 0
-                return SUCCESS
+                monitor.report_scanned(
+                    plan.subgoal_id, now_ns, snap=ctx.snap, current_yaw=cur_yaw, depth=depth,
+                )
+                return RUNNING if monitor.plan is not None else SUCCESS
             return RUNNING
 
-        # Mode B: committed locomotion (walk_through_exit, climb_stairs, parkour_climb, crouch_through)
-        if abs(err_deg) > ALIGN_WALK_DEG:
+        # Mode B: committed locomotion with yaw alignment hysteresis (prevents w down/up chattering)
+        stop_thresh = ALIGN_STOP_DEG if self._walking_aligned else ALIGN_START_DEG
+        if abs(err_deg) > stop_thresh:
             self._release_move(ctx)
             step = max(-MAX_TURN_STEP_DEG, min(MAX_TURN_STEP_DEG, err_deg * 0.65))
             units = look_units(card, step)
             if units != 0:
                 _send_look(ctx, units)
             return RUNNING
+
+        self._walking_aligned = True
 
         # Aligned: gentle heading-hold + bounded doorway centering
         steer_deg = err_deg * 0.4
@@ -825,7 +1003,7 @@ class ExecuteSubgoal:
                 if ctx.actuator.send(Intent('tap', key=jk, ms=DEFAULT_TAP_MS, tag='subgoal_vault')):
                     self._last_jump_ns = now_ns
 
-        # Early physical blocked detection
+        # Dual early blocked detection: (1) physical/depth blocked OR (2) visual/minimap stagnation
         view = ctx.snap.get('view')
         motion_stalled = isinstance(view, Mapping) and view.get('motion_stalled') is True
         physically_blocked = (
@@ -835,14 +1013,20 @@ class ExecuteSubgoal:
         )
         if physically_blocked:
             self._blocked_ms += dt_ms
-            if self._blocked_ms >= monitor.cfg.blocked_abort_ms:
-                self._release_move(ctx)
-                self._ensure_crouch(ctx, False)
-                monitor.report_blocked(plan.subgoal_id, now_ns)
-                self._active_id = 0
-                return FAILURE
         else:
             self._blocked_ms = max(0.0, self._blocked_ms - dt_ms * 1.5)
+
+        stagnant_abort = self._update_stagnation(ctx, monitor, now_ns, dt_ms, cur_yaw)
+        if self._blocked_ms >= monitor.cfg.blocked_abort_ms or stagnant_abort:
+            self._release_move(ctx)
+            self._ensure_crouch(ctx, False)
+            monitor.report_blocked(
+                plan.subgoal_id, now_ns, snap=ctx.snap, current_yaw=cur_yaw, depth=depth,
+            )
+            self._blocked_ms = 0.0
+            self._stagnant_ms = 0.0
+            self._stag_hist.clear()
+            return RUNNING if monitor.plan is not None else FAILURE
 
         return RUNNING
 
@@ -851,7 +1035,9 @@ class ExecuteSubgoal:
         self._ensure_crouch(ctx, False)
         self._active_id = 0
         self._blocked_ms = 0.0
+        self._stagnant_ms = 0.0
         self._settle_ms = 0.0
+        self._stag_hist.clear()
 
 
 def subgoal_subtree(card: Any = None) -> dict:
