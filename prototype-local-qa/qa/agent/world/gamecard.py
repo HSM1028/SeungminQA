@@ -1380,7 +1380,7 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
             if 'fire_ms' in sec and (not _num(sec['fire_ms']) or not 20 <= sec['fire_ms'] <= 6000):
                 out.append(f'{w}.combat.fire_ms: 20..6000이어야 함')
             for k in ('fire_interval_ms', 'align_deg', 'turn_gain', 'max_pitch_deg', 'engage_ms', 'yield_ms', 'lost_ms',
-                      'cyan_grace_ms', 'chevron_hit_ms'):
+                      'cyan_grace_ms', 'chevron_hit_ms', 'retreat_delay_ms'):
                 pos(name, sec, k, False)
             if 'keep_pitch_in_combat' in sec and not isinstance(sec['keep_pitch_in_combat'], bool):
                 out.append(f'{w}.combat.keep_pitch_in_combat: 불리언이어야 함')

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import subprocess
 import threading
@@ -590,8 +591,12 @@ def run_session(opt: SessionOptions) -> dict:
 
         if opt.slm:
             from agent.slm.advisor import Advisor
-            from agent.slm.client import LmStudioClient
-            advisor = Advisor(LmStudioClient(model=opt.model), clock=clock, emit=emit)
+            from agent.slm.client import LmStudioClient, resolve_loaded_model
+            env_model = os.environ.get('QA_SLM_MODEL', '').strip()
+            chosen_model = env_model or (resolve_loaded_model(default=opt.model) if opt.model == 'qwen3.5-4b' else opt.model)
+            if chosen_model != opt.model:
+                notes.append(f'slm_model: {chosen_model}')
+            advisor = Advisor(LmStudioClient(model=chosen_model), clock=clock, emit=emit)
 
         if opt.driver == 'slm_only':
             from agent.runtime.slm_only import SlmOnlyAgent

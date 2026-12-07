@@ -257,6 +257,7 @@ def _config(ctx) -> Optional[dict]:
         'lost_ms': _pos(section, 'lost_ms', DEFAULT_LOST_MS),
         'cyan_grace_ms': _pos(section, 'cyan_grace_ms', CYAN_GRACE_MS),
         'chevron_hit_ms': _pos(section, 'chevron_hit_ms', CHEVRON_HIT_MS),
+        'retreat_delay_ms': _pos(section, 'retreat_delay_ms', 0.0) if _finite(section.get('retreat_delay_ms')) and section.get('retreat_delay_ms') > 0 else 0.0,
         'keep_pitch_in_combat': section.get('keep_pitch_in_combat') is True,
         'reticle_streak': reticle_streak,
         'cyan_unlock_streak': int(unlock),
@@ -580,6 +581,10 @@ def _chevron_block(ctx) -> Optional[str]:
         return None if running and _glitch(ctx, cfg) else 'not_gameplay'
     signals = _signals(ctx)
     if not _finite(signals.get('hp')):
+        if running and cfg['survive'] is not None:
+            hp_ok = _state(ctx).get('hp_ok_ns')
+            if _finite(hp_ok) and 0 <= (ctx.now_ns - hp_ok) / 1e6 <= cfg['survive']['glitch_ms']:
+                return None  # bridge 1-frame HP OCR flicker without dropping an active kill streak (firing still checks live hp)
         return 'hp_unread'
     if signals.get('enemy_seen') is True:
         return 'skull_seen'
@@ -996,9 +1001,12 @@ class EngageEnemy:
         """조준할 표적이 없는 관측에서 부른다. 해골 잎은 아무것도 하지 않는다."""
 
     def _mark_ok(self, ctx) -> None:
-        """마지막으로 게임 화면에서 돈 시각(관측 부류 튐을 재는 기준, U8c). 붙들기 절이 없으면 쓰지 않는다."""
+        """마지막으로 게임 화면에서 돈 시각(관측 부류·HP OCR 튐을 재는 기준, U8c). 붙들기 절이 없으면 쓰지 않는다."""
         if self._cfg['survive'] is not None and getattr(ctx, 'bb', None) is not None:
-            ctx.bb.set('combat_engage', dict(_state(ctx), ok_ns=ctx.now_ns))
+            upd = dict(_state(ctx), ok_ns=ctx.now_ns)
+            if _finite(_signals(ctx).get('hp')):
+                upd['hp_ok_ns'] = ctx.now_ns
+            ctx.bb.set('combat_engage', upd)
 
     def _absorb_refund(self, ctx) -> None:
         """도는 중에 거절이 알려진 세로 이동(bb.combat_pitch_refund)과 넘겨받은 combat_pitch_units를 자기 누적에 반영한다."""
@@ -1275,6 +1283,8 @@ class EngageEnemy:
         if self._cfg['survive'] is not None:              # 도는 교전 붙들기(U8c)
             state['running'] = self.SEEN_KEY if self._active else None
             state['ok_ns'] = _state(ctx).get('ok_ns')
+            if _finite(_state(ctx).get('hp_ok_ns')):
+                state['hp_ok_ns'] = _state(ctx)['hp_ok_ns']
         bb.set('combat_engage', state)
 
 

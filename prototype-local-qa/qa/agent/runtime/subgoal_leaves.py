@@ -55,7 +55,7 @@ ALIGN_STOP_DEG = 34.0
 ALIGN_SPRINT_DEG = 12.0
 TURN_SEARCH_DONE_DEG = 12.0
 TURN_SEARCH_SETTLE_MS = 400.0
-TURN_SEARCH_VLM_WAIT_MS = 3_000.0
+TURN_SEARCH_VLM_WAIT_MS = 3_400.0
 SIDESTEP_TRIGGER_MS = 1_100.0
 SIDESTEP_HOLD_MS = 450.0
 MANTLE_SECOND_TAP_MS = 320.0
@@ -72,7 +72,7 @@ CLIMB_SLOW_HOLD_MS = 4_000.0
 CLIMB_PROBE_FIRST_DEG = 68.0
 CLIMB_PROBE_SECOND_DEG = 78.0
 CLIMB_PROBE_MAX = 2
-CLIMB_PROBE_VLM_WAIT_MS = 2_200.0
+CLIMB_PROBE_VLM_WAIT_MS = 2_800.0
 SIDE_CACHE_TTL_MS = 2_500.0
 SIDE_CACHE_MAX_YAW_DEG = 35.0
 OPPOSITE_EXIT_TURN_DEG = 60.0
@@ -325,6 +325,7 @@ class SubgoalMonitor:
         self._pending_req_dist_m: Optional[int] = None
         self._pending_req_marker_y: Optional[float] = None
         self._pending_req_side: Optional[str] = None
+        self._pending_req_depth: Optional[DepthSectors] = None
         self._last_vlm_req_ns: Optional[int] = None
 
         # Counters
@@ -362,6 +363,7 @@ class SubgoalMonitor:
         self._last_marker_side_yaw = None
         self._pending_ticket = None
         self._pending_req_side = None
+        self._pending_req_depth = None
         self._last_trapped = False
         self._last_trap_reason = ''
         self._last_overhead_mode = False
@@ -673,6 +675,7 @@ class SubgoalMonitor:
         self.memory.mark_failed(was_yaw, now_ns)
         self.plans_blocked += 1
         self._finish_plan('blocked', now_ns)
+        self._pending_ticket = -1  # drop any in-flight VLM verdict captured on the old blocked heading
         self._last_vlm_req_ns = None
         if current_yaw is not None and self._last_trapped:
             # When an elevated parkour_climb hits a vertical wall, probe laterally in place
@@ -748,6 +751,7 @@ class SubgoalMonitor:
         if current_yaw is not None:
             self.memory.mark_scanned(current_yaw, now_ns)
         self._finish_plan('scanned', now_ns)
+        self._pending_ticket = -1  # drop any in-flight VLM verdict captured before advancing scan
         self._last_vlm_req_ns = None
         if current_yaw is not None and self._last_trapped:
             self._start_fallback_plan(
@@ -882,9 +886,12 @@ class SubgoalMonitor:
                 self._last_vlm_req_ns = None
                 return
 
-        # Anti-divergence leash (require MIN_DIST_CHECK_MS so newly activated plans never abort at 0ms)
+        # Anti-divergence leash (tighter when departing a close <=20m overhead interior target!)
         if plan_age_ms >= MIN_DIST_CHECK_MS and stable_m is not None and plan.start_dist_m is not None:
-            max_div = self.cfg.overhead_divergence_m if plan.overhead_mode else self.cfg.max_divergence_m
+            if plan.overhead_mode:
+                max_div = min(self.cfg.overhead_divergence_m, 25) if plan.start_dist_m <= 20 else self.cfg.overhead_divergence_m
+            else:
+                max_div = self.cfg.max_divergence_m
             if stable_m >= plan.start_dist_m + max_div:
                 self.memory.mark_failed(plan.target_world_yaw, now_ns)
                 self.plans_diverged += 1
@@ -1145,6 +1152,7 @@ class SubgoalMonitor:
         self._pending_req_dist_m = stable_m
         self._pending_req_marker_y = marker_y
         self._pending_req_side = obj_side
+        self._pending_req_depth = depth
         self._last_vlm_req_ns = now_ns
         self.vlm_requests += 1
 
@@ -1201,6 +1209,14 @@ class SubgoalMonitor:
             ):
                 continue
 
+            # Never interrupt a turn_search / climb_probe mid-rotation with a stale response!
+            if (
+                self.plan is not None
+                and self.plan.goal_kind == 'turn_search'
+                and angle_diff_deg(current_yaw, self.plan.target_world_yaw) > TURN_SEARCH_DONE_DEG + 10.0
+            ):
+                continue
+
             should_apply = (
                 self.plan is None
                 or self.plan.source == 'depth_fallback'
@@ -1227,6 +1243,13 @@ class SubgoalMonitor:
                 if angle_diff_deg(current_yaw, self._pending_req_yaw) > 55.0:
                     continue
                 turn_sign = -1.0 if target_x < 0.5 else 1.0
+                # When VLM emits an ambiguous near-center target_x on turn_search (e.g. 0.40..0.60),
+                # bias toward live objective_side if that heading is unblocked and not freshly scanned.
+                if 0.38 <= target_x <= 0.62 and self._pending_req_side in ('left', 'right'):
+                    side_sign = -1.0 if self._pending_req_side == 'left' else 1.0
+                    side_yaw = (self._pending_req_yaw + side_sign * 105.0) % 360.0
+                    if not self.memory.is_blocked(side_yaw, now_ns) and not self.memory.was_scanned_recently(side_yaw, now_ns):
+                        turn_sign = side_sign
                 cand_yaw = (self._pending_req_yaw + turn_sign * 105.0) % 360.0
                 if self.memory.is_blocked(cand_yaw, now_ns):
                     cand_yaw, _, _ = self.memory.pick_next_heading(current_yaw, depth, now_ns)
@@ -1246,11 +1269,40 @@ class SubgoalMonitor:
                     and (self._pending_req_dist_m is None or self._pending_req_dist_m <= 25)
                 ):
                     req_side = self._pending_req_side
+                    req_d = self._pending_req_depth
                     opp_delta: Optional[float] = None
                     if req_side == 'right' and target_x < 0.35:
-                        opp_delta = OPPOSITE_EXIT_TURN_DEG
+                        # If the left structure is actually a close climbable ledge (not an open opposite doorway),
+                        # upgrade to parkour_climb instead of turning away from the step-up.
+                        if (
+                            req_d is not None
+                            and req_d.left_open < 0.50
+                            and req_d.upper_climbable
+                            and req_d.climb_rel_deg <= 5.0
+                        ):
+                            goal_kind = 'parkour_climb'
+                            climb_taps = 2
+                            commit_s = min(commit_s, CLIMB_COMMIT_MAX_S)
+                            target_yaw = (self._pending_req_yaw + req_d.climb_rel_deg) % 360.0
+                            reason = 'upgraded_close_left_ledge'
+                            source = 'vlm_shifted'
+                        else:
+                            opp_delta = OPPOSITE_EXIT_TURN_DEG
                     elif req_side == 'left' and target_x > 0.65:
-                        opp_delta = -OPPOSITE_EXIT_TURN_DEG
+                        if (
+                            req_d is not None
+                            and req_d.right_open < 0.50
+                            and req_d.upper_climbable
+                            and req_d.climb_rel_deg >= -5.0
+                        ):
+                            goal_kind = 'parkour_climb'
+                            climb_taps = 2
+                            commit_s = min(commit_s, CLIMB_COMMIT_MAX_S)
+                            target_yaw = (self._pending_req_yaw + req_d.climb_rel_deg) % 360.0
+                            reason = 'upgraded_close_right_ledge'
+                            source = 'vlm_shifted'
+                        else:
+                            opp_delta = -OPPOSITE_EXIT_TURN_DEG
                     elif req_side == 'behind':
                         opp_delta = 180.0
                     if opp_delta is not None:
@@ -1664,6 +1716,35 @@ class ExecuteSubgoal:
                 self._sidestep_key = skey
                 self._sidestep_rem_ms = SIDESTEP_HOLD_MS
                 self._sidestep_used = True
+
+        # Gentle one-shot ledge re-centering during blocked parkour_climb (if close to cabinet edge)
+        if (
+            physically_blocked
+            and self._sidestep_used
+            and self._sidestep_rem_ms <= 0.0
+            and plan.goal_kind == 'parkour_climb'
+            and depth is not None
+            and depth.upper_climbable
+            and 10.0 <= abs(depth.climb_rel_deg) <= 32.0
+            and self._blocked_ms >= 1_800.0
+        ):
+            nudge_yaw = (cur_yaw + depth.climb_rel_deg * 0.6) % 360.0
+            if angle_diff_deg(nudge_yaw, plan.target_world_yaw) >= 6.0 and not monitor.memory.is_blocked(nudge_yaw, now_ns):
+                monitor.plan = SubgoalPlan(
+                    subgoal_id=plan.subgoal_id,
+                    goal_kind=plan.goal_kind,
+                    target_world_yaw=nudge_yaw,
+                    created_ns=plan.created_ns,
+                    commit_until_ns=plan.commit_until_ns,
+                    climb_taps=plan.climb_taps,
+                    crouch=plan.crouch,
+                    source=plan.source,
+                    reason=plan.reason,
+                    start_dist_m=plan.start_dist_m,
+                    start_marker_y=plan.start_marker_y,
+                    overhead_mode=plan.overhead_mode,
+                )
+                plan = monitor.plan
 
         abort_limit = monitor.cfg.blocked_abort_ms * (CLIMB_BLOCKED_MULT if plan.goal_kind == 'parkour_climb' else 1.0)
         stagnant_abort = self._update_stagnation(ctx, monitor, now_ns, dt_ms, cur_yaw)

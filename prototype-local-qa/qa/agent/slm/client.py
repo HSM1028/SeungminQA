@@ -11,7 +11,7 @@ import json
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Protocol
+from typing import Any, Optional, Protocol
 
 MAX_RESPONSE_BYTES = 128 * 1024
 """응답 크기 상한(128 KiB)."""
@@ -31,8 +31,8 @@ class SlmClient(Protocol):
         """닫힌 스키마로 묻고 JSON 객체(dict)를 받는다. 실패는 SlmError."""
 
 
-def encode_image(image: Any) -> str:
-    """numpy(H,W,3 uint8 RGB) 또는 PIL Image를 1280x720 이하 JPEG data URL로 바꾼다."""
+def encode_image(image: Any, max_size: tuple[int, int] = MAX_IMAGE_SIZE) -> str:
+    """numpy(H,W,3 uint8 RGB) 또는 PIL Image를 max_size 이하 JPEG data URL로 바꾼다."""
     from PIL import Image
     try:
         if isinstance(image, Image.Image):
@@ -43,7 +43,7 @@ def encode_image(image: Any) -> str:
             if arr.ndim != 3 or arr.shape[2] != 3 or arr.dtype != np.uint8 or arr.shape[0] < 1 or arr.shape[1] < 1:
                 raise SlmError('image must be uint8 array of shape (H, W, 3)')
             im = Image.fromarray(arr, 'RGB')
-        im.thumbnail(MAX_IMAGE_SIZE)
+        im.thumbnail(max_size)
         buf = io.BytesIO()
         im.convert('RGB').save(buf, format='JPEG', quality=90)
     except SlmError:
@@ -54,13 +54,15 @@ def encode_image(image: Any) -> str:
 
 
 def build_body(model: str, system: str, text: str, schema: dict,
-               image: Any = None, max_tokens: int = 256) -> dict:
+               image: Any = None, max_tokens: int = 256, *,
+               max_image_size: Optional[tuple[int, int]] = None) -> dict:
     """OpenAI 호환 chat/completions 요청 본문. image가 None이면 텍스트만."""
     if image is None:
         user: Any = text
     else:
+        url = encode_image(image) if max_image_size is None else encode_image(image, max_size=max_image_size)
         user = [{'type': 'text', 'text': text},
-                {'type': 'image_url', 'image_url': {'url': encode_image(image)}}]
+                {'type': 'image_url', 'image_url': {'url': url}}]
     return {
         'model': model,
         'messages': [{'role': 'system', 'content': system}, {'role': 'user', 'content': user}],
@@ -115,17 +117,73 @@ def check_loopback(base_url: str) -> str:
     return base_url.rstrip('/')
 
 
+def resolve_loaded_model(base_url: str = 'http://127.0.0.1:1234', default: str = 'qwen3.5-4b',
+                         timeout_s: float = 0.8) -> str:
+    """Query loopback LM Studio for an already-loaded VLM/chat model.
+
+    Prefers ``/api/v0/models`` (which exposes ``state == 'loaded'`` and ``type``) so an unloaded
+    default on disk does not trigger accidental JIT co-loading alongside a larger loaded model.
+    Falls back to ``/v1/models`` for generic OpenAI-compatible servers.
+    """
+    try:
+        root = check_loopback(base_url)
+    except SlmError:
+        return default
+    opener = _opener()
+    # 1. LM Studio native /api/v0/models carries exact load state & modality.
+    try:
+        req = urllib.request.Request(root + '/api/v0/models')
+        with opener.open(req, timeout=timeout_s) as resp:
+            raw = resp.read(MAX_RESPONSE_BYTES)
+        items = json.loads(raw).get('data') or []
+        loaded_vlm: list[str] = []
+        loaded_chat: list[str] = []
+        for x in items:
+            if not isinstance(x, dict) or x.get('state') != 'loaded':
+                continue
+            mid = x.get('id')
+            if not isinstance(mid, str) or not mid:
+                continue
+            mtype = str(x.get('type') or '').lower()
+            if mtype == 'embeddings' or 'embed' in mid.lower():
+                continue
+            if mtype == 'vlm':
+                loaded_vlm.append(mid)
+            else:
+                loaded_chat.append(mid)
+        loaded = loaded_vlm + loaded_chat
+        if loaded:
+            return default if default in loaded else loaded[0]
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError, TypeError):
+        pass
+    # 2. Fallback: generic OpenAI-compatible /v1/models (no load-state field).
+    try:
+        req = urllib.request.Request(root + '/v1/models')
+        with opener.open(req, timeout=timeout_s) as resp:
+            raw = resp.read(MAX_RESPONSE_BYTES)
+        items = json.loads(raw).get('data') or []
+        ids = [str(x['id']) for x in items if isinstance(x, dict) and isinstance(x.get('id'), str) and x['id']]
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError, TypeError):
+        return default
+    if default in ids:
+        return default
+    chat = [m for m in ids if 'embed' not in m.lower()]
+    return chat[0] if chat else default
+
+
 class LmStudioClient:
     """LM Studio의 OpenAI 호환 서버에 strict json_schema로 묻는다."""
 
     def __init__(self, base_url: str = 'http://127.0.0.1:1234', model: str = 'qwen3.5-4b',
-                 timeout_s: float = 5.0) -> None:
+                 timeout_s: float = 5.0, max_image_size: Optional[tuple[int, int]] = None) -> None:
         self.base_url = check_loopback(base_url)
         self.model = model
         self.timeout_s = timeout_s
+        self.max_image_size = max_image_size
 
     def ask(self, system: str, text: str, schema: dict, image: Any = None, max_tokens: int = 256) -> dict:
-        body = build_body(self.model, system, text, schema, image, max_tokens)
+        body = build_body(self.model, system, text, schema, image, max_tokens,
+                          max_image_size=self.max_image_size)
         request = urllib.request.Request(
             self.base_url + '/v1/chat/completions', data=json.dumps(body).encode('utf-8'),
             headers={'Content-Type': 'application/json'})

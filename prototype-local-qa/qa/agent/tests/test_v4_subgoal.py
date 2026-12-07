@@ -1357,6 +1357,233 @@ class SubgoalRuntimeAndActionTest(unittest.TestCase):
         self.assertEqual(csec['chevron_hit_ms'], 6000)
         self.assertEqual(csec['fire_hold']['recoil_deg_per_s'], 9.0)
 
+    def test_v49_model_autodetect_stale_probe_guard_close_ledge_upgrade_and_combat_polish(self) -> None:
+        import base64
+        import io
+        import json as _json
+        import urllib.error
+        from unittest import mock
+        from PIL import Image
+        from agent.slm import client as slm_client
+        from agent.runtime.mission_combat import EngageChevron, chevron_engageable
+        from agent.runtime.mission_retreat import retreat_ready
+        from agent.tests.test_mission_combat import FakeCard, Rig
+        from agent.tests.test_mission_retreat import RCard, RetreatRig
+        from agent.world.gamecard import GameCard, validate_card
+        from agent.world.subgoal_memory import DepthSectors
+
+        # 1. resolve_loaded_model prefers /api/v0/models state=='loaded' over unloaded default on disk
+        class _FakeResp:
+            def __init__(self, payload: dict) -> None:
+                self._b = _json.dumps(payload).encode('utf-8')
+            def read(self, n: int = -1) -> bytes:
+                return self._b if n < 0 else self._b[:n]
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        v0_payload = {'data': [
+            {'id': 'qwen3.5-4b', 'type': 'vlm', 'state': 'not-loaded'},
+            {'id': 'text-embedding-nomic', 'type': 'embeddings', 'state': 'loaded'},
+            {'id': 'qwen3.5-9b', 'type': 'vlm', 'state': 'loaded'},
+        ]}
+        class _FakeOpenerV0:
+            def open(self, req, timeout=None):
+                if req.full_url.endswith('/api/v0/models'):
+                    return _FakeResp(v0_payload)
+                return _FakeResp({'data': [{'id': 'qwen3.5-4b'}, {'id': 'qwen3.5-9b'}]})
+
+        with mock.patch.object(slm_client, '_opener', return_value=_FakeOpenerV0()):
+            self.assertEqual(slm_client.resolve_loaded_model(default='qwen3.5-4b'), 'qwen3.5-9b')
+
+        class _FakeOpenerV1Only:
+            def open(self, req, timeout=None):
+                if req.full_url.endswith('/api/v0/models'):
+                    raise urllib.error.URLError('not found')
+                return _FakeResp({'data': [{'id': 'embed-x'}, {'id': 'custom-vlm'}]})
+
+        with mock.patch.object(slm_client, '_opener', return_value=_FakeOpenerV1Only()):
+            self.assertEqual(slm_client.resolve_loaded_model(default='qwen3.5-4b'), 'custom-vlm')
+
+        # max_image_size resizes JPEG payload cleanly while keeping default (1280, 720)
+        big = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        body = slm_client.build_body('qwen3.5-9b', 'sys', 'txt', {'type': 'object'},
+                                     image=big, max_image_size=(960, 540))
+        b64 = body['messages'][1]['content'][1]['image_url']['url'].split(',', 1)[1]
+        im = Image.open(io.BytesIO(base64.b64decode(b64)))
+        self.assertEqual(im.size, (960, 540))
+
+        # 2. report_blocked / report_scanned invalidate in-flight VLM ticket & mid-rotation responses are ignored
+        belief = SimpleNamespace(state_class='gameplay', version=1)
+        clock = FakeClock()
+        card = self._card()
+        upd = float(card.control('look')['units_per_degree'])
+        src = FakeFrameSource(clock, _img(25))
+        adv = FakeAdvisor()
+        mon = SubgoalMonitor(card, advisor=adv, frame_source=src)
+        bb = Blackboard({})
+        obs_r = Observation(clock(), 1, 'gameplay', 0.9, {'marker_seen': False, 'route_visible': True, 'route_bearing': 48.0})
+        snap_r = {'belief': belief, 'obs': obs_r, 'objective_dist': {'stable_m': 12, 'stable_t_ns': clock()}}
+        mon._last_trapped = True
+        mon._activate_plan(
+            goal_kind='parkour_climb', target_world_yaw=45.0, commit_s=8,
+            climb_taps=2, crouch=False, source='vlm', reason='climb rack',
+            now_ns=clock(), snap=snap_r, stable_m=12, marker_y=0.2, overhead_mode=True,
+        )
+        mon._maybe_request_vlm(
+            snap=snap_r, now_ns=clock(), current_yaw=45.0, depth=None,
+            stable_m=12, marker_y=0.2, overhead_mode=True, trap_reason='elevation_chevron_up',
+        )
+        self.assertIsNotNone(mon._pending_ticket)
+        self.assertGreaterEqual(mon._pending_ticket, 0)
+        mon.report_blocked(mon.plan.subgoal_id, clock(), snap=snap_r, current_yaw=45.0)
+        self.assertEqual(mon._pending_ticket, -1)
+        probe_id = mon.plan.subgoal_id if mon.plan else None
+        # Stale in-flight reply from the old blocked heading arrives -> MUST be ignored!
+        adv.push_result({
+            'goal_kind': 'walk_through_exit', 'target_x': 0.50, 'commit_s': 10,
+            'climb_taps': 0, 'crouch': False, 'reason': 'stale blocked frame',
+        })
+        clock.advance(200)
+        mon.update(snap_r, clock(), bb, look_total=int(round(45.0 * upd)))
+        if probe_id is not None:
+            self.assertEqual(mon.plan.subgoal_id, probe_id)
+
+        # Mid-rotation turn_search ignores incoming response until near target_world_yaw
+        mon.memory.clear()
+        mon._activate_plan(
+            goal_kind='turn_search', target_world_yaw=160.0, commit_s=6,
+            climb_taps=0, crouch=False, source='vlm', reason='rotate right',
+            now_ns=clock(), snap=snap_r, stable_m=12, marker_y=0.2, overhead_mode=True,
+        )
+        ts_id = mon.plan.subgoal_id
+        mon._last_vlm_req_ns = None
+        mon._maybe_request_vlm(
+            snap=snap_r, now_ns=clock(), current_yaw=90.0, depth=None,
+            stable_m=12, marker_y=0.2, overhead_mode=True, trap_reason='elevation_chevron_up',
+        )
+        adv.push_result({
+            'goal_kind': 'walk_through_exit', 'target_x': 0.50, 'commit_s': 10,
+            'climb_taps': 0, 'crouch': False, 'reason': 'mid rotation reply',
+        })
+        clock.advance(200)
+        mon.update(snap_r, clock(), bb, look_total=int(round(95.0 * upd)))  # 65 deg away from 160!
+        self.assertEqual(mon.plan.subgoal_id, ts_id)
+
+        # 3. Close opposite-side walk_through_exit: close climbable left ledge upgrades to parkour_climb;
+        #    non-climbable wall or open doorway still redirects to turn_search toward right.
+        d_climb = DepthSectors(
+            left_open=0.30, center_open=0.45, right_open=0.40,
+            best_rel_deg=0.0, best_open=0.45, front_blocked=False,
+            upper_climbable=True, hfov_deg=80.0, climb_rel_deg=-18.0,
+        )
+        mon.memory.clear()
+        mon.plan = None
+        mon._last_vlm_req_ns = None
+        mon._maybe_request_vlm(
+            snap=snap_r, now_ns=clock(), current_yaw=45.0, depth=d_climb,
+            stable_m=10, marker_y=0.2, overhead_mode=True, trap_reason='elevation_chevron_up',
+        )
+        adv.push_result({
+            'goal_kind': 'walk_through_exit', 'target_x': 0.12, 'commit_s': 10,
+            'climb_taps': 0, 'crouch': False, 'reason': 'mislabeled left rack',
+        })
+        clock.advance(300)
+        mon.update(snap_r, clock(), bb, look_total=int(round(45.0 * upd)))
+        assert mon.plan is not None
+        self.assertEqual(mon.plan.goal_kind, 'parkour_climb')
+        self.assertEqual(mon.plan.reason, 'upgraded_close_left_ledge')
+        self.assertAlmostEqual(mon.plan.target_world_yaw, 27.0, delta=0.5)
+
+        for label, d_case in (
+            ('dead_end_wall', DepthSectors(0.25, 0.45, 0.60, 20.0, 0.60, False, False, 80.0, 0.0)),
+            ('open_doorway',  DepthSectors(0.80, 0.50, 0.40, -25.0, 0.80, False, True, 80.0, -20.0)),
+        ):
+            with self.subTest(case=label):
+                mon.memory.clear()
+                mon.plan = None
+                mon._last_vlm_req_ns = None
+                mon._maybe_request_vlm(
+                    snap=snap_r, now_ns=clock(), current_yaw=45.0, depth=d_case,
+                    stable_m=10, marker_y=0.2, overhead_mode=True, trap_reason='elevation_chevron_up',
+                )
+                adv.push_result({
+                    'goal_kind': 'walk_through_exit', 'target_x': 0.12, 'commit_s': 10,
+                    'climb_taps': 0, 'crouch': False, 'reason': 'opposite side exit',
+                })
+                clock.advance(300)
+                mon.update(snap_r, clock(), bb, look_total=int(round(45.0 * upd)))
+                assert mon.plan is not None
+                self.assertEqual(mon.plan.goal_kind, 'turn_search')
+                self.assertEqual(mon.plan.reason, 'scan_toward_overhead_right')
+
+        # 4. Ambiguous near-center turn_search (tx=0.40) biases toward live objective_side ('right' -> +105 deg)
+        mon.memory.clear()
+        mon.plan = None
+        mon._last_vlm_req_ns = None
+        mon._maybe_request_vlm(
+            snap=snap_r, now_ns=clock(), current_yaw=45.0, depth=None,
+            stable_m=10, marker_y=0.2, overhead_mode=True, trap_reason='elevation_chevron_up',
+        )
+        adv.push_result({
+            'goal_kind': 'turn_search', 'target_x': 0.40, 'commit_s': 6,
+            'climb_taps': 0, 'crouch': False, 'reason': 'objective on right, inspect',
+        })
+        clock.advance(300)
+        mon.update(snap_r, clock(), bb, look_total=int(round(45.0 * upd)))
+        assert mon.plan is not None
+        self.assertEqual(mon.plan.goal_kind, 'turn_search')
+        self.assertAlmostEqual(mon.plan.target_world_yaw, 150.0, delta=0.5)
+
+        # 5. Close overhead (start_dist_m=15) aborts diverged at +25m (40m) instead of +60m (75m)
+        mon.memory.clear()
+        mon.plans_diverged = 0
+        mon._last_trapped = False
+        mon._activate_plan(
+            goal_kind='walk_through_exit', target_world_yaw=10.0, commit_s=14,
+            climb_taps=0, crouch=False, source='vlm', reason='leave room',
+            now_ns=clock(), snap=snap_r, stable_m=15, marker_y=0.2, overhead_mode=True,
+        )
+        clock.advance(2_000)
+        snap_div = {'belief': belief, 'obs': obs_r, 'objective_dist': {'stable_m': 41, 'stable_t_ns': clock()}}
+        mon.update(snap_div, clock(), bb, look_total=int(round(10.0 * upd)))
+        self.assertEqual(mon.plans_diverged, 1)
+
+        # 6. EngageChevron survives transient 1-frame hp_unread within glitch_ms without firing, drops after glitch_ms
+        crig = Rig(FakeCard(align_deg=5, chevron_hit_ms=6000,
+                            survive={'lost_ms': 1200, 'glitch_ms': 400, 'cyan_streak': 2}))
+        crig.leaf = EngageChevron()
+        crig.bb.set('hit_ns', 0)
+        crig.observe(100, enemy_seen=False, enemy_chevron=True, enemy_chevron_yaw=0.0,
+                     enemy_chevron_pitch=0.0, hp=150)
+        crig.bb.set('chevron_track', {'frame_id': crig.frame, 'n': 2, 'x': 0.5, 'y': 0.5})
+        self.assertTrue(chevron_engageable(crig.make_ctx()))
+        crig.begin()
+        crig.tick()  # sets hp_ok_ns
+        crig.observe(200, enemy_seen=False, enemy_chevron=True, enemy_chevron_yaw=0.0,
+                     enemy_chevron_pitch=0.0, hp=None)
+        crig.bb.set('chevron_track', {'frame_id': crig.frame, 'n': 3, 'x': 0.5, 'y': 0.5})
+        self.assertTrue(chevron_engageable(crig.make_ctx()))  # bridged 200ms <= 400ms!
+        crig.observe(300, enemy_seen=False, enemy_chevron=True, enemy_chevron_yaw=0.0,
+                     enemy_chevron_pitch=0.0, hp=None)
+        crig.bb.set('chevron_track', {'frame_id': crig.frame, 'n': 4, 'x': 0.5, 'y': 0.5})
+        self.assertFalse(chevron_engageable(crig.make_ctx()))  # 500ms > 400ms -> drops!
+
+        # 7. retreat_ready honors mission.combat.retreat_delay_ms and weapon_switch_settling
+        rr = RetreatRig(RCard(retreat_delay_ms=1500))
+        rr.observe(500, enemy_seen=False, hp=150)
+        self.assertFalse(retreat_ready(rr.make_ctx()))  # 500ms < 1500ms delay!
+        rr.observe(1200, enemy_seen=False, hp=150)  # total 1700ms >= 1500ms
+        self.assertTrue(retreat_ready(rr.make_ctx()))
+        rr.bb.set('combat_weapon', {'episode': 0, 'slot': '2', 'tries': 1, 'last_ns': rr.make_ctx().now_ns - 100_000_000})
+        self.assertFalse(retreat_ready(rr.make_ctx()))  # settling after weapon switch!
+
+        cp_path = Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json'
+        cp_raw = _json.loads(cp_path.read_text(encoding='utf-8'))
+        self.assertEqual(validate_card(cp_raw), [])
+        self.assertEqual(GameCard.from_dict(cp_raw).mission()['combat']['retreat_delay_ms'], 1000)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1409,6 +1409,7 @@
       "yield_ms": 50,
       "cyan_grace_ms": 2500,
       "chevron_hit_ms": 6000,
+      "retreat_delay_ms": 1000,
       "keep_pitch_in_combat": true,
       "goal_guard": {
         "max_deg": 60,

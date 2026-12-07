@@ -381,8 +381,17 @@ def retreat_ready(ctx) -> bool:
     if isinstance(ba, dict) and ba.get('episode') == episode and ba.get('done'):
         return False
     state = _state(ctx, episode)
-    return bool(state.get('running')) or (_frame_fresh(ctx) and state['retreats'] < spec['max_retreats']
-                                          and turn_allowed(ctx, _retreat_deg(ctx)[0]))
+    if state.get('running'):
+        return True
+    cfg = _config(ctx)
+    delay = cfg.get('retreat_delay_ms', 0.0) if isinstance(cfg, dict) else 0.0
+    if delay > 0.0 and 0 <= (ctx.now_ns - episode) / 1e6 < delay:
+        return False
+    from agent.runtime.mission_weapon import weapon_switch_settling
+    if weapon_switch_settling(ctx):
+        return False
+    return bool(_frame_fresh(ctx) and state['retreats'] < spec['max_retreats']
+                and turn_allowed(ctx, _retreat_deg(ctx)[0]))
 
 
 class CombatRetreat:

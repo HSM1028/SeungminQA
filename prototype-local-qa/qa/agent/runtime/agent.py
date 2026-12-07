@@ -230,6 +230,7 @@ class Agent:
                         base_url=raw_client.base_url,
                         model=raw_client.model,
                         timeout_s=max(float(raw_client.timeout_s), 12.0),
+                        max_image_size=raw_client.max_image_size,
                     )
                 else:
                     sg_client = raw_client
