@@ -688,6 +688,8 @@ class LiveHubController:
                             'sessions_learned': lr.get('sessions_learned'),
                             'prior_updates': lr.get('prior_updates'),
                         }
+                except ImportError:
+                    pass
                 except Exception as exc:
                     with self._lock:
                         if self._job and self._job.get('job_id') == job_id:
