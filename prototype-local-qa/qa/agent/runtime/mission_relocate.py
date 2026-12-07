@@ -50,6 +50,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from agent.contracts import Intent, Status
+from agent.perception.combat_policy_v5 import select_strafe_side
 from agent.perception.depth import depth_cues
 from agent.runtime.leaves import _key, _send_look, look_units
 from agent.runtime.mission_combat import (_ammo_empty, _can_fire, _config, _finite, _frame_fresh, _hp_dead, _signals,
@@ -246,6 +247,10 @@ class CombatRelocate:
                 self._names = (side, 'left' if side == 'right' else 'right')
                 self._open_hint_side = side
                 src = 'depth'
+            else:
+                rl_side = select_strafe_side(ctx.bb.get('combat_tactics'), ctx.now_ns, min_margin=0.12)
+                if rl_side in ('left', 'right'):
+                    self._names = (rl_side, 'left' if rl_side == 'right' else 'right')
             key = _key(ctx, self._names[0])
             self._orig_key = key
             self._ms = relocate['strafe_ms']

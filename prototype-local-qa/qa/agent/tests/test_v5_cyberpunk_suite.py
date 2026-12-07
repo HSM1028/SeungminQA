@@ -805,6 +805,173 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         ar.bb.set('view', {'t_ns': ar.make_ctx().now_ns})
         self.assertTrue(ads_engage(ar.make_ctx(), yaw_deg=2.0, aligned_ok=True))
 
+    def test_v510_combat_awr_policy_and_radar_turn(self) -> None:
+        from agent.perception.combat_policy_v5 import (
+            ACTIONS,
+            STATE_DIM,
+            CombatPolicyHead,
+            encode_combat_state,
+            make_combat_awr_module,
+            select_strafe_side,
+        )
+        from agent.runtime.mission_hitturn import radar_turn_ready, turn_to_radar, turn_to_hit
+        from agent.runtime.mission_relocate import CombatRelocate
+        from agent.runtime.mission_skill import combat_skill
+        from agent.runtime.mission_trees import mission_library
+        from agent.timeline.bus import TimelineBus
+
+        # 1) CombatPolicyHead roundtrip, shape, bounds, and tie-break helper
+        vec = encode_combat_state(
+            hp_frac=0.65, hit_age_s=0.4, hit_count_5s=2, hit_dir_deg=-135.0,
+            enemy_chevron=True, enemy_yaw_deg=12.0, reticle_state='cyan',
+            threat_icon_bearing_deg=95.0, threat_icon_dist_px=18.0,
+            front_blocked=True, side_open_left=0.5, side_open_right=0.52, threat_dist_m=7.5,
+        )
+        self.assertEqual(vec.shape, (STATE_DIM,))
+        self.assertTrue(np.all(np.isfinite(vec)))
+        head = CombatPolicyHead(net=make_combat_awr_module(), ret_mean=0.5, ret_std=2.0, metadata={'ver': 'v5.10'})
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = head.save(Path(td) / 'combat_policy_v5.pt')
+            head2 = CombatPolicyHead.load(ckpt)
+        tac = head2.predict(vec, t_ns=1_000_000_000)
+        self.assertIn(tac.best_action, ACTIONS)
+        self.assertAlmostEqual(sum(tac.probs.values()), 1.0, places=4)
+        self.assertTrue(0.0 <= tac.danger_prob <= 1.0)
+        bb_tac = tac.to_bb()
+        bb_tac['probs'] = {'hold_engage': 0.10, 'strafe_left': 0.12, 'strafe_right': 0.48,
+                           'advance_push': 0.10, 'retreat_back': 0.10, 'turn_flank': 0.10}
+        self.assertEqual(select_strafe_side(bb_tac, 1_200_000_000), 'right')
+        self.assertIsNone(select_strafe_side(bb_tac, 2_500_000_000))  # stale (>600ms)
+
+        # 2) RL tie-break guides CombatRelocate when side depth is balanced (and preserves src='alt')
+        from agent.tests.test_mission_relocate import LCard
+
+        rc = LCard()
+        rc._mission['retreat'] = {
+            'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000,
+            'relocate': {'stall_ms': 1500, 'strafe_ms': 800, 'advance_ms': 1000},
+        }
+        rr = Rig(rc)
+        rr.observe(100, combat=True, hp=180)
+        t_now = rr.make_ctx().now_ns
+        rr.bb.set('combat_since_ns', t_now - 3_000_000_000)
+        rr.bb.set('view', {'t_ns': t_now})
+        rr.bb.set('side_open_left', 0.50)
+        rr.bb.set('side_open_right', 0.52)
+        rr.bb.set('combat_tactics', {**bb_tac, 't_ns': t_now})
+        rel = CombatRelocate()
+        rel.start(rr.make_ctx())
+        starts = [d for _, k, d in rr.events if k == 'relocate_start']
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(starts[0]['key'], 'd')   # strafe_right overrides default even-strafes 'a'
+        self.assertEqual(starts[0]['src'], 'alt') # preserves event contract
+
+        # 3) RL tie-break guides near-depth dodge when side depth is balanced
+        sc = LCard()
+        sc._mission['skill'] = {'dodge': {'key': 'ctrl', 'tap_ms': 80, 'move_ms': 250, 'cooldown_ms': 3500, 'hit_ms': 2000}}
+        sr = Rig(sc)
+        sr.observe(100, combat=True, hp=140, weapon_drawn=True)
+        t1 = sr.make_ctx().now_ns
+        sr.bb.set('threat_dist_band', 'near')
+        sr.bb.set('threat_dist_m', 3.0)
+        sr.bb.set('view', {'t_ns': t1})
+        combat_skill(sr.make_ctx())  # read #1
+        sr.observe(150, combat=True, hp=130, weapon_drawn=True)
+        t2 = sr.make_ctx().now_ns
+        sr.bb.set('hit_ns', t2 - 100_000_000)
+        sr.bb.set('side_open_left', 0.50)
+        sr.bb.set('side_open_right', 0.51)
+        sr.bb.set('view', {'t_ns': t2})
+        sr.bb.set('combat_tactics', {**bb_tac, 't_ns': t2})
+        combat_skill(sr.make_ctx())  # read #2 -> triggers dodge right via RL prior!
+        self.assertTrue(any(i.kind == 'tap' and i.key == 'ctrl' for i in sr.sent))
+        self.assertTrue(any(i.kind == 'hold' and i.key == 'd' for i in sr.sent))
+
+        # 4) Proactive minimap radar_turn: gated to subgoal=True, aim-only, exact S-curve sum, valid TimelineBus event
+        card_r = FakeCard(
+            hit_turn={'min_deg': 60, 'streak': 2, 'gap_ms': 2000, 'hold_ms': 1200, 'gain': 0.5, 'behind_gain': 1.0, 'target_ms': 1000},
+            reflex={'radar_turn': True, 'radar_min_deg': 40, 'radar_max_dist': 36, 'radar_gap_ms': 1800, 'radar_gain': 0.85, 'radar_target_ms': 1200},
+        )
+        lib_legacy = mission_library(card_r, subgoal=False)
+        lib_sg = mission_library(card_r, subgoal=True)
+        self.assertNotIn('mission_radar_turn', json.dumps(lib_legacy))
+        self.assertIn('mission_radar_turn', json.dumps(lib_sg))
+
+        rig_r = Rig(card_r)
+        rig_r.observe(2000, combat=True, enemy_seen=False, hp=180, reticle_state='unknown',
+                      threat_icon_bearing_deg=110.0, threat_icon_dist=20.0)
+        self.assertTrue(radar_turn_ready(rig_r.make_ctx()))
+        # Suppressed while relocating
+        rig_r.bb.set('combat_relocate', {'running': True})
+        self.assertFalse(radar_turn_ready(rig_r.make_ctx()))
+        rig_r.bb.set('combat_relocate', {'running': False})
+        # Suppressed when front enemy is visible
+        rig_r.observe(100, combat=True, enemy_seen=False, hp=180, enemy_chevron=True,
+                      threat_icon_bearing_deg=110.0, threat_icon_dist=20.0)
+        self.assertFalse(radar_turn_ready(rig_r.make_ctx()))
+        # Suppressed when radar target is too far (> 36px)
+        rig_r.observe(100, combat=True, enemy_seen=False, hp=180, reticle_state='unknown',
+                      threat_icon_bearing_deg=110.0, threat_icon_dist=50.0)
+        self.assertFalse(radar_turn_ready(rig_r.make_ctx()))
+        # Fires cleanly with exact S-curve chunk sum and NEVER fires mouse_left
+        rig_r.observe(100, combat=True, enemy_seen=False, hp=180, reticle_state='unknown',
+                      threat_icon_bearing_deg=110.0, threat_icon_dist=20.0)
+        rig_r.sent.clear()
+        self.assertIs(turn_to_radar(rig_r.make_ctx()), Status.SUCCESS)
+        moves = [i for i in rig_r.sent if i.kind == 'move']
+        self.assertGreater(len(moves), 1)
+        self.assertFalse(any(i.key == 'mouse_left' for i in rig_r.sent))
+        revs = [d for _, k, d in rig_r.events if k == 'radar_turn']
+        self.assertEqual(len(revs), 1)
+        self.assertEqual(sum(m.dx for m in moves), revs[0]['units'])
+        self.assertTrue(all(abs(m.dx) <= 280 for m in moves))
+        # Cooldown blocks immediate repeat
+        rig_r.observe(400, combat=True, enemy_seen=False, hp=180, reticle_state='unknown',
+                      threat_icon_bearing_deg=110.0, threat_icon_dist=20.0)
+        self.assertFalse(radar_turn_ready(rig_r.make_ctx()))
+        # TimelineBus accepts radar_turn with 0 invalid events
+        bus = TimelineBus('test-v510')
+        bus.emit('bt', 'radar_turn', revs[0])
+        self.assertEqual(bus.invalid, 0)
+
+        # 5) Large turn_to_hit splits smoothly with exact sum invariance
+        hr2 = Rig(card_r)
+        hr2.observe(3000, combat=True, hp=120, reticle_state='unknown', hit_direction_deg=-160.0)
+        th2 = hr2.make_ctx().now_ns
+        hr2.bb.set('hit_dir_streak', {'n': 2, 'sign': -1, 'deg': -160.0, 'behind_n': 2,
+                                      'frame_id': hr2.bb.get('obs').frame_id,
+                                      'recent_ns': [th2 - 200_000_000, th2]})
+        hr2.sent.clear()
+        self.assertIs(turn_to_hit(hr2.make_ctx()), Status.SUCCESS)
+        hmoves = [i for i in hr2.sent if i.kind == 'move']
+        self.assertGreater(len(hmoves), 1)
+        self.assertTrue(all(abs(m.dx) <= 280 for m in hmoves))
+        hevs = [d for _, k, d in hr2.events if k == 'hit_turn']
+        self.assertEqual(sum(m.dx for m in hmoves), hevs[0]['units'])
+
+        # 6) Reflex timing overrides stay dormant in legacy (subgoal_monitor=None) and activate in v5 subgoal mode
+        from agent.runtime.mission_hitturn import _spec as _ht_spec
+        c_rfx = FakeCard(
+            hit_turn={'min_deg': 60, 'streak': 2, 'gap_ms': 4000, 'hold_ms': 1500, 'target_ms': 1000},
+            reflex={'hit_min_deg': 45, 'hit_gap_ms': 1600, 'hit_hold_ms': 800, 'hit_target_ms': 700},
+        )
+        ctx_leg = Rig(c_rfx).make_ctx()
+        self.assertEqual(_ht_spec(ctx_leg)['gap_ms'], 4000.0)
+        self.assertEqual(_ht_spec(ctx_leg)['hold_ms'], 1500.0)
+        ctx_v5 = TickContext(ctx_leg.bb, ctx_leg.snap, ctx_leg.now_ns, ctx_leg.actuator, ctx_leg.emit,
+                             {**ctx_leg.services, 'subgoal_monitor': object()})
+        self.assertEqual(_ht_spec(ctx_v5)['gap_ms'], 1600.0)
+        self.assertEqual(_ht_spec(ctx_v5)['hold_ms'], 800.0)
+
+        # 7) Real combat_policy_v5.pt loads strictly when present on disk
+        from agent.perception.vision_bus import default_models_dir
+        real_rl = default_models_dir('cyberpunk2077') / 'combat_policy_v5.pt'
+        if real_rl.is_file():
+            loaded_rl = CombatPolicyHead.load(real_rl)
+            out_rl = loaded_rl.predict(vec, t_ns=123)
+            self.assertIn(out_rl.best_action, ACTIONS)
+            self.assertAlmostEqual(sum(out_rl.probs.values()), 1.0, places=4)
+
 
 if __name__ == '__main__':
     unittest.main()

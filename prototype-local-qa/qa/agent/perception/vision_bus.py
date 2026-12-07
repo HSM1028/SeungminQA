@@ -185,7 +185,7 @@ def load_spatial_backbone(
         if arr.ndim == 3:
             arr = arr[None, :, :, :]
         with torch.inference_mode():
-            x = torch.from_numpy(np.ascontiguousarray(arr)).to(dev, non_blocking=(dev == 'cuda'))
+            x = torch.from_numpy(np.array(arr, copy=True, order='C')).to(dev, non_blocking=(dev == 'cuda'))
             x = x.permute(0, 3, 1, 2).float().div_(255.0)
             x = (x - mean) / std
             if use_half:

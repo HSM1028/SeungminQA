@@ -1435,7 +1435,13 @@
         "hit_target_ms": 700,
         "breakaway_hp_hits": 4,
         "breakaway_run_ms": 8000,
-        "breakaway_stall_max": 2
+        "breakaway_stall_max": 2,
+        "radar_turn": true,
+        "radar_min_deg": 40,
+        "radar_max_dist": 36,
+        "radar_gap_ms": 1800,
+        "radar_gain": 0.85,
+        "radar_target_ms": 1200
       },
       "visual_aim": {
         "enabled": true,

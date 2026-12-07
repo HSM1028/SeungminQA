@@ -1431,10 +1431,13 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                 if not isinstance(rfx, dict):
                     out.append(f'{w}.combat.reflex: 객체여야 함')
                 else:
-                    for k in ('hit_min_deg', 'hit_gap_ms', 'hit_hold_ms', 'hit_target_ms', 'breakaway_run_ms'):
+                    for k in ('hit_min_deg', 'hit_gap_ms', 'hit_hold_ms', 'hit_target_ms', 'breakaway_run_ms',
+                              'radar_min_deg', 'radar_max_dist', 'radar_gap_ms', 'radar_gain', 'radar_target_ms'):
                         pos('combat.reflex', rfx, k, False)
                     for k in ('breakaway_hp_hits', 'breakaway_stall_max'):
                         pos('combat.reflex', rfx, k, True)
+                    if 'radar_turn' in rfx and not isinstance(rfx['radar_turn'], bool):
+                        out.append(f'{w}.combat.reflex.radar_turn: 불리언이어야 함')
             va = sec.get('visual_aim')
             if va is not None:
                 if not isinstance(va, dict):

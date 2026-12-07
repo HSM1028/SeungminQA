@@ -89,8 +89,9 @@ EVENT_KINDS = frozenset({
     # 계층적 시각 서브목표 커밋(agent.world.subgoal_memory, agent.runtime.subgoal_leaves)
     'subgoal_start', 'subgoal_end', 'subgoal_vlm_plan',
     'affordance_hint', 'headroom_backstep', 'mission_phase',
-    # v5 공용 시각 버스·보조 조준·ADS·상호작용·끼임 판정
+    # v5 공용 시각 버스·보조 조준·ADS·상호작용·끼임 판정·레이더 선제 회전
     'vision_bus_ready', 'visual_aim_track', 'ads_start', 'ads_end', 'prompt_locked_skip', 'stuck_v5_alert',
+    'radar_turn',
     # 컷신 건너뛰기 효과 없음: 분류 의심(gameplay 행동 트리에 제어를 넘긴다)
     'cutscene_skip_ineffective',
     # 타임라인 자체
@@ -261,6 +262,7 @@ EVENT_DATA = {
     'ads_end': 'reason, ms',                               # v5.5 전투 ADS(mouse_right) 해제
     'prompt_locked_skip': 'text, reason',                  # v5.3 잠긴/차단된 상호작용 안내 블랙리스트
     'stuck_v5_alert': 'p_stuck, p_false_freeze, streak_ms',# v5.6 2초 시계열 물리 끼임 경보
+    'radar_turn': 'deg, dist, units',                      # v5.10 전투 중 근접 미니맵 위협 아이콘 쪽 선제 회전(aim-only)
     'drop': 'subscriber, count',
 }
 

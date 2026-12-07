@@ -40,6 +40,7 @@ from typing import Any, Callable, Mapping, Optional
 
 from agent.contracts import Intent, Status
 from agent.perception import depth
+from agent.perception.combat_policy_v5 import select_strafe_side
 from agent.runtime.leaves import _key
 from agent.runtime.mission_combat import (MAX_TAP_MS, MIN_TAP_MS, _can_fire, _config, _finite, _frame_fresh, _hp_dead, _pos,
                                           _signals, _skull_target)
@@ -162,6 +163,8 @@ def _dodge(ctx, spec: dict, reads: list) -> Optional[tuple]:
     name = _open_side(left, right)
     if name is None and flank_hit:
         name = 'left' if float(hd) > 0.0 else 'right'
+    if name is None:
+        name = select_strafe_side(ctx.bb.get('combat_tactics'), ctx.now_ns, min_margin=0.12, allow_back=True)
     name = name or 'back'
     key = _key(ctx, name)
     if key is None:

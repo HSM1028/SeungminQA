@@ -55,9 +55,12 @@ bb.combat_target_ns(정면 대상을 마지막으로 본 관측 시각, 죽으�
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, Optional
+import math
 
 from agent.contracts import Status
+from agent.control.smooth_motor import plan_scurve_units
 from agent.runtime.leaves import _send_look, look_units
 from agent.runtime.mission_combat import (LOOK_SETTLE_MS, _finite, _frame_fresh, _hp_dead, _in_gameplay, _pos, _signals,
                                           breaking_through)
@@ -74,6 +77,46 @@ DEFAULT_TARGET_MS = 1000.0
 DEFAULT_BEHIND_GAIN = 1.0
 DEFAULT_SCAN_GAP_MS = 6000.0
 RETURN_DEG = 30.0                                    # 새 피격 없이 다시 돌려면 마지막 돌기 각과 이만큼(원형 차이) 달라야 한다
+SMOOTH_CHUNK_UNITS = 280
+DEFAULT_RADAR_MIN_DEG = 40.0
+DEFAULT_RADAR_MAX_DIST = 36.0
+DEFAULT_RADAR_GAP_MS = 1800.0
+DEFAULT_RADAR_GAIN = 0.85
+DEFAULT_RADAR_TARGET_MS = 1200.0
+RADAR_FIRE_QUIET_MS = 1000.0
+
+
+def _send_turn(ctx, units: int) -> bool:
+    """Send horizontal turn units with exact-sum S-curve splitting for large (>280) rear/flank turns."""
+    tot = int(units)
+    if abs(tot) <= SMOOTH_CHUNK_UNITS:
+        return bool(_send_look(ctx, tot))
+    # Sine-bell peak weight is ~pi/2 (1.57x) the mean chunk, so scale part count to keep peak <= SMOOTH_CHUNK_UNITS
+    parts = max(3, int(math.ceil(abs(tot) * 1.65 / float(SMOOTH_CHUNK_UNITS))))
+    for step in plan_scurve_units(tot, max_chunk=max(16, int(SMOOTH_CHUNK_UNITS // 1.65)), max_parts=parts):
+        if not _send_look(ctx, int(step)):
+            return False
+    return True
+
+
+def _radar_spec(ctx) -> Optional[dict]:
+    """Optional mission.combat.reflex minimap radar pre-turn spec (enabled only when radar_turn is True)."""
+    card = ctx.services.get('card') if isinstance(getattr(ctx, 'services', None), Mapping) else None
+    mission_fn = getattr(card, 'mission', None)
+    mission = mission_fn() if callable(mission_fn) else None
+    combat = mission.get('combat') if isinstance(mission, dict) else None
+    rfx = combat.get('reflex') if isinstance(combat, dict) and isinstance(combat.get('reflex'), dict) else None
+    if rfx is None or rfx.get('radar_turn') is not True:
+        return None
+    ht = combat.get('hit_turn') if isinstance(combat.get('hit_turn'), dict) else {}
+    return {
+        'min_deg': _pos(rfx, 'radar_min_deg', DEFAULT_RADAR_MIN_DEG),
+        'max_dist': _pos(rfx, 'radar_max_dist', DEFAULT_RADAR_MAX_DIST),
+        'gap_ms': _pos(rfx, 'radar_gap_ms', DEFAULT_RADAR_GAP_MS),
+        'gain': _pos(rfx, 'radar_gain', DEFAULT_RADAR_GAIN),
+        'target_ms': _pos(rfx, 'radar_target_ms', DEFAULT_RADAR_TARGET_MS),
+        'scan_gap_ms': _pos(ht, 'scan_gap_ms', DEFAULT_SCAN_GAP_MS),
+    }
 
 
 def _spec(ctx) -> Optional[dict]:
@@ -86,7 +129,9 @@ def _spec(ctx) -> Optional[dict]:
     if not isinstance(clause, dict):
         return None
     streak = clause.get('streak', DEFAULT_STREAK)
-    rfx = combat.get('reflex') if isinstance(combat.get('reflex'), dict) else {}
+    svcs = getattr(ctx, 'services', None)
+    use_rfx = isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
+    rfx = combat.get('reflex') if (use_rfx and isinstance(combat.get('reflex'), dict)) else {}
     return {
         'min_deg': _pos(rfx, 'hit_min_deg', _pos(clause, 'min_deg', DEFAULT_MIN_DEG)),
         'streak': int(streak) if _finite(streak) and streak >= 1 and streak == int(streak) else DEFAULT_STREAK,
@@ -215,10 +260,76 @@ def turn_to_hit(ctx) -> Status:
         return FAILURE
     behind, gain = _gain(ctx, spec)
     units = look_units(ctx.services.get('card'), deg * gain)
-    if not _send_look(ctx, units):
+    if not _send_turn(ctx, units):
         return FAILURE
     ctx.bb.set('combat_hit_turn', {'t_ns': ctx.now_ns, 'deg': deg, 'frame_id': ctx.snap.get('obs').frame_id})
     ctx.emit('bt', 'hit_turn', {'deg': deg, 'units': units, 'behind': behind, 'gain': gain})
+    return SUCCESS
+
+
+def _radar_target(ctx, spec: Optional[dict]) -> Optional[tuple[float, float]]:
+    """Return ``(bearing_deg, dist_px)`` for a close flank/rear minimap threat icon when no front target exists."""
+    if spec is None or not _alive_in_combat(ctx) or not _frame_fresh(ctx):
+        return None
+    if (_running(ctx, 'combat_retreat') or _running(ctx, 'combat_breakaway')
+            or _running(ctx, 'combat_relocate')):
+        return None
+    sigs = _signals(ctx)
+    if (sigs.get('enemy_seen') is True or sigs.get('enemy_chevron') is True
+            or sigs.get('enemy_cover') is True or sigs.get('reticle_state') == 'red'):
+        return None
+    target_ns = ctx.bb.get('combat_target_ns')
+    if _finite(target_ns) and (ctx.now_ns - float(target_ns)) < spec['target_ms'] * 1_000_000:
+        return None
+    fire_ns = ctx.bb.get('combat_fire_ns')
+    if _finite(fire_ns) and (ctx.now_ns - float(fire_ns)) < RADAR_FIRE_QUIET_MS * 1_000_000:
+        return None
+    deg = sigs.get('threat_icon_bearing_deg')
+    dist = sigs.get('threat_icon_dist')
+    if not (_finite(deg) and _finite(dist)):
+        return None
+    deg_f = ((float(deg) + 180.0) % 360.0) - 180.0
+    dist_f = float(dist)
+    if abs(deg_f) < spec['min_deg'] or dist_f > spec['max_dist'] or dist_f < 0.0:
+        return None
+    obs = ctx.snap.get('obs')
+    obs_t = getattr(obs, 't_ns', None)
+    last_r = ctx.bb.get('combat_radar_turn')
+    last_r_ns = last_r.get('t_ns') if isinstance(last_r, dict) and _finite(last_r.get('t_ns')) else None
+    last_h = _last_turn(ctx)
+    last_h_ns = last_h['t_ns'] if last_h is not None else None
+    looked = getattr(ctx.actuator, 'last_look_ns', None)
+    edges = [float(t) for t in (last_r_ns, last_h_ns, looked) if _finite(t)]
+    if edges and _finite(obs_t) and float(obs_t) <= max(edges) + LOOK_SETTLE_MS * 1_000_000:
+        return None
+    if last_r_ns is not None:
+        gap = spec['scan_gap_ms'] if _route_scanning(ctx) else spec['gap_ms']
+        if (ctx.now_ns - float(last_r_ns)) / 1e6 < gap:
+            return None
+    if not turn_allowed(ctx, deg_f * spec['gain']):
+        return None
+    return deg_f, dist_f
+
+
+def radar_turn_ready(ctx) -> bool:
+    """True when a close minimap threat flanks/trails the player with no visible front target."""
+    return _radar_target(ctx, _radar_spec(ctx)) is not None
+
+
+def turn_to_radar(ctx) -> Status:
+    """Proactively turn smoothly toward a close flanking/rear minimap threat icon (aim-only, never fires)."""
+    spec = _radar_spec(ctx)
+    found = _radar_target(ctx, spec)
+    if found is None or spec is None:
+        return FAILURE
+    deg, dist = found
+    units = look_units(ctx.services.get('card'), deg * spec['gain'])
+    if units == 0 or not _send_turn(ctx, units):
+        return FAILURE
+    obs = ctx.snap.get('obs')
+    fid = getattr(obs, 'frame_id', None)
+    ctx.bb.set('combat_radar_turn', {'t_ns': ctx.now_ns, 'deg': round(deg, 2), 'dist': round(dist, 2), 'frame_id': fid})
+    ctx.emit('bt', 'radar_turn', {'deg': round(deg, 2), 'dist': round(dist, 2), 'units': units})
     return SUCCESS
 
 
@@ -245,3 +356,5 @@ def register_hit_turn_leaves(registry: Any) -> None:
     registry.register_condition('hit_turn_ready', hit_turn_ready)
     registry.register_condition('hit_turn_holding', hit_turn_holding)
     registry.register_action('turn_to_hit', turn_to_hit, instant=True)
+    registry.register_condition('radar_turn_ready', radar_turn_ready)
+    registry.register_action('turn_to_radar', turn_to_radar, instant=True)

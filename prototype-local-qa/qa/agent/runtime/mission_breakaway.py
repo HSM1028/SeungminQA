@@ -222,7 +222,9 @@ def _config_values(ctx) -> Optional[dict]:
     mission_fn = getattr(card, 'mission', None)
     mission = mission_fn() if callable(mission_fn) else None
     combat = mission.get('combat') if isinstance(mission, dict) else None
-    rfx = combat.get('reflex') if isinstance(combat, dict) and isinstance(combat.get('reflex'), dict) else None
+    svcs = getattr(ctx, 'services', None)
+    use_rfx = isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
+    rfx = combat.get('reflex') if (use_rfx and isinstance(combat, dict) and isinstance(combat.get('reflex'), dict)) else None
     if rfx is not None:
         if _finite(rfx.get('breakaway_run_ms')) and float(rfx['breakaway_run_ms']) > 0:
             out['run_ms'] = float(rfx['breakaway_run_ms'])
