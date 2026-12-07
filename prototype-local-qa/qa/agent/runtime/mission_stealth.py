@@ -90,9 +90,9 @@ def blocked_keys(card) -> list[str]:
 
 
 class StealthMode:
-    def __init__(self, card, emit: Emit) -> None:
+    def __init__(self, card, emit: Emit, *, min_deaths: int = 0) -> None:
         p = _card_spec(card) or {}
-        self._need = int(p.get('deaths', STEALTH_DEATHS))
+        self._need = max(int(p.get('deaths', STEALTH_DEATHS)), int(min_deaths))
         self._settle_ns = int(p.get('settle_ms', STEALTH_SETTLE_MS) * 1e6)
         self._emit = emit
         self._active = False

@@ -580,6 +580,45 @@ class SubgoalRuntimeAndActionTest(unittest.TestCase):
         self.assertTrue(st.trapped)
         self.assertEqual(st.reason, 'motion_stall')
 
+    def test_v4_suppresses_zero_death_always_crouch_stealth(self) -> None:
+        clock = FakeClock()
+        raw = sim_card()
+        raw['controls']['sprint'] = {'key': 'shift'}
+        raw['controls']['crouch'] = {'key': 'c'}
+        raw['controls']['look'] = {'units_per_degree': 10.0}
+        raw.setdefault('screen', {})['text_rois'] = {'quest': [0.8, 0.3, 0.99, 0.38]}
+        raw.setdefault('perception', {})['combat'] = {
+            'checks': [{'rect': [0.85, 0.23, 0.96, 0.27], 'ranges': [[[0, 120, 150], [8, 255, 255]]], 'gt': 0.3}],
+            'on_frames': 3, 'off_frames': 10,
+        }
+        raw['mission'] = {
+            'quest': {'roi': 'quest'},
+            'stealth': {'key': 'c', 'deaths': 0, 'tap_ms': 150, 'settle_ms': 1000, 'block': ['sprint']},
+        }
+        card = GameCard.from_dict(raw)
+        src = FakeFrameSource(clock, _img(9))
+        game = SimGame(clock)
+        agent = Agent(
+            card, src, game,
+            clock=clock,
+            classifier=FakeClassifier('gameplay'),
+            probe=False,
+            inline_perception=True,
+            world_model=False,
+            subgoal=True,
+        )
+        for _ in range(15):
+            clock.advance(100)
+            agent.tick()
+        self.assertIsNotNone(agent.stealth)
+        assert agent.stealth is not None
+        self.assertFalse(agent.stealth.stats()['active'])
+        self.assertEqual([i for i in game.intents if i.key == 'c'], [])
+        # Sprint must NOT be dropped when stealth is inactive
+        self.assertTrue(agent.tick_actuator.send(Intent('hold', key='shift', ms=300, tag='test')))
+        self.assertEqual(agent.tick_actuator.dropped, 0)
+        agent.shutdown()
+
 
 if __name__ == '__main__':
     unittest.main()

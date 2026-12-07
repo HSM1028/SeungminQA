@@ -206,7 +206,9 @@ class Agent:
         # 전투 뒤 사망을 세어 combat_death를 내고, mission.retreat.breakaway가 있으면 이어진 사망 뒤 bb.breakaway를 켠다. mission.retreat이 있을 때만
         self.death_streak = DeathStreak(card, emit) if death_streak_enabled(card) else None
         # 같은 목표에서 진 전투가 이어지면 다음 목숨부터 bb.stealth를 켠다(웅크리기 탭, 전투 밖 달리기 막기). mission.stealth가 있을 때만
-        self.stealth = StealthMode(card, emit) if stealth_enabled(card) else None
+        # v4(QA_SUBGOAL=1)에서는 적/사망이 없는 일반 이동 구간의 상시 웅크리기를 막기 위해 최소 2회 전투 사망 뒤에만 은신을 켠다.
+        self.stealth = (StealthMode(card, emit, min_deaths=2 if self._subgoal_on else 0)
+                        if stealth_enabled(card) else None)
         # 경로가 안 보이기 시작한 시각(bb.route_hidden_since_ns, mission_marker 가드의 route_hidden). mission.marker가 있을 때만
         self.route_hidden = RouteHidden() if 'marker' in (card.mission() or {}) else None
         self.tick_actuator = (StealthFilter(self.actuator, self.bb, blocked_keys(card))
