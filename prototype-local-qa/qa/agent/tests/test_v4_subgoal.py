@@ -18,6 +18,8 @@ from agent.runtime.mission_trees import mission_library
 from agent.runtime.subgoal_leaves import (
     ExecuteSubgoal,
     SubgoalMonitor,
+    detect_marker_up_chevron,
+    enhance_low_light,
     register_subgoal_leaves,
     subgoal_active,
 )
@@ -618,6 +620,91 @@ class SubgoalRuntimeAndActionTest(unittest.TestCase):
         self.assertTrue(agent.tick_actuator.send(Intent('hold', key='shift', ms=300, tag='test')))
         self.assertEqual(agent.tick_actuator.dropped, 0)
         agent.shutdown()
+
+    def test_v43_spin_loop_stationary_chevron_gamma_and_climb_protect(self) -> None:
+        belief = SimpleNamespace(state_class='gameplay', version=1)
+
+        # 1. Spin-in-place trap triggers even with bumps=0 and route_end=0
+        td = TrapDetector(SubgoalConfig(spin_trigger_ms=4_000.0))
+        for i in range(6):
+            t = i * 1_000_000_000
+            o = Observation(t, i, 'gameplay', 0.9, {'route_visible': True, 'route_bearing': -125.0})
+            st = td.update({'belief': belief, 'obs': o}, t)
+        self.assertTrue(st.trapped)
+        self.assertEqual(st.reason, 'spin_loop')
+
+        # 2. Low-light gamma boost brightens dark image without touching original or bright image
+        dark = np.full((72, 128, 3), 20, dtype=np.uint8)
+        lifted = enhance_low_light(dark)
+        self.assertIsNot(lifted, dark)
+        self.assertEqual(int(dark[0, 0, 0]), 20)
+        self.assertGreater(int(lifted[0, 0, 0]), 60)
+        bright = np.full((72, 128, 3), 140, dtype=np.uint8)
+        self.assertIs(enhance_low_light(bright), bright)
+
+        # 3. Synthetic 3D up-chevron detection (positive vs empty)
+        raw = sim_card()
+        raw['perception'] = {
+            'quest_marker': {
+                'hsv_lo': [15, 120, 170], 'hsv_hi': [35, 255, 255],
+                'size_px': [10, 20], 'aspect': [0.75, 1.33], 'min_fill': 0.6, 'min_hole': 0.12,
+                'hfov_deg': 80, 'edge_margin': 0.035, 'behind_y': 0.9,
+            },
+        }
+        qcard = GameCard.from_dict(raw)
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        sig = {'marker_seen': True, 'marker_edge': 'none', 'marker_x': 0.5, 'marker_y': 0.1}
+        self.assertFalse(detect_marker_up_chevron(frame, qcard, sig))
+        # Draw a small yellow ^ chevron at (cx=640, cy-13=59) in RGB (255, 220, 0)
+        frame[57:60, 637:643] = (255, 220, 0)
+        self.assertTrue(detect_marker_up_chevron(frame, qcard, sig))
+
+        # 4. Active parkour_climb is protected from horizontal VLM overwrite during first 5.5s
+        clock = FakeClock()
+        card = self._card()
+        src = FakeFrameSource(clock, _img(11))
+        adv = FakeAdvisor()
+        mon = SubgoalMonitor(card, advisor=adv, frame_source=src)
+        bb = Blackboard({})
+        now = clock()
+        mon._activate_plan(
+            goal_kind='parkour_climb', target_world_yaw=0.0, commit_s=12,
+            climb_taps=2, crouch=False, source='depth_fallback', reason='upper_ledge',
+            now_ns=now, snap={}, stable_m=10, marker_y=0.08, overhead_mode=True,
+        )
+        climb_id = mon.plan.subgoal_id
+        clock.advance(500)
+        obs = Observation(clock(), 1, 'gameplay', 0.9, {'route_visible': True})
+        mon.update({'belief': belief, 'obs': obs}, clock(), bb, look_total=0)
+        self.assertEqual(len(adv.requests), 1)
+        adv.push_result({
+            'goal_kind': 'walk_through_exit', 'target_x': 0.8, 'commit_s': 12,
+            'climb_taps': 0, 'crouch': False, 'reason': 'right door',
+        })
+        clock.advance(500)
+        mon.update({'belief': belief, 'obs': obs}, clock(), bb, look_total=0)
+        self.assertIsNotNone(mon.plan)
+        assert mon.plan is not None
+        self.assertEqual(mon.plan.subgoal_id, climb_id)  # NOT overwritten!
+
+        # 5. ExecuteSubgoal emits tight 2-tap mantle burst (~320ms apart) on parkour_climb
+        game = SimGame(clock)
+        act = ExecuteSubgoal()
+        ctx0 = TickContext(bb, {'belief': belief, 'obs': obs, 'blocked': False}, clock(), game,
+                           lambda *a: None, {'card': card, 'subgoal_monitor': mon})
+        act.start(ctx0)
+        jump_times = []
+        for _ in range(10):
+            clock.advance(100)
+            prev_n = len(game.intents)
+            ctx = TickContext(bb, {'belief': belief, 'obs': obs, 'blocked': False}, clock(), game,
+                              lambda *a: None, {'card': card, 'subgoal_monitor': mon})
+            act.tick(ctx)
+            for it in game.intents[prev_n:]:
+                if it.kind == 'tap' and it.key == 'space':
+                    jump_times.append(clock() / 1e6)
+        self.assertEqual(len(jump_times), 2)
+        self.assertLessEqual(jump_times[1] - jump_times[0], 450.0)
 
 
 if __name__ == '__main__':

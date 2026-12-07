@@ -84,16 +84,31 @@ def descriptor_distance(a: Optional[np.ndarray], b: Optional[np.ndarray]) -> flo
     return 1.0 - dot
 
 
+def thumb_diff(a: Any, b: Any) -> Optional[float]:
+    """Mean per-cell absolute digit diff for string minimap thumbnails."""
+    if not isinstance(a, str) or not isinstance(b, str) or not a or len(a) != len(b):
+        return None
+    total = 0
+    for ca, cb in zip(a, b):
+        if not ('0' <= ca <= '9' and '0' <= cb <= '9'):
+            return None
+        total += abs(ord(ca) - ord(cb))
+    return total / float(len(a))
+
+
 @dataclass(frozen=True)
 class SubgoalConfig:
     overhead_top_y: float = 0.24
     overhead_max_m: int = 35
     overhead_trigger_ms: float = 5_000.0
-    overhead_hold_ms: float = 8_000.0
+    overhead_hold_ms: float = 20_000.0
     route_end_window_ms: float = 25_000.0
     route_end_count: int = 4
     bump_window_ms: float = 20_000.0
     bump_count: int = 4
+    spin_bearing_deg: float = 55.0
+    spin_trigger_ms: float = 8_000.0
+    stationary_trigger_ms: float = 12_000.0
     no_route_trigger_ms: float = 2_500.0
     motion_stall_trigger_ms: float = 4_000.0
     dist_stall_ms: float = 15_000.0
@@ -140,6 +155,7 @@ class DepthSectors:
     front_blocked: bool
     upper_climbable: bool
     hfov_deg: float
+    climb_rel_deg: float = 0.0
 
 
 def depth_open_sectors(
@@ -193,14 +209,23 @@ def depth_open_sectors(
             frac_x = (best_col + 0.5) / float(cols)
             best_rel_deg = (frac_x - 0.5) * hfov_deg
 
-            # Low-ledge / crate climbability: lower-center blocked while upper-center clearly open
-            c0, c1 = max(0, (cols * 5) // 16), min(cols, (cols * 11) // 16)
+            # Climbable wall/crate/rack/ledge scan across horizontal windows:
+            # lower-mid close (>= 0.52) while upper-mid open (<= 0.50) and drop >= 0.18
             low_r = min(rows - 1, rows // 2 + 1)
             up_r0 = max(0, rows // 2 - 2)
             up_r1 = max(up_r0 + 1, rows // 2)
-            low_disp = float(np.median(arr[low_r, c0:c1]))
-            up_disp = float(np.median(arr[up_r0:up_r1, c0:c1]))
-            if low_disp >= 0.62 and up_disp <= 0.45 and (low_disp - up_disp) >= 0.24:
+            win = max(2, cols // 4)
+            best_climb_gap = 0.0
+            climb_rel_deg = 0.0
+            for wc in range(0, max(1, cols - win + 1)):
+                low_d = float(np.median(arr[low_r, wc:wc + win]))
+                up_d = float(np.median(arr[up_r0:up_r1, wc:wc + win]))
+                gap = low_d - up_d
+                if low_d >= 0.52 and up_d <= 0.50 and gap >= 0.18 and gap > best_climb_gap:
+                    best_climb_gap = gap
+                    w_center = (wc + win * 0.5) / float(cols)
+                    climb_rel_deg = (w_center - 0.5) * hfov_deg
+            if best_climb_gap >= 0.18:
                 upper_climbable = True
             if 'front_blocked' not in view:
                 front_blocked = center_open < 0.38
@@ -214,6 +239,7 @@ def depth_open_sectors(
                 front_blocked=front_blocked,
                 upper_climbable=upper_climbable,
                 hfov_deg=hfov_deg,
+                climb_rel_deg=climb_rel_deg,
             )
 
     strips = view.get('strips')
@@ -309,11 +335,13 @@ class FailedHeadingMemory:
                 self._expiry.pop(sec, None)
                 self._counts.pop(sec, None)
 
-        # 1. Check visible open depth passage if not blacklisted.
+        # 1. Check visible climbable ledge or open depth passage if not blacklisted.
         if depth is not None:
-            if depth.upper_climbable and not self.is_blocked(current_yaw_deg, now_ns):
-                self._last_chosen_sector = self.sector_of(current_yaw_deg)
-                return float(current_yaw_deg) % 360.0, 'parkour_climb', 'depth_upper_ledge'
+            if depth.upper_climbable:
+                climb_yaw = (float(current_yaw_deg) + depth.climb_rel_deg) % 360.0
+                if not self.is_blocked(climb_yaw, now_ns):
+                    self._last_chosen_sector = self.sector_of(climb_yaw)
+                    return climb_yaw, 'parkour_climb', 'depth_upper_ledge'
             cand_yaw = (float(current_yaw_deg) + depth.best_rel_deg) % 360.0
             if depth.best_open >= 0.48 and not self.is_blocked(cand_yaw, now_ns):
                 self._last_chosen_sector = self.sector_of(cand_yaw)
@@ -373,6 +401,10 @@ class TrapDetector:
         self._overhead_ms: float = 0.0
         self._no_route_ms: float = 0.0
         self._motion_stall_ms: float = 0.0
+        self._spin_ms: float = 0.0
+        self._stationary_ms: float = 0.0
+        self._thumb_hist: deque[tuple[int, str]] = deque(maxlen=40)
+        self._last_thumb_ns: Optional[int] = None
         self._dist_stall_ms: float = 0.0
         self._best_m: Optional[int] = None
         self._last_obj_id: Any = None
@@ -390,6 +422,10 @@ class TrapDetector:
         self._overhead_ms = 0.0
         self._no_route_ms = 0.0
         self._motion_stall_ms = 0.0
+        self._spin_ms = 0.0
+        self._stationary_ms = 0.0
+        self._thumb_hist.clear()
+        self._last_thumb_ns = None
         self._dist_stall_ms = 0.0
         self._best_m = None
         if not keep_obj_id:
@@ -406,6 +442,10 @@ class TrapDetector:
         """Clear current trap latches after a successful escape/progress event."""
         self._overhead_ms = 0.0
         self._motion_stall_ms = 0.0
+        self._spin_ms = 0.0
+        self._stationary_ms = 0.0
+        self._thumb_hist.clear()
+        self._last_thumb_ns = None
         self._dist_stall_ms = 0.0
         self._route_end_times.clear()
         self._bump_times.clear()
@@ -476,19 +516,25 @@ class TrapDetector:
                 self._best_m = stable_m
                 self.clear_trap()
 
-        # 1. Overhead marker detection
+        # 1. Overhead marker detection (keep overhead memory across brief edge flickers during turns)
         is_overhead = (
             marker_seen
-            and marker_edge == 'none'
             and marker_y is not None
             and 0.0 <= marker_y < self.cfg.overhead_top_y
+            and marker_edge in ('none', 'left', 'right')
             and (stable_m is None or stable_m <= self.cfg.overhead_max_m)
         )
         if is_overhead:
             self._over_last_ns = now_ns
-            self._overhead_ms += dt_ms
+            if marker_edge == 'none':
+                self._overhead_ms += dt_ms
+            else:
+                self._overhead_ms += dt_ms * 0.5
         elif self._over_last_ns is None or (now_ns - self._over_last_ns) / 1e6 > self.cfg.overhead_hold_ms:
             self._overhead_ms = 0.0
+        recent_overhead = (
+            self._over_last_ns is not None and (now_ns - self._over_last_ns) / 1e6 <= self.cfg.overhead_hold_ms
+        )
 
         # 2. Missing minimap route
         route_vis = signals.get('route_visible')
@@ -503,11 +549,13 @@ class TrapDetector:
         else:
             self._dist_stall_ms = 0.0
 
-        # 4. Route-end oscillation, bumps, & view.motion_stalled (only counted when not already executing a subgoal)
+        # 4. Route-end oscillation, bumps, spin-in-place, stationary minimap, & view.motion_stalled
         view = snap.get('view')
         if subgoal_running:
             self._sync_counters(snap, bumps)
             self._motion_stall_ms = 0.0
+            self._spin_ms = 0.0
+            self._stationary_ms = 0.0
         else:
             self._record_counters(snap, bumps, now_ns)
             view_stalled = isinstance(view, Mapping) and view.get('motion_stalled') is True
@@ -515,6 +563,30 @@ class TrapDetector:
                 self._motion_stall_ms += dt_ms
             else:
                 self._motion_stall_ms = 0.0
+            # Spin-in-place detection: route_visible with large |route_bearing| prevents forward walking
+            raw_brg = signals.get('route_bearing')
+            if route_vis is True and _is_finite(raw_brg) and abs(float(raw_brg)) >= self.cfg.spin_bearing_deg:
+                self._spin_ms += dt_ms
+            elif route_vis is True and _is_finite(raw_brg) and abs(float(raw_brg)) < 45.0:
+                self._spin_ms = max(0.0, self._spin_ms - dt_ms * 0.5)
+            # Stationary minimap thumbnail detection (catches traps even when forward key isn't held)
+            thumb = signals.get('route_thumb')
+            if isinstance(thumb, str) and thumb:
+                if self._last_thumb_ns is None or (now_ns - self._last_thumb_ns) / 1e6 >= 500.0:
+                    self._last_thumb_ns = now_ns
+                    self._thumb_hist.append((now_ns, thumb))
+                ref_t = None
+                for t_sample, th_sample in self._thumb_hist:
+                    if (now_ns - t_sample) / 1e6 >= 4_000.0:
+                        ref_t = th_sample
+                    else:
+                        break
+                if ref_t is not None:
+                    td_val = thumb_diff(thumb, ref_t)
+                    if td_val is not None and td_val < self.cfg.stagnation_thumb_min:
+                        self._stationary_ms += dt_ms
+                    else:
+                        self._stationary_ms = max(0.0, self._stationary_ms - dt_ms * 1.5)
 
         # 5. UpperEscape bridge
         ue = snap.get('upper_escape')
@@ -523,27 +595,34 @@ class TrapDetector:
         # Evaluate triggers in priority order
         reason = ''
         overhead_mode = False
+        near_or_over = bool(recent_overhead or (stable_m is not None and stable_m <= self.cfg.overhead_max_m))
         if self._overhead_ms >= self.cfg.overhead_trigger_ms:
             reason = 'overhead_marker'
             overhead_mode = True
         elif ue_active:
             reason = 'upper_escape'
             overhead_mode = True
+        elif self._spin_ms >= self.cfg.spin_trigger_ms:
+            reason = 'spin_loop'
+            overhead_mode = near_or_over
         elif len(self._route_end_times) >= self.cfg.route_end_count:
             reason = 'route_loop'
-            overhead_mode = bool(self._overhead_ms > 0.0 or (stable_m is not None and stable_m <= self.cfg.overhead_max_m))
+            overhead_mode = near_or_over
         elif len(self._bump_times) >= self.cfg.bump_count:
             reason = 'bump_loop'
-            overhead_mode = bool(self._overhead_ms > 0.0)
+            overhead_mode = recent_overhead
         elif self._motion_stall_ms >= self.cfg.motion_stall_trigger_ms:
             reason = 'motion_stall'
-            overhead_mode = bool(self._overhead_ms > 0.0 or (stable_m is not None and stable_m <= self.cfg.overhead_max_m))
+            overhead_mode = near_or_over
+        elif self._stationary_ms >= self.cfg.stationary_trigger_ms:
+            reason = 'stationary_trap'
+            overhead_mode = near_or_over
         elif self._dist_stall_ms >= self.cfg.dist_stall_ms:
             reason = 'dist_stall'
-            overhead_mode = bool(self._overhead_ms > 0.0 or (stable_m is not None and stable_m <= self.cfg.overhead_max_m))
+            overhead_mode = near_or_over
         elif self._no_route_ms >= self.cfg.no_route_trigger_ms:
             reason = 'route_missing'
-            overhead_mode = bool(self._overhead_ms > 0.0)
+            overhead_mode = recent_overhead
 
         self._trapped = bool(reason)
         self._trap_reason = reason
