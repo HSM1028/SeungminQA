@@ -56,6 +56,8 @@ ALIGN_SPRINT_DEG = 12.0
 TURN_SEARCH_DONE_DEG = 12.0
 TURN_SEARCH_SETTLE_MS = 400.0
 TURN_SEARCH_VLM_WAIT_MS = 3_400.0
+TURN_SEARCH_MIN_STEP_DEG = 55.0
+TURN_SEARCH_MAX_STREAK = 4
 SIDESTEP_TRIGGER_MS = 1_100.0
 SIDESTEP_HOLD_MS = 450.0
 MANTLE_SECOND_TAP_MS = 320.0
@@ -327,6 +329,7 @@ class SubgoalMonitor:
         self._pending_req_side: Optional[str] = None
         self._pending_req_depth: Optional[DepthSectors] = None
         self._last_vlm_req_ns: Optional[int] = None
+        self._turn_search_streak: int = 0
 
         # Counters
         self.plans_started = 0
@@ -364,6 +367,7 @@ class SubgoalMonitor:
         self._pending_ticket = None
         self._pending_req_side = None
         self._pending_req_depth = None
+        self._turn_search_streak = 0
         self._last_trapped = False
         self._last_trap_reason = ''
         self._last_overhead_mode = False
@@ -980,6 +984,10 @@ class SubgoalMonitor:
             overhead_mode=bool(overhead_mode),
         )
         self.plan = plan
+        if goal_kind == 'turn_search':
+            self._turn_search_streak += 1
+        else:
+            self._turn_search_streak = 0
         if goal_kind == 'parkour_climb':
             self._last_climb_ns = now_ns
         elif not str(reason).startswith('climb_probe:'):
@@ -1242,20 +1250,63 @@ class SubgoalMonitor:
             if goal_kind == 'turn_search':
                 if angle_diff_deg(current_yaw, self._pending_req_yaw) > 55.0:
                     continue
-                turn_sign = -1.0 if target_x < 0.5 else 1.0
-                # When VLM emits an ambiguous near-center target_x on turn_search (e.g. 0.40..0.60),
-                # bias toward live objective_side if that heading is unblocked and not freshly scanned.
-                if 0.38 <= target_x <= 0.62 and self._pending_req_side in ('left', 'right'):
-                    side_sign = -1.0 if self._pending_req_side == 'left' else 1.0
-                    side_yaw = (self._pending_req_yaw + side_sign * 105.0) % 360.0
-                    if not self.memory.is_blocked(side_yaw, now_ns) and not self.memory.was_scanned_recently(side_yaw, now_ns):
-                        turn_sign = side_sign
-                cand_yaw = (self._pending_req_yaw + turn_sign * 105.0) % 360.0
-                if self.memory.is_blocked(cand_yaw, now_ns):
-                    cand_yaw, _, _ = self.memory.pick_next_heading(current_yaw, depth, now_ns)
-                target_yaw = cand_yaw
-                commit_s = min(commit_s, self.cfg.turn_search_commit_s)
-                source = 'vlm'
+                self.memory.mark_scanned(self._pending_req_yaw, now_ns)
+                if self._turn_search_streak >= TURN_SEARCH_MAX_STREAK:
+                    # Break infinite stationary scan loops by stepping toward the openest heading.
+                    re_yaw: Optional[float] = None
+                    if depth is not None and depth.best_open >= 0.45:
+                        dyaw = (current_yaw + depth.best_rel_deg) % 360.0
+                        if not self.memory.is_blocked(dyaw, now_ns):
+                            re_yaw = dyaw
+                    if re_yaw is None:
+                        re_yaw, _, _ = self.memory.pick_next_heading(current_yaw, depth, now_ns)
+                    goal_kind = 'walk_through_exit'
+                    target_yaw = re_yaw
+                    commit_s = min(commit_s, self.cfg.turn_search_commit_s)
+                    climb_taps = 0
+                    crouch = False
+                    source = 'vlm_shifted'
+                    reason = 'turn_search_streak_reposition'
+                else:
+                    turn_sign = -1.0 if target_x < 0.5 else 1.0
+                    # When VLM emits an ambiguous near-center target_x on turn_search (e.g. 0.40..0.60),
+                    # bias toward live objective_side if that heading is unblocked and not freshly scanned.
+                    if 0.38 <= target_x <= 0.62 and self._pending_req_side in ('left', 'right'):
+                        side_sign = -1.0 if self._pending_req_side == 'left' else 1.0
+                        side_yaw = (self._pending_req_yaw + side_sign * 105.0) % 360.0
+                        if not self.memory.is_blocked(side_yaw, now_ns) and not self.memory.was_scanned_recently(side_yaw, now_ns):
+                            turn_sign = side_sign
+                    cands = (
+                        (self._pending_req_yaw + turn_sign * 105.0) % 360.0,
+                        (self._pending_req_yaw - turn_sign * 105.0) % 360.0,
+                        (self._pending_req_yaw + 180.0) % 360.0,
+                        (self._pending_req_yaw + turn_sign * 65.0) % 360.0,
+                        (self._pending_req_yaw - turn_sign * 65.0) % 360.0,
+                    )
+                    picked: Optional[float] = None
+                    for cy in cands:
+                        if (
+                            angle_diff_deg(cy, current_yaw) >= TURN_SEARCH_MIN_STEP_DEG
+                            and not self.memory.is_blocked(cy, now_ns)
+                            and not self.memory.was_scanned_recently(cy, now_ns)
+                        ):
+                            picked = cy
+                            break
+                    if picked is None:
+                        ny, _, _ = self.memory.pick_next_heading(current_yaw, depth, now_ns)
+                        if (
+                            angle_diff_deg(ny, current_yaw) >= TURN_SEARCH_MIN_STEP_DEG
+                            and not self.memory.was_scanned_recently(ny, now_ns)
+                        ):
+                            picked = ny
+                    if picked is None:
+                        for cy in cands:
+                            if angle_diff_deg(cy, current_yaw) >= TURN_SEARCH_MIN_STEP_DEG and not self.memory.is_blocked(cy, now_ns):
+                                picked = cy
+                                break
+                    target_yaw = picked if picked is not None else (current_yaw + turn_sign * 105.0) % 360.0
+                    commit_s = min(commit_s, self.cfg.turn_search_commit_s)
+                    source = 'vlm'
             else:
                 rel_deg = (target_x - 0.5) * self._pending_req_hfov
                 target_yaw = (self._pending_req_yaw + rel_deg) % 360.0

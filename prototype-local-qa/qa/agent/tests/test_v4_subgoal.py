@@ -1584,6 +1584,77 @@ class SubgoalRuntimeAndActionTest(unittest.TestCase):
         self.assertEqual(validate_card(cp_raw), [])
         self.assertEqual(GameCard.from_dict(cp_raw).mission()['combat']['retreat_delay_ms'], 1000)
 
+    def test_v410_turn_search_no_microstep_no_pingpong_and_streak_reposition(self) -> None:
+        from agent.world.subgoal_memory import DepthSectors, angle_diff_deg
+
+        belief = SimpleNamespace(state_class='gameplay', version=1)
+        clock = FakeClock()
+        card = self._card()
+        upd = float(card.control('look')['units_per_degree'])
+        src = FakeFrameSource(clock, _img(20))
+        adv = FakeAdvisor()
+        mon = SubgoalMonitor(card, advisor=adv, frame_source=src)
+        bb = Blackboard({})
+        obs = Observation(clock(), 1, 'gameplay', 0.9, {'marker_seen': False, 'route_visible': False})
+        snap = {'belief': belief, 'obs': obs, 'objective_dist': {'stable_m': 10, 'stable_t_ns': clock()}}
+
+        # 1. Anti-ping-pong: if preferred -105 deg was just scanned, pick +105 deg instead of oscillating back
+        mon.memory.mark_scanned(85.0, clock())
+        mon._maybe_request_vlm(
+            snap=snap, now_ns=clock(), current_yaw=190.0, depth=None,
+            stable_m=10, marker_y=0.2, overhead_mode=True, trap_reason='elevation_chevron_up',
+        )
+        adv.push_result({
+            'goal_kind': 'turn_search', 'target_x': 0.25, 'commit_s': 6,
+            'climb_taps': 0, 'crouch': False, 'reason': 'blocked wall, turn left',
+        })
+        clock.advance(200)
+        mon.update(snap, clock(), bb, look_total=int(round(190.0 * upd)))
+        assert mon.plan is not None
+        self.assertEqual(mon.plan.goal_kind, 'turn_search')
+        self.assertAlmostEqual(mon.plan.target_world_yaw, 295.0, delta=0.5)  # +105 instead of scanned 85!
+
+        # 2. Anti-micro-step: even when -105 is blocked and depth.best_rel_deg is -7 deg, turn >= 55 deg!
+        mon.memory.clear()
+        mon.plan = None
+        mon._turn_search_streak = 0
+        mon._last_vlm_req_ns = None
+        mon.memory.mark_failed(165.0, clock())
+        d_narrow = DepthSectors(0.55, 0.30, 0.25, -7.0, 0.55, True, False, 80.0, 0.0)
+        mon._maybe_request_vlm(
+            snap=snap, now_ns=clock(), current_yaw=270.0, depth=d_narrow,
+            stable_m=10, marker_y=0.2, overhead_mode=True, trap_reason='elevation_chevron_up',
+        )
+        adv.push_result({
+            'goal_kind': 'turn_search', 'target_x': 0.25, 'commit_s': 6,
+            'climb_taps': 0, 'crouch': False, 'reason': 'blocked wall',
+        })
+        clock.advance(200)
+        mon.update(snap, clock(), bb, look_total=int(round(270.0 * upd)))
+        assert mon.plan is not None
+        self.assertEqual(mon.plan.goal_kind, 'turn_search')
+        self.assertGreaterEqual(angle_diff_deg(mon.plan.target_world_yaw, 270.0), 55.0)
+
+        # 3. Streak cap: after 4 consecutive turn_search plans, force walk_through_exit reposition
+        mon._turn_search_streak = 4
+        mon.plan = None
+        mon._last_vlm_req_ns = None
+        mon._maybe_request_vlm(
+            snap=snap, now_ns=clock(), current_yaw=270.0, depth=d_narrow,
+            stable_m=10, marker_y=0.2, overhead_mode=True, trap_reason='elevation_chevron_up',
+        )
+        adv.push_result({
+            'goal_kind': 'turn_search', 'target_x': 0.25, 'commit_s': 6,
+            'climb_taps': 0, 'crouch': False, 'reason': 'still blocked wall',
+        })
+        clock.advance(200)
+        mon.update(snap, clock(), bb, look_total=int(round(270.0 * upd)))
+        assert mon.plan is not None
+        self.assertEqual(mon.plan.goal_kind, 'walk_through_exit')
+        self.assertEqual(mon.plan.source, 'vlm_shifted')
+        self.assertEqual(mon.plan.reason, 'turn_search_streak_reposition')
+        self.assertEqual(mon._turn_search_streak, 0)
+
 
 if __name__ == '__main__':
     unittest.main()
