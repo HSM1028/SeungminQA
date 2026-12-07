@@ -139,6 +139,25 @@ def _gain(ctx, spec: dict) -> tuple[bool, float]:
     return behind, spec['behind_gain'] if behind else spec['gain']
 
 
+CYAN_COVER_BYPASS_MS = 3000.0
+CYAN_HIT_FRESH_MS = 2500.0
+
+
+def _front_cover_blocked(ctx) -> bool:
+    """True when the front target just ended on cyan (cover-blocked), reticle is still cyan,
+    no shot fired since, and the player took fresh HP damage (lets hit_turn face a flanker)."""
+    if _signals(ctx).get('reticle_state') != 'cyan':
+        return False
+    cyan_end = ctx.bb.get('combat_cyan_end_ns')
+    if not (_finite(cyan_end) and 0 <= (ctx.now_ns - cyan_end) / 1e6 <= CYAN_COVER_BYPASS_MS):
+        return False
+    fire_ns = ctx.bb.get('combat_fire_ns')
+    if _finite(fire_ns) and fire_ns >= cyan_end:
+        return False
+    hit_ns = ctx.bb.get('hit_ns')
+    return _finite(hit_ns) and 0 <= (ctx.now_ns - hit_ns) / 1e6 <= CYAN_HIT_FRESH_MS
+
+
 def _turn_deg(ctx, spec: Optional[dict]) -> Optional[float]:
     """지금 돌 호 각(도, 부호 있음. 실제로 돌 각은 여기에 _gain 배율). 문 하나라도 어긋나면 None."""
     if spec is None or not _alive_in_combat(ctx) or not _frame_fresh(ctx):
@@ -146,7 +165,7 @@ def _turn_deg(ctx, spec: Optional[dict]) -> Optional[float]:
     if _running(ctx, 'combat_retreat') or _running(ctx, 'combat_breakaway'):
         return None
     target = ctx.bb.get('combat_target_ns')
-    if _finite(target) and ctx.now_ns - target < spec['target_ms'] * 1_000_000:
+    if _finite(target) and ctx.now_ns - target < spec['target_ms'] * 1_000_000 and not _front_cover_blocked(ctx):
         return None                                                  # 정면에 쏠 대상이 최근에 보였다: 돌지 않고 쏜다(U4c)
     obs = ctx.snap.get('obs')
     streak = ctx.bb.get('hit_dir_streak')

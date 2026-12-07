@@ -72,12 +72,16 @@ VAULT_JUMP_GAP_MS = 2_200.0
 DESC_SAMPLE_MS = 500.0
 CHEVRON_SAMPLE_MS = 400.0
 CHEVRON_WINDOW_MS = 4_000.0
-CHEVRON_HOLD_MS = 20_000.0
+CHEVRON_HOLD_MS = 12_000.0
 CHEVRON_CONFIRM_HITS = 2
+CHEVRON_CLEAR_MISS_STREAK = 3
+CHEVRON_CLEAR_MIN_AGE_MS = 3_500.0
+CHEVRON_RECENT_CLIMB_MS = 4_000.0
+MIN_DIST_CHECK_MS = 1_500.0
 STAG_SAMPLE_MS = 250.0
 STAG_LAG_MS = 2_000.0
 FLOOR_DROP_Y = 0.36
-FLOOR_DROP_STREAK = 3
+FLOOR_DROP_STREAK = 2
 ALT_GAIN_MARKER_DY = 0.06
 LOW_LIGHT_LUMA_THRESH = 65.0
 _GAMMA_LUT = np.clip(((np.arange(256, dtype=np.float32) / 255.0) ** 0.48) * 255.0, 0, 255).astype(np.uint8)
@@ -293,6 +297,8 @@ class SubgoalMonitor:
 
         # Multi-frame confirmed elevation chevron (^) state
         self._last_chev_ns: Optional[int] = None
+        self._last_chev_hit_ns: Optional[int] = None
+        self._chev_eye_miss_streak: int = 0
         self._chev_hits: deque[int] = deque(maxlen=16)
         self._elev_up_until_ns: int = 0
         self.elevation_up: bool = False
@@ -342,6 +348,8 @@ class SubgoalMonitor:
         self._last_trap_reason = ''
         self._last_overhead_mode = False
         self._chev_hits.clear()
+        self._last_chev_hit_ns = None
+        self._chev_eye_miss_streak = 0
         self._elev_up_until_ns = 0
         self.elevation_up = False
         self.trap.reset()
@@ -413,9 +421,32 @@ class SubgoalMonitor:
         if self._last_chev_ns is None or (now_ns - self._last_chev_ns) / 1e6 >= CHEVRON_SAMPLE_MS:
             self._last_chev_ns = now_ns
             img = _latest_image(snap, self._frame_source)
-            if detect_marker_up_chevron(img, self._card, signals):
+            hit = detect_marker_up_chevron(img, self._card, signals)
+            if hit:
                 self._chev_hits.append(now_ns)
+                self._last_chev_hit_ns = now_ns
+                self._chev_eye_miss_streak = 0
                 self.chevron_up_hits += 1
+            else:
+                raw_my = signals.get('marker_y')
+                in_frame_eye = (
+                    signals.get('marker_seen') is True
+                    and signals.get('marker_edge') == 'none'
+                    and _is_finite(raw_my)
+                    and float(raw_my) >= FLOOR_DROP_Y
+                )
+                old_hit = (
+                    self._last_chev_hit_ns is None
+                    or (now_ns - self._last_chev_hit_ns) / 1e6 >= CHEVRON_CLEAR_MIN_AGE_MS
+                )
+                if now_ns < self._elev_up_until_ns and in_frame_eye and old_hit:
+                    self._chev_eye_miss_streak += 1
+                    if self._chev_eye_miss_streak >= CHEVRON_CLEAR_MISS_STREAK:
+                        self._elev_up_until_ns = 0
+                        self._chev_hits.clear()
+                        self._chev_eye_miss_streak = 0
+                else:
+                    self._chev_eye_miss_streak = 0
             while self._chev_hits and (now_ns - self._chev_hits[0]) / 1e6 > CHEVRON_WINDOW_MS:
                 self._chev_hits.popleft()
             if len(self._chev_hits) >= CHEVRON_CONFIRM_HITS:
@@ -478,6 +509,8 @@ class SubgoalMonitor:
             if self.plan is not None:
                 self._finish_plan('objective_changed', now_ns, progressed=True)
             self._chev_hits.clear()
+            self._last_chev_hit_ns = None
+            self._chev_eye_miss_streak = 0
             self._elev_up_until_ns = 0
             self.elevation_up = False
             self.memory.clear()
@@ -693,13 +726,27 @@ class SubgoalMonitor:
         if plan is None:
             return
 
-        # Early success 1: distance dropped significantly
-        if stable_m is not None and plan.start_dist_m is not None:
+        plan_age_ms = max(0.0, (now_ns - plan.created_ns) / 1e6)
+        recent_chev = (
+            self.elevation_up
+            and self._last_chev_hit_ns is not None
+            and (now_ns - self._last_chev_hit_ns) / 1e6 <= CHEVRON_RECENT_CLIMB_MS
+        )
+
+        # Early success 1: distance dropped significantly (ignore stale 0ms transitions and
+        # horizontal 20m -> 10m wobble during an active vertical parkour_climb under a live ^ chevron)
+        if (
+            plan_age_ms >= MIN_DIST_CHECK_MS
+            and stable_m is not None
+            and plan.start_dist_m is not None
+            and not (plan.goal_kind == 'parkour_climb' and recent_chev)
+        ):
             if stable_m <= plan.start_dist_m - self.cfg.progress_drop_m:
                 self.memory.clear()
                 self.trap.clear_trap()
-                self._elev_up_until_ns = 0
-                self.elevation_up = False
+                if not recent_chev:
+                    self._elev_up_until_ns = 0
+                    self.elevation_up = False
                 self._finish_plan('dist_progressed', now_ns, progressed=True)
                 return
 
@@ -747,8 +794,8 @@ class SubgoalMonitor:
         else:
             self._floor_drop_streak = 0
 
-        # Anti-divergence leash
-        if stable_m is not None and plan.start_dist_m is not None:
+        # Anti-divergence leash (require MIN_DIST_CHECK_MS so newly activated plans never abort at 0ms)
+        if plan_age_ms >= MIN_DIST_CHECK_MS and stable_m is not None and plan.start_dist_m is not None:
             max_div = self.cfg.overhead_divergence_m if plan.overhead_mode else self.cfg.max_divergence_m
             if stable_m >= plan.start_dist_m + max_div:
                 self.memory.mark_failed(plan.target_world_yaw, now_ns)
@@ -1098,6 +1145,11 @@ class SubgoalMonitor:
             })
 
             if should_apply:
+                live_m = self.trap._read_stable_m(snap, now_ns)
+                live_obs = snap.get('obs')
+                live_sig = getattr(live_obs, 'signals', None) if live_obs is not None else None
+                raw_live_my = live_sig.get('marker_y') if isinstance(live_sig, Mapping) else None
+                live_my = float(raw_live_my) if _is_finite(raw_live_my) and live_sig.get('marker_seen') is True else self._pending_req_marker_y
                 self._activate_plan(
                     goal_kind=goal_kind,
                     target_world_yaw=target_yaw,
@@ -1108,8 +1160,8 @@ class SubgoalMonitor:
                     reason=reason,
                     now_ns=now_ns,
                     snap=snap,
-                    stable_m=self._pending_req_dist_m,
-                    marker_y=self._pending_req_marker_y,
+                    stable_m=live_m,
+                    marker_y=live_my,
                     overhead_mode=self._pending_req_overhead,
                 )
 

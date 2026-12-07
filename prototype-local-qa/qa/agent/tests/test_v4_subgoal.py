@@ -1016,6 +1016,105 @@ class SubgoalRuntimeAndActionTest(unittest.TestCase):
         self.assertFalse(agent.bb.get('stuck'))
         agent.shutdown()
 
+    def test_v46_live_dist_no_zero_ms_abort_early_chevron_clear_and_cyan_hitturn(self) -> None:
+        from agent.runtime.mission_hitturn import hit_turn_ready
+
+        belief = SimpleNamespace(state_class='gameplay', version=1)
+        clock = FakeClock()
+        raw = sim_card()
+        raw['perception'] = {
+            'quest_marker': {
+                'hsv_lo': [15, 120, 170], 'hsv_hi': [35, 255, 255],
+                'size_px': [10, 20], 'aspect': [0.75, 1.33], 'min_fill': 0.6, 'min_hole': 0.12,
+                'hfov_deg': 80, 'edge_margin': 0.035, 'behind_y': 0.9,
+            },
+        }
+        qcard = GameCard.from_dict(raw)
+        blank = np.zeros((720, 1280, 3), dtype=np.uint8)
+        src = FakeFrameSource(clock, blank)
+        adv = FakeAdvisor()
+        mon = SubgoalMonitor(qcard, advisor=adv, frame_source=src)
+        bb = Blackboard({})
+
+        # 1. VLM requested at 20M; by response time live distance is 10M -> must NOT abort at 0ms!
+        obs20 = Observation(clock(), 1, 'gameplay', 0.9, {'route_visible': True})
+        snap20 = {'belief': belief, 'obs': obs20, 'objective_dist': {'stable_m': 20, 'stable_t_ns': clock()}}
+        mon._maybe_request_vlm(
+            snap=snap20, now_ns=clock(), current_yaw=0.0, depth=None,
+            stable_m=20, marker_y=0.1, overhead_mode=True, trap_reason='dist_stall',
+        )
+        adv.push_result({
+            'goal_kind': 'parkour_climb', 'target_x': 0.5, 'commit_s': 8,
+            'climb_taps': 2, 'crouch': False, 'reason': 'climb central rack',
+        })
+        clock.advance(1_300)
+        obs10 = Observation(clock(), 2, 'gameplay', 0.9, {'route_visible': True})
+        snap10 = {'belief': belief, 'obs': obs10, 'objective_dist': {'stable_m': 10, 'stable_t_ns': clock()}}
+        mon.update(snap10, clock(), bb, look_total=0)
+        self.assertIsNotNone(mon.plan)
+        assert mon.plan is not None
+        self.assertEqual(mon.plan.goal_kind, 'parkour_climb')
+        self.assertEqual(mon.plan.start_dist_m, 10)  # live distance, NOT stale 20M!
+
+        # 2. Horizontal 20M -> 10M drop during active parkour_climb with recent ^ chevron must NOT cancel climb
+        mon._last_chev_hit_ns = clock()
+        mon._elev_up_until_ns = clock() + 12_000_000_000
+        mon.elevation_up = True
+        mon._activate_plan(
+            goal_kind='parkour_climb', target_world_yaw=0.0, commit_s=10,
+            climb_taps=2, crouch=False, source='vlm', reason='rack',
+            now_ns=clock(), snap=snap20, stable_m=20, marker_y=0.1, overhead_mode=True,
+        )
+        cid = mon.plan.subgoal_id
+        clock.advance(2_000)
+        mon._check_active_plan(snap10, clock(), 0.0, obs10.signals, None, 10, 0.1)
+        self.assertIsNotNone(mon.plan)
+        assert mon.plan is not None
+        self.assertEqual(mon.plan.subgoal_id, cid)
+        self.assertTrue(mon.elevation_up)
+
+        # 3. Early elevation_up clear after 3 eye-level in-frame misses once last chevron hit is >= 3.5s old
+        # Edge marker ('right') must NOT clear elevation_up mid-climb!
+        clock.advance(2_000)  # last hit now 4.0s old
+        sig_edge = {'marker_seen': True, 'marker_edge': 'right', 'marker_x': 0.975, 'marker_y': 0.55}
+        for _ in range(4):
+            clock.advance(500)
+            mon._update_chevron({'belief': belief}, clock(), sig_edge)
+        self.assertTrue(mon.elevation_up)
+        # In-frame eye-level marker with NO chevron clears after 3 samples (~1.2s)
+        sig_eye = {'marker_seen': True, 'marker_edge': 'none', 'marker_x': 0.72, 'marker_y': 0.44}
+        clock.advance(500)
+        self.assertTrue(mon._update_chevron({'belief': belief}, clock(), sig_eye))   # miss 1
+        clock.advance(500)
+        self.assertTrue(mon._update_chevron({'belief': belief}, clock(), sig_eye))   # miss 2
+        clock.advance(500)
+        self.assertFalse(mon._update_chevron({'belief': belief}, clock(), sig_eye))  # miss 3 -> cleared!
+
+        # 4. mission_hitturn bypasses U4c target hold ONLY when front target is cyan cover-blocked + fresh hit
+        hcard = SimpleNamespace(
+            mission=lambda: {'combat': {'hit_turn': {'min_deg': 60, 'streak': 2, 'gap_ms': 4000, 'hold_ms': 1500,
+                                                     'gain': 0.5, 'target_ms': 1000, 'behind_deg': 145, 'behind_gain': 1.0}}},
+            state_class=lambda s: 'gameplay',
+            control=lambda name: {'units_per_degree': 10.0} if name == 'look' else None,
+        )
+        t_ns = 10_000_000_000
+        hobs = Observation(t_ns, 5, 'gameplay', 0.9, {'combat': True, 'reticle_state': 'cyan', 'hp': 120})
+        hbb = Blackboard({
+            'frame_age_ms': 20.0,
+            'combat_target_ns': t_ns - 100_000_000,  # front chevron seen 100ms ago (U4c normally blocks)
+            'hit_dir_streak': {'frame_id': 5, 'n': 2, 'sign': 1, 'deg': 135.0,
+                               'recent_ns': [t_ns - 400_000_000, t_ns], 'behind_n': 0},
+        })
+        act_stub = SimpleNamespace(last_look_ns=None)
+        hsnap = {'belief': belief, 'obs': hobs, 'frame_age_ms': 20.0}
+        hctx = TickContext(hbb, hsnap, t_ns, act_stub, lambda *a: None, {'card': hcard})
+        self.assertFalse(hit_turn_ready(hctx))  # Normal U4c hold preserved
+        hbb.set('combat_cyan_end_ns', t_ns - 500_000_000)
+        hbb.set('hit_ns', t_ns - 300_000_000)
+        self.assertTrue(hit_turn_ready(hctx))   # Front cover-blocked + fresh HP hit -> turn to flanker!
+        hbb.set('combat_fire_ns', t_ns - 200_000_000)
+        self.assertFalse(hit_turn_ready(hctx))  # Fired after cyan_end -> stay on front target
+
 
 if __name__ == '__main__':
     unittest.main()
