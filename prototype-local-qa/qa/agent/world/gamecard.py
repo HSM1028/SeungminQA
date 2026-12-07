@@ -1380,8 +1380,10 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
             if 'fire_ms' in sec and (not _num(sec['fire_ms']) or not 20 <= sec['fire_ms'] <= 6000):
                 out.append(f'{w}.combat.fire_ms: 20..6000이어야 함')
             for k in ('fire_interval_ms', 'align_deg', 'turn_gain', 'max_pitch_deg', 'engage_ms', 'yield_ms', 'lost_ms',
-                      'cyan_grace_ms'):
+                      'cyan_grace_ms', 'chevron_hit_ms'):
                 pos(name, sec, k, False)
+            if 'keep_pitch_in_combat' in sec and not isinstance(sec['keep_pitch_in_combat'], bool):
+                out.append(f'{w}.combat.keep_pitch_in_combat: 불리언이어야 함')
             pos(name, sec, 'cyan_unlock_streak', True)
             if 'pitch_scale' in sec and (not _num(sec['pitch_scale']) or sec['pitch_scale'] == 0):
                 out.append(f'{w}.combat.pitch_scale: 0이 아닌 숫자여야 함(음수면 세로가 뒤집힘)')
@@ -1399,6 +1401,8 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                     pos('combat.fire_hold', fh, 'gap_ms', False)
                     if 'ms' in fh and (not _num(fh['ms']) or not 100 <= fh['ms'] <= 280):
                         out.append(f'{w}.combat.fire_hold.ms: 100..280이어야 함')
+                    if 'recoil_deg_per_s' in fh and (not _num(fh['recoil_deg_per_s']) or not 0 < fh['recoil_deg_per_s'] <= 40):
+                        out.append(f'{w}.combat.fire_hold.recoil_deg_per_s: 0 초과 40 이하 숫자여야 함')
             sv = sec.get('survive')
             if sv is not None:                                  # 도는 교전 붙들기(U8c): 절이 있으면 켠다
                 if not isinstance(sv, dict):

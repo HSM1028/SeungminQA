@@ -1244,6 +1244,119 @@ class SubgoalRuntimeAndActionTest(unittest.TestCase):
         lifted_vd = enhance_low_light(very_dark)
         self.assertGreater(int(lifted_vd[0, 0, 0]), 90)
 
+    def test_v48_combat_recoil_keep_pitch_chevron_sustain_and_cover_stuck(self) -> None:
+        from agent.runtime.mission_combat import (
+            EngageChevron, EngageEnemy, chevron_engageable, cover_turn_ready,
+            pitch_restore_pending, restore_pitch, turn_to_cover,
+        )
+        from agent.runtime.mission_firehold import fire_hold_clause, fire_hold_guard, recoil_deg_per_s
+        from agent.tests.test_mission_combat import FakeCard, MS, Rig
+        from agent.tests.test_mission_firehold import HoldRig, hold_card
+        from agent.world.gamecard import GameCard, validate_card
+
+        # 1. fire_hold_clause keeps exact 2-key schema; recoil_deg_per_s parses opt-in rate
+        sec = {'fire_hold': {'ms': 270, 'gap_ms': 150, 'recoil_deg_per_s': 9.0}}
+        self.assertEqual(fire_hold_clause(sec), {'ms': 270, 'gap_ms': 150})
+        self.assertEqual(recoil_deg_per_s(sec), 9.0)
+        self.assertEqual(recoil_deg_per_s({'fire_hold': {'ms': 270, 'gap_ms': 150}}), 0.0)
+        self.assertEqual(recoil_deg_per_s({'fire_hold': {'recoil_deg_per_s': 99.0}}), 0.0)
+
+        # 2. fire_hold_guard applies smooth downward counter-pitch (dy > 0) during active red hold
+        hr = HoldRig(hold_card({'ms': 270, 'gap_ms': 150, 'recoil_deg_per_s': 10.0}, pitch_scale=1.5))
+        hr.start_reticle()
+        hr.advance(100)
+        hr.see(0, enemy_seen=False)
+        hr.sent.clear()
+        fire_hold_guard(hr.make_ctx())
+        dy_moves = [i.dy for i in hr.sent if i.kind == 'move']
+        self.assertEqual(len(dy_moves), 1)
+        self.assertGreater(dy_moves[0], 0)  # strictly downward!
+        self.assertEqual(hr.bb.get('combat_engage'), None)  # never added to pitch_pending_units!
+        hr._feed('session_end', {})
+        self.assertEqual(hr.violations, [])
+
+        # 3. keep_pitch_in_combat suppresses mid-combat sky-fling _undo_pitch, restores only on combat_off
+        rig = Rig(FakeCard(align_deg=5, turn_gain=1.0, pitch_scale=1.0, engage_ms=1000,
+                           yield_ms=50, keep_pitch_in_combat=True))
+        rig.observe(0, enemy_yaw=0.0, enemy_pitch=8.0, reticle_state='red')
+        rig.begin()
+        _, sent1 = rig.tick()
+        down_dy = sum(i.dy for i in sent1 if i.kind == 'move')
+        self.assertGreater(down_dy, 0)
+        # End on budget while still in combat -> MUST NOT undo pitch mid-combat!
+        rig.advance(1100)
+        rig.observe(0, enemy_yaw=0.0, enemy_pitch=0.0, reticle_state='red')
+        _, sent_end = rig.tick()
+        self.assertEqual([i for i in sent_end if i.kind == 'move' and i.dy != 0], [])
+        self.assertFalse(pitch_restore_pending(rig.make_ctx()))
+        self.assertEqual(rig.bb.get('combat_engage')['combat_pitch_units'], down_dy)
+        # Once combat ends (combat=False), pitch_restore_pending opens and restores exact -down_dy
+        rig.observe(100, combat=False, enemy_seen=False)
+        self.assertTrue(pitch_restore_pending(rig.make_ctx()))
+        rig.sent.clear()
+        self.assertIs(restore_pitch(rig.make_ctx()), Status.SUCCESS)
+        self.assertEqual(sum(i.dy for i in rig.sent if i.kind == 'move'), -down_dy)
+        self.assertEqual(rig.bb.get('combat_engage')['combat_pitch_units'], 0)
+
+        # 4. Empirical _credit_recoil cancels residual upward gun kick so post-combat restore stays level
+        rig2 = Rig(FakeCard(align_deg=5, turn_gain=1.0, pitch_scale=1.0, engage_ms=6000,
+                            yield_ms=50, keep_pitch_in_combat=True))
+        rig2.observe(0, enemy_yaw=0.0, enemy_pitch=0.0, reticle_state='red')
+        rig2.begin()
+        rig2.tick()  # fires tap -> sets combat_fire_ns
+        # Simulated recoil kicks camera UP 6 deg -> same enemy now appears at pitch=+6.0
+        rig2.observe(300, enemy_yaw=0.5, enemy_pitch=6.0, reticle_state='red')
+        _, sent_rec = rig2.tick()
+        pull_dy = sum(i.dy for i in sent_rec if i.kind == 'move')
+        self.assertGreater(pull_dy, 0)
+        # Because +6 deg kick shifted baseline to -6 deg and _turn pulled +6 deg back, net _pitch_units == 0!
+        self.assertEqual(rig2.leaf._pitch_units, 0)
+        rig2.observe(300, combat=False, enemy_seen=False)
+        _, sent_off = rig2.tick()
+        self.assertEqual([i for i in sent_off if i.kind == 'move' and i.dy != 0], [])  # no sky-fling!
+
+        # 5. chevron_hit_ms extends start window & running survive engage stays armed while recently firing
+        crig = Rig(FakeCard(align_deg=5, chevron_hit_ms=6000, survive={'lost_ms': 1200, 'glitch_ms': 400, 'cyan_streak': 2}))
+        crig.leaf = EngageChevron()
+        crig.bb.set('hit_ns', 0)
+        crig.observe(4500, enemy_seen=False, enemy_chevron=True, enemy_chevron_yaw=0.0, enemy_chevron_pitch=0.0, hp=150)
+        crig.bb.set('chevron_track', {'frame_id': crig.frame, 'n': 2, 'x': 0.5, 'y': 0.5})
+        self.assertTrue(chevron_engageable(crig.make_ctx()))  # 4.5s <= 6.0s chevron_hit_ms
+        crig.begin()
+        crig.tick()  # fires -> combat_fire_ns = 4500ms
+        # At 6500ms: hit is 6.5s old (> 6.0s) BUT last shot was 2.0s ago -> running engage stays armed!
+        crig.observe(2000, enemy_seen=False, enemy_chevron=True, enemy_chevron_yaw=0.0, enemy_chevron_pitch=0.0, hp=150)
+        crig.bb.set('chevron_track', {'frame_id': crig.frame, 'n': 3, 'x': 0.5, 'y': 0.5})
+        self.assertTrue(chevron_engageable(crig.make_ctx()))
+
+        # 6. turn_to_cover suppresses spinning on a screen-locked stationary HUD diamond when compass rotates (034813)
+        cov = Rig(FakeCard(align_deg=5, turn_gain=0.7))
+        for rb in (87.5, 117.2):
+            cov.observe(250, enemy_seen=False, enemy_cover=True, enemy_cover_yaw=-22.7,
+                        route_visible=True, route_bearing=rb, hp=150)
+            self.assertTrue(cover_turn_ready(cov.make_ctx()))
+            self.assertIs(turn_to_cover(cov.make_ctx()), Status.SUCCESS)
+        cov.observe(250, enemy_seen=False, enemy_cover=True, enemy_cover_yaw=-22.65,
+                    route_visible=True, route_bearing=148.2, hp=150)
+        self.assertFalse(cover_turn_ready(cov.make_ctx()))  # 3rd identical yaw after +60 deg compass turn suppressed!
+        # Genuine moving world marker (yaw changed significantly) immediately turns again
+        cov.observe(250, enemy_seen=False, enemy_cover=True, enemy_cover_yaw=31.0,
+                    route_visible=True, route_bearing=148.2, hp=150)
+        self.assertTrue(cover_turn_ready(cov.make_ctx()))
+
+        # 7. Real cyberpunk2077/gamecard.json validates cleanly with calibrated v4.8 parameters
+        import json as _json
+        cp_path = Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json'
+        cp_raw = _json.loads(cp_path.read_text(encoding='utf-8'))
+        self.assertEqual(validate_card(cp_raw), [])
+        cp = GameCard.from_dict(cp_raw)
+        csec = cp.mission()['combat']
+        self.assertEqual(csec['pitch_scale'], 1.35)
+        self.assertEqual(csec['turn_gain'], 0.85)
+        self.assertTrue(csec['keep_pitch_in_combat'])
+        self.assertEqual(csec['chevron_hit_ms'], 6000)
+        self.assertEqual(csec['fire_hold']['recoil_deg_per_s'], 9.0)
+
 
 if __name__ == '__main__':
     unittest.main()

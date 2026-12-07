@@ -27,7 +27,8 @@ import math
 from numbers import Real
 from typing import Any, Optional
 
-from agent.contracts import Intent, Status
+from agent.contracts import MAX_MOVE, Intent, Status
+from agent.runtime.leaves import _send_look, look_units
 from agent.runtime.mission_gate import trigger_block
 
 FAILURE = Status.FAILURE
@@ -35,6 +36,20 @@ FAILURE = Status.FAILURE
 DEFAULT_HOLD_MS = 270
 MIN_HOLD_MS, MAX_FIRE_HOLD_MS = 100, 280              # 감시기(input_watchdog)의 이탈 뒤 0.3초 놓기 아래(한 번 한도 500 ms)
 DEFAULT_GAP_MS = 150
+MAX_RECOIL_DEG_PER_S = 40.0
+RECOIL_STEP_MIN_S = 0.05
+RECOIL_STEP_MAX_S = 0.15
+
+
+def recoil_deg_per_s(section: Any) -> float:
+    """Optional downward recoil counter-pitch rate (deg/s) during active fire_hold. 0.0 when absent."""
+    clause = section.get('fire_hold') if isinstance(section, dict) else None
+    if not isinstance(clause, dict):
+        return 0.0
+    val = clause.get('recoil_deg_per_s')
+    if not _finite(val) or val <= 0 or val > MAX_RECOIL_DEG_PER_S:
+        return 0.0
+    return float(val)
 
 
 def _finite(v: Any) -> bool:
@@ -138,13 +153,44 @@ def fire_hold_enabled(ctx) -> bool:
     return isinstance(mission, dict) and fire_hold_clause(mission.get('combat')) is not None
 
 
+def _apply_hold_recoil(ctx, state: dict) -> None:
+    """Apply smooth downward counter-pitch during an active red-reticle fire_hold burst.
+
+    Intentionally NOT added to pitch_pending_units because it cancels upward weapon kick.
+    """
+    from agent.runtime.mission_combat import DEFAULT_PITCH_SCALE, _frame_fresh, _input_rest
+    card = ctx.services.get('card')
+    mission_fn = getattr(card, 'mission', None)
+    mission = mission_fn() if callable(mission_fn) else None
+    combat = mission.get('combat') if isinstance(mission, dict) else None
+    rate = recoil_deg_per_s(combat)
+    if rate <= 0.0 or _input_rest(ctx) or not _frame_fresh(ctx):
+        return
+    last_ns = state.get('recoil_ns', state.get('t0_ns'))
+    if not _finite(last_ns):
+        return
+    dt_s = (ctx.now_ns - last_ns) / 1e9
+    if dt_s < RECOIL_STEP_MIN_S:
+        return
+    ps = combat.get('pitch_scale', DEFAULT_PITCH_SCALE) if isinstance(combat, dict) else DEFAULT_PITCH_SCALE
+    pitch_scale = float(ps) if _finite(ps) and ps != 0 else DEFAULT_PITCH_SCALE
+    dy = int(round(look_units(card, min(dt_s, RECOIL_STEP_MAX_S) * rate) * pitch_scale))
+    dy = max(-MAX_MOVE, min(MAX_MOVE, dy))
+    if dy == 0:
+        return
+    if _send_look(ctx, 0, dy):
+        ctx.bb.set('fire_hold', dict(state, recoil_ns=ctx.now_ns))
+
+
 def fire_hold_guard(ctx) -> Status:
     """누르는 중이면 놓을 이유를 보고 놓거나, 아니면 bb.combat_fire_ns를 지금으로 둔다. 늘 FAILURE(곁가지)."""
     if not pressing(ctx):
         return FAILURE
-    reason = _stop_reason(ctx, _state(ctx))
+    state = _state(ctx)
+    reason = _stop_reason(ctx, state)
     if reason is None:
         ctx.bb.set('combat_fire_ns', ctx.now_ns)
+        _apply_hold_recoil(ctx, state)
     else:
         release_hold(ctx, reason)
     return FAILURE
