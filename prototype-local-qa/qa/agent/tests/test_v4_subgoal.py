@@ -1115,6 +1115,135 @@ class SubgoalRuntimeAndActionTest(unittest.TestCase):
         hbb.set('combat_fire_ns', t_ns - 200_000_000)
         self.assertFalse(hit_turn_ready(hctx))  # Fired after cyan_end -> stay on front target
 
+    def test_v47_live_side_turn_search_vlm_opposite_exit_and_climb_overshoot(self) -> None:
+        from agent.runtime.subgoal_leaves import CLIMB_COMMIT_MAX_S
+        from agent.world.subgoal_memory import DepthSectors
+
+        belief = SimpleNamespace(state_class='gameplay', version=1)
+        clock = FakeClock()
+        card = self._card()
+        upd = float(card.control('look')['units_per_degree'])
+        src = FakeFrameSource(clock, _img(18))
+        adv = FakeAdvisor()
+        mon = SubgoalMonitor(card, advisor=adv, frame_source=src)
+        bb = Blackboard({})
+
+        # 1. Live objective_side uses route_bearing when marker_seen=False and expires stale side after large turn
+        obs_r = Observation(clock(), 1, 'gameplay', 0.9, {'marker_seen': True, 'marker_edge': 'right', 'route_visible': False})
+        mon.update({'belief': belief, 'obs': obs_r}, clock(), bb, look_total=int(round(60.0 * upd)))
+        self.assertEqual(mon._live_objective_side({'marker_seen': False, 'route_visible': True, 'route_bearing': -110.0}, 320.0, clock()), 'left')
+        self.assertEqual(mon._live_objective_side({'marker_seen': False, 'route_visible': True, 'route_bearing': 42.0}, 45.0, clock()), 'right')
+        self.assertIsNone(mon._live_objective_side({'marker_seen': False, 'route_visible': False}, 320.0, clock()))  # 100 deg turn invalidated cache!
+        clock.advance(3_000)
+        self.assertIsNone(mon._live_objective_side({'marker_seen': False, 'route_visible': False}, 60.0, clock()))  # TTL expired!
+
+        # 2. Opposite-side walk_through_exit under close overhead redirects to turn_search toward unscanned objective side
+        obs_rb_right = Observation(clock(), 2, 'gameplay', 0.9, {'marker_seen': False, 'route_visible': True, 'route_bearing': 48.0})
+        snap_r = {'belief': belief, 'obs': obs_rb_right, 'objective_dist': {'stable_m': 10, 'stable_t_ns': clock()}}
+        mon._maybe_request_vlm(
+            snap=snap_r, now_ns=clock(), current_yaw=45.0, depth=None,
+            stable_m=10, marker_y=0.2, overhead_mode=True, trap_reason='elevation_chevron_up',
+        )
+        self.assertIn('"objective_side": "right"', adv.requests[-1]['text'])
+        adv.push_result({
+            'goal_kind': 'walk_through_exit', 'target_x': 0.15, 'commit_s': 8,
+            'climb_taps': 0, 'crouch': False, 'reason': 'bright doorway on left',
+        })
+        clock.advance(500)
+        mon.update(snap_r, clock(), bb, look_total=int(round(45.0 * upd)))
+        assert mon.plan is not None
+        self.assertEqual(mon.plan.goal_kind, 'turn_search')
+        self.assertEqual(mon.plan.source, 'vlm_shifted')
+        self.assertAlmostEqual(mon.plan.target_world_yaw, 105.0, delta=0.5)
+        self.assertTrue(mon.memory.was_scanned_recently(45.0, clock()))
+
+        # Once right side IS already scanned, allow walk_through_exit (far-side staircase detours stay reachable)
+        mon.memory.mark_scanned(105.0, clock())
+        mon.plan = None
+        clock.advance(6_000)
+        snap_r2 = {'belief': belief, 'obs': obs_rb_right, 'objective_dist': {'stable_m': 10, 'stable_t_ns': clock()}}
+        mon._maybe_request_vlm(
+            snap=snap_r2, now_ns=clock(), current_yaw=45.0, depth=None,
+            stable_m=10, marker_y=0.2, overhead_mode=True, trap_reason='elevation_chevron_up',
+        )
+        adv.push_result({
+            'goal_kind': 'walk_through_exit', 'target_x': 0.15, 'commit_s': 8,
+            'climb_taps': 0, 'crouch': False, 'reason': 'far-side stairs exit',
+        })
+        clock.advance(500)
+        mon.update(snap_r2, clock(), bb, look_total=int(round(45.0 * upd)))
+        assert mon.plan is not None
+        self.assertEqual(mon.plan.goal_kind, 'walk_through_exit')
+
+        # 3. VLM-issued turn_search requests fresh VLM after aligning & applies it immediately even with >3.5s remaining
+        mon.memory.clear()
+        mon._last_trapped = True
+        mon._activate_plan(
+            goal_kind='turn_search', target_world_yaw=180.0, commit_s=6,
+            climb_taps=0, crouch=False, source='vlm', reason='look back inside',
+            now_ns=clock(), snap=snap_r2, stable_m=10, marker_y=0.2, overhead_mode=True,
+        )
+        ts_id = mon.plan.subgoal_id
+        game = SimGame(clock)
+        game.look_dx_total = int(round(180.0 * upd))
+        act = ExecuteSubgoal()
+        obs_c = Observation(clock(), 3, 'gameplay', 0.9, {'marker_seen': True, 'marker_edge': 'none', 'marker_x': 0.5, 'marker_y': 0.2})
+        ctx0 = TickContext(bb, {'belief': belief, 'obs': obs_c, 'blocked': False}, clock(), game,
+                           lambda *a: None, {'card': card, 'subgoal_monitor': mon})
+        act.start(ctx0)
+        reqs_before = len(adv.requests)
+        for _ in range(6):
+            clock.advance(100)
+            act.tick(TickContext(bb, {'belief': belief, 'obs': obs_c, 'blocked': False}, clock(), game,
+                                 lambda *a: None, {'card': card, 'subgoal_monitor': mon}))
+        self.assertEqual(len(adv.requests), reqs_before + 1)
+        self.assertEqual(mon.plan.subgoal_id, ts_id)  # Calmly waiting for VLM instead of instant report_scanned!
+        # VLM replies parkour_climb with commit_s=14 -> applied right away AND capped to CLIMB_COMMIT_MAX_S (8s)!
+        adv.push_result({
+            'goal_kind': 'parkour_climb', 'target_x': 0.42, 'commit_s': 14,
+            'climb_taps': 2, 'crouch': False, 'reason': 'climb cabinet step',
+        })
+        clock.advance(300)
+        mon.update({'belief': belief, 'obs': obs_c}, clock(), bb, look_total=int(round(180.0 * upd)))
+        assert mon.plan is not None
+        self.assertEqual(mon.plan.goal_kind, 'parkour_climb')
+        self.assertAlmostEqual((mon.plan.commit_until_ns - mon.plan.created_ns) / 1e9, CLIMB_COMMIT_MAX_S, delta=0.1)
+
+        # 4. report_scanned must NOT fire VLM mid-rotation when fallback plan is another turn_search
+        mon._last_trapped = True
+        mon._last_vlm_req_ns = None
+        mon._activate_plan(
+            goal_kind='turn_search', target_world_yaw=180.0, commit_s=6,
+            climb_taps=0, crouch=False, source='depth_fallback', reason='scan',
+            now_ns=clock(), snap={}, stable_m=10, marker_y=0.2, overhead_mode=True,
+        )
+        reqs_before = len(adv.requests)
+        mon.report_scanned(mon.plan.subgoal_id, clock(), snap={'belief': belief, 'obs': obs_c}, current_yaw=180.0, depth=None)
+        assert mon.plan is not None
+        self.assertEqual(mon.plan.goal_kind, 'turn_search')
+        self.assertEqual(len(adv.requests), reqs_before)
+
+        # 5. parkour_climb aborts early as overshot_away when wide-open ahead + close overhead goal is behind
+        mon._activate_plan(
+            goal_kind='parkour_climb', target_world_yaw=345.0, commit_s=8,
+            climb_taps=2, crouch=False, source='vlm', reason='climb rack',
+            now_ns=clock(), snap={}, stable_m=10, marker_y=0.2, overhead_mode=True,
+        )
+        open_depth = DepthSectors(
+            left_open=0.85, center_open=0.90, right_open=0.85,
+            best_rel_deg=0.0, best_open=0.90, front_blocked=False, upper_climbable=False, hfov_deg=80.0,
+        )
+        sig_behind = {'marker_seen': True, 'marker_edge': 'behind', 'route_visible': True, 'route_bearing': -150.0}
+        clock.advance(4_000)
+        mon._check_active_plan({'belief': belief}, clock(), 345.0, sig_behind, open_depth, 15, 0.95)
+        self.assertIsNone(mon.plan)
+        self.assertTrue(mon.memory.is_blocked(345.0, clock()))
+
+        # 6. Very dark image (luma < 35) receives stronger gamma lift than medium-dark (luma ~50)
+        very_dark = np.full((72, 128, 3), 20, dtype=np.uint8)
+        lifted_vd = enhance_low_light(very_dark)
+        self.assertGreater(int(lifted_vd[0, 0, 0]), 90)
+
 
 if __name__ == '__main__':
     unittest.main()
