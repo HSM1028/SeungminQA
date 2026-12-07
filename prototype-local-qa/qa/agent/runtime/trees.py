@@ -68,14 +68,15 @@ def _look_units(card, degrees: float) -> int:
 
 
 def _unstuck(card) -> dict:
-    """막힘 사다리: 뒤로+회전 → 앞으로 → 점프 → 옆걸음 → 반대 방향."""
+    """막힘 사다리: 짧은 뒤로+회전 → 점프+앞으로 → 옆걸음 → 반대 방향."""
     steps = [
-        act('hold_control', name='back', ms=700),
+        act('hold_control', name='back', ms=250),
         act('look', dx=_look_units(card, 60)),
-        act('hold_control', name='forward', ms=1200),
     ]
     if card.control('jump'):
-        steps += [act('control', name='jump'), act('hold_control', name='forward', ms=800)]
+        steps += [act('control', name='jump'), act('hold_control', name='forward', ms=1000)]
+    else:
+        steps += [act('hold_control', name='forward', ms=1200)]
     if card.control('left') and card.control('right'):
         steps += [
             act('hold_control', name='left', ms=700),
@@ -189,6 +190,7 @@ def core_library(card) -> dict[str, dict]:
             subtree('explore_roam'))),
         'follow_route': _follow_route(card),
         'explore_frontier': _explore_frontier(card),
+        'subgoal_commit': _subgoal_commit(card),
         'wait_idle': act('noop'),
     }
 
@@ -197,6 +199,12 @@ def _explore_frontier(card) -> dict:
     """범용 시각 위상 프론티어 탐색 서브트리(agent.runtime.topo_leaves)."""
     from agent.runtime.topo_leaves import topo_subtree
     return topo_subtree(card)
+
+
+def _subgoal_commit(card) -> dict:
+    """범용 v4 시각 서브목표 커밋 서브트리(agent.runtime.subgoal_leaves)."""
+    from agent.runtime.subgoal_leaves import subgoal_subtree
+    return subgoal_subtree(card)
 
 
 # ---------------------------------------------------------------- 루트
@@ -222,7 +230,8 @@ def missing_defaults(card, library: Mapping[str, dict]) -> list[str]:
 
 
 def build_root(card, library: Mapping[str, dict], probe_branch: Optional[dict] = None,
-               task_subtrees: Optional[Mapping[str, str]] = None) -> dict:
+               task_subtrees: Optional[Mapping[str, str]] = None,
+               subgoal: Optional[bool] = None) -> dict:
     """루트 트리 스펙. task_subtrees는 세션 목표(bb.goal.type) → 서브트리 이름.
     카드에 mission.retreat.breakaway가 있으면 stuck 가지는 돌파가 켜져 있는 동안 서지 않는다(mission_breakaway.stuck_outside_breakaway)."""
     from agent.runtime.mission_breakaway import breakaway_enabled   # mission_breakaway의 가져오기 사슬이 크다: 늦게 가져온다
@@ -247,9 +256,14 @@ def build_root(card, library: Mapping[str, dict], probe_branch: Optional[dict] =
         children.append(guard(f'task_{objective_type}',
                               cond('bb_equals', path='goal.type', value=objective_type),
                               subtree(name)))
-    topo_fn = getattr(card, 'topo_nav', None)
-    if callable(topo_fn) and topo_fn() is not None and 'explore_frontier' in library:
-        children.append(guard('topo_loop_escape', cond('topo_looping'), subtree('explore_frontier')))
+    from agent.runtime.subgoal_leaves import subgoal_enabled
+    use_subgoal = subgoal_enabled() if subgoal is None else bool(subgoal)
+    if use_subgoal and 'subgoal_commit' in library:
+        children.append(guard('subgoal_commit', cond('subgoal_active'), subtree('subgoal_commit')))
+    else:
+        topo_fn = getattr(card, 'topo_nav', None)
+        if callable(topo_fn) and topo_fn() is not None and 'explore_frontier' in library:
+            children.append(guard('topo_loop_escape', cond('topo_looping'), subtree('explore_frontier')))
     if card.minimap_route() is not None:
         children.append(guard('route', cond('bb_true', path='obs.signals.route_visible'), subtree('follow_route')))
     children.append(subtree(default_subtree(card, 'gameplay', library)))

@@ -86,6 +86,8 @@ EVENT_KINDS = frozenset({
     'servo_start', 'servo_end',
     # 범용 시각 위상 프론티어 탐색(agent.world.topo_nav, agent.runtime.topo_leaves)
     'topo_node_new', 'topo_loop_enter', 'topo_loop_exit',
+    # 계층적 시각 서브목표 커밋(agent.world.subgoal_memory, agent.runtime.subgoal_leaves)
+    'subgoal_start', 'subgoal_end', 'subgoal_vlm_plan',
     # 컷신 건너뛰기 효과 없음: 분류 의심(gameplay 행동 트리에 제어를 넘긴다)
     'cutscene_skip_ineffective',
     # 타임라인 자체
@@ -167,6 +169,9 @@ EVENT_DATA = {
     'topo_node_new': 'node_id, nodes, yaw_deg',            # 시각 위상 그래프(src topo)에 새 장소 노드가 추가됐다
     'topo_loop_enter': 'node_id, novelty, nodes, target_yaw',  # 시각 위상 그래프가 반복 맴돌이(낮은 신기함)를 감지했다
     'topo_loop_exit': 'node_id, novelty, nodes',           # 시각 위상 그래프가 새 장소 진입으로 맴돌이에서 벗어났다
+    'subgoal_start': 'id, kind, yaw, commit_s, source, reason, climb_taps, crouch, overhead',  # v4 시각 서브목표 커밋 시작(src subgoal)
+    'subgoal_end': 'id, kind, result, ms, room_shifted, desc_shift',  # v4 시각 서브목표 커밋 종료(src subgoal)
+    'subgoal_vlm_plan': 'kind, target_x, yaw, commit_s, climb_taps, crouch, ms, reason',  # v4 VLM 시각 서브목표 응답 수신(src subgoal)
     'upper_escape_start': 'n, stalled_ms, m, close',  # UpperEscape(src mission)가 벗어나기를 켰다. m은 정체 동안의 최저 확정 거리(못 읽었으면 null), close는 고리 아이콘 근거가 있었는지
     'upper_escape_seg': 'n, seg, offset',  # 벗어나기의 새 방향 구간. offset은 그때 시점 기준 각도(오른쪽 +)
     'upper_escape_end': 'n, reason',  # 벗어나기 끝(reason timeout|reset: 죽음·로딩)

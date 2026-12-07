@@ -23,6 +23,7 @@ from agent.perception.slow import SlowPerception
 from agent.plugins import PluginRegistry, default_plugin_registry
 from agent.runtime.leaves import register_runtime_leaves
 from agent.runtime.servo_leaves import register_servo_leaves
+from agent.runtime.subgoal_leaves import SubgoalMonitor, register_subgoal_leaves, subgoal_enabled
 from agent.runtime.topo_leaves import TopoMonitor, register_topo_leaves
 from agent.world.topo_nav import TopoConfig
 from agent.runtime.skills import register_skill_leaves
@@ -100,7 +101,8 @@ class Agent:
                  world_model: bool = True, goal: Optional[Mapping[str, Any]] = None,
                  ocr: Any = None, depth: Any = None, place: Any = None, marker_ocr: Any = None,
                  prior: Optional[Mapping[str, Any]] = None, strategy: Any = None,
-                 plugin_registry: Optional[PluginRegistry] = None) -> None:
+                 plugin_registry: Optional[PluginRegistry] = None,
+                 subgoal: Optional[bool] = None, subgoal_advisor: Any = None) -> None:
         """depth: 화면 탐색(map.explorer가 visual)이거나 월드모델을 켜고 카드에 perception.depth 절이 있을 때의 깊이 지각. None이면 카드로 스스로 만들고,
         False면 만들지 않고, 객체면 그것을 쓴다(start·stop·stats·available을 가진 것). 그 밖의 구성에서는 쓰지 않는다.
         place: 돌아온 곳 확인(map.loop)을 켠 카드일 때의 장소 지각. depth와 같은 규약이고,
@@ -151,6 +153,7 @@ class Agent:
         register_dist_leaves(registry)
         register_topo_leaves(registry)             # 범용 시각 위상 프론티어 탐색
         register_servo_leaves(registry)            # 범용 고주파 위협 서보
+        register_subgoal_leaves(registry)          # 범용 v4 시각 서브목표 커밋
         self._plugin_registry = plugin_registry if plugin_registry is not None else default_plugin_registry()
         self._active_plugins = self._plugin_registry.for_card(card)
         self._plugin_registry.apply_leaves(card, registry)
@@ -169,14 +172,15 @@ class Agent:
                 probe_branch = make_probe_branch(card)
         if register is not None:
             register(registry)
-        library.update(mission_library(card))      # 카드에 mission 절이 없으면 빈 사전
+        self._subgoal_on = subgoal_enabled() if subgoal is None else bool(subgoal)
+        library.update(mission_library(card, subgoal=self._subgoal_on))      # 카드에 mission 절이 없으면 빈 사전
         library.update(self._plugin_registry.collect_library(card))
         library.update(extra_library or {})
         self.registry = registry
         self.library = library
         self.subtrees = SubtreeCache(registry, library)
         self.missing_defaults = trees.missing_defaults(card, library)
-        root_spec = trees.build_root(card, library, probe_branch, task_subtrees)
+        root_spec = trees.build_root(card, library, probe_branch, task_subtrees, subgoal=self._subgoal_on)
         self.tree = BehaviorTree(load_tree(root_spec, registry, library))
 
         self.stuck = StuckMonitor(card)
@@ -207,8 +211,32 @@ class Agent:
         self.route_hidden = RouteHidden() if 'marker' in (card.mission() or {}) else None
         self.tick_actuator = (StealthFilter(self.actuator, self.bb, blocked_keys(card))
                               if self.stealth is not None else self.actuator)
-        # 범용 시각 위상 프론티어 탐색기: 카드에 navigation.topo가 있고 월드모델이 켜져 있을 때 활성화
-        topo_spec = card.topo_nav() if world_model and callable(getattr(card, 'topo_nav', None)) else None
+        # 범용 v4 시각 서브목표 커밋 감시자(QA_SUBGOAL=1 또는 subgoal=True). 켜지면 전용 Advisor를 두고 topo는 끈다
+        self._subgoal_advisor: Any = None
+        self._own_subgoal_advisor = False
+        self.subgoal: Optional[SubgoalMonitor] = None
+        if self._subgoal_on:
+            if subgoal_advisor is not None:
+                self._subgoal_advisor = subgoal_advisor
+            elif advisor is not None:
+                from agent.slm.advisor import Advisor
+                from agent.slm.client import LmStudioClient
+                raw_client = getattr(advisor, '_client', None)
+                if isinstance(raw_client, LmStudioClient):
+                    sg_client: Any = LmStudioClient(
+                        base_url=raw_client.base_url,
+                        model=raw_client.model,
+                        timeout_s=max(float(raw_client.timeout_s), 12.0),
+                    )
+                else:
+                    sg_client = raw_client
+                if sg_client is not None:
+                    self._subgoal_advisor = Advisor(sg_client, clock=clock, emit=emit, deadline_ms=12_000)
+                    self._own_subgoal_advisor = True
+            self.subgoal = SubgoalMonitor(card, emit, advisor=self._subgoal_advisor, frame_source=source)
+        # 범용 시각 위상 프론티어 탐색기: 카드에 navigation.topo가 있고 월드모델이 켜져 있으며 v4 subgoal이 꺼져 있을 때 활성화
+        topo_spec = (card.topo_nav() if world_model and not self._subgoal_on and callable(getattr(card, 'topo_nav', None))
+                     else None)
         self.topo: Optional[TopoMonitor] = None
         if isinstance(topo_spec, Mapping):
             topo_fields = {f.name for f in dataclasses.fields(TopoConfig)}
@@ -350,6 +378,7 @@ class Agent:
             'map': self.space, 'landmarks': self.landmarks, 'prior': self.prior,
             'topo_graph': self.topo.graph if self.topo is not None else None,
             'topo_monitor': self.topo,
+            'subgoal_monitor': self.subgoal,
             # 깊이 지각이 올라오는 중이면 탐색이 첫 view를 기다린다. 없거나 쓸 수 없게 되면 기다리지 않는다
             'view_pending': lambda: (self._depth_started and self.depth is not None
                                      and bool(getattr(self.depth, 'available', False))),
@@ -463,6 +492,9 @@ class Agent:
             self.upper_escape.update(snap, now, self.bb, look_total=getattr(self.actuator, 'look_dx_total', None))
         if self.topo is not None:
             self.topo.update(snap, now, self.bb, look_total=getattr(self.actuator, 'look_dx_total', None))
+        if self.subgoal is not None:
+            self.subgoal.update(snap, now, self.bb, look_total=getattr(self.actuator, 'look_dx_total', None),
+                                bumps=self.bump.count)
         for pmon in self._plugin_monitors:
             pmon.update(snap, now, self.bb)
         if self.strategy is not None:                 # 맨 뒤: 예외가 나도 앞 감시자는 돈다
@@ -515,6 +547,12 @@ class Agent:
                 self.depth.stop()
             if self.place is not None:
                 self.place.stop()
+        if self._own_subgoal_advisor and self._subgoal_advisor is not None:
+            try:
+                self._subgoal_advisor.stop()
+            except Exception as ex:
+                self.monitor_errors += 1
+                self.last_monitor_error = f'{type(ex).__name__}: {ex}'
         for close in self._signal_closers:
             try:
                 close()
@@ -562,6 +600,7 @@ class Agent:
             'loop_heading': self.loop_heading.stats() if self.loop_heading is not None else None,
             'upper_escape': self.upper_escape.stats() if self.upper_escape is not None else None,
             'topo_nav': self.topo.stats() if self.topo is not None else None,
+            'subgoal': self.subgoal.stats() if self.subgoal is not None else None,
             'plugins': [p.name for p in self._active_plugins],
             'strategy': self.strategy.stats() if self.strategy is not None else None,
         }

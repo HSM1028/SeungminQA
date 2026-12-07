@@ -39,6 +39,9 @@ V2_GENERIC_FILES: tuple[str, ...] = (
     'control/servo.py',
     'runtime/servo_leaves.py',
     'runtime/suite.py',
+    'slm/subgoal_v4.py',
+    'world/subgoal_memory.py',
+    'runtime/subgoal_leaves.py',
 )
 _V2_GENERIC_SET = frozenset(V2_GENERIC_FILES)
 

@@ -58,6 +58,8 @@ mission_dialog: dialog 부류의 기본 행동(카드 default_actions.dialog). �
 """
 from __future__ import annotations
 
+from typing import Optional
+
 from agent.runtime.mission_breakaway import breakaway_ms
 from agent.runtime.mission_damage import TURN_MS, window_ms
 from agent.runtime.mission_relocate import relocate_ms
@@ -91,7 +93,7 @@ def _weapon_branches(spec: dict) -> list[dict]:
     return out
 
 
-def mission_library(card) -> dict[str, dict]:
+def mission_library(card, subgoal: Optional[bool] = None) -> dict[str, dict]:
     spec = card.mission() if hasattr(card, 'mission') else None
     if not spec:
         return {}
@@ -157,6 +159,10 @@ def mission_library(card) -> dict[str, dict]:
                                   timeout(PROMPT_MS, act('press_prompt_cue'))))
     if 'talk_hold' in spec:
         branches.append(guard('mission_talk_hold', cond('bb_true', path='talk_hold.active'), act('noop')))
+    from agent.runtime.subgoal_leaves import subgoal_enabled
+    use_subgoal = subgoal_enabled() if subgoal is None else bool(subgoal)
+    if use_subgoal:
+        branches.append(guard('mission_subgoal', cond('subgoal_active'), subtree('subgoal_commit')))
     if 'upper_escape' in spec and spec['upper_escape'].get('unstick'):
         # 구간마다 좁은 틈에서 빠져나오는 걸음을 한 번 끝까지 간다(mission_upper). 끝나야 done을 적어 이 가지가 닫힌다
         # 잎이 실패하거나 Timeout이 터져도 done을 적는다(같은 구간에서 처음부터 되풀이하지 않는다)
