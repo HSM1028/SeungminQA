@@ -88,9 +88,13 @@ def extract_session_windows(tl_path: Path, *, max_per_class: int = 30) -> tuple[
     n_ev = len(evs)
 
     stuck_bins: list[int] = []
+    stall_bins: list[int] = []
     false_freeze_bins: list[int] = []
     in_recovery = False
+    in_combat = False
     gameplay_bin = np.zeros(n_bins, dtype=bool)
+    combat_bin = np.zeros(n_bins, dtype=bool)
+    scan_or_slm_bin = np.zeros(n_bins, dtype=bool)
     in_turn_search = False
 
     for b in range(n_bins):
@@ -152,18 +156,30 @@ def extract_session_windows(tl_path: Path, *, max_per_class: int = 30) -> tuple[
                 if d.get('result') == 'blocked':
                     stuck_bins.append(b)
                 in_turn_search = False
+            elif k == 'combat_start':
+                in_combat = True
+            elif k == 'combat_end':
+                in_combat = False
             elif k == 'recovery_start':
                 in_recovery = True
                 if d.get('class') == 'stuck':
                     stuck_bins.append(b)
             elif k == 'recovery_end':
                 in_recovery = False
-            elif k == 'incident':
-                if d.get('kind') == 'freeze' and int((d.get('detail') or {}).get('keys') or 0) == 0:
+            elif k in ('route_stall', 'loop_heading_stall'):
+                stall_bins.append(b)
+            elif k == 'incident_candidate':
+                ik = str(d.get('kind') or '')
+                det = d.get('detail') or {}
+                if ik == 'freeze' and int(det.get('keys') or 0) == 0:
                     false_freeze_bins.append(b)
+                elif ik in ('terrain_stuck', 'position_stuck'):
+                    stuck_bins.append(b)
 
         is_gp = belief in ('gameplay', 'holocall') and not in_recovery
         gameplay_bin[b] = is_gp
+        combat_bin[b] = in_combat
+        scan_or_slm_bin[b] = bool(in_turn_search or slm_in_flight > 0)
         steps[b] = encode_step(
             move_key=bool(held & MOVE_KEYS),
             fwd_key=('w' in held),
@@ -183,8 +199,10 @@ def extract_session_windows(tl_path: Path, *, max_per_class: int = 30) -> tuple[
     seqs_s: list[np.ndarray] = []
     seqs_f: list[np.ndarray] = []
     seqs_n: list[np.ndarray] = []
+    seqs_idle_neg: list[np.ndarray] = []
 
-    stuck_set = set()
+    stuck_set: set[int] = set()
+    ff_set: set[int] = set()
     for b in stuck_bins:
         for off in range(-25, 10):
             stuck_set.add(b + off)
@@ -193,7 +211,22 @@ def extract_session_windows(tl_path: Path, *, max_per_class: int = 30) -> tuple[
             if float(w[:, 0].mean()) >= 0.40:
                 seqs_s.append(w)
 
+    # Mine real navigation stalls (route_stall / loop_heading_stall) verified by active key hold + low progress
+    for b in stall_bins:
+        if b in stuck_set or b < WINDOW_STEPS:
+            continue
+        w = steps[b - WINDOW_STEPS:b]
+        mr = float(w[:, 0].mean())
+        mot = float(w[:, 5].mean() * 0.25)
+        td = float(w[:, 6].mean() * 1.5)
+        if mr >= 0.45 and mot < 0.018 and td < 0.10:
+            for off in range(-15, 8):
+                stuck_set.add(b + off)
+            seqs_s.append(w)
+
     for b in false_freeze_bins:
+        for off in range(-15, 8):
+            ff_set.add(b + off)
         if b >= WINDOW_STEPS:
             w = steps[b - WINDOW_STEPS:b]
             if float(w[:, 0].mean()) <= 0.12:
@@ -206,8 +239,17 @@ def extract_session_windows(tl_path: Path, *, max_per_class: int = 30) -> tuple[
         mr = float(w[:, 0].mean())
         mot = float(w[:, 5].mean() * 0.25)
         td = float(w[:, 6].mean() * 1.5)
+        mdx = float(w[:, 3].mean())
         if mr >= 0.45 and (mot >= 0.020 or td >= 0.12):
             seqs_n.append(w)
+        elif (
+            mr <= 0.15
+            and b not in ff_set
+            and not scan_or_slm_bin[b - WINDOW_STEPS:b].any()
+            and (combat_bin[b - WINDOW_STEPS:b].mean() >= 0.5 or mdx >= 0.015 or mot >= 0.012 or td >= 0.08)
+        ):
+            # Non-tautological low-move negative: active stationary combat/aim/look outside VLM wait or turn_search!
+            seqs_idle_neg.append(w)
 
     out_x: list[np.ndarray] = []
     out_y: list[tuple[float, float]] = []
@@ -218,6 +260,9 @@ def extract_session_windows(tl_path: Path, *, max_per_class: int = 30) -> tuple[
         out_x.append(w)
         out_y.append((0.0, 1.0))
     for w in seqs_n[:max_per_class]:
+        out_x.append(w)
+        out_y.append((0.0, 0.0))
+    for w in seqs_idle_neg[:max(8, max_per_class // 2)]:
         out_x.append(w)
         out_y.append((0.0, 0.0))
     return out_x, out_y
@@ -242,10 +287,32 @@ def _eval_binary(yt: np.ndarray, ys: np.ndarray, thresh: float = 0.5) -> dict[st
     }
 
 
+def _calibrate_thresh(yt: np.ndarray, ys: np.ndarray, *, min_prec: float = 0.78) -> float:
+    """Choose F1-maximizing threshold on inner session-grouped ES split (respecting min precision)."""
+    best_t, best_f1 = 0.5, -1.0
+    fallback_t, fallback_f1 = 0.5, -1.0
+    yb = yt > 0.5
+    if int(yb.sum()) < 5:
+        return 0.5
+    for th in np.linspace(0.25, 0.85, 25):
+        pr = ys >= th
+        tp = int((pr & yb).sum())
+        fp = int((pr & (~yb)).sum())
+        fn = int(((~pr) & yb).sum())
+        prec = tp / max(1, tp + fp)
+        f1 = (2.0 * tp / (2 * tp + fp + fn)) if (2 * tp + fp + fn) > 0 else 0.0
+        if f1 > fallback_f1:
+            fallback_f1, fallback_t = f1, float(th)
+        if prec >= min_prec and f1 > best_f1:
+            best_f1, best_t = f1, float(th)
+    return round(best_t if best_f1 >= 0.0 else fallback_t, 3)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument('--game', default='cyberpunk2077')
-    ap.add_argument('--epochs', type=int, default=35)
+    ap.add_argument('--epochs', type=int, default=40)
+    ap.add_argument('--tail-holdout-sessions', type=int, default=12)
     ap.add_argument('--seed', type=int, default=42)
     args = ap.parse_args()
 
@@ -261,60 +328,82 @@ def main() -> None:
     mdir = default_models_dir(args.game)
     mdir.mkdir(parents=True, exist_ok=True)
 
-    x_tr, y_tr, x_va, y_va = [], [], [], []
-    n_sess_tr = n_sess_va = 0
+    non_bench_sess: list[tuple[str, list[np.ndarray], list[tuple[float, float]]]] = []
+    bench_x: list[np.ndarray] = []
+    bench_y: list[tuple[float, float]] = []
+    n_sess_bench = 0
     for d in sorted(sdir.iterdir()):
         tl = d / 'timeline.jsonl'
         if not (d.is_dir() and tl.is_file()):
             continue
         if 'dry_smoke' in d.name or 'human-demo' in d.name:
             continue
-        wx, wy = extract_session_windows(tl, max_per_class=25)
+        wx, wy = extract_session_windows(tl, max_per_class=28)
         if not wx:
             continue
-        is_ho = any(d.name.endswith(sfx) for sfx in HOLDOUT_SUFFIXES)
-        if is_ho:
-            x_va.extend(wx)
-            y_va.extend(wy)
-            n_sess_va += 1
+        if any(d.name.endswith(sfx) for sfx in HOLDOUT_SUFFIXES):
+            bench_x.extend(wx)
+            bench_y.extend(wy)
+            n_sess_bench += 1
         else:
-            x_tr.extend(wx)
-            y_tr.extend(wy)
-            n_sess_tr += 1
+            non_bench_sess.append((d.name, wx, wy))
 
-    # If named holdout sessions had few negatives/positives, include tail 15% of sessions deterministically
-    if len(x_va) < 40 and len(x_tr) >= 100:
-        cut = int(len(x_tr) * 0.85)
-        x_va.extend(x_tr[cut:])
-        y_va.extend(y_tr[cut:])
-        x_tr, y_tr = x_tr[:cut], y_tr[:cut]
+    # Expand unseen session-level holdout with deterministic chronological tail sessions
+    n_tail = min(max(0, args.tail_holdout_sessions), max(0, len(non_bench_sess) // 6))
+    tr_sessions = non_bench_sess[:-n_tail] if n_tail > 0 else non_bench_sess
+    tail_sessions = non_bench_sess[-n_tail:] if n_tail > 0 else []
 
-    Xtr = np.stack(x_tr, axis=0).astype(np.float32)
-    Ytr = np.asarray(y_tr, dtype=np.float32)
+    # Session-grouped inner 85/15 ES split so consecutive windows from one session NEVER leak!
+    n_es_sess = max(4, int(round(len(tr_sessions) * 0.15)))
+    sess_perm = list(range(len(tr_sessions)))
+    random.Random(args.seed).shuffle(sess_perm)
+    es_sess_set = set(sess_perm[:n_es_sess])
+
+    x_in, y_in, x_es, y_es = [], [], [], []
+    for si, (_, wx, wy) in enumerate(tr_sessions):
+        if si in es_sess_set:
+            x_es.extend(wx)
+            y_es.extend(wy)
+        else:
+            x_in.extend(wx)
+            y_in.extend(wy)
+
+    x_va = list(bench_x)
+    y_va = list(bench_y)
+    for _, wx, wy in tail_sessions:
+        x_va.extend(wx)
+        y_va.extend(wy)
+    n_sess_tr = len(tr_sessions)
+    n_sess_va = n_sess_bench + len(tail_sessions)
+
+    Xin = np.stack(x_in, axis=0).astype(np.float32)
+    Yin = np.asarray(y_in, dtype=np.float32)
+    Xes = np.stack(x_es, axis=0).astype(np.float32)
+    Yes = np.asarray(y_es, dtype=np.float32)
     Xva = np.stack(x_va, axis=0).astype(np.float32)
     Yva = np.asarray(y_va, dtype=np.float32)
-    print(f'[stuck_data] train={Xtr.shape[0]} ({n_sess_tr} sess) holdout={Xva.shape[0]} ({n_sess_va} sess)', flush=True)
+    print(
+        f'[stuck_data] inner_train={Xin.shape[0]} ({n_sess_tr - n_es_sess} sess) '
+        f'inner_es={Xes.shape[0]} ({n_es_sess} sess) holdout={Xva.shape[0]} ({n_sess_va} sess, bench={len(bench_x)})',
+        flush=True,
+    )
 
     pw = []
     for k in range(2):
-        np_ = float((Ytr[:, k] > 0.5).sum())
-        nn_ = float((Ytr[:, k] <= 0.5).sum())
-        pw.append(float(np.clip(nn_ / max(1.0, np_), 1.0, 6.0)))
+        np_ = float((Yin[:, k] > 0.5).sum())
+        nn_ = float((Yin[:, k] <= 0.5).sum())
+        pw.append(float(np.clip(math.sqrt(nn_ / max(1.0, np_)), 1.0, 4.5)))
     pos_w = torch.tensor(pw, dtype=torch.float32)
 
-    # Split train into inner train (85%) / early-stopping val (15%) so holdout stays strictly untouched (P1-5)
-    idx_all = np.arange(Xtr.shape[0])
-    np.random.RandomState(args.seed).shuffle(idx_all)
-    n_es = max(32, int(len(idx_all) * 0.15))
-    es_i, in_i = idx_all[:n_es], idx_all[n_es:]
     net = make_stuck_module(STEP_DIM, hidden_ch=32)
-    opt = torch.optim.AdamW(net.parameters(), lr=2e-3, weight_decay=2e-4)
-    tX = torch.from_numpy(Xtr[in_i])
-    tY = torch.from_numpy(Ytr[in_i])
-    Xes, Yes = Xtr[es_i], Ytr[es_i]
+    opt = torch.optim.AdamW(net.parameters(), lr=2e-3, weight_decay=4e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
+    tX = torch.from_numpy(Xin)
+    tY = torch.from_numpy(Yin)
 
     best_score = -1.0
     best_sd = None
+    best_ep = 0
     for ep in range(1, args.epochs + 1):
         net.train()
         perm = torch.randperm(tX.shape[0])
@@ -324,32 +413,67 @@ def main() -> None:
             loss = F.binary_cross_entropy_with_logits(logits, tY[bi], pos_weight=pos_w)
             opt.zero_grad(set_to_none=True)
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(net.parameters(), 2.0)
             opt.step()
+        sched.step()
         head_tmp = TemporalStuckHead(net=net)
-        vp = head_tmp.predict_batch(Xes)
-        e_s = _eval_binary(Yes[:, 0], vp[:, 0])
-        e_f = _eval_binary(Yes[:, 1], vp[:, 1])
-        sc = float(e_s['auroc'] or 0.0) * 0.6 + float(e_f['auroc'] or 0.0) * 0.4
+        vp_es = head_tmp.predict_batch(Xes)
+        e_s = _eval_binary(Yes[:, 0], vp_es[:, 0])
+        lm_es = Xes[:, :, 0].mean(axis=1) <= 0.15
+        if int(lm_es.sum()) >= 10 and int((Yes[lm_es, 1] > 0.5).sum()) >= 3 and int((Yes[lm_es, 1] <= 0.5).sum()) >= 3:
+            e_f = _eval_binary(Yes[lm_es, 1], vp_es[lm_es, 1])
+        else:
+            e_f = _eval_binary(Yes[:, 1], vp_es[:, 1])
+        sc = float(e_s['auroc'] or 0.0) * 0.65 + float(e_f['auroc'] or 0.0) * 0.35
         if sc > best_score:
             best_score = sc
+            best_ep = ep
             best_sd = {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}
 
     assert best_sd is not None
     net.load_state_dict(best_sd)
     head = TemporalStuckHead(net=net)
+    vp_es = head.predict_batch(Xes)
+    cal_stuck_th = _calibrate_thresh(Yes[:, 0], vp_es[:, 0], min_prec=0.80)
+
     vp = head.predict_batch(Xva)
-    e_s = _eval_binary(Yva[:, 0], vp[:, 0])
-    e_f = _eval_binary(Yva[:, 1], vp[:, 1])
-    passed = (float(e_s['auroc'] or 0.0) >= 0.80) and (float(e_f['auroc'] or 0.0) >= 0.85)
+    e_s = _eval_binary(Yva[:, 0], vp[:, 0], thresh=0.5)
+    e_s_cal = _eval_binary(Yva[:, 0], vp[:, 0], thresh=cal_stuck_th)
+    e_f = _eval_binary(Yva[:, 1], vp[:, 1], thresh=0.5)
+    lm_va = Xva[:, :, 0].mean(axis=1) <= 0.15
+    e_f_low_move = _eval_binary(Yva[lm_va, 1], vp[lm_va, 1], thresh=0.5) if int(lm_va.sum()) >= 5 else None
+
+    bench_rep = None
+    if bench_x:
+        Xb = np.stack(bench_x, axis=0).astype(np.float32)
+        Yb = np.asarray(bench_y, dtype=np.float32)
+        vpb = head.predict_batch(Xb)
+        bench_rep = {
+            'n': int(Xb.shape[0]),
+            'n_sess': n_sess_bench,
+            'stuck_at_0_5': _eval_binary(Yb[:, 0], vpb[:, 0], thresh=0.5),
+            'stuck_at_cal': _eval_binary(Yb[:, 0], vpb[:, 0], thresh=cal_stuck_th),
+            'false_freeze': _eval_binary(Yb[:, 1], vpb[:, 1], thresh=0.5),
+        }
+
+    ff_gate_auc = float((e_f_low_move or e_f).get('auroc') or 0.0)
+    passed = (float(e_s['auroc'] or 0.0) >= 0.85) and (ff_gate_auc >= 0.80)
     report = {
         'created_at_utc': datetime.now(timezone.utc).isoformat(),
-        'n_train': int(Xtr.shape[0]),
+        'n_train': int(Xin.shape[0] + Xes.shape[0]),
+        'n_inner_train': int(Xin.shape[0]),
+        'n_inner_es': int(Xes.shape[0]),
         'n_holdout': int(Xva.shape[0]),
         'n_sess_train': n_sess_tr,
         'n_sess_holdout': n_sess_va,
+        'best_epoch': best_ep,
+        'calibrated_stuck_thresh': cal_stuck_th,
         'pos_weight': [round(v, 3) for v in pw],
-        'stuck_physical': e_s,
+        'stuck_physical': e_s_cal,
+        'stuck_physical_at_0_5': e_s,
         'false_freeze': e_f,
+        'false_freeze_low_move_only': e_f_low_move,
+        'holdout_benchmark_4': bench_rep,
         'gate_passed': passed,
         'promoted': passed,
         'elapsed_s': round(time.perf_counter() - t0, 1),
@@ -358,8 +482,11 @@ def main() -> None:
     if passed:
         head.metadata = {
             'trained_at_utc': report['created_at_utc'],
+            'stuck_thresh': cal_stuck_th,
             'stuck_auroc': e_s['auroc'],
+            'stuck_f1_cal': e_s_cal['f1'],
             'false_freeze_auroc': e_f['auroc'],
+            'false_freeze_low_move_auroc': (e_f_low_move or {}).get('auroc'),
         }
         head.save(ckpt)
         report['ckpt_path'] = str(ckpt)
@@ -369,7 +496,9 @@ def main() -> None:
                 'artifact': 'stuck_head_v5',
                 'promoted': True,
                 'stuck_auroc': e_s['auroc'],
-                'false_freeze_auroc': e_f['auroc'],
+                'stuck_f1_cal': e_s_cal['f1'],
+                'stuck_thresh': cal_stuck_th,
+                'false_freeze_low_move_auroc': (e_f_low_move or {}).get('auroc'),
                 'ckpt_path': str(ckpt),
             }) + '\n')
     (mdir / 'v5_stuck_report.json').write_text(json.dumps(report, indent=2), encoding='utf-8')

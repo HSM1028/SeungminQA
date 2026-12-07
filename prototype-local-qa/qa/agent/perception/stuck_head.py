@@ -201,9 +201,22 @@ def heuristic_stuck_fallback(arr: np.ndarray, *, t_ns: int = 0) -> StuckPredicti
 class StuckWindowTracker:
     """Online 2-second ring buffer updated at ~10 Hz by the agent monitor loop."""
 
-    def __init__(self, head: Optional[TemporalStuckHead] = None, *, window_steps: int = WINDOW_STEPS) -> None:
+    def __init__(
+        self,
+        head: Optional[TemporalStuckHead] = None,
+        *,
+        window_steps: int = WINDOW_STEPS,
+        stuck_thresh: Optional[float] = None,
+    ) -> None:
         self.head = head
         self.window_steps = max(5, int(window_steps))
+        meta_th = (head.metadata.get('stuck_thresh') if head is not None and isinstance(head.metadata, dict) else None)
+        if stuck_thresh is not None:
+            self.stuck_thresh = float(max(0.35, min(0.95, stuck_thresh)))
+        elif isinstance(meta_th, (int, float)) and not isinstance(meta_th, bool):
+            self.stuck_thresh = float(max(0.55, min(0.85, float(meta_th))))
+        else:
+            self.stuck_thresh = 0.72
         self._buf: deque[np.ndarray] = deque(maxlen=self.window_steps)
         self._stuck_streak_ms = 0.0
         self._last_ns: Optional[int] = None
@@ -224,8 +237,11 @@ class StuckWindowTracker:
         arr = np.stack(list(self._buf), axis=0)
         pred = self.head.predict(arr, t_ns=now_ns) if self.head is not None else heuristic_stuck_fallback(arr, t_ns=now_ns)
         self.last = pred
-        if pred.p_stuck_physical >= 0.75:
-            self._stuck_streak_ms += dt_ms
+        if pred.p_stuck_physical >= self.stuck_thresh:
+            self._stuck_streak_ms = min(5_000.0, self._stuck_streak_ms + dt_ms)
+        elif pred.p_stuck_physical < self.stuck_thresh * 0.5:
+            # Clear accumulated wedge streak promptly once the player clearly breaks free
+            self._stuck_streak_ms = max(0.0, self._stuck_streak_ms - dt_ms * 5.0)
         else:
             self._stuck_streak_ms = max(0.0, self._stuck_streak_ms - dt_ms * 1.5)
         return pred

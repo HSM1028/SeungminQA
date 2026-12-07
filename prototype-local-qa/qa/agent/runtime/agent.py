@@ -571,7 +571,12 @@ class Agent:
                         'p_false_freeze': round(sp.p_false_freeze, 3),
                         'streak_ms': round(self._stuck_v5.stuck_streak_ms, 1),
                     })
-                    if self._stuck_v5.stuck_streak_ms >= 3_000.0 and (now - self._stuck_v5_alert_ns) >= 5_000_000_000:
+                    if (
+                        sp.p_stuck_physical >= self._stuck_v5.stuck_thresh
+                        and sp.p_false_freeze < 0.50
+                        and self._stuck_v5.stuck_streak_ms >= 3_000.0
+                        and (now - self._stuck_v5_alert_ns) >= 5_000_000_000
+                    ):
                         self._stuck_v5_alert_ns = now
                         self.emit('runtime', 'stuck_v5_alert', {
                             'p_stuck': round(sp.p_stuck_physical, 3),

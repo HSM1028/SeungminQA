@@ -57,11 +57,32 @@ def main() -> None:
     stk = load_json(mdir / 'v5_stuck_report.json') or {}
     aim = load_json(mdir / 'v38_visual_aim_report.json') or {}
     adp = load_json(mdir / 'active_adapter.json') or {}
+    aff_t = aff.get('holdout_vlm_teacher_only') or {}
+    stk_lm = stk.get('false_freeze_low_move_only') or {}
     print(json.dumps({
         'backbone': {'adapter': Path(str(adp.get('adapter_path', ''))).name, 'r1_unseen_human': ((adp.get('benchmark') or {}).get('unseen_human_tail') or {}).get('lora_v4')},
-        'affordance_v5': {'promoted': aff.get('promoted'), 'gate_passed': aff.get('gate_passed'), 'mean_auroc': (aff.get('holdout_fused') or {}).get('mean_auroc'), 'vision_only_auroc': (aff.get('holdout_vision_only') or {}).get('mean_auroc')},
+        'affordance_v5': {
+            'promoted': aff.get('promoted'),
+            'gate_passed': aff.get('gate_passed'),
+            'mean_auroc': (aff.get('holdout_fused') or {}).get('mean_auroc'),
+            'vision_only_auroc': (aff.get('holdout_vision_only') or {}).get('mean_auroc'),
+            'teacher_n': aff_t.get('n'),
+            'teacher_mean_auroc': aff_t.get('mean_auroc'),
+            'teacher_climb_auroc': ((aff_t.get('per_channel') or {}).get('climb_step') or {}).get('auroc'),
+            'teacher_open_auroc': ((aff_t.get('per_channel') or {}).get('open_passage') or {}).get('auroc'),
+        },
         'visual_aim_v38': {'auroc': aim.get('val_presence_auroc'), 'f1': aim.get('val_presence_f1'), 'yaw_mae_deg': aim.get('val_yaw_mae_deg')},
-        'stuck_v5': {'promoted': stk.get('promoted'), 'gate_passed': stk.get('gate_passed'), 'stuck_auroc': (stk.get('stuck_physical') or {}).get('auroc'), 'false_freeze_auroc': (stk.get('false_freeze') or {}).get('auroc')},
+        'stuck_v5': {
+            'promoted': stk.get('promoted'),
+            'gate_passed': stk.get('gate_passed'),
+            'n_sess_holdout': stk.get('n_sess_holdout'),
+            'stuck_thresh': stk.get('calibrated_stuck_thresh'),
+            'stuck_auroc': (stk.get('stuck_physical') or {}).get('auroc'),
+            'stuck_f1_at_0_5': (stk.get('stuck_physical_at_0_5') or {}).get('f1'),
+            'stuck_f1_at_cal': (stk.get('stuck_physical') or {}).get('f1'),
+            'false_freeze_auroc': (stk.get('false_freeze') or {}).get('auroc'),
+            'false_freeze_low_move_auroc': stk_lm.get('auroc'),
+        },
     }, indent=2))
 
 

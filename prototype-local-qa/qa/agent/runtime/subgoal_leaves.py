@@ -75,6 +75,9 @@ AFFORDANCE_MAX_AGE_MS = 600.0
 AFFORDANCE_WALK_MIN = 0.62
 AFFORDANCE_CLIMB_MIN = 0.72
 AFFORDANCE_CLIMB_SOLO_MIN = 0.84
+STUCK_V5_MAX_AGE_MS = 1_000.0
+STUCK_V5_MIN_PROB = 0.65
+STUCK_V5_MIN_STREAK_MS = 1_500.0
 EMERGENCY_VLM_CONF_THRESH = 0.55
 EMERGENCY_VLM_STALL_MS = 10_000.0
 MANTLE_SECOND_TAP_MS = 320.0
@@ -150,6 +153,23 @@ def _card_hfov(card: Any) -> float:
             if 20.0 <= val <= 150.0:
                 return val
     return DEFAULT_HFOV_DEG
+
+
+def _stuck_v5_active(snap: Mapping[str, Any], now_ns: int) -> bool:
+    """True when TemporalStuckHead reports a fresh, sustained physical wedge (never during false-freeze)."""
+    sv = snap.get('stuck_v5') if isinstance(snap, Mapping) else None
+    if not isinstance(sv, Mapping):
+        return False
+    t_ns = sv.get('t_ns')
+    ps = sv.get('p_stuck')
+    pf = sv.get('p_false_freeze', 0.0)
+    st_ms = sv.get('streak_ms', 0.0)
+    if not (_is_finite(t_ns) and _is_finite(ps) and _is_finite(pf) and _is_finite(st_ms)):
+        return False
+    age_ms = (now_ns - float(t_ns)) / 1e6
+    if age_ms < -50.0 or age_ms > STUCK_V5_MAX_AGE_MS:
+        return False
+    return float(ps) >= STUCK_V5_MIN_PROB and float(st_ms) >= STUCK_V5_MIN_STREAK_MS and float(pf) < 0.50
 
 
 def _latest_image(snap: Mapping[str, Any], frame_source: Any) -> Any:
@@ -1232,6 +1252,7 @@ class SubgoalMonitor:
                 and float(getattr(aff, 'confidence', 0.0)) >= EMERGENCY_VLM_CONF_THRESH
                 and self._recent_blocked_streak < 3
                 and not stalled_long
+                and not _stuck_v5_active(snap, now_ns)
                 and (self.plan is None or self.plan.source == 'affordance')
             ):
                 return
@@ -1846,10 +1867,12 @@ class ExecuteSubgoal:
 
         # Trigger one-shot backstep escape BEFORE emitting forward/jump when already blocked under a ceiling beam
         view_pre = ctx.snap.get('view')
+        stuck_v5_now = _stuck_v5_active(ctx.snap, now_ns)
         pre_blocked = (
             ctx.snap.get('blocked') is True
             or ctx.snap.get('motion_stalled') is True
             or (isinstance(view_pre, Mapping) and view_pre.get('motion_stalled') is True)
+            or stuck_v5_now
         )
         if (
             low_headroom_now
@@ -1867,12 +1890,17 @@ class ExecuteSubgoal:
                     ctx.emit(SRC, 'headroom_backstep', {'ceil': round(depth.ceiling_close, 2) if depth else None})
                     return RUNNING
 
-        # Aligned: gentle smooth heading-hold + bounded doorway centering
+        # Aligned: gentle smooth heading-hold + bounded doorway centering + trap_front avoidance
         steer_deg = err_deg * (0.45 if open_curve else 0.40)
         if depth is not None and plan.goal_kind in ('walk_through_exit', 'climb_stairs'):
             asym = depth.right_open - depth.left_open
             if abs(asym) >= 0.12:
                 steer_deg += max(-8.0, min(8.0, asym * 10.0))
+        if aff_fresh and plan.goal_kind == 'walk_through_exit' and getattr(aff_snap, 'trap_front', False) is True:
+            wdeg = getattr(aff_snap, 'best_walk_deg', None)
+            wscore = float(getattr(aff_snap, 'best_walk_score', 0.0) or 0.0)
+            if _is_finite(wdeg) and wscore >= AFFORDANCE_WALK_MIN and 6.0 <= abs(float(wdeg)) <= 38.0:
+                steer_deg += max(-8.0, min(8.0, float(wdeg) * 0.35))
         if abs(steer_deg) >= 2.5:
             step = max(-18.0, min(18.0, steer_deg))
             units = look_units(card, step)
@@ -1930,10 +1958,18 @@ class ExecuteSubgoal:
 
         # Dual early blocked detection (allow slightly more grace during active parkour_climb bursts)
         view = ctx.snap.get('view')
-        motion_stalled = isinstance(view, Mapping) and view.get('motion_stalled') is True
+        motion_stalled = (
+            ctx.snap.get('motion_stalled') is True
+            or (isinstance(view, Mapping) and view.get('motion_stalled') is True)
+        )
+        climb_in_grace = (
+            plan.goal_kind == 'parkour_climb'
+            and (now_ns - plan.created_ns) / 1e6 < CLIMB_STAG_GRACE_MS
+        )
         physically_blocked = (
             ctx.snap.get('blocked') is True
             or motion_stalled
+            or (stuck_v5_now and not climb_in_grace)
             or (
                 depth is not None
                 and depth.front_blocked

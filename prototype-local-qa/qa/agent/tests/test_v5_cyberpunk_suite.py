@@ -32,7 +32,12 @@ from agent.control.smooth_motor import (
     smooth_turn_step_deg,
 )
 from agent.eval.distill_affordance_v5 import mine_verified_session_samples
-from agent.eval.train_affordance_v5 import check_promotion_gate
+from agent.eval.train_affordance_v5 import (
+    _dense_depth_supervision,
+    check_promotion_gate,
+    draw_column_ruler,
+    sanitize_teacher_labels,
+)
 from agent.metrics.naturalness_score import score_events
 from agent.perception.affordance_head import (
     SpatialAffordanceHead,
@@ -156,6 +161,30 @@ class V5VisionAndAffordanceTest(unittest.TestCase):
 
         # Pure-NumPy AUROC & promotion non-regression gate
         self.assertAlmostEqual(compute_auroc([0, 0, 1, 1], [0.1, 0.2, 0.8, 0.9]), 1.0)
+        # v5.8: ruler padding never alters width, adds 2*bar_h height; sanitizer isolates open∩trap overlaps
+        ruled = draw_column_ruler(np.zeros((100, 160, 3), dtype=np.uint8), bar_h=20)
+        self.assertEqual(ruled.shape, (140, 160, 3))
+        cln, ign = sanitize_teacher_labels({
+            'open_cols': [4, 5, 6, 99],
+            'climb_cols': [10, 11],
+            'trap_cols': [6, 7, 11],
+            'low_headroom_cols': [-1, 0, 1],
+        })
+        self.assertEqual(cln['open_cols'], [4, 5])
+        self.assertEqual(cln['climb_cols'], [10])
+        self.assertEqual(cln['trap_cols'], [7])
+        self.assertEqual(cln['low_headroom_cols'], [0, 1])
+        self.assertEqual(ign['open_cols'], {6})
+        self.assertEqual(ign['climb_cols'], {11})
+        # v5.8: smooth perspective flat floor MUST NOT be stamped as climb_step=1!
+        flat_floor = np.tile(np.linspace(0.15, 0.85, 9, dtype=np.float32)[:, None], (1, 16))
+        fy, fm = _dense_depth_supervision(flat_floor)
+        self.assertEqual(int(((fy[:, 1] > 0.5) & (fm[:, 1] > 0.0)).sum()), 0)
+        # Sharp non-linear waist/chest vertical ledge still triggers conservative positive
+        ledge = np.full((9, 16), 0.25, dtype=np.float32)
+        ledge[4:9, 7:9] = 0.68
+        ly, lm = _dense_depth_supervision(ledge)
+        self.assertTrue(bool((ly[7:9, 1] > 0.5).all() and (lm[7:9, 1] > 0.0).all()))
         good_rep = {
             'holdout_fused': {
                 'mean_auroc': 0.91, 'mean_f1': 0.80,
@@ -371,6 +400,53 @@ class V5MotorPromptAndSubgoalTest(unittest.TestCase):
         self.assertFalse(mon.memory.is_blocked(45.0, clock()))
         self.assertEqual(mon._turn_search_streak, 0)
 
+        # v5.8: ExecuteSubgoal reads top-level motion_stalled & fresh stuck_v5 (ignoring false_freeze)
+        # and nudges steering away from aff.trap_front during walk_through_exit.
+        sim2 = SimGame(clock)
+        mon._activate_plan(
+            goal_kind='walk_through_exit', target_world_yaw=0.0, commit_s=8,
+            climb_taps=0, crouch=False, source='affordance', reason='test_v58',
+            now_ns=clock(), snap=snap, stable_m=15, marker_y=0.4, overhead_mode=False,
+        )
+        act2 = ExecuteSubgoal()
+        act2.start(TickContext(bb, {'belief': belief, 'obs': obs}, clock(), sim2, lambda *a: None, {'card': card, 'subgoal_monitor': mon}))
+        clock.advance(100)
+        act2.tick(TickContext(bb, {'belief': belief, 'obs': obs, 'motion_stalled': True}, clock(), sim2, lambda *a: None, {'card': card, 'subgoal_monitor': mon}))
+        self.assertGreater(act2._blocked_ms, 0.0)
+        act2._blocked_ms = 0.0
+        clock.advance(100)
+        # False freeze (p_false_freeze=0.9) MUST NOT count as physically_blocked
+        sv_ff = {'t_ns': clock(), 'p_stuck': 0.80, 'p_false_freeze': 0.90, 'streak_ms': 2000.0}
+        act2.tick(TickContext(bb, {'belief': belief, 'obs': obs, 'stuck_v5': sv_ff}, clock(), sim2, lambda *a: None, {'card': card, 'subgoal_monitor': mon}))
+        self.assertEqual(act2._blocked_ms, 0.0)
+        clock.advance(100)
+        # True sustained stuck_v5 MUST increment _blocked_ms
+        sv_ok = {'t_ns': clock(), 'p_stuck': 0.80, 'p_false_freeze': 0.05, 'streak_ms': 1800.0}
+        act2.tick(TickContext(bb, {'belief': belief, 'obs': obs, 'stuck_v5': sv_ok}, clock(), sim2, lambda *a: None, {'card': card, 'subgoal_monitor': mon}))
+        self.assertGreater(act2._blocked_ms, 0.0)
+        # Emergency VLM mode MUST escalate (not suppress) while stuck_v5 is active
+        with mock.patch.dict(os.environ, {'QA_VLM_MODE': 'emergency'}):
+            adv_em = FakeAdvisor()
+            mon_em = SubgoalMonitor(card, advisor=adv_em, frame_source=src)
+            amap_em = summarize_affordance(probs, t_ns=clock(), hfov_deg=80.0)
+            mon_em._maybe_request_vlm(
+                snap={'belief': belief, 'obs': obs, 'affordance': amap_em, 'stuck_v5': sv_ok},
+                now_ns=clock(), current_yaw=0.0, depth=None,
+                stable_m=15, marker_y=0.4, overhead_mode=False, trap_reason='test_stuck',
+            )
+            self.assertEqual(len(adv_em.requests), 1)
+        # trap_front with open passage on right nudges dx > 0
+        tp = np.zeros((16, 4), dtype=np.float32)
+        tp[6:10, 2] = 0.92   # trap at center
+        tp[12:15, 0] = 0.90  # genuine open gap on right
+        sim2.intents.clear()
+        clock.advance(100)
+        act2.tick(TickContext(
+            bb, {'belief': belief, 'obs': obs, 'affordance': summarize_affordance(tp, t_ns=clock(), hfov_deg=80.0)},
+            clock(), sim2, lambda *a: None, {'card': card, 'subgoal_monitor': mon},
+        ))
+        self.assertTrue(any(i.kind == 'move' and i.dx > 0 for i in sim2.intents))
+
 
 class V5CombatStuckAndShowcaseTest(unittest.TestCase):
     def test_ads_guard_passes_real_input_watchdog(self) -> None:
@@ -511,11 +587,13 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         self.assertGreaterEqual(er.bb.get('combat_recoil_ema')['1'], 4.0)  # >= 0.5x base (8.0)
 
     def test_stuck_head_naturalness_score_distiller_and_video_overlay(self) -> None:
-        stk = TemporalStuckHead(net=make_stuck_module())
+        stk = TemporalStuckHead(net=make_stuck_module(), metadata={'stuck_thresh': 0.625})
         with tempfile.TemporaryDirectory() as td:
             p = stk.save(Path(td) / 'stk.pt')
             stk2 = TemporalStuckHead.load(p)
         tracker = StuckWindowTracker(stk2)
+        self.assertAlmostEqual(tracker.stuck_thresh, 0.625, places=3)
+        self.assertAlmostEqual(StuckWindowTracker(TemporalStuckHead(net=make_stuck_module(), metadata={'stuck_thresh': 0.2})).stuck_thresh, 0.55, places=3)
         for i in range(12):
             pred = tracker.push(encode_step(move_key=True, fwd_key=True, motion=0.001), i * 100_000_000)
         assert pred is not None
