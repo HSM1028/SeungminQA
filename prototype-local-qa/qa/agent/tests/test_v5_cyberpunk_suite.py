@@ -2680,6 +2680,7 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
             h1 = rgb_to_hsv_cached(arr)
             h2 = rgb_to_hsv_cached(arr)
             self.assertIs(h1, h2)
+            self.assertFalse(h1.flags.writeable)
         arr[:, :] = (0, 255, 0)
         h3 = rgb_to_hsv_cached(arr)
         self.assertIsNot(h1, h3)
@@ -2691,7 +2692,7 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         gc = json.loads(gc_path.read_text(encoding='utf-8'))
         self.assertEqual(gc['mission']['combat']['reflex']['hit_hold_ms'], 950)
 
-        # 3) SUBGOAL_LOOK_SETTLE_MS = 45ms vs legacy 100ms
+        # 3) SUBGOAL_LOOK_SETTLE_MS = 60ms (matches 30 FPS WGC capture) vs legacy 100ms
         sg_mon = SimpleNamespace()
 
         def _sg(rig: Rig) -> TickContext:
@@ -2701,15 +2702,18 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         r0 = Rig(FakeCard())
         r0.observe(100, combat=True, enemy_seen=True, hp=180)
         c0 = r0.make_ctx()
-        c0.actuator.last_look_ns = c0.snap['obs'].t_ns - 60_000_000  # 60ms after look
+        c0.actuator.last_look_ns = c0.snap['obs'].t_ns - 50_000_000  # 50ms <= 60ms: still wait
+        self.assertTrue(EngageEnemy._before_last_look(_sg(r0), c0.snap['obs']))
+        c0.actuator.last_look_ns = c0.snap['obs'].t_ns - 70_000_000  # 70ms after look
         self.assertTrue(EngageEnemy._before_last_look(c0, c0.snap['obs']))         # legacy (<100ms): wait
-        self.assertFalse(EngageEnemy._before_last_look(_sg(r0), c0.snap['obs']))   # subgoal (>45ms): ready!
+        self.assertFalse(EngageEnemy._before_last_look(_sg(r0), c0.snap['obs']))   # subgoal (>60ms): ready!
 
-        # 4) hit_turn rear-flank 115..145 deg gain=0.75 in subgoal mode vs spec gain=0.5 in legacy
+        # 4) hit_turn rear-flank 115..145 deg gain=0.75 in subgoal mode, clamped to behind_gain
         r0.bb.set('hit_dir_streak', {'n': 2, 'sign': -1, 'deg': -134.7, 'behind_n': 0})
         ht_spec = {'streak': 2, 'gain': 0.5, 'behind_gain': 1.0}
         self.assertEqual(ht_gain(r0.make_ctx(), ht_spec), (False, 0.5))
         self.assertEqual(ht_gain(_sg(r0), ht_spec), (False, 0.75))
+        self.assertEqual(ht_gain(_sg(r0), {'streak': 2, 'gain': 0.5, 'behind_gain': 0.65}), (False, 0.65))
 
         # 5) relocate(advance) suppresses >=40 deg route_bearing tug-of-war within 3.5s of hit_turn
         class RCard(FakeCard):
@@ -2756,6 +2760,8 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         md = MarkerDistReader(SimpleNamespace(), MarkerParams((15, 120, 170), (35, 255, 255), (10, 20), 80.0),
                               DistParams(), SimpleNamespace(read=lambda im: ''), Blackboard({}))
         md._stable_m = 25
+        md._stable_t_ns = None
+        self.assertFalse(md._shrunk(10, 13_100_000_000, 'behind'))  # None _stable_t_ns guard (no TypeError)
         md._stable_t_ns = 10_000_000_000
         self.assertTrue(md._shrunk(10, 13_100_000_000, 'behind'))   # 15m drop in 3.1s on edge (>12.4m) -> blocked!
         self.assertFalse(md._shrunk(10, 13_100_000_000, 'none'))    # center marker allowed (31m walk budget)
@@ -2809,6 +2815,48 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         mon._poll_vlm({'belief': bel, 'obs': obs_curb}, clk(), 0.0, None)
         self.assertEqual(mon.plan.subgoal_id, arc_p.subgoal_id)  # NOT overwritten at 1.6s!
         self.assertFalse(mon.elevation_up)                        # 'not above' cleared stale elevation_up!
+
+        # P1a: VLM 'not above' without perimeter_arc MUST also clear req_overhead so plan gets overhead_mode=False
+        # and is NOT converted into scan_toward_overhead_* when req_side is opposite target_x!
+        mon.plan = None
+        mon.elevation_up = True
+        mon._elev_up_until_ns = clk() + 10_000_000_000
+        mon._last_marker_y = 0.42
+        mon._pending_ticket = 78
+        mon._pending_req_yaw = 0.0
+        mon._pending_req_overhead = True
+        mon._pending_req_dist_m = 15
+        mon._pending_req_side = 'right'
+        mon._pending_req_depth = None
+        adv.push_result(
+            {'goal_kind': 'walk_through_exit', 'target_x': 0.25, 'commit_s': 8, 'climb_taps': 0, 'crouch': False,
+             'reason': 'Open entrance left; goal is not above.'},
+            ticket=78,
+        )
+        mon._poll_vlm({'belief': bel, 'obs': obs_curb}, clk(), 0.0, None)
+        self.assertIsNotNone(mon.plan)
+        self.assertEqual(mon.plan.goal_kind, 'walk_through_exit')
+        self.assertFalse(mon.plan.overhead_mode)
+        self.assertFalse(mon.elevation_up)
+
+        # P1b: Negated 'not on the same floor' MUST preserve real elevation_up latch!
+        mon.plan = None
+        mon.elevation_up = True
+        mon._elev_up_until_ns = clk() + 10_000_000_000
+        mon._last_marker_y = None
+        mon._pending_ticket = 79
+        mon._pending_req_yaw = 0.0
+        mon._pending_req_overhead = True
+        mon._pending_req_dist_m = 15
+        mon._pending_req_side = 'ahead'
+        adv.push_result(
+            {'goal_kind': 'walk_through_exit', 'target_x': 0.5, 'commit_s': 8, 'climb_taps': 0, 'crouch': False,
+             'reason': 'Target is not on the same floor; head to stairwell.'},
+            ticket=79,
+        )
+        mon._poll_vlm({'belief': bel, 'obs': obs_curb}, clk(), 0.0, None)
+        self.assertTrue(mon.elevation_up)
+        self.assertTrue(mon.plan.overhead_mode)
 
 
 if __name__ == '__main__':

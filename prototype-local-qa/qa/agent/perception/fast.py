@@ -34,6 +34,7 @@ def rgb_to_hsv_cached(image_rgb: np.ndarray) -> np.ndarray:
         cached = entry[1]
         if cached is None:
             cached = cv2.cvtColor(np.ascontiguousarray(image_rgb[..., :3]), cv2.COLOR_RGB2HSV)
+            cached.setflags(write=False)
             entry[1] = cached
         return cached
     return cv2.cvtColor(np.ascontiguousarray(image_rgb[..., :3]), cv2.COLOR_RGB2HSV)

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from collections import deque
 from collections.abc import Mapping
 from typing import Any, Optional
@@ -1542,15 +1543,25 @@ class SubgoalMonitor:
             crouch = bool(data['crouch'])
             reason = str(data['reason'])
             reason_low = reason.lower()
+            req_overhead = self._pending_req_overhead
+            _same_floor_pos = (
+                'same floor' in reason_low
+                and not re.search(
+                    r"\b(?:not|no longer|isn't|aren't|never|different)\b(?:\s+\w+){0,3}\s+same floor\b",
+                    reason_low,
+                )
+            )
             if (
                 self.elevation_up
                 and goal_kind == 'walk_through_exit'
                 and (self._last_marker_y is None or self._last_marker_y >= 0.36)
-                and any(p in reason_low for p in ('not above', 'no upward', 'same floor'))
+                and ('not above' in reason_low or 'no upward' in reason_low or _same_floor_pos)
             ):
                 self._elev_up_until_ns = 0
                 self.elevation_up = False
                 self._chev_hits.clear()
+                self._pending_req_overhead = False
+                req_overhead = False
 
             # Protect close-range perimeter_arc orbit during its first PERIMETER_ARC_PROTECT_MS!
             if (
@@ -1668,7 +1679,7 @@ class SubgoalMonitor:
                 )
                 if (
                     goal_kind == 'walk_through_exit'
-                    and self._pending_req_overhead
+                    and req_overhead
                     and (self._pending_req_dist_m is None or self._pending_req_dist_m <= 25)
                 ):
                     req_side = self._pending_req_side
@@ -1759,7 +1770,7 @@ class SubgoalMonitor:
                     snap=snap,
                     stable_m=live_m,
                     marker_y=live_my,
-                    overhead_mode=self._pending_req_overhead,
+                    overhead_mode=req_overhead,
                 )
 
     def _publish(self, bb: Blackboard, now_ns: int, trapped: bool, trap_reason: str) -> dict[str, Any]:

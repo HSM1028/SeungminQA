@@ -197,7 +197,7 @@ def _gain(ctx, spec: dict) -> tuple[bool, float]:
     if isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None:
         deg = streak.get('deg')
         if _finite(deg) and abs(float(deg)) >= SUBGOAL_FLANK_DEG:
-            return False, max(spec['gain'], SUBGOAL_FLANK_GAIN)
+            return False, min(spec['behind_gain'], max(spec['gain'], SUBGOAL_FLANK_GAIN))
     return False, spec['gain']
 
 

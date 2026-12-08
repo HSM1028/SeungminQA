@@ -1449,10 +1449,10 @@
       },
       "visual_aim": {
         "enabled": true,
-        "min_prob": 0.72,
+        "min_prob": 0.68,
         "streak": 2,
         "max_age_ms": 500,
-        "bridge_ms": 1500,
+        "bridge_ms": 2800,
         "max_yaw_deg": 48.0,
         "gain": 0.55
       },

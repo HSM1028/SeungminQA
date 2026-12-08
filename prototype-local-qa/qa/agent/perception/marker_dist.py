@@ -218,7 +218,7 @@ class MarkerDistReader:
         """stable_m의 shrink_frac(1/5) 이하로 줄었거나, 화면 끝(left·right·behind) 마커에서
         짧은 시간에 절반 이하·12M 이상 급락(예: 햇빛 배경 35M→10M→4M)한 읽기는 jump_reads번 확인한다."""
         s, p = self._stable_m, self._params
-        if s is None or m >= s:
+        if s is None or self._stable_t_ns is None or m >= s:
             return False
         dt_s = max(0.0, (t_ns - self._stable_t_ns) / 1e9)
         if m <= s * p.shrink_frac:

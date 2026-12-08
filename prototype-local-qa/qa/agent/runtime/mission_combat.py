@@ -454,7 +454,7 @@ MELEE_CYAN_APPROACH_N = 24
 MELEE_CYAN_SWING_MAX = 4
 CYAN_ALIGN_BAIL_N = 4
 CHEVRON_PROACTIVE_MS = 18000.0
-SUBGOAL_LOOK_SETTLE_MS = 45.0
+SUBGOAL_LOOK_SETTLE_MS = 60.0
 RESTORE_UP_MAX_UNITS = 60
 RESTORE_DOWN_MAX_UNITS = 260
 
@@ -1195,7 +1195,7 @@ class EngageEnemy:
 
     @staticmethod
     def _before_last_look(ctx, obs) -> bool:
-        """관측 프레임이 마지막 시점 이동 + LOOK_SETTLE_MS(subgoal: 45ms)보다 앞이다. 마지막 시점 이동 시각을 모르면 거짓."""
+        """관측 프레임이 마지막 시점 이동 + LOOK_SETTLE_MS(subgoal: 60ms)보다 앞이다. 마지막 시점 이동 시각을 모르면 거짓."""
         looked = getattr(ctx.actuator, 'last_look_ns', None)
         t_ns = getattr(obs, 't_ns', None)
         if not isinstance(looked, (int, float)) or not isinstance(t_ns, (int, float)):
