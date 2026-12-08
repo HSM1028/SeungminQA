@@ -252,7 +252,7 @@
                   ]
                 ]
               ],
-              "aim_dy_px": 20
+              "aim_dy_px": 33
             },
             "cover": {
               "w_px": [
@@ -297,7 +297,7 @@
                 70
               ]
             },
-            "aim_dy": 0.06,
+            "aim_dy": 0.072,
             "hfov_deg": 80,
             "exclude": [
               [

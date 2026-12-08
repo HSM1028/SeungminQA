@@ -64,6 +64,8 @@ MELEE_NONE_GRACE_MS = 1200.0
 MELEE_NO_HUD_STREAK = 4
 MELEE_RANGED_MEMORY_MS = 15000.0
 MELEE_MAX_CYCLES = 2
+EMPTY_RETRY_GAP_MS = 15000.0
+EMPTY_EXTRA_RETRIES = 3
 SWITCH_SETTLE_MS = 600.0
 DEFAULT_WAIT_MS = 1500.0
 DEFAULT_TAP_MS = 80.0
@@ -195,9 +197,14 @@ def _empty_switch_ready(ctx, spec: dict, episode: int) -> bool:
     if ctx.bb.get('ammo_empty') is not True:
         return False
     state = _state(ctx, spec, episode)
-    if state['tries'] >= len(spec['keys']):
-        return False
+    n_keys = len(spec['keys'])
     last = state.get('last_ns')
+    if state['tries'] >= n_keys:
+        # v5.18 (subgoal mode): if an earlier switch tap was swallowed by dodge/heal animation
+        # (leaving a no-HUD melee slot) or ammo was later picked up, allow slow 15s re-checks.
+        if not _subgoal_mode(ctx) or state['tries'] >= n_keys + EMPTY_EXTRA_RETRIES:
+            return False
+        return _finite(last) and (ctx.now_ns - last) / 1e6 >= EMPTY_RETRY_GAP_MS and _fresh_pair(ctx) is not None
     if not _finite(last):
         pair = _fresh_pair(ctx)
         return pair is not None and _both_int(pair) and pair[0] == 0 and pair[1] == 0
@@ -331,7 +338,10 @@ def switch_weapon(ctx) -> Status:
         return FAILURE
     keys = spec['keys']
     slot = state['slot']
-    target = keys[(keys.index(slot) + 1) % len(keys)] if slot in keys else keys[0]
+    if bb_key == 'combat_weapon' and state['tries'] >= len(keys):
+        target = keys[0]
+    else:
+        target = keys[(keys.index(slot) + 1) % len(keys)] if slot in keys else keys[0]
     state.update(slot=target, tries=state['tries'] + 1, last_ns=ctx.now_ns)
     ctx.bb.set(bb_key, state)
     if bb_key == MELEE_BB_KEY:

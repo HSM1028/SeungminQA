@@ -1555,6 +1555,32 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         self.assertFalse(_hp_due(hctx_sg, hspec, {'heal_last_ns': t_h0, 'heal_last_hp': 60, 'heal_armed': False}, 70, 200))  # recovering (70 > 60) -> waits!
         self.assertFalse(_hp_due(hb, hspec, dict(hst), 70, 200))        # legacy mode -> waits full 8.5s
 
+        # 6) v5.18: calibrated Cyberpunk 2077 aim_dy_px/aim_dy & slow 15s empty-ammo slot-1 recovery in subgoal mode
+        cp_path = Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json'
+        cp_em = GameCard.load(cp_path).enemy_marker()
+        self.assertEqual(cp_em['lone_chevron']['aim_dy_px'], 33)
+        self.assertAlmostEqual(cp_em['aim_dy'], 0.072, places=3)
+        from agent.runtime.mission_weapon import switch_weapon, weapon_switch_ready
+        wc = FakeCard()
+        wc._mission['weapon'] = {'switch': {'keys': ['1', '2', '3'], 'wait_ms': 1500, 'tap_ms': 80}}
+        wr = Rig(wc)
+        wr.observe(100, combat=True, hp=140, weapon_drawn=True, weapon_class=None, ammo_mag=None, ammo_reserve=None)
+        wep = wr.make_ctx().now_ns
+        wr.bb.set('combat_since_ns', wep)
+        wr.bb.set('ammo_empty', True)
+        wr.bb.set('combat_weapon', {'episode': wep, 'slot': '1', 'tries': 3, 'last_ns': wep})
+        wb0 = wr.make_ctx()
+        self.assertFalse(weapon_switch_ready(wb0))  # legacy stops permanently at 3
+        self.assertFalse(weapon_switch_ready(TickContext(wb0.bb, wb0.snap, wb0.now_ns, wb0.actuator, wb0.emit, {**wb0.services, 'subgoal_monitor': object()})))
+        wr.observe(16000, combat=True, hp=140, weapon_drawn=True, weapon_class=None, ammo_mag=None, ammo_reserve=None)
+        wb1 = wr.make_ctx()
+        self.assertFalse(weapon_switch_ready(wb1))  # legacy still False after 16s
+        wctx_sg = TickContext(wb1.bb, wb1.snap, wb1.now_ns, wb1.actuator, wb1.emit, {**wb1.services, 'subgoal_monitor': object()})
+        self.assertTrue(weapon_switch_ready(wctx_sg))
+        wr.sent.clear()
+        switch_weapon(wctx_sg)
+        self.assertTrue(any(i.kind == 'tap' and i.key == '1' for i in wr.sent))
+
 
 if __name__ == '__main__':
     unittest.main()
