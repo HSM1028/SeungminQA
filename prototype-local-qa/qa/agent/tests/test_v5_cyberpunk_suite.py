@@ -2255,27 +2255,34 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         self.assertEqual(st2['kind'], 'advance')
         self.assertAlmostEqual(abs(st2['bearing']), 135.0, places=1)
 
-        # 4) Front-alert advance: NO_TARGET & unblocked & alert < 45 deg -> advances toward alert on even n=0
+        # 4) Front-alert advance: NO_TARGET & unblocked & alert < 45 deg -> advances even with default idle cyan crosshair!
         rf = Rig(RCard())
-        rf.observe(100, combat=True, enemy_seen=False, hp=190, reticle_state='unknown',
+        rf.observe(100, combat=True, enemy_seen=False, hp=190, reticle_state='cyan',
                    threat_alert_bearing_deg=28.0, threat_alert_dist=55.0)
         ep_f = rf.make_ctx().now_ns
         rf.bb.set('combat_since_ns', ep_f)
         rf.bb.set('combat_seen_ns', ep_f)
         _set_depth(rf, front_blocked=False, sl=0.5, sr=0.5)
+        # Idle default cyan with NO target & NO recent cyan engage end uses NO_TARGET_STALL_MS (1300ms)
+        rf.observe(1350, combat=True, enemy_seen=False, hp=190, reticle_state='cyan',
+                   threat_alert_bearing_deg=28.0, threat_alert_dist=55.0)
+        _set_depth(rf, front_blocked=False, sl=0.5, sr=0.5)
+        self.assertTrue(relocate_ready(_sg(rf)))
         rel_f = CombatRelocate()
         rel_f.start(_sg(rf))
         st_f = [d for _, k, d in rf.events if k == 'relocate_start'][-1]
         self.assertEqual(st_f['kind'], 'advance')
         self.assertAlmostEqual(st_f['bearing'], 28.0, places=1)
-        # Cyan reticle keeps strafing to clear cover instead of walking into it
+        # Real cyan cover (recent combat_cyan_end_ns within cyan_grace_ms) uses 1800ms stall & keeps strafing!
         rf2 = Rig(RCard())
         rf2.observe(100, combat=True, enemy_seen=False, hp=190, reticle_state='cyan',
                     threat_alert_bearing_deg=28.0, threat_alert_dist=55.0)
         ep_f2 = rf2.make_ctx().now_ns
-        rf2.bb.set('combat_since_ns', ep_f2)
-        rf2.bb.set('combat_seen_ns', ep_f2)
+        rf2.bb.update({'combat_since_ns': ep_f2, 'combat_seen_ns': ep_f2, 'combat_cyan_end_ns': ep_f2})
+        rf2.observe(1400, combat=True, enemy_seen=False, hp=190, reticle_state='cyan',
+                    threat_alert_bearing_deg=28.0, threat_alert_dist=55.0)
         _set_depth(rf2, front_blocked=False, sl=0.5, sr=0.5)
+        self.assertFalse(relocate_ready(_sg(rf2)))
         rel_f2 = CombatRelocate()
         rel_f2.start(_sg(rf2))
         self.assertEqual([d for _, k, d in rf2.events if k == 'relocate_start'][-1]['kind'], 'strafe')
@@ -2415,21 +2422,36 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         })
         self.assertFalse(breakaway_ready(_sg(bkr)))
         self.assertEqual(bkr.bb.get('_clear_enemy_ep'), ep_b)
-        # Swap to Line 1 'Reach the van.' inside same combat episode -> 'close' still suppressed!
+        # Swap to Line 1 'Reach the van.' or 'Take cover.' inside same combat episode -> 'close' still suppressed!
         bkr.bb.set('objective', {'id': 2, 'text': 'Reach the van.'})
         self.assertFalse(breakaway_ready(_sg(bkr)))
-        # Post-clear verb 'Connect to the van.' clears latch -> 'close' unlocked!
+        bkr.bb.set('objective', {'id': 22, 'text': 'Take cover.'})
+        self.assertFalse(breakaway_ready(_sg(bkr)))
+        # Flicker carry requires _combat_end_ep == prev_clear (unrelated intermediate episode clears latch!)
+        ep_b2 = ep_b + 5_000_000_000
+        bkr.bb.update({
+            'combat_since_ns': ep_b2, 'combat_seen_ns': ep_b2,
+            '_combat_end_ns': ep_b2 - 1_000_000_000, '_combat_end_ep': ep_b + 1_000_000_000,
+            'objective_dist': {'stable_m': 10, 'stable_t_ns': ep_b2},
+        })
+        bkr.observe(5000, combat=True, enemy_seen=False, hp=200, route_visible=True, route_bearing=10.0)
+        self.assertTrue(breakaway_ready(_sg(bkr)))
+        self.assertIsNone(bkr.bb.get('_clear_enemy_ep'))
+        # Re-latch on ep_b2, then post-clear verb 'Connect to the van.' clears latch -> 'close' unlocked!
+        bkr.bb.set('objective', {'id': 1, 'text': 'Deal with the enemies near the van.'})
+        self.assertFalse(breakaway_ready(_sg(bkr)))
         bkr.bb.set('objective', {'id': 3, 'text': 'Connect to the van.'})
         self.assertTrue(breakaway_ready(_sg(bkr)))
         self.assertIsNone(bkr.bb.get('_clear_enemy_ep'))
 
-        # C5-C: MissionMonitor sets _combat_end_ns; flicker within 1.5s skips hud_fadein grace
+        # C5-C: MissionMonitor sets _combat_end_ns and _combat_end_ep; flicker within 1.5s skips hud_fadein grace
         mm = MissionMonitor(BCard(), lambda *a: None)
         mbb = Blackboard({})
         bel_g = SimpleNamespace(state_class='gameplay', version=1)
         mm.update({'belief': bel_g, 'obs': Observation(1_000_000_000, 1, 'gameplay', 0.9, {'combat': True})}, 1_000_000_000, mbb)
         mm.update({'belief': bel_g, 'obs': Observation(2_000_000_000, 2, 'gameplay', 0.9, {'combat': False})}, 2_000_000_000, mbb)
         self.assertEqual(mbb.get('_combat_end_ns'), 2_000_000_000)
+        self.assertEqual(mbb.get('_combat_end_ep'), 1_000_000_000)
 
         fr = Rig(BCard())
         fr.observe(500, combat=True, enemy_seen=False, hp=None, route_visible=True, route_bearing=10.0)
@@ -2543,6 +2565,25 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
             def control(self, name: str):
                 return {'forward': {'key': 'w'}, 'back': {'key': 's'}, 'look': {'units_per_degree': 18.95}}.get(name)
 
+        # P2-6: marker_seen=True, edge='none', marker_bearing=None still falls back to route_bearing!
+        obs_mb_none = Observation(clk(), 4, 'gameplay', 0.95, {
+            'marker_seen': True, 'marker_edge': 'none', 'marker_bearing': None,
+            'route_visible': True, 'route_bearing': 12.0,
+        })
+        mon3 = SubgoalMonitor(FakeCard(), advisor=FakeAdvisor(), frame_source=src)
+        pa_rb = mon3._start_fallback_plan(
+            snap={'belief': bel, 'obs': obs_mb_none}, now_ns=clk(), current_yaw=0.0,
+            depth=d_right, stable_m=8, marker_y=0.55, overhead_mode=False, trap_reason='bump_loop',
+        )
+        self.assertEqual(pa_rb.reason, 'bump_loop:perimeter_arc_+55')
+        self.assertAlmostEqual(pa_rb.target_world_yaw, 67.0, places=1)
+
+        from agent.contracts import EVENT_DATA, EVENT_KINDS
+        from agent.runtime.subgoal_leaves import _backstep_gameplay_ok
+        from agent.timeline.schema import validate_event
+        self.assertIn('turn_search_backstep', EVENT_KINDS)
+        self.assertIn('turn_search_backstep', EVENT_DATA)
+
         wcard = WCard()
         sim = SimGame(clk)
         ev_ts: list[tuple[str, str, dict]] = []
@@ -2561,7 +2602,15 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         s_holds = [i for i in sim.intents if i.kind == 'hold' and i.key == 's']
         self.assertTrue(s_holds)
         self.assertLessEqual(s_holds[0].ms, 280)
-        self.assertTrue(any(k == 'turn_search_backstep' for _, k, _ in ev_ts))
+        ts_evs = [(s, k, d) for s, k, d in ev_ts if k == 'turn_search_backstep']
+        self.assertTrue(ts_evs)
+        s0, k0, d0 = ts_evs[0]
+        self.assertIsNone(validate_event({'t_ns': clk(), 'src': s0, 'kind': k0, 'session': 's1', 'data': d0}))
+        # P2-2: _backstep_gameplay_ok rejects missing .version and bool version=False
+        for bad_bel in (SimpleNamespace(state_class='pause'), SimpleNamespace(state_class='unknown', version=False)):
+            bad_bb = Blackboard({})
+            bad_bb.set('belief', bad_bel)
+            self.assertFalse(_backstep_gameplay_ok(TickContext(bad_bb, snap_w, clk(), sim, lambda *a: None, {})))
         # Flip bb.belief to pause before release -> must NOT emit release('s')!
         sim.intents.clear()
         bb.set('belief', SimpleNamespace(state_class='pause', version=2))
@@ -2571,12 +2620,14 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
 
         # V2: OCR typo aliases + threat safety gate for explicit mission_interact (non-combat)
         for raw, canon in (('Jackin', 'jack in'), ('Jock in', 'jack in'), ('Jack ln', 'jack in'),
-                           ('Conneet', 'connect'), ('Connedt', 'connect'), ('Personal link', 'connect'),
-                           ('Plugin', 'plug in')):
+                           ('Conneet', 'connect'), ('Connedt', 'connect'), ('Cornect', 'connect'),
+                           ('Plug ln', 'plug in'), ('Plug 1n', 'plug in')):
             v = classify_prompt(raw)
             self.assertEqual((v.category, v.allow_press, v.matched_term), ('mission_interact', True, canon), raw)
         self.assertEqual(classify_prompt('Locked jackin').category, 'locked_or_blocked')
-        self.assertEqual(classify_prompt('Get in personal link').category, 'vehicle_trap')
+        self.assertEqual(classify_prompt('Get in jackin').category, 'vehicle_trap')
+        self.assertEqual(classify_prompt('Plugin v2').category, 'unknown')
+        self.assertEqual(classify_prompt('Disconnect personal link').category, 'unknown')
 
         from agent.runtime.mission_gate import prompt_block as _prompt_block
 

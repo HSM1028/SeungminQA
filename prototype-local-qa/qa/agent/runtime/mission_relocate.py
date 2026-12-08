@@ -54,8 +54,8 @@ from agent.contracts import Intent, Status
 from agent.perception.combat_policy_v5 import select_strafe_side
 from agent.perception.depth import cover_cues, depth_cues
 from agent.runtime.leaves import _key, _send_look, look_units
-from agent.runtime.mission_combat import (_ammo_empty, _can_fire, _config, _finite, _frame_fresh, _hp_dead,
-                                          _in_gameplay, _signals, breaking_through)
+from agent.runtime.mission_combat import (_ammo_empty, _can_fire, _config, _cyan_ended_recently, _finite,
+                                          _frame_fresh, _hp_dead, _in_gameplay, _signals, breaking_through)
 from agent.runtime.mission_crouch import holds_move, stand_before_move
 from agent.runtime.mission_goal import turn_allowed
 from agent.runtime.mission_hitturn import _send_turn, _spec as _hit_spec, scan_hold
@@ -182,30 +182,43 @@ def _restricted_key_ok(ctx) -> bool:
     return True
 
 
+def _cyan_cover_active(ctx, sigs: Mapping[str, Any], has_target: bool) -> bool:
+    """True when cyan reticle reflects real cover blocking (visible target or recent cyan engage end),
+    NOT a default idle cyan crosshair looking down an empty corridor."""
+    if sigs.get('reticle_state') != 'cyan':
+        return False
+    if has_target:
+        return True
+    cfg = _config(ctx)
+    return cfg is not None and _cyan_ended_recently(ctx, cfg)
+
+
 def _effective_stall_ms(ctx, relocate: dict) -> float:
     """In subgoal mode, cut dead idle waits when no target is visible (1.3s) or blocked by cyan cover (1.8s)."""
     base = float(relocate['stall_ms'])
     if not _subgoal_mode(ctx):
         return base
     sigs = _signals(ctx)
-    if sigs.get('reticle_state') == 'cyan':
-        return min(base, CYAN_STALL_MS)
     has_target = (
         sigs.get('enemy_seen') is True
         or sigs.get('enemy_chevron') is True
         or sigs.get('enemy_cover') is True
         or sigs.get('reticle_state') == 'red'
     )
+    if _cyan_cover_active(ctx, sigs, has_target):
+        return min(base, CYAN_STALL_MS)
     if not has_target:
         return min(base, NO_TARGET_STALL_MS)
     return base
 
 
 def _front_alert_bearing(ctx) -> Optional[float]:
-    """Return front minimap alert bearing (<45 deg) when NO_TARGET so relocate advances instead of blind strafing."""
+    """Return front minimap alert bearing (<45 deg) when NO_TARGET and not stuck on recent cyan cover."""
     sigs = _signals(ctx)
     if (sigs.get('enemy_seen') is True or sigs.get('enemy_chevron') is True
-            or sigs.get('enemy_cover') is True or sigs.get('reticle_state') in ('red', 'cyan')):
+            or sigs.get('enemy_cover') is True or sigs.get('reticle_state') == 'red'):
+        return None
+    if _cyan_cover_active(ctx, sigs, has_target=False):
         return None
     ab = sigs.get('threat_alert_bearing_deg')
     if not _finite(ab) or abs(float(ab)) >= FRONT_ALERT_MAX_DEG:

@@ -449,6 +449,7 @@ class MissionMonitor:
             self._emit(SRC, 'combat_end', {'ms': ms})
             if bb is not None:
                 bb.set('_combat_end_ns', now_ns)
+                bb.set('_combat_end_ep', self._combat_t_ns)
                 bb.set('combat_since_ns', None)
                 bb.set('combat_seen_ns', None)
                 bb.set('combat_cover_ns', None)

@@ -1549,7 +1549,7 @@ class EngageEnemy:
             defer_post_combat = (
                 use_sg_f
                 and cfg['keep_pitch_in_combat']
-                and (reason == 'combat_off' or _signals(ctx).get('combat') is not True)
+                and _signals(ctx).get('combat') is not True
             )
             left = self._pitch_units if defer_post_combat else self._undo_pitch(ctx)
             carried_combat = _combat_pitch(ctx) if cfg['keep_pitch_in_combat'] else 0

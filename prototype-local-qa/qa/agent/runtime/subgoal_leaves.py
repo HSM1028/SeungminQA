@@ -147,9 +147,14 @@ def _backstep_gameplay_ok(ctx: Any) -> bool:
     bb = getattr(ctx, 'bb', None)
     bel = bb.get('belief') if bb is not None else None
     if bel is not None and getattr(bel, 'state_class', None) != 'gameplay':
-        snap_v = getattr(snap_bel, 'version', 0)
-        bb_v = getattr(bel, 'version', 0)
-        if not (bb_v == 0 and isinstance(snap_v, int) and not isinstance(snap_v, bool) and snap_v > 0):
+        snap_v = getattr(snap_bel, 'version', None)
+        bb_v = getattr(bel, 'version', None)
+        is_uninit_initial = (
+            getattr(bel, 'state_class', None) == 'unknown'
+            and type(bb_v) is int and bb_v == 0
+            and type(snap_v) is int and snap_v > 0
+        )
+        if not is_uninit_initial:
             return False
     return True
 
@@ -1219,7 +1224,7 @@ class SubgoalMonitor:
                     obj_rel_deg = 75.0
                 elif m_edge == 'behind':
                     obj_rel_deg = 180.0
-            elif sigs_fb.get('route_visible') is True and _is_finite(sigs_fb.get('route_bearing')):
+            if obj_rel_deg is None and sigs_fb.get('route_visible') is True and _is_finite(sigs_fb.get('route_bearing')):
                 obj_rel_deg = wrap_deg(float(sigs_fb['route_bearing']))
 
         # Generic close-range perimeter arc (<=12m, same floor): when bumped/stalled right next to

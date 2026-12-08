@@ -44,8 +44,8 @@ INTERACT_OCR_ALIASES: tuple[tuple[str, str], ...] = (
     ('conneet', 'connect'),
     ('connedt', 'connect'),
     ('cornect', 'connect'),
-    ('personal link', 'connect'),
-    ('plugin', 'plug in'),
+    ('plug ln', 'plug in'),
+    ('plug 1n', 'plug in'),
 )
 
 LOCKED_TERMS: tuple[str, ...] = (

@@ -267,7 +267,9 @@ def _state(ctx, episode: int) -> dict:
         prev_clear = ctx.bb.get('_clear_enemy_ep')
         if prev_clear is not None and prev_clear != episode:
             prev_end_ns = ctx.bb.get('_combat_end_ns')
-            if _finite(prev_end_ns) and 0.0 <= (episode - float(prev_end_ns)) / 1e6 <= 2500.0:
+            prev_end_ep = ctx.bb.get('_combat_end_ep')
+            same_prev_ep = (prev_end_ep == prev_clear)
+            if same_prev_ep and _finite(prev_end_ns) and 0.0 <= (episode - float(prev_end_ns)) / 1e6 <= 2500.0:
                 ctx.bb.set('_clear_enemy_ep', episode)
             else:
                 ctx.bb.set('_clear_enemy_ep', None)
@@ -309,7 +311,7 @@ _CLEAR_NEG_RE = re.compile(
 )
 _POST_CLEAR_OBJ_RE = re.compile(
     r'\b(?:connect|jack in|plug in|talk|speak|meet|leave|exit|escape|follow|ride|drive|get in|'
-    r'open|enter|hack|breach|scan|loot|pick up|collect|take|return|call|wait|sit|use|activate|'
+    r'open|enter|hack|breach|scan|loot|pick up|collect|grab|return|call|wait|sit|use|activate|'
     r'install|upload|download)\b'
 )
 
