@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 from collections import deque
+from collections.abc import Mapping
 from numbers import Real
 from typing import NamedTuple, Optional
 
@@ -35,6 +36,8 @@ WATCH_MAX_TURN_DEG = 60.0
 """지켜보기에서 한 틱에 돌리는 최대 각도(WATCH_TURN_GAIN 참고)."""
 WATCH_GONE_MS = 1500.0
 """지켜보는 중 대상(베이지 아이콘·빨간 경보)이 처음 안 보인 때부터 이보다 오래 안 보이면 사라진 것으로 보고 끝낸다(reason gone)."""
+SUBGOAL_THREAT_HOLD_MAX_MS = 2200.0
+"""v5.33 (subgoal): unalerted guard threat-hold cap (prevents 8s statue freeze & false S2 freeze incidents)."""
 WATCH_STALL_MAX = 3
 """지켜보는 중 막힘(썸네일 StallWatch)이 이 횟수째가 되면 지켜보기를 끝내고(reason stall) 평소 돌아가기로 넘긴다. 그 전에는 옆걸음으로 이어간다(R7c).
 55차(20261205-220303)에서 지켜보기 4번이 모두 막힘으로 14.0/13.6/4.8/3.8초 만에 끝났다. 경로와 위협이 둘 다 정면이라 부서진 차·콘크리트 벽에 w를 누른 채 섰다."""
@@ -1084,7 +1087,10 @@ class FollowMinimapRoute:
             if combat:
                 self._threat_end(ctx, 'combat', t)
                 return True
-            if not 0 <= (t - hold['t0_ns']) / 1e6 < th['hold_ms']:
+            svcs = getattr(ctx, 'services', None)
+            use_sg = isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
+            hold_ms = min(float(th['hold_ms']), SUBGOAL_THREAT_HOLD_MAX_MS) if use_sg else float(th['hold_ms'])
+            if not 0 <= (t - hold['t0_ns']) / 1e6 < hold_ms:
                 self._threat_end(ctx, 'timeout', t)
                 if self._th_watch is not None:                 # 시간이 다 차서 끝났으면 위협 쪽을 보며 경로를 따라 걷는다(R7b)
                     self._watch_start(ctx, t, signals)

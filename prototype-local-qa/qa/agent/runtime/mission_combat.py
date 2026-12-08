@@ -761,6 +761,39 @@ def _rb_diff_deg(a: float, b: float) -> float:
     return abs(((a - b) + 180.0) % 360.0 - 180.0)
 
 
+def _cover_stuck_blocked(ctx, bb, last: Any, yaw_f: float, signals: Mapping[str, Any], src: str) -> bool:
+    """True when ``yaw_f`` matches an active stuck-HUD cooldown or trips a new one after verified rotation."""
+    if not isinstance(last, dict):
+        return False
+    cool = last.get('cool_until_ns')
+    cool_yaw = last.get('cool_yaw') if _finite(last.get('cool_yaw')) else last.get('yaw')
+    if _finite(cool) and ctx.now_ns < cool and _finite(cool_yaw) and abs(yaw_f - float(cool_yaw)) <= COVER_STUCK_DELTA_DEG:
+        return True  # v5.32 P1-2 / v5.33 P2: compare against preserved cool_yaw (never clobbered by other turns)
+    same_n = last.get('same_n', 0)
+    prev_yaw = last.get('yaw')
+    prev_t = last.get('t_ns')
+    prev_rb = last.get('rb')
+    prev_src = last.get('src', 'diamond')
+    cur_rb = _turn_to_cover_rb(signals)
+    rotated = cur_rb is not None and _finite(prev_rb) and _rb_diff_deg(cur_rb, float(prev_rb)) >= COVER_STUCK_MIN_RB_DELTA
+    if (
+        prev_src == src
+        and rotated
+        and _finite(same_n) and same_n >= COVER_STUCK_STREAK
+        and _finite(prev_yaw) and abs(float(prev_yaw)) >= COVER_STUCK_MIN_YAW
+        and _finite(prev_t) and 0 <= (ctx.now_ns - prev_t) / 1e6 <= COVER_STUCK_WINDOW_MS
+        and abs(yaw_f - float(prev_yaw)) <= COVER_STUCK_DELTA_DEG
+    ):
+        if bb is not None:
+            bb.set('combat_cover_turn', dict(
+                last,
+                cool_until_ns=ctx.now_ns + int(COVER_STUCK_COOLDOWN_MS * 1e6),
+                cool_yaw=float(prev_yaw),
+            ))
+        return True
+    return False
+
+
 def _cover_target(ctx) -> Optional[tuple[float, float, str]]:
     """Return ``(yaw_deg, pitch_deg, src)`` for aim-only cover/turret orientation, or None.
 
@@ -808,29 +841,15 @@ def _cover_target(ctx) -> Optional[tuple[float, float, str]]:
                 if not (_finite(probe_ns) and 0 <= (ctx.now_ns - float(probe_ns)) / 1e6 < COVER_PROBE_COOLDOWN_MS):
                     return 0.0, COVER_PROBE_PITCH_DEG, 'diamond_probe'
             return None
-        if need_yaw and isinstance(last, dict):
-            cool = last.get('cool_until_ns')
-            if _finite(cool) and ctx.now_ns < cool and _finite(last.get('yaw')) and abs(yaw_f - float(last['yaw'])) <= COVER_STUCK_DELTA_DEG:
-                return None  # v5.32 P1-2: keep stuck-HUD cooldown intact (do not overwrite with yaw=0 pitch-only turn)
-            same_n = last.get('same_n', 0)
-            prev_yaw = last.get('yaw')
-            prev_t = last.get('t_ns')
-            prev_rb = last.get('rb')
-            cur_rb = _turn_to_cover_rb(signals)
-            rotated = cur_rb is not None and _finite(prev_rb) and _rb_diff_deg(cur_rb, float(prev_rb)) >= COVER_STUCK_MIN_RB_DELTA
-            if (
-                rotated
-                and _finite(same_n) and same_n >= COVER_STUCK_STREAK
-                and _finite(prev_yaw) and abs(float(prev_yaw)) >= COVER_STUCK_MIN_YAW
-                and _finite(prev_t) and 0 <= (ctx.now_ns - prev_t) / 1e6 <= COVER_STUCK_WINDOW_MS
-                and abs(yaw_f - float(prev_yaw)) <= COVER_STUCK_DELTA_DEG
-            ):
-                bb.set('combat_cover_turn', dict(last, cool_until_ns=ctx.now_ns + int(COVER_STUCK_COOLDOWN_MS * 1e6)))
-                return None
+        if need_yaw and _cover_stuck_blocked(ctx, bb, last, yaw_f, signals, 'diamond'):
+            return None
         return yaw_f, (pitch_f if use_sg else 0.0), 'diamond'
     if use_sg and bb is not None and not _move_running(ctx) and signals.get('enemy_hpbar') is True:
         hy, hp = signals.get('enemy_hpbar_yaw'), signals.get('enemy_hpbar_pitch')
         if _finite(hy) and _finite(hp):
+            hy_f, hp_f = float(hy), float(hp)
+            need_hy = abs(hy_f) > COVER_ALIGN_DEG
+            need_hp = abs(hp_f) > COVER_ALIGN_DEG and not _input_rest(ctx)
             tr = bb.get('_hpbar_track')
             fid = obs.frame_id
             ep_cur = bb.get('combat_since_ns')
@@ -845,8 +864,10 @@ def _cover_target(ctx) -> Optional[tuple[float, float, str]]:
             else:
                 hn = (int(tr.get('n', 0)) + 1) if fresh_tr else 1
                 bb.set('_hpbar_track', {'fid': fid, 'n': hn, 't_ns': ctx.now_ns, 'ep': ep_cur})
-            if hn >= HPBAR_STREAK and (abs(float(hy)) > COVER_ALIGN_DEG or (abs(float(hp)) > COVER_ALIGN_DEG and not _input_rest(ctx))):
-                return float(hy), float(hp), 'hpbar'
+            if hn >= HPBAR_STREAK and (need_hy or need_hp):
+                if need_hy and _cover_stuck_blocked(ctx, bb, last, hy_f, signals, 'hpbar'):
+                    return None
+                return hy_f, hp_f, 'hpbar'
     elif use_sg and bb is not None and 'enemy_hpbar' in signals:
         tr = bb.get('_hpbar_track')
         if isinstance(tr, dict) and tr.get('n', 0) != 0:
@@ -879,8 +900,9 @@ def turn_to_cover(ctx) -> Status:
     prev = bb.get('combat_cover_turn') if bb is not None else None
     same_n = 1
     if (
-        src == 'diamond'
+        src in ('diamond', 'hpbar')
         and isinstance(prev, dict)
+        and prev.get('src', 'diamond') == src
         and cur_rb is not None and _finite(prev.get('rb'))
         and _rb_diff_deg(cur_rb, float(prev['rb'])) >= COVER_STUCK_MIN_RB_DELTA
         and _finite(prev.get('yaw')) and abs(float(prev['yaw'])) >= COVER_STUCK_MIN_YAW
@@ -899,12 +921,16 @@ def turn_to_cover(ctx) -> Status:
         target_deg = max(-limit, min(limit, cur_deg + pitch * gain))
         dy = int(round(look_units(card, target_deg - cur_deg) * cfg['pitch_scale']))
         dy = max(-MAX_MOVE, min(MAX_MOVE, dy))
+    obs_cur = ctx.snap.get('obs')
     rec = {
-        'frame_id': ctx.snap.get('obs').frame_id, 'yaw': yaw, 't_ns': ctx.now_ns, 'same_n': same_n, 'rb': cur_rb,
+        'frame_id': obs_cur.frame_id, 'yaw': yaw, 'src': src, 't_ns': ctx.now_ns, 'same_n': same_n, 'rb': cur_rb,
         'probe_ns': ctx.now_ns if src == 'diamond_probe' else (prev.get('probe_ns') if isinstance(prev, dict) else None),
     }
     if isinstance(prev, dict) and _finite(prev.get('cool_until_ns')) and ctx.now_ns < prev['cool_until_ns']:
         rec['cool_until_ns'] = prev['cool_until_ns']
+        prev_cy = prev.get('cool_yaw') if _finite(prev.get('cool_yaw')) else prev.get('yaw')
+        if _finite(prev_cy):
+            rec['cool_yaw'] = float(prev_cy)
     if bb is not None:
         bb.set('combat_cover_turn', rec)
     if use_sg and dx == 0 and dy == 0:
@@ -912,6 +938,9 @@ def turn_to_cover(ctx) -> Status:
     ok = _send_look(ctx, dx, dy) if dy != 0 else _send_look(ctx, dx)
     if not ok:
         return FAILURE
+    if src == 'hpbar' and bb is not None:
+        # v5.33: Require HPBAR_STREAK fresh post-turn settled frames before another hpbar snap.
+        bb.set('_hpbar_track', {'fid': obs_cur.frame_id, 'n': 0, 't_ns': ctx.now_ns, 'ep': bb.get('combat_since_ns')})
     if dy != 0 and bb is not None:
         _note_pitch(ctx, dy)
         st = dict(_state(ctx))
@@ -1536,14 +1565,18 @@ class EngageEnemy:
         # v5.5: Opt-in ADS (mouse_right) engage for steady mid/far ranged locks (auto-released by ads_guard)
         from agent.runtime.mission_ads import ads_engage
         ads_engage(ctx, yaw_deg=yaw, aligned_ok=(abs(yaw) <= max(cfg['align_deg'] * 3.0, 16.0)))
+        svcs_j = getattr(ctx, 'services', None)
+        use_sg_j = isinstance(svcs_j, Mapping) and svcs_j.get('subgoal_monitor') is not None
         if not self._last_aligned:
-            return self._turn(ctx, yaw, pitch)
+            peek_hold_outer = (
+                use_sg_j and self._head_peek_tried and state in ('cyan', 'unknown')
+                and 0.0 <= pitch <= min(2.8, cfg['align_deg']) and abs(yaw) <= cfg['align_deg'] + 3.0
+            )
+            return self._turn(ctx, yaw, 0.0 if peek_hold_outer else pitch)
         if state == 'cyan' or (state != 'red' and _cyan_held(ctx)):   # 표적이 조준선 근처일 때 본 청록만 잠근다(먼 표적으로 돌기 전 배경 청록은 표적과 무관): 잎이 낸 회전으로는 안 풀린다
             self._cyan_lock = True
             self._cyan_seen_ns = ctx.now_ns
             _set_cyan_lock(ctx, True)                     # 다음 교전까지 CYAN_HOLD_MS 잇는다(리뷰 P1 교전 경계)
-        svcs_j = getattr(ctx, 'services', None)
-        use_sg_j = isinstance(svcs_j, Mapping) and svcs_j.get('subgoal_monitor') is not None
         melee_fb = _melee_fallback_active(ctx) if use_sg_j else False
         if melee_fb and _melee_in_reach(ctx, MELEE_CLOSE_M, allow_unknown=(state == 'red')):
             if state == 'cyan' and self._melee_cyan_swings >= MELEE_CYAN_SWING_MAX:
@@ -1593,15 +1626,21 @@ class EngageEnemy:
                 if self._cyan_align_n >= CYAN_ALIGN_BAIL_N and cyan_elapsed_ms >= CYAN_BAIL_MIN_MS:
                     self._cyan = True
                     return True
-            if not self._turn(ctx, yaw, pitch):           # 조준선에서 2~3도 비킨 표적: 쏘지 않고 미세 조준한다(U5d)
+            # v5.33: Preserve upward head-peek elevation while refining horizontal yaw (do not pull crosshair
+            # right back down into waist-high cover on the very next tick).
+            peek_hold_pitch = use_sg_j and self._head_peek_tried and 0.0 <= pitch <= 2.8
+            if not self._turn(ctx, yaw, 0.0 if peek_hold_pitch else pitch):  # 조준선에서 2~3도 비킨 표적: 쏘지 않고 미세 조준한다(U5d)
                 return False
             if not self._turn_sent and not _input_rest(ctx):  # 보낼 move가 없다(세로 상한 등): 더 맞출 수 없으니 cyan으로 끝낸다
                 self._cyan = True
             return True
         if not unlocks and (self._cyan_lock or _cyan_locked(ctx, cfg)):   # 모름·없음·아직 안 이어진 빨강: 잠긴 청록이면 쏘지 않는다. FINE 밖이면 미세 조준, 안이면 기다린다(끝내지 않는다)
-            if use_sg_j and self._head_peek_tried and state == 'red' and abs(yaw) <= cfg['align_deg'] and 0.0 <= pitch <= 2.8:
+            peek_hold_pitch = use_sg_j and self._head_peek_tried and 0.0 <= pitch <= 2.8
+            if peek_hold_pitch and state == 'red' and abs(yaw) <= cfg['align_deg']:
                 return True                               # Hold steady on the peeking red head while streak reaches 2!
-            return True if self._last_fine else self._turn(ctx, yaw, pitch)
+            if self._last_fine or (peek_hold_pitch and abs(yaw) <= _fine_deg(cfg)):
+                return True
+            return self._turn(ctx, yaw, 0.0 if peek_hold_pitch else pitch)
         return self._fire(ctx, signals)
 
     def _fire(self, ctx, signals) -> bool:

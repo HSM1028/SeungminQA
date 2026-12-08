@@ -66,7 +66,8 @@ TURN_SEARCH_DONE_DEG = 12.0
 TURN_SEARCH_SETTLE_MS = 400.0
 TURN_SEARCH_VLM_WAIT_MS = 3_400.0
 TURN_SEARCH_MIN_STEP_DEG = 55.0
-TURN_SEARCH_MAX_STREAK = 4
+TURN_SEARCH_MAX_STREAK = 3
+DIVERGE_BLOCK_SPREAD_DEG = 22.0
 SIDESTEP_TRIGGER_MS = 1_100.0
 CORNER_SLIDE_TRIGGER_MS = 350.0
 SIDESTEP_HOLD_MS = 450.0
@@ -1088,7 +1089,11 @@ class SubgoalMonitor:
                     else self.cfg.max_divergence_m
                 )
             if stable_m >= plan.start_dist_m + max_div:
+                # v5.33: Blacklist diverging yaw cone (+-22 deg, <= half a 45-deg sector) so a jitter across
+                # a sector boundary cannot immediately re-pick the receding heading without blocking +-55 deg arcs.
                 self.memory.mark_failed(plan.target_world_yaw, now_ns)
+                self.memory.mark_failed((plan.target_world_yaw - DIVERGE_BLOCK_SPREAD_DEG) % 360.0, now_ns)
+                self.memory.mark_failed((plan.target_world_yaw + DIVERGE_BLOCK_SPREAD_DEG) % 360.0, now_ns)
                 self.plans_diverged += 1
                 self._finish_plan('diverged', now_ns)
                 return
@@ -1127,14 +1132,18 @@ class SubgoalMonitor:
                         ):
                             self._plan_room_shifted = True
                             self.room_shifts += 1
-                            self.memory.clear()
+                            # v5.33: Never erase failed-heading memory while walking farther from the objective.
+                            if not (stable_m is not None and plan.start_dist_m is not None and stable_m > plan.start_dist_m):
+                                self.memory.clear()
 
         # Timeout
         if now_ns >= plan.commit_until_ns:
             if (
                 plan.goal_kind != 'turn_search'
-                and not self._plan_room_shifted
-                and self._plan_max_desc_shift < 0.16
+                and (
+                    ':direct_push_probe' in plan.reason
+                    or (not self._plan_room_shifted and self._plan_max_desc_shift < 0.16)
+                )
             ):
                 self.memory.mark_failed(plan.target_world_yaw, now_ns)
             self.plans_expired += 1
@@ -1742,13 +1751,23 @@ class SubgoalMonitor:
                         side_yaw = (self._pending_req_yaw + side_sign * 105.0) % 360.0
                         if not self.memory.is_blocked(side_yaw, now_ns) and not self.memory.was_scanned_recently(side_yaw, now_ns):
                             turn_sign = side_sign
-                    cands = (
-                        (self._pending_req_yaw + turn_sign * 105.0) % 360.0,
-                        (self._pending_req_yaw - turn_sign * 105.0) % 360.0,
-                        (self._pending_req_yaw + 180.0) % 360.0,
-                        (self._pending_req_yaw + turn_sign * 65.0) % 360.0,
-                        (self._pending_req_yaw - turn_sign * 65.0) % 360.0,
-                    )
+                    if 0.38 <= target_x <= 0.62 and self._pending_req_side == 'behind':
+                        # v5.33: Flip straight 180 deg first when the objective is behind instead of three 105-deg VLM steps.
+                        cands = (
+                            (self._pending_req_yaw + 180.0) % 360.0,
+                            (self._pending_req_yaw + turn_sign * 105.0) % 360.0,
+                            (self._pending_req_yaw - turn_sign * 105.0) % 360.0,
+                            (self._pending_req_yaw + turn_sign * 65.0) % 360.0,
+                            (self._pending_req_yaw - turn_sign * 65.0) % 360.0,
+                        )
+                    else:
+                        cands = (
+                            (self._pending_req_yaw + turn_sign * 105.0) % 360.0,
+                            (self._pending_req_yaw - turn_sign * 105.0) % 360.0,
+                            (self._pending_req_yaw + 180.0) % 360.0,
+                            (self._pending_req_yaw + turn_sign * 65.0) % 360.0,
+                            (self._pending_req_yaw - turn_sign * 65.0) % 360.0,
+                        )
                     picked: Optional[float] = None
                     for cy in cands:
                         if (

@@ -96,6 +96,8 @@ HEAL_AT_MS = (1500, 3000)
 HEAL_HP_FRAC = 0.6
 HEAL_GAP_MS = 2000
 HEAL_READ_GAP_MS = 5000
+HEAL_RECHARGE_RETRY_MS = 12_000.0                          # v5.33 (subgoal): 충전식 회복기 0충전 탭 뒤 하향 래칫 해소 재시도 간격
+HEAL_RECHARGE_HP_FRAC = 0.45                               # v5.33 (subgoal): 이 비율 이하 저체력이 오래 이어지면 자연 회복 소폭 상승에도 재시도
 MISREAD_RATIO = 5                                          # 앞 읽기의 1/5 아래이면서 자릿수가 적으면 자리 빠짐 오독
 RETREAT_SEEN_MS = 4000
 
@@ -277,10 +279,16 @@ def _hp_due(ctx, heal: dict, state: dict, hp: int, max_hp: int) -> bool:
     svcs = getattr(ctx, 'services', None)
     use_sg = isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
     # v5.17: Emergency 2nd inhaler charge when HP keeps dropping to critical (<= 38%) under heavy burst fire
-    if use_sg and max_hp > 0 and (hp / float(max_hp)) <= 0.38 and last_hp is not None and hp < last_hp:
+    hp_ratio = (hp / float(max_hp)) if max_hp > 0 else 1.0
+    if use_sg and hp_ratio <= 0.38 and last_hp is not None and hp < last_hp:
         gap_ms = min(gap_ms, 5000.0)
-    if (ctx.now_ns - last) / 1e6 < gap_ms:
+    elapsed_ms = (ctx.now_ns - last) / 1e6
+    if elapsed_ms < gap_ms:
         return False
+    # v5.33: Break downward last_hp ratchet when an earlier tap fired on 0 charges and passive low-HP regen
+    # raised hp >= last_hp while the rechargeable inhaler finished refilling (Round S 341.7..374.0s).
+    if use_sg and hp_ratio <= HEAL_RECHARGE_HP_FRAC and elapsed_ms >= max(gap_ms, HEAL_RECHARGE_RETRY_MS):
+        return True
     return bool(state.get('heal_armed')) or last_hp is None or hp < last_hp
 
 

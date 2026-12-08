@@ -344,14 +344,22 @@ def _why(ctx, state: dict, cfg: dict) -> Optional[str]:
     clear_latched = use_sg and ctx.bb.get('_clear_enemy_ep') == state['episode']
     end = state['end_ns']
     since_ms = float('inf') if end is None else (ctx.now_ns - end) / 1e6
-    bearing = _route_bearing(_signals(ctx))
-    if (not clear_latched and _within_close(_near_dist(ctx, cfg), cfg) and bearing is not None
+    sigs = _signals(ctx)
+    fire_ns = ctx.bb.get('combat_fire_ns')
+    aim_ns = ctx.bb.get('aim_good_ns')
+    actively_hitting = (
+        sigs.get('reticle_state') == 'red'
+        and _finite(fire_ns)
+        and 0 <= (ctx.now_ns - float(fire_ns)) / 1e6 <= 1000.0
+    )
+    bearing = _route_bearing(sigs)
+    if (not clear_latched and not (use_sg and actively_hitting)
+            and _within_close(_near_dist(ctx, cfg), cfg) and bearing is not None
             and abs(bearing) <= cfg['close_deg']
             and state['close_count'] < cfg['close_max'] and since_ms >= cfg['close_gap_ms']):
         return 'close'
     if state['count'] >= cfg['max_per_combat'] or since_ms < cfg['gap_ms']:
         return None
-    sigs = _signals(ctx)
     # P1-11 fix: Unknown HP (OCR failure) is treated conservatively (False), and thresholds use max_hp ratio
     hp_frac_raw = sigs.get('hp_frac')
     hp_val = sigs.get('hp')
@@ -365,16 +373,9 @@ def _why(ctx, state: dict, cfg: dict) -> Optional[str]:
         max_hp = float(hp_spec['max_hp']) if (isinstance(hp_spec, Mapping) and _finite(hp_spec.get('max_hp')) and float(hp_spec['max_hp']) > 0) else 200.0
         hp_ratio = float(hp_val) / max_hp
     hp_healthy = hp_ratio is not None and hp_ratio >= 0.425
-    fire_ns = ctx.bb.get('combat_fire_ns')
-    aim_ns = ctx.bb.get('aim_good_ns')
     recent_fight = any(_finite(ts) and 0 <= (ctx.now_ns - float(ts)) / 1e6 <= 2000.0 for ts in (fire_ns, aim_ns))
     if len(state['hits']) >= cfg['hp_hits']:
         # Never turn back on an enemy while actively landing shots on a live red reticle (v5.9)
-        actively_hitting = (
-            sigs.get('reticle_state') == 'red'
-            and _finite(fire_ns)
-            and 0 <= (ctx.now_ns - float(fire_ns)) / 1e6 <= 1000.0
-        )
         if not actively_hitting and not (use_sg and recent_fight and hp_healthy):
             return 'hp'
     flag = ctx.bb.get('breakaway')

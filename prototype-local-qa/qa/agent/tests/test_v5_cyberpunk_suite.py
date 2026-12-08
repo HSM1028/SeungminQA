@@ -3387,6 +3387,295 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         self.assertEqual(_resize_gray_u8(np.zeros((16, 16, 1), np.uint8), (8, 8)).shape, (8, 8))
         self.assertEqual(_resize_gray_u8(np.zeros((0, 0, 3), np.uint8), (8, 8)).shape, (8, 8))
 
+    def test_v533_round_s_fixes(self):
+        """Regression tests for arch-v5.33 (Round S live defects + dual-reviewer residual P2s)."""
+        from pathlib import Path
+        from types import SimpleNamespace
+        from agent.bt import TickContext
+        from agent.contracts import Blackboard, Observation, Status
+        from agent.world.gamecard import GameCard
+        from agent.perception.enemy_marker import EnemyParams, _find_hpbar
+        from agent.runtime.mission_breakaway import _config_values as _ba_cfg, _state as _ba_state, _why as _ba_why
+        from agent.runtime.mission_combat import EngageEnemy, _cover_target, turn_to_cover
+        from agent.runtime.mission_leaves import PressPrompt
+        from agent.runtime.mission_retreat import HEAL_RECHARGE_RETRY_MS, _hp_due
+        from agent.runtime.route_leaves import FollowMinimapRoute, SUBGOAL_THREAT_HOLD_MAX_MS
+        from agent.runtime.subgoal_leaves import TURN_SEARCH_MAX_STREAK, SubgoalMonitor
+        from agent.tests.test_mission_combat import FakeCard, Rig
+        from agent.tests.test_mission_leaves import Harness
+        from agent.tests.test_v4_subgoal import FakeAdvisor, FakeClock, FakeFrameSource, _img
+
+        # 1) _hp_due: breaks downward last_hp ratchet after HEAL_RECHARGE_RETRY_MS at <=45% HP in subgoal mode only
+        hc = FakeCard(reflex={'heal_max_taps': 99, 'heal_hp_frac': 0.62, 'heal_min_gap_ms': 8500})
+        hr = Rig(hc)
+        hr.observe(100, combat=True, hp=22)
+        t_h0 = hr.make_ctx().now_ns
+        hspec = {'hp_frac': 0.62, 'min_gap_ms': 8500}
+        hst = {'heal_last_ns': t_h0, 'heal_last_hp': 11, 'heal_armed': False}
+        hr.advance(9_000)
+        hb_early = hr.make_ctx()
+        hctx_early = TickContext(hb_early.bb, hb_early.snap, hb_early.now_ns, hb_early.actuator, hb_early.emit,
+                                 {**hb_early.services, 'subgoal_monitor': object()})
+        self.assertFalse(_hp_due(hctx_early, hspec, dict(hst), 22, 200))  # <12s and 22 >= 11 -> still waits
+        hr.advance(int(HEAL_RECHARGE_RETRY_MS) - 8_500)
+        hb_late = hr.make_ctx()
+        hctx_late = TickContext(hb_late.bb, hb_late.snap, hb_late.now_ns, hb_late.actuator, hb_late.emit,
+                                {**hb_late.services, 'subgoal_monitor': object()})
+        self.assertTrue(_hp_due(hctx_late, hspec, dict(hst), 22, 200))    # >=12s & 11% <= 45% -> retries recharged heal!
+        self.assertFalse(_hp_due(hctx_late, hspec, dict(hst), 110, 200))  # 55% > 45% -> still waits
+        self.assertFalse(_hp_due(hb_late, hspec, dict(hst), 22, 200))     # legacy mode untouched
+
+        # 2) _find_hpbar: rejects horizontal crop-edge-clipped wide HUD bars & accepts cyberpunk holocall exclude
+        cp_path = Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json'
+        cp_ep = EnemyParams.from_spec(GameCard.load(cp_path).enemy_marker())
+        img_holo = np.zeros((720, 1280, 3), dtype=np.uint8)
+        img_holo[252:256, 79:193] = (235, 30, 30)  # Placide bottom border crossing rx0=128
+        self.assertIsNone(_find_hpbar(img_holo, cp_ep))
+        # Unclipped interior holocall segment (x=145..195, sx>0) specifically proves gamecard exclude box works
+        img_holo_in = np.zeros((720, 1280, 3), dtype=np.uint8)
+        img_holo_in[252:256, 145:195] = (235, 30, 30)
+        self.assertIsNone(_find_hpbar(img_holo_in, cp_ep))
+        # Even without holocall exclude, ROI-edge clipping at rx0=128 must reject a wide bar straddling x=128
+        bare_ep = EnemyParams.from_spec({
+            'ranges': [[[0, 150, 190], [4, 255, 255]]],
+            'w_px': [8, 22], 'h_px': [9, 22], 'aspect': [0.6, 1.05], 'fill': [0.55, 0.92],
+            'aim_dy': 0.072, 'hfov_deg': 80, 'exclude': [],
+        })
+        self.assertIsNone(_find_hpbar(img_holo, bare_ep))
+        self.assertIsNotNone(_find_hpbar(img_holo_in, bare_ep))  # unclipped bar IS seen without holocall exclude
+        # Genuine isolated enemy HP bar with soft glow/chevron (~0.154 ring density, >0.14 and <=0.20) succeeds
+        img_real = np.zeros((720, 1280, 3), dtype=np.uint8)
+        img_real[300:303, 600:624] = (240, 20, 20)   # 24x3 crisp red bar
+        img_real[304:307, 600:624] = (140, 20, 20)   # soft red glow directly below (72/468 = 0.154)
+        self.assertIsNotNone(_find_hpbar(img_real, cp_ep))
+
+        # 3) turn_to_cover: resets _hpbar_track after hpbar turn, preserves cool_yaw across other turns, suppresses stuck hpbar
+        cc = FakeCard()
+        cr = Rig(cc)
+        cr.bb.set('combat_since_ns', 1)
+        cr.observe(100, combat=True, enemy_seen=False, enemy_hpbar=True, enemy_hpbar_yaw=-30.0, enemy_hpbar_pitch=-4.0,
+                   route_visible=True, route_bearing=10.0)
+        cb1 = cr.make_ctx()
+        cctx1 = TickContext(cb1.bb, cb1.snap, cb1.now_ns, cb1.actuator, cb1.emit, {**cb1.services, 'subgoal_monitor': object()})
+        self.assertIsNone(_cover_target(cctx1))  # streak 1
+        cr.advance(120)
+        cr.observe(101, combat=True, enemy_seen=False, enemy_hpbar=True, enemy_hpbar_yaw=-30.0, enemy_hpbar_pitch=-4.0,
+                   route_visible=True, route_bearing=10.0)
+        cb2 = cr.make_ctx()
+        cctx2 = TickContext(cb2.bb, cb2.snap, cb2.now_ns, cb2.actuator, cb2.emit, {**cb2.services, 'subgoal_monitor': object()})
+        self.assertEqual(turn_to_cover(cctx2), Status.SUCCESS)
+        self.assertEqual(cr.bb.get('_hpbar_track')['n'], 0)  # reset right after firing -> no back-to-back snap!
+        # Next single frame after look settle must NOT fire immediately (needs streak 2 again)
+        cr.advance(120)
+        cr.observe(102, combat=True, enemy_seen=False, enemy_hpbar=True, enemy_hpbar_yaw=-30.0, enemy_hpbar_pitch=-4.0,
+                   route_visible=True, route_bearing=35.0)
+        cb3 = cr.make_ctx()
+        cctx3 = TickContext(cb3.bb, cb3.snap, cb3.now_ns, cb3.actuator, cb3.emit, {**cb3.services, 'subgoal_monitor': object()})
+        self.assertIsNone(_cover_target(cctx3))
+        # Preserved cool_yaw stays pinned to the stuck yaw (-30.0) even after turning toward a different valid target (+25.0)
+        cr.bb.set('combat_cover_turn', {
+            'frame_id': 99, 'yaw': -30.0, 'src': 'diamond', 't_ns': cb3.now_ns,
+            'same_n': 2, 'rb': 10.0, 'cool_until_ns': cb3.now_ns + 2_000_000_000, 'cool_yaw': -30.0,
+        })
+        cr.advance(120)
+        cr.observe(103, combat=True, enemy_seen=False, enemy_cover=True, enemy_cover_yaw=25.0, enemy_cover_pitch=0.0,
+                   route_visible=True, route_bearing=35.0)
+        cb4 = cr.make_ctx()
+        cctx4 = TickContext(cb4.bb, cb4.snap, cb4.now_ns, cb4.actuator, cb4.emit, {**cb4.services, 'subgoal_monitor': object()})
+        self.assertEqual(turn_to_cover(cctx4), Status.SUCCESS)
+        self.assertAlmostEqual(cr.bb.get('combat_cover_turn')['cool_yaw'], -30.0)
+        cr.advance(120)
+        cr.observe(104, combat=True, enemy_seen=False, enemy_cover=True, enemy_cover_yaw=-30.0, enemy_cover_pitch=0.0,
+                   route_visible=True, route_bearing=55.0)
+        cb5 = cr.make_ctx()
+        cctx5 = TickContext(cb5.bb, cb5.snap, cb5.now_ns, cb5.actuator, cb5.emit, {**cb5.services, 'subgoal_monitor': object()})
+        self.assertIsNone(_cover_target(cctx5))  # original stuck HUD yaw still blocked!
+        # Stuck hpbar triggers cooldown after same_n >= COVER_STUCK_STREAK with verified rotation
+        cr.bb.set('combat_cover_turn', {
+            'frame_id': 104, 'yaw': -28.0, 'src': 'hpbar', 't_ns': cb5.now_ns, 'same_n': 2, 'rb': 55.0,
+        })
+        cr.bb.set('_hpbar_track', {'fid': 104, 'n': 1, 't_ns': cb5.now_ns, 'ep': 1})
+        cr.advance(120)
+        cr.observe(105, combat=True, enemy_seen=False, enemy_hpbar=True, enemy_hpbar_yaw=-28.0, enemy_hpbar_pitch=-2.0,
+                   route_visible=True, route_bearing=80.0)
+        cb6 = cr.make_ctx()
+        cctx6 = TickContext(cb6.bb, cb6.snap, cb6.now_ns, cb6.actuator, cb6.emit, {**cb6.services, 'subgoal_monitor': object()})
+        self.assertIsNone(_cover_target(cctx6))
+        self.assertAlmostEqual(cr.bb.get('combat_cover_turn')['cool_yaw'], -28.0)
+
+        # 4) EngageEnemy head_peek pitch hold: fine & outer yaw correction during cyan after _head_peek_tried sends dy == 0
+        ec = FakeCard(align_deg=5.0)
+        er = Rig(ec)
+        er.observe(200, combat=True, hp=180, enemy_seen=True, enemy_yaw=2.2, enemy_pitch=2.1, reticle_state='cyan')
+        eb = er.make_ctx()
+        ectx = TickContext(eb.bb, eb.snap, eb.now_ns, eb.actuator, eb.emit, {**eb.services, 'subgoal_monitor': object()})
+        eng = EngageEnemy()
+        eng.start(ectx)
+        eng._head_peek_tried = True
+        eb.actuator.sent.clear()
+        self.assertTrue(eng._judge(ectx, eb.snap['obs'].signals))
+        moves = [i for i in eb.actuator.sent if i.kind == 'move']
+        self.assertTrue(moves and all(m.dy == 0 for m in moves), f'expected dy=0 pitch hold, got {moves}')
+        # Outer slightly-unaligned yaw (6.0 > align_deg=5.0) also holds head_peek pitch
+        er.advance(120)
+        er.observe(201, combat=True, hp=180, enemy_seen=True, enemy_yaw=6.0, enemy_pitch=2.1, reticle_state='cyan')
+        eb2 = er.make_ctx()
+        ectx2 = TickContext(eb2.bb, eb2.snap, eb2.now_ns, eb2.actuator, eb2.emit, {**eb2.services, 'subgoal_monitor': object()})
+        eb2.actuator.sent.clear()
+        self.assertTrue(eng._judge(ectx2, eb2.snap['obs'].signals))
+        moves2 = [i for i in eb2.actuator.sent if i.kind == 'move']
+        self.assertTrue(moves2 and all(m.dy == 0 for m in moves2), f'expected outer dy=0 pitch hold, got {moves2}')
+
+        # 5) Close breakaway yields while actively hitting on live red reticle in subgoal mode
+        bc = FakeCard()
+        bc._mission['retreat'] = {
+            'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000,
+            'breakaway': {'near_m': 80, 'run_ms': 8000, 'max_per_combat': 2, 'close_m': 15, 'close_deg': 60, 'close_max': 3, 'close_gap_ms': 3000},
+        }
+        br = Rig(bc)
+        br.observe(300, combat=True, hp=150, reticle_state='red', route_visible=True, route_bearing=5.0)
+        bb_ctx = br.make_ctx()
+        bb_ctx.snap['objective_dist'] = {'stable_m': 10, 'stable_t_ns': int(bb_ctx.now_ns)}
+        bb_ctx.bb.set('combat_since_ns', bb_ctx.now_ns - 5_000_000_000)
+        bb_ctx.bb.set('combat_fire_ns', bb_ctx.now_ns - 200_000_000)
+        bctx_sg = TickContext(bb_ctx.bb, bb_ctx.snap, bb_ctx.now_ns, bb_ctx.actuator, bb_ctx.emit,
+                              {**bb_ctx.services, 'subgoal_monitor': object()})
+        bcfg = _ba_cfg(bctx_sg)
+        bst = _ba_state(bctx_sg, bb_ctx.bb.get('combat_since_ns'))
+        self.assertIsNone(_ba_why(bctx_sg, bst, bcfg))
+        self.assertEqual(_ba_why(bb_ctx, _ba_state(bb_ctx, bb_ctx.bb.get('combat_since_ns')), _ba_cfg(bb_ctx)), 'close')
+        # When NOT actively hitting (e.g. cyan reticle), close breakaway still triggers in subgoal mode
+        br.advance(100)
+        br.observe(301, combat=True, hp=150, reticle_state='cyan', route_visible=True, route_bearing=5.0)
+        bb_ctx_c = br.make_ctx()
+        bb_ctx_c.snap['objective_dist'] = {'stable_m': 10, 'stable_t_ns': int(bb_ctx_c.now_ns)}
+        bctx_sg_c = TickContext(bb_ctx_c.bb, bb_ctx_c.snap, bb_ctx_c.now_ns, bb_ctx_c.actuator, bb_ctx_c.emit,
+                                {**bb_ctx_c.services, 'subgoal_monitor': object()})
+        self.assertEqual(_ba_why(bctx_sg_c, _ba_state(bctx_sg_c, bb_ctx_c.bb.get('combat_since_ns')), _ba_cfg(bctx_sg_c)), 'close')
+
+        # 6) SubgoalMonitor: diverged cone blocks boundary neighbor, diverging room_shift keeps memory,
+        #    behind turn_search tries +180 first, direct_push_probe expire marks failed, max streak == 3
+        self.assertEqual(TURN_SEARCH_MAX_STREAK, 3)
+        clk = FakeClock()
+        src = FakeFrameSource(clk, _img(40))
+        adv = FakeAdvisor()
+        mon = SubgoalMonitor(FakeCard(), advisor=adv, frame_source=src)
+        bel = SimpleNamespace(state_class='gameplay', version=1)
+        mon._activate_plan(
+            goal_kind='walk_through_exit', target_world_yaw=201.0, commit_s=14,
+            climb_taps=0, crouch=False, source='affordance', reason='bump_loop:open',
+            now_ns=clk(), snap={}, stable_m=100, marker_y=0.5, overhead_mode=False,
+        )
+        clk.advance(2_000)
+        o_div = Observation(clk(), 1, 'gameplay', 0.9, {'combat': False})
+        mon._check_active_plan({'belief': bel, 'obs': o_div}, clk(), 201.0, o_div.signals, None, 150, 0.5)
+        self.assertIsNone(mon.plan)
+        self.assertTrue(mon.memory.is_blocked(201.0, clk()))
+        self.assertTrue(mon.memory.is_blocked(204.2, clk()))  # crosses 202.5 deg sector boundary!
+        self.assertFalse(mon.memory.is_blocked(130.0, clk()))  # perpendicular +-55..70 deg arc remains open!
+        # room_shifted while diverging (stable_m > start_dist_m) preserves failed-heading memory;
+        # room_shifted while non-diverging clears it.
+        src_rs = FakeFrameSource(clk, _img(20))
+        mon_rs = SubgoalMonitor(FakeCard(), advisor=adv, frame_source=src_rs)
+        mon_rs.memory.mark_failed(201.0, clk())
+        mon_rs._activate_plan(
+            goal_kind='walk_through_exit', target_world_yaw=90.0, commit_s=14,
+            climb_taps=0, crouch=False, source='affordance', reason='bump_loop:open',
+            now_ns=clk(), snap={}, stable_m=150, marker_y=0.5, overhead_mode=False,
+        )
+        o_rs0 = Observation(clk(), 10, 'gameplay', 0.9, {'combat': False})
+        mon_rs._check_active_plan({'belief': bel, 'obs': o_rs0}, clk(), 90.0, o_rs0.signals, None, 150, 0.5)
+        clk.advance(3_200)
+        img_hi = np.full((72, 128, 3), 230, dtype=np.uint8)
+        img_hi[:, 64:] = 15
+        src_rs.image = img_hi
+        o_rs1 = Observation(clk(), 11, 'gameplay', 0.9, {'combat': False})
+        mon_rs._check_active_plan({'belief': bel, 'obs': o_rs1}, clk(), 90.0, o_rs1.signals, None, 160, 0.5)
+        self.assertTrue(mon_rs._plan_room_shifted)
+        self.assertTrue(mon_rs.memory.is_blocked(201.0, clk()))  # preserved because 160 > 150!
+        # Non-diverging room_shifted (150 <= 150) DOES clear failed-heading memory
+        mon_rs._plan_room_shifted = False
+        clk.advance(600)
+        o_rs2 = Observation(clk(), 12, 'gameplay', 0.9, {'combat': False})
+        mon_rs._check_active_plan({'belief': bel, 'obs': o_rs2}, clk(), 90.0, o_rs2.signals, None, 150, 0.5)
+        self.assertTrue(mon_rs._plan_room_shifted)
+        self.assertFalse(mon_rs.memory.is_blocked(201.0, clk()))
+        # direct_push_probe timeout blacklists yaw even if desc shifted
+        mon.memory.clear()
+        mon._activate_plan(
+            goal_kind='walk_through_exit', target_world_yaw=90.0, commit_s=4,
+            climb_taps=0, crouch=False, source='depth_fallback', reason='route_missing:direct_push_probe',
+            now_ns=clk(), snap={}, stable_m=10, marker_y=0.48, overhead_mode=False,
+        )
+        mon._plan_max_desc_shift = 0.5
+        clk.advance(4_100)
+        o_exp = Observation(clk(), 2, 'gameplay', 0.9, {'combat': False})
+        mon._check_active_plan({'belief': bel, 'obs': o_exp}, clk(), 90.0, o_exp.signals, None, 10, 0.48)
+        self.assertTrue(mon.memory.is_blocked(90.0, clk()))
+        # turn_search with _pending_req_side=='behind' chooses +180 first
+        mon.memory.clear()
+        mon._pending_ticket = 21
+        mon._pending_req_yaw = 100.0
+        mon._pending_req_side = 'behind'
+        mon._pending_req_overhead = False
+        mon._pending_req_dist_m = 180
+        mon._pending_req_had_plan = False
+        mon._pending_req_was_trapped = False
+        adv.push_result({'goal_kind': 'turn_search', 'target_x': 0.45, 'commit_s': 6, 'climb_taps': 0, 'crouch': False, 'reason': 'behind'}, ticket=21)
+        o_bh = Observation(clk(), 3, 'gameplay', 0.9, {'combat': False, 'marker_seen': True, 'marker_edge': 'behind'})
+        mon._poll_vlm({'belief': bel, 'obs': o_bh}, clk(), 100.0, None, is_trapped=True)
+        self.assertEqual(mon.plan.goal_kind, 'turn_search')
+        self.assertAlmostEqual(mon.plan.target_world_yaw, 280.0, delta=0.5)
+        # Behavioral check: streak == 3 converts 4th turn_search into turn_search_streak_reposition walk_through_exit
+        mon._turn_search_streak = 3
+        mon._pending_ticket = 22
+        mon._pending_req_yaw = 280.0
+        mon._pending_req_side = 'ahead'
+        adv.push_result({'goal_kind': 'turn_search', 'target_x': 0.5, 'commit_s': 6, 'climb_taps': 0, 'crouch': False, 'reason': 'blocked'}, ticket=22)
+        o_st = Observation(clk(), 4, 'gameplay', 0.9, {'combat': False})
+        mon._poll_vlm({'belief': bel, 'obs': o_st}, clk(), 280.0, None, is_trapped=True)
+        self.assertEqual(mon.plan.goal_kind, 'walk_through_exit')
+        self.assertEqual(mon.plan.reason, 'turn_search_streak_reposition')
+
+        # 7) FollowMinimapRoute._threat_gate caps hold_ms in subgoal mode
+        fm = FollowMinimapRoute()
+        fm._th = {'hold_ms': 8000.0, 'cooldown_ms': 5000.0, 'front_deg': 45.0, 'hold_px': 40.0, 'face_deadzone_deg': 8.0}
+        t_r0 = 1_000_000_000
+        fm._th_hold = {'t0_ns': t_r0}
+        obs_r = Observation(t_r0 + int((SUBGOAL_THREAT_HOLD_MAX_MS + 100.0) * 1e6), 5, 'gameplay', 0.9, {'combat': False})
+        emitted_r = []
+        rctx_leg = TickContext(Blackboard(), {'obs': obs_r}, obs_r.t_ns, None, lambda s, k, d: emitted_r.append((k, d)), {})
+        self.assertTrue(fm._threat_gate(rctx_leg, obs_r, obs_r.signals))  # legacy holds full 8s
+        rctx_sg = TickContext(Blackboard(), {'obs': obs_r}, obs_r.t_ns, None, lambda s, k, d: emitted_r.append((k, d)), {'subgoal_monitor': object()})
+        self.assertFalse(fm._threat_gate(rctx_sg, obs_r, obs_r.signals))  # subgoal ends at cap!
+
+        # 8) PressPrompt: int _last_consumed_t_ns (>2^53 safe) and _wait_retry updates _last_consumed_t_ns
+        h_p = Harness()
+        h_p.services['subgoal_monitor'] = object()
+        big_base = (1 << 54) + 123
+        h_p.act.last_look_ns = big_base - 10_000
+        pl = PressPrompt()
+        h_p.put_text('Press F to open', 900)
+        c0 = h_p.ctx(1000)
+        snap_big = dict(c0.snap)
+        snap_big['text'] = {'prompt': {'text': 'Press F to open', 't_ns': big_base}}
+        c_big = TickContext(h_p.bb, snap_big, big_base + 1_000, h_p.act, c0.emit, h_p.services)
+        pl.start(c_big)
+        pl.tick(c_big)
+        self.assertIsInstance(pl._last_consumed_t_ns, int)
+        self.assertEqual(pl._last_consumed_t_ns, big_base)
+        # Wait retry press also consumes retry OCR t_ns so halt->start cannot double-tap retry entry
+        retry_t = big_base + 5_000_000_000
+        snap_retry = dict(snap_big)
+        snap_retry['text'] = {'prompt': {'text': 'Press F to open', 't_ns': retry_t}}
+        pl.tick(TickContext(h_p.bb, snap_retry, retry_t + 1_000, h_p.act, c0.emit, h_p.services))
+        self.assertEqual(pl._last_consumed_t_ns, retry_t)
+        taps_before = len([k for k in h_p.act.kinds() if k == ('tap', 'f')])
+        pl.halt(TickContext(h_p.bb, snap_retry, retry_t + 2_000, h_p.act, c0.emit, h_p.services))
+        pl.start(TickContext(h_p.bb, snap_retry, retry_t + 3_000, h_p.act, c0.emit, h_p.services))
+        pl.tick(TickContext(h_p.bb, snap_retry, retry_t + 4_000, h_p.act, c0.emit, h_p.services))
+        self.assertEqual(len([k for k in h_p.act.kinds() if k == ('tap', 'f')]), taps_before)
+
 
 if __name__ == '__main__':
     unittest.main()

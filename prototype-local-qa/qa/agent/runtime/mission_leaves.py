@@ -452,7 +452,7 @@ class PressPrompt:
     """
 
     def __init__(self) -> None:
-        self._last_consumed_t_ns: float = -1.0  # v5.32 P1: survives halt->start so fast-path never double-taps same OCR entry
+        self._last_consumed_t_ns: int = -1  # v5.32 P1 / v5.33 P2: int avoids >2^53 ns float precision loss
         self._reset()
 
     def _reset(self) -> None:
@@ -487,7 +487,7 @@ class PressPrompt:
     def halt(self, ctx) -> None:
         self._release(ctx)
 
-    def _after(self, ctx, floor_ns: float) -> Optional[dict]:
+    def _after(self, ctx, floor_ns: int | float) -> Optional[dict]:
         """floor_ns와 마지막 시점 회전보다 뒤에 읽은 신선한 글자 기록."""
         entry = _prompt_entry(ctx, self._cfg)
         if entry is None or not entry['t_ns'] > floor_ns:
@@ -508,10 +508,7 @@ class PressPrompt:
             entry = None
         norm = _usable_text(ctx, self._cfg, entry)
         if norm is not None:
-            st = self._press(ctx, norm)
-            if self._pressed and entry is not None:
-                self._last_consumed_t_ns = max(self._last_consumed_t_ns, float(entry['t_ns']))
-            return st
+            return self._press(ctx, norm, entry_t_ns=entry['t_ns'] if entry is not None else None)
         if (ctx.now_ns - self._t0) / 1e6 >= _num(self._cfg, 'fresh_ms', FRESH_MS):
             return self._end(FAILURE)
         return RUNNING
@@ -528,9 +525,9 @@ class PressPrompt:
             return self._end(SUCCESS)
         if self._tries >= _num(self._cfg, 'tries', TRIES):
             return self._block(ctx)
-        return self._press(ctx, self._text)
+        return self._press(ctx, self._text, entry_t_ns=entry['t_ns'])
 
-    def _press(self, ctx, norm: str) -> Status:
+    def _press(self, ctx, norm: str, *, entry_t_ns: Optional[int] = None) -> Status:
         # In semantic mode, ONLY dialogue prompts trigger TalkHold's 10s stand-still confirmation;
         # world interacts (Open / Jack In / Pick Up / Elevator) execute without 10s freezes or 60-300s bans.
         is_talk = True
@@ -542,6 +539,10 @@ class PressPrompt:
         if _prompt_blocked_effective(ctx, self._cfg, sigs_p) or not _tap(ctx, self._name, self._key, start_talk_hold=is_talk):
             return self._end(FAILURE)
         self._pressed = True
+        if isinstance(entry_t_ns, int) and not isinstance(entry_t_ns, bool):
+            self._last_consumed_t_ns = max(self._last_consumed_t_ns, entry_t_ns)
+        elif isinstance(entry_t_ns, float) and entry_t_ns == entry_t_ns and abs(entry_t_ns) != float('inf'):
+            self._last_consumed_t_ns = max(self._last_consumed_t_ns, int(entry_t_ns))
         self._text = norm
         self._tries += 1
         self._tapped_ns = ctx.now_ns

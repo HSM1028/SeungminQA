@@ -380,9 +380,15 @@ def _find_hpbar(image_rgb: np.ndarray, params: EnemyParams) -> Optional[tuple[fl
     f = (w_img / 2.0) / math.tan(math.radians(params.hfov_deg) / 2.0)
     aim_dy = 16.0 * scale
     best: Optional[tuple[float, float, float]] = None
+    crop_w = rx1 - rx0
     for i in range(1, n):
+        sx = int(stats[i, cv2.CC_STAT_LEFT])
         w = int(stats[i, cv2.CC_STAT_WIDTH])
         h = int(stats[i, cv2.CC_STAT_HEIGHT])
+        # v5.33: Skip bars clipped by horizontal search-ROI boundary (prevents wide HUD borders from
+        # being sliced into synthetic HP-bar widths).
+        if sx == 0 or sx + w >= crop_w:
+            continue
         if not (w_lo <= w <= w_hi and h_lo <= h <= h_hi):
             continue
         if w / h < 2.6:
@@ -390,7 +396,7 @@ def _find_hpbar(image_rgb: np.ndarray, params: EnemyParams) -> Optional[tuple[fl
         area = int(stats[i, cv2.CC_STAT_AREA])
         if area / (w * h) < 0.55:
             continue
-        x = int(stats[i, cv2.CC_STAT_LEFT]) + rx0
+        x = sx + rx0
         y = int(stats[i, cv2.CC_STAT_TOP]) + ry0
         gx0, gy0 = max(0, x - pad), max(0, y - pad)
         gx1, gy1 = min(w_img, x + w + pad), min(h_img, y + h + pad)
@@ -400,7 +406,7 @@ def _find_hpbar(image_rgb: np.ndarray, params: EnemyParams) -> Optional[tuple[fl
         rhsv = full_hsv[gy0:gy1, gx0:gx1]
         rmask = cv2.inRange(rhsv, _HPBAR_RING_LO1, _HPBAR_RING_HI1) | cv2.inRange(rhsv, _HPBAR_RING_LO2, _HPBAR_RING_HI2)
         rmask[y - gy0:y - gy0 + h, x - gx0:x - gx0 + w] = 0
-        if np.count_nonzero(rmask) / n_ring > 0.14:
+        if np.count_nonzero(rmask) / n_ring > 0.20:
             continue
         cx, cy = x + w / 2.0, y + h / 2.0
         yaw = math.degrees(math.atan((cx - w_img / 2.0) / f))
