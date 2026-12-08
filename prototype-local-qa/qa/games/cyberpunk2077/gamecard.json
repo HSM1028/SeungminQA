@@ -1442,7 +1442,7 @@
         "radar_gap_ms": 2200,
         "radar_gain": 0.85,
         "radar_target_ms": 1100,
-        "heal_max_taps": 30,
+        "heal_max_taps": 99,
         "heal_hp_frac": 0.62,
         "heal_min_gap_ms": 8500
       },

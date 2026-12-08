@@ -247,17 +247,20 @@ def _state(ctx, episode: int) -> dict:
         state.update(stored)
     elif end is not None and (ctx.now_ns - end) / 1e6 < _config_values(ctx)['gap_ms']:
         state.update({k: stored[k] for k in ('close_count', 'close_strafes', 'close_side') if k in stored})
-    # v5.19 (subgoal mode): reset close-approach budget when the confirmed quest objective advances mid-combat
+    # v5.19/v5.20 (subgoal mode): reset close-approach budget when confirmed objective advances mid-combat
+    # P1-2 fix: do NOT overwrite _breakaway_obj_key while running=True or the transition is lost before reset!
     svcs = getattr(ctx, 'services', None)
     if isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None:
         obj_key, obj_txt = _objective(ctx)
         if isinstance(obj_txt, str) and obj_txt.strip() and obj_key:
             prev_obj = ctx.bb.get('_breakaway_obj_key')
-            if prev_obj is not None and prev_obj != obj_key and not state.get('running'):
+            if prev_obj is None:
+                ctx.bb.set('_breakaway_obj_key', obj_key)
+            elif prev_obj != obj_key and not state.get('running'):
                 state['close_count'] = 0
                 state['close_strafes'] = 0
                 state['close_side'] = None
-            ctx.bb.set('_breakaway_obj_key', obj_key)
+                ctx.bb.set('_breakaway_obj_key', obj_key)
     return state
 
 
@@ -287,6 +290,16 @@ def _track(ctx, state: dict, cfg: dict) -> None:
 def _why(ctx, state: dict, cfg: dict) -> Optional[str]:
     """지금 새로 돌파할 까닭 'close'|'hp'|'death'|'chevron'. 까닭이 없거나 그 까닭의 상한·간격에 걸리면 None. close는 close_max·
     close_gap_ms, 나머지는 max_per_combat·gap_ms를 따른다(간격은 어느 돌파든 마지막 끝부터)."""
+    svcs = getattr(ctx, 'services', None)
+    use_sg = isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
+    # v5.20 (subgoal mode): never run non-shooting breakaway sprints when the quest explicitly asks to clear/defeat enemies!
+    if use_sg:
+        _, otxt = _objective(ctx)
+        if isinstance(otxt, str) and otxt.strip():
+            low_o = ' '.join(otxt.lower().split())
+            for term in ('deal with', 'defeat ', 'neutralize', 'eliminate', 'kill ', 'clear the', 'take out', 'take down', 'subdue ', 'destroy '):
+                if term in low_o:
+                    return None
     end = state['end_ns']
     since_ms = float('inf') if end is None else (ctx.now_ns - end) / 1e6
     bearing = _route_bearing(_signals(ctx))
@@ -296,8 +309,6 @@ def _why(ctx, state: dict, cfg: dict) -> Optional[str]:
     if state['count'] >= cfg['max_per_combat'] or since_ms < cfg['gap_ms']:
         return None
     sigs = _signals(ctx)
-    svcs = getattr(ctx, 'services', None)
-    use_sg = isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
     # P1-11 fix: Unknown HP (OCR failure) is treated conservatively (False), and thresholds use max_hp ratio
     hp_frac_raw = sigs.get('hp_frac')
     hp_val = sigs.get('hp')
@@ -326,10 +337,11 @@ def _why(ctx, state: dict, cfg: dict) -> Optional[str]:
     flag = ctx.bb.get('breakaway')
     deaths = flag.get('objective_deaths') if isinstance(flag, dict) else None
     if _is_int(deaths) and deaths >= cfg['min_deaths']:
-        # v5.13/v5.15: Don't sprint backwards (>=115 deg) into crossfire right in the middle of winning a fight
+        # v5.13/v5.15/v5.20: Don't sprint backwards (>=115 deg) or suicide-rush at t<10s while confirmed healthy
         backwards_turn = bearing is not None and abs(bearing) >= 115.0
         hp_ok_death = hp_ratio is not None and hp_ratio >= 0.475
-        if not (use_sg and ((recent_fight and hp_healthy) or (backwards_turn and hp_ok_death))):
+        early_combat = (ctx.now_ns - state['episode']) / 1e6 < 10_000.0
+        if not (use_sg and ((recent_fight and hp_healthy) or (backwards_turn and hp_ok_death) or (early_combat and hp_ok_death))):
             return 'death'
     start = state['chevron_ns']
     if start is not None and (ctx.now_ns - start) / 1e6 >= cfg['chevron_ms']:
@@ -572,13 +584,22 @@ class CombatBreakaway:
         if bearing is None:                                # 돌지 않고 마지막 걷기를 이어간다
             return 'route_lost' if (ctx.now_ns - self._seen_ns) / 1e6 > self._cfg['lost_ms'] else None
         self._seen_ns = ctx.now_ns
-        aim_bearing = self._steer_around_obstacle(ctx, bearing)
-        steer = self._steer.step(aim_bearing, obs.t_ns, _branches(signals.get('route_branches')))
+        # P1-3 fix: advance RouteSteer on raw bearing+branches first so multi-branch tracking stays clean
+        # and 35..55 deg obstacle bends are NOT rejected by JUMP_DEG=35.0 or overwritten by _match_set().
+        steer = self._steer.step(bearing, obs.t_ns, _branches(signals.get('route_branches')))
         if steer is None:                                  # 튀는 판독
             return None
-        if steer.turn_deg and not _send_look(ctx, look_units(ctx.services.get('card'), steer.turn_deg)):
+        aim_bearing = self._steer_around_obstacle(ctx, bearing)
+        if abs(aim_bearing - bearing) > 1e-3:
+            dz = float(getattr(self._steer, 'deadzone_deg', TURN_DEADZONE_DEG))
+            turn_deg = max(-35.0, min(35.0, aim_bearing * 0.7)) if abs(aim_bearing) > dz else 0.0
+            fwd = abs(aim_bearing) < 60.0
+        else:
+            turn_deg = steer.turn_deg
+            fwd = steer.forward
+        if turn_deg and not _send_look(ctx, look_units(ctx.services.get('card'), turn_deg)):
             return 'refused'
-        self._walking = steer.forward
+        self._walking = fwd
         return None
 
     def _move(self, ctx, left_ms: float) -> Optional[str]:

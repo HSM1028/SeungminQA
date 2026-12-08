@@ -940,6 +940,7 @@ class EngageEnemy:
         bb = getattr(ctx, 'bb', None)
         if bb is not None and bb.get('_combat_kite_owner') == id(self):
             bb.set('_combat_kite_owner', None)
+            bb.set('_combat_kite_key', None)
         # Release 'a'/'d' unconditionally so leaving gameplay never leaves a stuck strafe;
         # watchdog forbids even release('s'/'r') outside verified gameplay.
         if k.lower() not in ('s', 'r') or self._kite_restricted_ok(ctx):
@@ -1048,6 +1049,7 @@ class EngageEnemy:
         if ctx.actuator.send(Intent('hold', key=dkey, ms=240, tag='combat_kite')):
             self._kite_key = dkey
             bb.set('_combat_kite_owner', id(self))
+            bb.set('_combat_kite_key', dkey)
 
     def start(self, ctx) -> None:
         self._reset()
@@ -1373,7 +1375,8 @@ class EngageEnemy:
             self._release_kite(ctx)
             from agent.runtime.mission_ads import ads_release
             ads_release(ctx, reason)
-        elif getattr(ctx, 'bb', None) is not None and ctx.bb.get('_combat_kite_owner') == id(self):
+        elif (getattr(ctx, 'bb', None) is not None and self._kite_key is not None
+              and (ctx.bb.get('_combat_kite_owner') == id(self) or self._kite_key != ctx.bb.get('_combat_kite_key'))):
             self._release_kite(ctx)
         if self._pressed and not superseded:
             ctx.actuator.send(Intent('release', key=cfg['fire_key'], tag='fire'))

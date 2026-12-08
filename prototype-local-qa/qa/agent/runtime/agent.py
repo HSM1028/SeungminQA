@@ -476,8 +476,9 @@ class Agent:
         try:
             self._monitors(snap, belief, now)
         except Exception as exc:                  # noqa: BLE001  감시자 하나가 틀려도 게임 진행은 이어 간다
-            self.monitor_errors += 1
-            self.last_monitor_error = f'{type(exc).__name__}: {exc}'
+            with self._err_lock:
+                self.monitor_errors += 1
+                self.last_monitor_error = f'{type(exc).__name__}: {exc}'
         if self.mapper is not None:
             try:                                  # 지도가 틀려도 다른 감시자와 게임 진행은 이어 간다
                 pose = self.mapper.update(snap, self.bb.get('blocked'), now)
@@ -485,16 +486,18 @@ class Agent:
                 if self.landmark_monitor is not None and pose is not None:
                     self.bb.set('cues', self.landmark_monitor.update(snap, pose, self.actuator.last_look_ns, now))
             except Exception as exc:              # noqa: BLE001
-                self.monitor_errors += 1
-                self.last_monitor_error = f'{type(exc).__name__}: {exc}'
+                with self._err_lock:
+                    self.monitor_errors += 1
+                    self.last_monitor_error = f'{type(exc).__name__}: {exc}'
 
         snap = self.bb.snapshot()
         if self.director is not None:
             try:
                 self.director.update(snap, now)
             except Exception as exc:              # noqa: BLE001
-                self.monitor_errors += 1
-                self.last_monitor_error = f'{type(exc).__name__}: {exc}'
+                with self._err_lock:
+                    self.monitor_errors += 1
+                    self.last_monitor_error = f'{type(exc).__name__}: {exc}'
         ctx = TickContext(self.bb, snap, now, self.tick_actuator, self.emit, self.services)
         status = self.tree.tick(ctx)
 
@@ -631,9 +634,12 @@ class Agent:
                     self._combat_rl_ti = None
                 else:
                     obs_rl = getattr(snap.get('obs'), 'signals', None) or {}
+                    from agent.perception.combat_policy_v5 import _is_finite, encode_combat_state
+                    hf_raw = obs_rl.get('hp_frac')
+                    if _is_finite(hf_raw) and 0.0 <= float(hf_raw) <= 1.2:
+                        self._combat_rl_hp_frac = min(1.0, float(hf_raw))
                     if obs_rl.get('combat') is True and (now - self._combat_rl_last_ns) >= 100_000_000:
                         self._combat_rl_last_ns = now
-                        from agent.perception.combat_policy_v5 import _is_finite, encode_combat_state
                         from agent.perception.depth import depth_cues, threat_cues
                         h_ns = self.bb.get('hit_ns')
                         if _is_finite(h_ns):
@@ -646,9 +652,6 @@ class Agent:
                             hit_age_s = None
                         while self._combat_rl_hits_ns and (now - self._combat_rl_hits_ns[0]) > 5_000_000_000:
                             self._combat_rl_hits_ns.popleft()
-                        hf_raw = obs_rl.get('hp_frac')
-                        if _is_finite(hf_raw) and 0.0 <= float(hf_raw) <= 1.2:
-                            self._combat_rl_hp_frac = min(1.0, float(hf_raw))
                         hd_raw = obs_rl.get('hit_direction_deg')
                         if _is_finite(hd_raw):
                             self._combat_rl_hd = (now, float(hd_raw))

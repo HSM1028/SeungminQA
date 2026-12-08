@@ -156,12 +156,13 @@ def extract_combat_transitions(tl_path: Path, *, max_hp_default: float = 200.0) 
     last_sr: Optional[float] = None
     last_td_m: Optional[float] = None
     last_view_ns: Optional[int] = None
+    last_fb_ns: Optional[int] = None
     last_shot_reward_bin = -10
     retreat_running = False
 
     def _clear_view() -> None:
-        nonlocal last_fb, last_sl, last_sr, last_td_m, last_view_ns
-        last_fb = last_sl = last_sr = last_td_m = last_view_ns = None
+        nonlocal last_fb, last_sl, last_sr, last_td_m, last_view_ns, last_fb_ns
+        last_fb = last_sl = last_sr = last_td_m = last_view_ns = last_fb_ns = None
 
     def _clear_life() -> None:
         nonlocal last_hp, last_hp_frac, last_hit_ns, last_hit_dir, last_hit_dir_ns
@@ -198,6 +199,7 @@ def extract_combat_transitions(tl_path: Path, *, max_hp_default: float = 200.0) 
             ti_fresh = last_ti_deg if (last_ti_ns is not None and (bt_start - last_ti_ns) <= DIR_TTL_NS) else None
             tid_fresh = last_ti_dist if ti_fresh is not None else None
             view_ok = last_view_ns is not None and (bt_start - last_view_ns) <= VIEW_TTL_NS
+            fb_ok = last_fb_ns is not None and (bt_start - last_fb_ns) <= VIEW_TTL_NS
             states[b] = encode_combat_state(
                 hp_frac=last_hp_frac,
                 hit_age_s=hit_age_s,
@@ -210,7 +212,7 @@ def extract_combat_transitions(tl_path: Path, *, max_hp_default: float = 200.0) 
                 reticle_state=last_ret,
                 threat_icon_bearing_deg=ti_fresh,
                 threat_icon_dist_px=tid_fresh,
-                front_blocked=last_fb if view_ok else None,
+                front_blocked=last_fb if fb_ok else None,
                 side_open_left=last_sl if view_ok else None,
                 side_open_right=last_sr if view_ok else None,
                 threat_dist_m=last_td_m if view_ok else None,
@@ -295,8 +297,10 @@ def extract_combat_transitions(tl_path: Path, *, max_hp_default: float = 200.0) 
                     if last_fb is True and fb is False and in_combat:
                         bin_unblock = True
                     last_fb = fb
+                    last_fb_ns = tns
                 else:
                     last_fb = None
+                    last_fb_ns = None
                 last_sl = float(d['side_open_left']) if _finite(d.get('side_open_left')) else None
                 last_sr = float(d['side_open_right']) if _finite(d.get('side_open_right')) else None
                 last_td_m = float(d['threat_dist_m']) if _finite(d.get('threat_dist_m')) else None
@@ -362,7 +366,7 @@ def extract_combat_transitions(tl_path: Path, *, max_hp_default: float = 200.0) 
                     if last_fb is True and fb is False and in_combat:
                         bin_unblock = True
                     last_fb = fb
-                    last_view_ns = tns
+                    last_fb_ns = tns
 
         # P1-8: Always record terminal death bins even outside (in_combat & gameplay) gaps!
         if bin_death:

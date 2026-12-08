@@ -229,8 +229,22 @@ def _near_objective_for_prompt(ctx, max_m: int = COMBAT_PROMPT_MAX_DIST_M) -> bo
     t_ns = dist.get('stable_t_ns')
     if not isinstance(m, int) or isinstance(m, bool) or m > max_m:
         return False
-    if isinstance(t_ns, (int, float)) and not isinstance(t_ns, bool):
-        return 0.0 <= (ctx.now_ns - float(t_ns)) / 1e6 <= 30_000.0
+    if not (isinstance(t_ns, (int, float)) and not isinstance(t_ns, bool)):
+        return False
+    dead_ns = ctx.snap.get('death_seen_ns') if isinstance(ctx.snap, dict) else None
+    if isinstance(dead_ns, (int, float)) and not isinstance(dead_ns, bool) and float(t_ns) <= float(dead_ns):
+        return False
+    return 0.0 <= (ctx.now_ns - float(t_ns)) / 1e6 <= 30_000.0
+
+
+def _prompt_blocked_effective(ctx, cfg: dict, signals: dict) -> bool:
+    """Shared safety-gate check for prompt_usable() and PressPrompt._press() (fixes P1-1 after_combat mismatch)."""
+    blk = prompt_block(ctx)
+    if blk is None:
+        return False
+    if (blk == 'after_combat' and _subgoal_prompt_mode(ctx)
+            and signals.get('in_vehicle') is not True and _near_objective_for_prompt(ctx)):
+        return _explicit_mission_interact(ctx, cfg) is None
     return True
 
 
@@ -261,25 +275,21 @@ def prompt_usable(ctx) -> bool:
     if resolve(ctx.snap, 'belief.state_class') != 'gameplay':
         return False
     signals = getattr(ctx.snap.get('obs'), 'signals', None) or {}
-    if signals.get('combat'):
-        return False
-    blk = prompt_block(ctx)
-    if blk is not None:
-        # v5.19 (subgoal mode): do not stall 10s after combat clears when standing right at an explicit mission device
-        if (blk == 'after_combat' and _subgoal_prompt_mode(ctx)
-                and signals.get('in_vehicle') is not True and _near_objective_for_prompt(ctx)):
-            return _explicit_mission_interact(ctx, cfg) is not None
+    if signals.get('combat') or _prompt_blocked_effective(ctx, cfg, signals):
         return False
     return _usable_text(ctx, cfg, _prompt_entry(ctx, cfg)) is not None
 
 
 def combat_prompt_usable(ctx) -> bool:
-    """v5.19 (subgoal mode): allow instant [F] tap on explicit objective-device OCR prompts
+    """v5.19/v5.20 (subgoal mode): allow instant [F] tap on explicit objective-device OCR prompts
     (e.g. 'Jack in', 'Connect', 'Open') during lingering distant combat when near the objective."""
     if not _subgoal_prompt_mode(ctx):
         return False
     cfg = _section(ctx, 'prompt')
     if cfg is None or resolve(ctx.snap, 'belief.state_class') != 'gameplay':
+        return False
+    from agent.runtime.mission_combat import _frame_fresh, _hp_dead
+    if not _frame_fresh(ctx) or _hp_dead(ctx):
         return False
     bb = getattr(ctx, 'bb', None)
     bel = bb.get('belief') if bb is not None else None
@@ -298,7 +308,7 @@ def combat_prompt_usable(ctx) -> bool:
     st = bb.get('_combat_prompt') if bb is not None else None
     obj = ctx.snap.get('objective') if isinstance(ctx.snap, dict) else None
     okey = (obj.get('id') or obj.get('text')) if isinstance(obj, dict) else None
-    if isinstance(st, dict) and st.get('obj') == okey and st.get('text') == norm:
+    if isinstance(st, dict) and st.get('obj') == okey:
         if int(st.get('tries', 0)) >= COMBAT_PROMPT_MAX_TRIES:
             return False
         last_ns = st.get('last_ns')
@@ -320,7 +330,7 @@ def tap_combat_prompt(ctx) -> Status:
     obj = ctx.snap.get('objective') if isinstance(ctx.snap, dict) else None
     okey = (obj.get('id') or obj.get('text')) if isinstance(obj, dict) else None
     prev = ctx.bb.get('_combat_prompt')
-    tries = (int(prev.get('tries', 0)) + 1) if (isinstance(prev, dict) and prev.get('obj') == okey and prev.get('text') == norm) else 1
+    tries = (int(prev.get('tries', 0)) + 1) if (isinstance(prev, dict) and prev.get('obj') == okey) else 1
     ctx.bb.set('_combat_prompt', {'obj': okey, 'text': norm, 'tries': tries, 'last_ns': ctx.now_ns})
     if _tap(ctx, name, key, start_talk_hold=False):
         ctx.emit('bt', 'prompt_pressed', {'text': norm, 'tries': tries, 'in_combat': True})
@@ -516,7 +526,8 @@ class PressPrompt:
             cat = ctx.bb.get('_last_prompt_category') if getattr(ctx, 'bb', None) is not None else None
             if cat == 'mission_interact':
                 is_talk = False
-        if prompt_block(ctx) is not None or not _tap(ctx, self._name, self._key, start_talk_hold=is_talk):
+        sigs_p = getattr(ctx.snap.get('obs'), 'signals', None) or {}
+        if _prompt_blocked_effective(ctx, self._cfg, sigs_p) or not _tap(ctx, self._name, self._key, start_talk_hold=is_talk):
             return self._end(FAILURE)
         self._pressed = True
         self._text = norm

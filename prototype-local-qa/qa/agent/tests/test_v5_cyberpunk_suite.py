@@ -1547,7 +1547,7 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         t_h0 = hr.make_ctx().now_ns
         hspec = {'hp_frac': 0.62, 'min_gap_ms': 8500}
         hst = {'heal_last_ns': t_h0, 'heal_last_hp': 110, 'heal_armed': False}
-        hr.advance(4500)
+        hr.advance(5200)
         hb = hr.make_ctx()
         hctx_sg = TickContext(hb.bb, hb.snap, hb.now_ns, hb.actuator, hb.emit, {**hb.services, 'subgoal_monitor': object()})
         self.assertFalse(_hp_due(hctx_sg, hspec, dict(hst), 90, 200))   # 45% > 38% -> waits full 8.5s
@@ -1667,6 +1667,105 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         kr.sent.clear()
         eng.tick(_kctx())
         self.assertTrue(any(i.kind == 'hold' and i.key == 's' and i.tag == 'combat_kite' for i in kr.sent))
+
+    def test_v520_reviewer_p1_and_combat_clear_fixes(self) -> None:
+        from agent.runtime.mission_breakaway import CombatBreakaway, _state as ba_state, breakaway_ready
+        from agent.runtime.mission_leaves import PressPrompt, combat_prompt_usable, prompt_usable
+        from agent.runtime.mission_weapon import weapon_switch_ready
+        from agent.tests.test_mission_relocate import LCard
+
+        # 1) P1-1: PressPrompt._press honors the same after_combat explicit mission_interact bypass as prompt_usable
+        pc = LCard()
+        pc._controls['advance'] = {'key': 'f', 'ms': 80}
+        pc._mission['prompt'] = {'roi': 'prompt', 'control': 'advance', 'allow': ['talk'], 'semantic': True}
+        pc._mission['safety_gate'] = {'after_combat_ms': 10000, 'threat_ms': 2000, 'confirm': 2, 'stale_ms': 5000, 'unknown_rest_ms': 3000}
+        pr = Rig(pc)
+        pr.observe(100, combat=False, hp=180)
+        tp = pr.make_ctx().now_ns
+        pr.bb.set('safety_gate', {'combat_end_ns': tp - 2_000_000_000})  # inside 10s after_combat window!
+        pr.bb.set('objective', {'id': 'quest:4', 'text': 'Connect to the van.'})
+        pr.bb.set('objective_dist', {'stable_m': 5, 'stable_t_ns': tp})
+        pr.bb.set('text', {'prompt': {'text': 'Jack in', 't_ns': tp}})
+        def _pctx():
+            b = pr.make_ctx()
+            return TickContext(b.bb, b.snap, b.now_ns, b.actuator, b.emit, {**b.services, 'subgoal_monitor': object()})
+        self.assertTrue(prompt_usable(_pctx()))
+        pp = PressPrompt()
+        pp.start(_pctx())
+        pr.sent.clear()
+        self.assertIs(pp._press(_pctx(), 'jack in'), Status.RUNNING)
+        self.assertTrue(any(i.kind == 'tap' and i.key == 'f' for i in pr.sent))
+        # P2-3: pre-death objective_dist rejected & hp==0 rejected
+        pr.observe(100, combat=True, hp=150, reticle_state='cyan')
+        t_dead = pr.make_ctx().now_ns
+        pr.bb.set('death_seen_ns', t_dead)
+        pr.bb.set('objective_dist', {'stable_m': 5, 'stable_t_ns': t_dead - 500_000_000})
+        pr.bb.set('text', {'prompt': {'text': 'Jack in', 't_ns': t_dead}})
+        self.assertFalse(combat_prompt_usable(_pctx()))
+
+        # 2) P1-2: mid-breakaway objective change (running=True) is NOT lost before reset!
+        bc = LCard()
+        bc._mission['retreat'] = {
+            'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000,
+            'breakaway': {'near_m': 80, 'run_ms': 8000, 'close_m': 15, 'close_max': 3, 'hp_hits': 2, 'deaths': 1},
+        }
+        br = Rig(bc)
+        br.observe(100, combat=True, hp=180, route_visible=True, route_bearing=10.0)
+        ep = br.make_ctx().now_ns
+        br.bb.set('combat_since_ns', ep)
+        br.bb.set('objective', {'id': 'quest:2', 'text': 'Reach the van.'})
+        br.bb.set('combat_breakaway', {'episode': ep, 'done': True, 'running': True, 'n': 3, 'count': 1, 'close_count': 3,
+                                       'end_ns': ep, 'hits': (), 'chevron_ns': None, 'chevron_last_ns': None, 'close_strafes': 1, 'close_side': 'left'})
+        def _bctx():
+            b = br.make_ctx()
+            return TickContext(b.bb, b.snap, b.now_ns, b.actuator, b.emit, {**b.services, 'subgoal_monitor': object()})
+        ba_state(_bctx(), ep)  # seeds _breakaway_obj_key = quest:2
+        # Objective changes WHILE running=True -> must NOT consume transition yet
+        br.bb.set('objective', {'id': 'quest:4', 'text': 'Connect to the van.'})
+        self.assertEqual(ba_state(_bctx(), ep)['close_count'], 3)
+        self.assertEqual(br.bb.get('_breakaway_obj_key'), 'quest:2')
+        # Once running becomes False -> resets close_count to 0 cleanly!
+        br.bb.set('combat_breakaway', {**br.bb.get('combat_breakaway'), 'running': False})
+        self.assertEqual(ba_state(_bctx(), ep)['close_count'], 0)
+        self.assertEqual(br.bb.get('_breakaway_obj_key'), 'quest:4')
+
+        # 3) Combat-clear quest objective ('Deal with the enemies...') suppresses non-shooting breakaway!
+        br.bb.set('objective', {'id': 'quest:3', 'text': 'Deal with the enemies near the van.'})
+        br.bb.set('objective_dist', {'stable_m': 8, 'stable_t_ns': br.make_ctx().now_ns})
+        br.advance(5000)
+        br.observe(0, combat=True, hp=160, route_visible=True, route_bearing=5.0)
+        br.bb.set('objective_dist', {'stable_m': 8, 'stable_t_ns': br.make_ctx().now_ns})
+        self.assertFalse(breakaway_ready(_bctx()))
+        # Switching to 'Connect to the van.' allows close approach again!
+        br.bb.set('objective', {'id': 'quest:4', 'text': 'Connect to the van.'})
+        self.assertTrue(breakaway_ready(_bctx()))
+
+        # 4) P1-3: _follow turns toward 40 deg AffordanceMap doorway even with multi-branch route & >35 deg JUMP_DEG
+        ba = CombatBreakaway()
+        ba.start(_bctx())
+        br.observe(100, combat=True, hp=160, route_visible=True, route_bearing=0.0, route_branches=(0.0, -90.0))
+        ba._follow(_bctx())  # seeds RouteSteer._set with multi-branch (0.0, -90.0)
+        br.observe(100, combat=True, hp=160, route_visible=True, route_bearing=0.0, route_branches=(0.0, -90.0))
+        pr_aff = np.zeros((16, 4), dtype=np.float32)
+        pr_aff[4:12, 2] = 0.90   # wide center blocker
+        pr_aff[15, 0] = 0.95     # clear doorway at +37.5 deg (> JUMP_DEG=35!)
+        br.bb.set('affordance', summarize_affordance(pr_aff, t_ns=br.make_ctx().now_ns, hfov_deg=80.0))
+        br.sent.clear()
+        ba._follow(_bctx())
+        self.assertTrue(any(i.kind == 'move' and i.dx > 0 for i in br.sent))
+
+        # 5) P2-1: 15s empty-ammo retry does NOT switch off a non-empty slot during 1-frame pre-confirm window
+        wc = FakeCard()
+        wc._mission['weapon'] = {'switch': {'keys': ['1', '2', '3'], 'wait_ms': 1500, 'tap_ms': 80}}
+        wr = Rig(wc)
+        wr.observe(100, combat=True, hp=150, ammo_mag=0, ammo_reserve=0)
+        wep = wr.make_ctx().now_ns
+        wr.bb.set('combat_since_ns', wep)
+        wr.bb.set('ammo_empty', True)
+        wr.bb.set('combat_weapon', {'episode': wep, 'slot': '2', 'tries': 3, 'last_ns': wep})
+        wr.observe(16000, combat=True, hp=150, ammo_mag=12, ammo_reserve=40)  # non-empty 1-frame read!
+        wb = wr.make_ctx()
+        self.assertFalse(weapon_switch_ready(TickContext(wb.bb, wb.snap, wb.now_ns, wb.actuator, wb.emit, {**wb.services, 'subgoal_monitor': object()})))
 
 
 if __name__ == '__main__':

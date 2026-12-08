@@ -204,7 +204,11 @@ def _empty_switch_ready(ctx, spec: dict, episode: int) -> bool:
         # (leaving a no-HUD melee slot) or ammo was later picked up, allow slow 15s re-checks.
         if not _subgoal_mode(ctx) or state['tries'] >= n_keys + EMPTY_EXTRA_RETRIES:
             return False
-        return _finite(last) and (ctx.now_ns - last) / 1e6 >= EMPTY_RETRY_GAP_MS and _fresh_pair(ctx) is not None
+        if not (_finite(last) and (ctx.now_ns - last) / 1e6 >= EMPTY_RETRY_GAP_MS):
+            return False
+        pair = _fresh_pair(ctx)
+        # P2-1 fix: do NOT switch off a newly reloaded/non-empty slot during the 1-frame pre-confirm window
+        return pair is not None and not (_both_int(pair) and (pair[0] > 0 or pair[1] > 0))
     if not _finite(last):
         pair = _fresh_pair(ctx)
         return pair is not None and _both_int(pair) and pair[0] == 0 and pair[1] == 0
@@ -385,18 +389,20 @@ def reload_ready(ctx) -> bool:
             slot_src = mstate if (mstate.get('last_ns') or -1) > (wstate.get('last_ns') or -1) else wstate
         slot = str(slot_src.get('slot', '1'))
         ep = _episode(ctx)
+        snap = ctx.snap if isinstance(ctx.snap, dict) else {}
+        dead_ns = snap.get('death_seen_ns')
         peaks_box = ctx.bb.get('weapon_mag_peaks')
-        # v5.16: Preserve magazine peak across combat_end (ep -> None) so post-combat reloads actually fire!
-        if isinstance(peaks_box, dict):
+        # v5.16/v5.20: Preserve magazine peak across combat_end (ep -> None), reset on death/respawn (P2-2)
+        if isinstance(peaks_box, dict) and peaks_box.get('_dead') == dead_ns:
             prev_ep = peaks_box.get('_ep')
             if ep is not None and prev_ep is not None and prev_ep != ep and not use_sg:
-                peaks: dict[str, Any] = {'_ep': ep}
+                peaks: dict[str, Any] = {'_ep': ep, '_dead': dead_ns}
             else:
                 peaks = dict(peaks_box)
                 if ep is not None:
                     peaks['_ep'] = ep
         else:
-            peaks = {'_ep': ep}
+            peaks = {'_ep': ep, '_dead': dead_ns}
         prev_peak = int(peaks.get(slot, 0) or 0)
         cur_mag = int(conf['mag'])
         if cur_mag > prev_peak and cur_mag <= 200:
@@ -405,9 +411,13 @@ def reload_ready(ctx) -> bool:
             prev_peak = cur_mag
         if prev_peak >= 4:
             in_combat = signals.get('combat') is True
-            snap = ctx.snap if isinstance(ctx.snap, dict) else {}
-            at_cover = (snap.get('at_cover') is True) or (ctx.bb.get('at_cover') is True)
-            front_blk = (snap.get('front_blocked') is True) or (ctx.bb.get('front_blocked') is True)
+            if use_sg:
+                from agent.perception.depth import cover_cues, depth_cues
+                at_cover = cover_cues(snap, ctx.now_ns).get('at_cover') is True
+                front_blk = depth_cues(snap, ctx.now_ns).get('front_blocked') is True
+            else:
+                at_cover = (snap.get('at_cover') is True) or (ctx.bb.get('at_cover') is True)
+                front_blk = (snap.get('front_blocked') is True) or (ctx.bb.get('front_blocked') is True)
             last_fire = ctx.bb.get('combat_fire_ns')
             idle_ok = (not _finite(last_fire)) or ((ctx.now_ns - float(last_fire)) / 1e6 >= spec['tactical_idle_ms'])
             ret = signals.get('reticle_state')
