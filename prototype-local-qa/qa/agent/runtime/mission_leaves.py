@@ -27,6 +27,7 @@ prompt_block이 이유를 내는 동안(전투·전투 직후·적 표시·차�
 """
 from __future__ import annotations
 
+import math
 import re
 from typing import Any, Optional
 
@@ -527,7 +528,7 @@ class PressPrompt:
             return self._block(ctx)
         return self._press(ctx, self._text, entry_t_ns=entry['t_ns'])
 
-    def _press(self, ctx, norm: str, *, entry_t_ns: Optional[int] = None) -> Status:
+    def _press(self, ctx, norm: str, *, entry_t_ns: Optional[int | float] = None) -> Status:
         # In semantic mode, ONLY dialogue prompts trigger TalkHold's 10s stand-still confirmation;
         # world interacts (Open / Jack In / Pick Up / Elevator) execute without 10s freezes or 60-300s bans.
         is_talk = True
@@ -541,8 +542,8 @@ class PressPrompt:
         self._pressed = True
         if isinstance(entry_t_ns, int) and not isinstance(entry_t_ns, bool):
             self._last_consumed_t_ns = max(self._last_consumed_t_ns, entry_t_ns)
-        elif isinstance(entry_t_ns, float) and entry_t_ns == entry_t_ns and abs(entry_t_ns) != float('inf'):
-            self._last_consumed_t_ns = max(self._last_consumed_t_ns, int(entry_t_ns))
+        elif isinstance(entry_t_ns, float) and math.isfinite(entry_t_ns):
+            self._last_consumed_t_ns = max(self._last_consumed_t_ns, int(math.ceil(entry_t_ns)))
         self._text = norm
         self._tries += 1
         self._tapped_ns = ctx.now_ns

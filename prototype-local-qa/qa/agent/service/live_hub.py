@@ -459,7 +459,12 @@ class LiveHubController:
         if extra_args:
             args.extend(str(a) for a in extra_args if str(a).strip())
 
-        popen_kwargs: dict[str, Any] = {'cwd': str(exe_path.parent)}
+        popen_kwargs: dict[str, Any] = {
+            'cwd': str(exe_path.parent),
+            'stdin': subprocess.DEVNULL,
+            'stdout': subprocess.DEVNULL,
+            'stderr': subprocess.DEVNULL,
+        }
         if os.name == 'nt':
             popen_kwargs['creationflags'] = (
                 getattr(subprocess, 'DETACHED_PROCESS', 0x00000008)

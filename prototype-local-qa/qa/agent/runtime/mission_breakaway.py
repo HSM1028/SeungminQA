@@ -352,8 +352,10 @@ def _why(ctx, state: dict, cfg: dict) -> Optional[str]:
         and _finite(fire_ns)
         and 0 <= (ctx.now_ns - float(fire_ns)) / 1e6 <= 1000.0
     )
+    if use_sg and actively_hitting:
+        return None  # v5.34: never interrupt an active red-reticle burst via close or death/hp fall-through
     bearing = _route_bearing(sigs)
-    if (not clear_latched and not (use_sg and actively_hitting)
+    if (not clear_latched
             and _within_close(_near_dist(ctx, cfg), cfg) and bearing is not None
             and abs(bearing) <= cfg['close_deg']
             and state['close_count'] < cfg['close_max'] and since_ms >= cfg['close_gap_ms']):

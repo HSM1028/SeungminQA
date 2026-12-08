@@ -380,15 +380,16 @@ def _find_hpbar(image_rgb: np.ndarray, params: EnemyParams) -> Optional[tuple[fl
     f = (w_img / 2.0) / math.tan(math.radians(params.hfov_deg) / 2.0)
     aim_dy = 16.0 * scale
     best: Optional[tuple[float, float, float]] = None
-    crop_w = rx1 - rx0
+    def _is_hpbar_red(patch: np.ndarray) -> bool:
+        return patch.size > 0 and bool(
+            np.any(cv2.inRange(patch, _HPBAR_LO1, _HPBAR_HI1) | cv2.inRange(patch, _HPBAR_LO2, _HPBAR_HI2))
+        )
+
     for i in range(1, n):
         sx = int(stats[i, cv2.CC_STAT_LEFT])
+        sy = int(stats[i, cv2.CC_STAT_TOP])
         w = int(stats[i, cv2.CC_STAT_WIDTH])
         h = int(stats[i, cv2.CC_STAT_HEIGHT])
-        # v5.33: Skip bars clipped by horizontal search-ROI boundary (prevents wide HUD borders from
-        # being sliced into synthetic HP-bar widths).
-        if sx == 0 or sx + w >= crop_w:
-            continue
         if not (w_lo <= w <= w_hi and h_lo <= h <= h_hi):
             continue
         if w / h < 2.6:
@@ -397,7 +398,17 @@ def _find_hpbar(image_rgb: np.ndarray, params: EnemyParams) -> Optional[tuple[fl
         if area / (w * h) < 0.55:
             continue
         x = sx + rx0
-        y = int(stats[i, cv2.CC_STAT_TOP]) + ry0
+        y = sy + ry0
+        # v5.34: Reject components clipped by ROI borders OR internal exclude rectangles by checking
+        # 1px cardinal continuity in unmasked full_hsv (unclipped bars have zero red continuation because
+        # connectedComponents already merged contiguous red inside mask; genuine bars adjacent to edges survive).
+        if (
+            (x > 0 and _is_hpbar_red(full_hsv[y:y + h, x - 1:x]))
+            or (x + w < w_img and _is_hpbar_red(full_hsv[y:y + h, x + w:x + w + 1]))
+            or (y > 0 and _is_hpbar_red(full_hsv[y - 1:y, x:x + w]))
+            or (y + h < h_img and _is_hpbar_red(full_hsv[y + h:y + h + 1, x:x + w]))
+        ):
+            continue
         gx0, gy0 = max(0, x - pad), max(0, y - pad)
         gx1, gy1 = min(w_img, x + w + pad), min(h_img, y + h + pad)
         n_ring = (gx1 - gx0) * (gy1 - gy0) - w * h

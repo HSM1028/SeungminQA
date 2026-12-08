@@ -3512,6 +3512,7 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         eng = EngageEnemy()
         eng.start(ectx)
         eng._head_peek_tried = True
+        eng._head_peek_active = True
         eb.actuator.sent.clear()
         self.assertTrue(eng._judge(ectx, eb.snap['obs'].signals))
         moves = [i for i in eb.actuator.sent if i.kind == 'move']
@@ -3675,6 +3676,54 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         pl.start(TickContext(h_p.bb, snap_retry, retry_t + 3_000, h_p.act, c0.emit, h_p.services))
         pl.tick(TickContext(h_p.bb, snap_retry, retry_t + 4_000, h_p.act, c0.emit, h_p.services))
         self.assertEqual(len([k for k in h_p.act.kinds() if k == ('tap', 'f')]), taps_before)
+
+        # 9) v5.34 reviewer P2 hardening checks:
+        # 9a) _find_hpbar 1px full_hsv continuity rejects exclude-clipped & vertical-ROI-clipped wide bars,
+        #     while preserving genuine isolated bars starting right at rx0=128
+        img_ex_clip = np.zeros((720, 1280, 3), dtype=np.uint8)
+        img_ex_clip[252:255, 79:248] = (235, 30, 30)  # spans across holocall exclude edge x=224 -> 24px stub
+        self.assertIsNone(_find_hpbar(img_ex_clip, cp_ep))
+        img_v_clip = np.zeros((720, 1280, 3), dtype=np.uint8)
+        img_v_clip[82:89, 500:514] = (235, 30, 30)  # straddles ry0=86 (7px tall block clipped to 3px)
+        self.assertIsNone(_find_hpbar(img_v_clip, cp_ep))
+        img_touch_rx0 = np.zeros((720, 1280, 3), dtype=np.uint8)
+        img_touch_rx0[400:403, 128:152] = (240, 20, 20)  # genuine 24x3 isolated bar flush with rx0=128
+        self.assertIsNotNone(_find_hpbar(img_touch_rx0, bare_ep))
+        # 9b) _head_peek_active clears on large target switch so new target tracks pitch normally
+        er.advance(120)
+        er.observe(202, combat=True, hp=180, enemy_seen=True, enemy_yaw=14.0, enemy_pitch=2.1, reticle_state='cyan')
+        eb3 = er.make_ctx()
+        ectx3 = TickContext(eb3.bb, eb3.snap, eb3.now_ns, eb3.actuator, eb3.emit, {**eb3.services, 'subgoal_monitor': object()})
+        eb3.actuator.sent.clear()
+        self.assertTrue(eng._judge(ectx3, eb3.snap['obs'].signals))
+        self.assertFalse(eng._head_peek_active)
+        self.assertTrue(any(m.dy > 0 for m in eb3.actuator.sent if m.kind == 'move'))
+        # 9c) actively_hitting returns None early without falling through to 'death' breakaway
+        bb_ctx.bb.set('breakaway', {'active': False, 'deaths': 1, 'objective': 'Find', 'objective_deaths': 1})
+        br.observe(302, combat=True, hp=50, reticle_state='red', route_visible=True, route_bearing=5.0)
+        bb_low = br.make_ctx()
+        bb_low.snap['objective_dist'] = {'stable_m': 10, 'stable_t_ns': int(bb_low.now_ns)}
+        bb_low.bb.set('combat_since_ns', bb_low.now_ns - 20_000_000_000)
+        bb_low.bb.set('combat_fire_ns', bb_low.now_ns - 150_000_000)
+        bb_low.bb.set('breakaway', {'active': False, 'deaths': 1, 'objective': 'Find', 'objective_deaths': 1})
+        bctx_low = TickContext(bb_low.bb, bb_low.snap, bb_low.now_ns, bb_low.actuator, bb_low.emit,
+                               {**bb_low.services, 'subgoal_monitor': object()})
+        self.assertIsNone(_ba_why(bctx_low, _ba_state(bctx_low, bb_low.bb.get('combat_since_ns')), _ba_cfg(bctx_low)))
+        # 9d) PressPrompt math.ceil prevents double-tap on positive fractional float timestamps
+        h_pf = Harness()
+        h_pf.services['subgoal_monitor'] = object()
+        h_pf.put_text('Press F to open', 1)
+        cf0 = h_pf.ctx(2)
+        snap_f = dict(cf0.snap)
+        snap_f['text'] = {'prompt': {'text': 'Press F to open', 't_ns': 10_000_000.5}}
+        pl_f = PressPrompt()
+        pl_f.start(TickContext(h_pf.bb, snap_f, 10_001_000, h_pf.act, cf0.emit, h_pf.services))
+        pl_f.tick(TickContext(h_pf.bb, snap_f, 10_001_000, h_pf.act, cf0.emit, h_pf.services))
+        self.assertEqual(pl_f._last_consumed_t_ns, 10_000_001)
+        pl_f.halt(TickContext(h_pf.bb, snap_f, 10_002_000, h_pf.act, cf0.emit, h_pf.services))
+        pl_f.start(TickContext(h_pf.bb, snap_f, 10_003_000, h_pf.act, cf0.emit, h_pf.services))
+        pl_f.tick(TickContext(h_pf.bb, snap_f, 10_004_000, h_pf.act, cf0.emit, h_pf.services))
+        self.assertEqual(len([k for k in h_pf.act.kinds() if k == ('tap', 'f')]), 1)
 
 
 if __name__ == '__main__':
