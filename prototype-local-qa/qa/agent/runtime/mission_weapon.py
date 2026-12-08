@@ -231,7 +231,9 @@ def _saved_empty_melee_slot(ctx, episode: int, keys: list[str]) -> Optional[str]
     return None
 
 
-def _holding_remembered_melee(ctx, episode: int, slot: str, signals: Any, pair: Optional[tuple]) -> bool:
+def _holding_remembered_melee(
+    ctx, episode: int, slot: str, signals: Any, pair: Optional[tuple], *, require_confirmed: bool = False,
+) -> bool:
     """True when slot was already observed as melee this episode and current frame is NOT confirmed empty ranged.
 
     Blocks 1-frame heal/dodge/stagger flickers (weapon_drawn!=True, weapon_class=None/'unknown', partial OCR)
@@ -245,7 +247,9 @@ def _holding_remembered_melee(ctx, episode: int, slot: str, signals: Any, pair: 
     wcls = _norm_weapon_class(signals.get('weapon_class') if isinstance(signals, Mapping) else None)
     if wcls is not None and wcls not in NON_RANGED_CLASSES and wcls != 'unknown':
         return False  # Confirmed ranged weapon icon visible
-    return prev.get('confirmed') is True or (pair is not None and pair[0] is None and pair[1] is None)
+    if prev.get('confirmed') is True:
+        return True
+    return (not require_confirmed) and pair is not None and pair[0] is None and pair[1] is None
 
 
 def _empty_switch_ready(ctx, spec: dict, episode: int) -> bool:
@@ -269,7 +273,7 @@ def _empty_switch_ready(ctx, spec: dict, episode: int) -> bool:
         if _is_melee_slot(sigs, pair):
             _remember_empty_melee(ctx, episode, state['slot'], True)
             return False
-        if _holding_remembered_melee(ctx, episode, state['slot'], sigs, pair):
+        if _holding_remembered_melee(ctx, episode, state['slot'], sigs, pair, require_confirmed=True):
             return False
         # P2-1 fix: do NOT switch off a newly reloaded/non-empty slot during the 1-frame pre-confirm window
         return not (_both_int(pair) and (pair[0] > 0 or pair[1] > 0))

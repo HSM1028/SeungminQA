@@ -2127,9 +2127,17 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         total_dy = sum(i.dy for i in pr.sent if i.kind == 'move')
         self.assertEqual(total_dy, -60)  # NOT -460 sky-fling!
         self.assertFalse(pitch_restore_pending(_sg(pr)))
-        # Opposite cancel case (pending=-60, raw_cp=+460 -> clamped left=0) clears cleanly without spinning
+        # Opposite cancel case (pending=-60, raw_cp=+460 -> raw_total=+400 -> clamped to +60, sends -60)
         pr.bb.set('combat_engage', {'pitch_pending_units': -60, 'combat_pitch_units': 460})
+        pr.sent.clear()
         self.assertIs(restore_pitch(_sg(pr)), Status.SUCCESS)
+        self.assertEqual(sum(i.dy for i in pr.sent if i.kind == 'move'), -60)
+        self.assertFalse(pitch_restore_pending(_sg(pr)))
+        # P1 path: EngageEnemy._finish moved carried_combat (+460) into pitch_pending_units on combat_off
+        pr.bb.set('combat_engage', {'pitch_pending_units': 460, 'combat_pitch_units': 0})
+        pr.sent.clear()
+        self.assertIs(restore_pitch(_sg(pr)), Status.SUCCESS)
+        self.assertEqual(sum(i.dy for i in pr.sent if i.kind == 'move'), -60)
         self.assertFalse(pitch_restore_pending(_sg(pr)))
         # Legacy mode preserves exact raw_cp undo
         pr.bb.set('combat_engage', {'pitch_pending_units': 0, 'combat_pitch_units': 200})

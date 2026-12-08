@@ -507,7 +507,7 @@ def _at_cover(ctx, cfg: dict, target: Optional[tuple[float, float]], running: bo
     표적이 안 보이는 프레임은 청록만으로는 막지 않는다(조준선 밖 표적과 같다). FINE 밖이거나 지금 모름이면 가드가 열려 잎이 미세 조준을 하거나 기다린다.
     running(도는 교전 붙들기, U8c)이고 survive.cyan_streak가 1보다 크면 FINE 안 청록 한 관측으로는 닫지 않는다(잎의 _judge가 세어 끝낸다)."""
     if _melee_fallback_active(ctx):
-        return _relocating(ctx)
+        return _relocating(ctx) or _cyan_ended_recently(ctx, cfg)
     if not _cyan_blocked(ctx, cfg):
         return False
     fine = _fine_deg(cfg)
@@ -687,10 +687,10 @@ def restore_pitch(ctx) -> Status:
     raw_cp = _combat_pitch(ctx) if out_of_combat else 0
     svcs = getattr(ctx, 'services', None)
     use_sg = isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
-    cp = max(-RESTORE_DOWN_MAX_UNITS, min(RESTORE_UP_MAX_UNITS, raw_cp)) if (use_sg and out_of_combat and raw_cp != 0) else raw_cp
-    left = _pending(ctx) + cp
+    raw_total = _pending(ctx) + raw_cp
+    left = max(-RESTORE_DOWN_MAX_UNITS, min(RESTORE_UP_MAX_UNITS, raw_total)) if (use_sg and out_of_combat and raw_total != 0) else raw_total
     if left == 0:
-        if use_sg and out_of_combat and raw_cp != 0:
+        if use_sg and out_of_combat and raw_total != 0:
             _set_pending(ctx, 0, clear_combat=True)
             return SUCCESS
         return FAILURE
@@ -1464,6 +1464,10 @@ class EngageEnemy:
     def _undo_pitch(self, ctx) -> int:
         """누적한 세로 회전을 되돌리고 못 되돌린 남은 단위를 돌려준다. 게임 화면이 아니거나 프레임이 낡았거나 입력 거절 쉼이면 보내지 않는다."""
         left = self._pitch_units
+        svcs = getattr(ctx, 'services', None)
+        use_sg = isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
+        if use_sg and self._cfg and self._cfg.get('keep_pitch_in_combat') and _signals(ctx).get('combat') is not True and left != 0:
+            left = max(-RESTORE_DOWN_MAX_UNITS, min(RESTORE_UP_MAX_UNITS, left))
         if left == 0 or not _can_steer(ctx) or _input_rest(ctx):
             return left
         while left != 0:
