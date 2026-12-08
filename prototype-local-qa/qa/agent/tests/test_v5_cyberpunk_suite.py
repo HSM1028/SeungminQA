@@ -1581,6 +1581,93 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         switch_weapon(wctx_sg)
         self.assertTrue(any(i.kind == 'tap' and i.key == '1' for i in wr.sent))
 
+    def test_v519_combat_prompt_reload_kite_and_objective_reset(self) -> None:
+        from agent.runtime.mission_breakaway import _state as ba_state
+        from agent.runtime.mission_leaves import combat_prompt_usable, tap_combat_prompt
+        from agent.runtime.mission_trees import mission_library
+        from agent.tests.test_mission_relocate import LCard
+
+        # 1) Explicit mission_interact OCR ('Jack in') allowed in lingering combat at <=20m; loot/ride/red blocked
+        pc = LCard()
+        pc._controls['advance'] = {'key': 'f', 'ms': 80}
+        pc._mission['prompt'] = {'roi': 'prompt', 'control': 'advance', 'allow': ['talk'], 'semantic': True}
+        pr = Rig(pc)
+        pr.observe(100, combat=True, hp=150, reticle_state='cyan')
+        tp = pr.make_ctx().now_ns
+        pr.bb.set('objective', {'id': 'quest:4', 'text': 'Connect to the van.'})
+        pr.bb.set('objective_dist', {'stable_m': 8, 'stable_t_ns': tp})
+        pr.bb.set('text', {'prompt': {'text': 'Jack in', 't_ns': tp}})
+        def _pctx():
+            b = pr.make_ctx()
+            return TickContext(b.bb, b.snap, b.now_ns, b.actuator, b.emit, {**b.services, 'subgoal_monitor': object()})
+        self.assertFalse(combat_prompt_usable(pr.make_ctx()))  # legacy False
+        self.assertTrue(combat_prompt_usable(_pctx()))
+        pr.sent.clear()
+        self.assertIs(tap_combat_prompt(_pctx()), Status.FAILURE)  # non-blocking side-tap
+        self.assertTrue(any(i.kind == 'tap' and i.key == 'f' for i in pr.sent))
+        self.assertIsNone(validate_event(make_event(1, 'bt', 'prompt_pressed', 't', {'text': 'jack in', 'tries': 1, 'in_combat': True})))
+        self.assertFalse(combat_prompt_usable(_pctx()))  # 3500ms cooldown active
+        pr.advance(4000)
+        tp2 = pr.make_ctx().now_ns
+        pr.bb.set('objective_dist', {'stable_m': 8, 'stable_t_ns': tp2})
+        # Loot and vehicle_trap MUST stay blocked during combat
+        pr.bb.set('text', {'prompt': {'text': 'Loot Pistol', 't_ns': tp2}})
+        self.assertFalse(combat_prompt_usable(_pctx()))
+        pr.bb.set('text', {'prompt': {'text': 'Ride motorcycle', 't_ns': tp2}})
+        self.assertFalse(combat_prompt_usable(_pctx()))
+        # Red reticle pauses [F] so active fire bursts win
+        pr.observe(100, combat=True, hp=150, reticle_state='red')
+        pr.bb.set('text', {'prompt': {'text': 'Connect personal link', 't_ns': pr.make_ctx().now_ns}})
+        self.assertFalse(combat_prompt_usable(_pctx()))
+        # Tree wiring includes mission_combat_prompt only when subgoal=True
+        cp_path = Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json'
+        self.assertIn('mission_combat_prompt', json.dumps(mission_library(GameCard.load(cp_path), subgoal=True)))
+        self.assertNotIn('mission_combat_prompt', json.dumps(mission_library(GameCard.load(cp_path), subgoal=False)))
+
+        # 2) Breakaway close_count resets when confirmed objective advances mid-combat (keeping exact schema!)
+        bc = LCard()
+        bc._mission['retreat'] = {
+            'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000,
+            'breakaway': {'near_m': 80, 'run_ms': 8000, 'close_m': 15, 'close_max': 3},
+        }
+        br = Rig(bc)
+        br.observe(100, combat=True, hp=150)
+        ep = br.make_ctx().now_ns
+        br.bb.set('combat_since_ns', ep)
+        br.bb.set('combat_breakaway', {'episode': ep, 'done': True, 'running': False, 'n': 3, 'count': 1, 'close_count': 3,
+                                       'end_ns': ep, 'hits': (), 'chevron_ns': None, 'chevron_last_ns': None, 'close_strafes': 2, 'close_side': 'left'})
+        br.bb.set('objective', {'id': 'quest:3', 'text': 'Deal with the enemies near the van.'})
+        def _bctx():
+            b = br.make_ctx()
+            return TickContext(b.bb, b.snap, b.now_ns, b.actuator, b.emit, {**b.services, 'subgoal_monitor': object()})
+        self.assertEqual(ba_state(_bctx(), ep)['close_count'], 3)
+        br.bb.set('objective', {'id': 'quest:4', 'text': 'Connect to the van.'})
+        st_new = ba_state(_bctx(), ep)
+        self.assertEqual(st_new['close_count'], 0)
+        self.assertNotIn('obj_key', st_new)  # legacy schema preserved
+
+        # 3) Reloading / empty-mag combat_kite widens backpedal to 5.5m (4.5m -> 's' when ammo_mag==0, 'a'/'d' when full!)
+        kc = LCard()
+        kc._controls['back'] = {'key': 's'}
+        kr = Rig(kc)
+        kr.observe(100, combat=True, enemy_seen=True, enemy_yaw=0.5, enemy_pitch=0.0, hp=160, ammo_mag=18)
+        def _kctx():
+            b = kr.make_ctx()
+            return TickContext(b.bb, b.snap, b.now_ns, b.actuator, b.emit, {**b.services, 'subgoal_monitor': object()})
+        kr.bb.set('view', {'t_ns': kr.make_ctx().now_ns})
+        kr.bb.set('threat_dist_band', 'mid')
+        kr.bb.set('threat_dist_m', 4.5)
+        eng = EngageEnemy()
+        eng.start(_kctx())
+        kr.sent.clear()
+        eng.tick(_kctx())
+        self.assertTrue(any(i.kind == 'hold' and i.key in ('a', 'd') and i.tag == 'combat_kite' for i in kr.sent))
+        kr.observe(100, combat=True, enemy_seen=True, enemy_yaw=0.5, enemy_pitch=0.0, hp=160, ammo_mag=0)
+        kr.bb.set('view', {'t_ns': kr.make_ctx().now_ns})
+        kr.sent.clear()
+        eng.tick(_kctx())
+        self.assertTrue(any(i.kind == 'hold' and i.key == 's' and i.tag == 'combat_kite' for i in kr.sent))
+
 
 if __name__ == '__main__':
     unittest.main()

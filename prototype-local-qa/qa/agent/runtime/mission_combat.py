@@ -975,14 +975,25 @@ class EngageEnemy:
         band = tc.get('threat_dist_band')
         dist_m = tc.get('threat_dist_m')
         has_dist = _finite(dist_m)
-        point_blank = (float(dist_m) <= 3.0) if has_dist else (band == 'near')
+        hp_f = signals.get('hp_frac')
+        if not _finite(hp_f):
+            hp_raw = signals.get('hp')
+            hfn = getattr(ctx.services.get('card'), 'hp_number', None)
+            hspec = hfn() if callable(hfn) else None
+            mhp = hspec.get('max_hp') if isinstance(hspec, Mapping) else None
+            hp_f = (float(hp_raw) / float(mhp)) if (_finite(hp_raw) and _finite(mhp) and float(mhp) > 0) else None
+        reloading_now = _ammo_reloading(ctx) or (isinstance(signals.get('ammo_mag'), int) and not isinstance(signals.get('ammo_mag'), bool) and signals.get('ammo_mag') == 0)
+        low_hp_now = _finite(hp_f) and float(hp_f) <= 0.35
+        back_range_m = 5.5 if (reloading_now or low_hp_now) else 3.0
+        back_cap_ms = 1300.0 if (reloading_now or low_hp_now) else 900.0
+        point_blank = (float(dist_m) <= back_range_m) if has_dist else (band == 'near')
         side_escape_ok = (_finite(sl) and float(sl) >= 0.55) or (_finite(sr) and float(sr) >= 0.55)
         use_back = point_blank and (ctx.now_ns >= self._kite_back_cd_until_ns or not side_escape_ok)
         if use_back:
             if self._kite_back_last_ns is not None and ctx.now_ns >= self._kite_back_last_ns:
                 self._kite_back_ms += min((ctx.now_ns - self._kite_back_last_ns) / 1e6, 250.0)
             self._kite_back_last_ns = ctx.now_ns
-            if self._kite_back_ms >= 900.0 and side_escape_ok:
+            if self._kite_back_ms >= back_cap_ms and side_escape_ok:
                 self._kite_back_ms = 0.0
                 self._kite_back_last_ns = None
                 self._kite_back_cd_until_ns = ctx.now_ns + 700_000_000

@@ -206,6 +206,53 @@ def _usable_text(ctx, cfg: dict, entry: Optional[dict]) -> Optional[str]:
 
 # ---------------------------------------------------------------- 조건
 
+COMBAT_INTERACT_TERMS = frozenset({
+    'jack in', 'connect', 'plug in', 'breach', 'hack', 'override', 'access',
+    'open', 'activate', 'unlock', 'call', 'elevator', 'install', 'upload',
+    'download', 'detach', 'deposit', 'place',
+})
+COMBAT_PROMPT_GAP_MS = 3500.0
+COMBAT_PROMPT_MAX_TRIES = 4
+COMBAT_PROMPT_MAX_DIST_M = 20
+
+
+def _subgoal_prompt_mode(ctx) -> bool:
+    svcs = getattr(ctx, 'services', None)
+    return isinstance(svcs, dict) and svcs.get('subgoal_monitor') is not None
+
+
+def _near_objective_for_prompt(ctx, max_m: int = COMBAT_PROMPT_MAX_DIST_M) -> bool:
+    dist = ctx.snap.get('objective_dist') if isinstance(ctx.snap, dict) else None
+    if not isinstance(dist, dict):
+        return False
+    m = dist.get('stable_m')
+    t_ns = dist.get('stable_t_ns')
+    if not isinstance(m, int) or isinstance(m, bool) or m > max_m:
+        return False
+    if isinstance(t_ns, (int, float)) and not isinstance(t_ns, bool):
+        return 0.0 <= (ctx.now_ns - float(t_ns)) / 1e6 <= 30_000.0
+    return True
+
+
+def _explicit_mission_interact(ctx, cfg: dict) -> Optional[str]:
+    """Return normalized OCR prompt text ONLY for an explicit high-priority mission_interact verb
+    (never loot, dialogue, vehicle_trap, locked, or textless cue)."""
+    if cfg.get('semantic') is not True:
+        return None
+    entry = _prompt_entry(ctx, cfg)
+    norm = _usable_text(ctx, cfg, entry)
+    if norm is None or entry is None:
+        return None
+    from agent.perception.prompt_classifier import classify_prompt
+    obj = ctx.snap.get('objective') if isinstance(ctx.snap, dict) else None
+    qtext = str(obj.get('text') or '') if isinstance(obj, dict) else ''
+    verdict = classify_prompt(str(entry.get('text', '')), quest_text=qtext,
+                              extra_allow=cfg.get('allow') or (), extra_deny=cfg.get('deny') or ())
+    if verdict.category != 'mission_interact' or verdict.matched_term not in COMBAT_INTERACT_TERMS:
+        return None
+    return norm
+
+
 def prompt_usable(ctx) -> bool:
     """눌러도 되는 안내가 지금 신선하게 보인다. gameplay이고 전투 중이 아니어야 한다."""
     cfg = _section(ctx, 'prompt')
@@ -214,9 +261,70 @@ def prompt_usable(ctx) -> bool:
     if resolve(ctx.snap, 'belief.state_class') != 'gameplay':
         return False
     signals = getattr(ctx.snap.get('obs'), 'signals', None) or {}
-    if signals.get('combat') or prompt_block(ctx) is not None:
+    if signals.get('combat'):
+        return False
+    blk = prompt_block(ctx)
+    if blk is not None:
+        # v5.19 (subgoal mode): do not stall 10s after combat clears when standing right at an explicit mission device
+        if (blk == 'after_combat' and _subgoal_prompt_mode(ctx)
+                and signals.get('in_vehicle') is not True and _near_objective_for_prompt(ctx)):
+            return _explicit_mission_interact(ctx, cfg) is not None
         return False
     return _usable_text(ctx, cfg, _prompt_entry(ctx, cfg)) is not None
+
+
+def combat_prompt_usable(ctx) -> bool:
+    """v5.19 (subgoal mode): allow instant [F] tap on explicit objective-device OCR prompts
+    (e.g. 'Jack in', 'Connect', 'Open') during lingering distant combat when near the objective."""
+    if not _subgoal_prompt_mode(ctx):
+        return False
+    cfg = _section(ctx, 'prompt')
+    if cfg is None or resolve(ctx.snap, 'belief.state_class') != 'gameplay':
+        return False
+    bb = getattr(ctx, 'bb', None)
+    bel = bb.get('belief') if bb is not None else None
+    if bel is not None and getattr(bel, 'state_class', None) != 'gameplay':
+        return False
+    signals = getattr(ctx.snap.get('obs'), 'signals', None) or {}
+    if signals.get('combat') is not True or signals.get('in_vehicle') is True:
+        return False
+    if signals.get('reticle_state') == 'red' or prompt_block(ctx) == 'in_vehicle':
+        return False
+    if not _near_objective_for_prompt(ctx):
+        return False
+    norm = _explicit_mission_interact(ctx, cfg)
+    if norm is None:
+        return False
+    st = bb.get('_combat_prompt') if bb is not None else None
+    obj = ctx.snap.get('objective') if isinstance(ctx.snap, dict) else None
+    okey = (obj.get('id') or obj.get('text')) if isinstance(obj, dict) else None
+    if isinstance(st, dict) and st.get('obj') == okey and st.get('text') == norm:
+        if int(st.get('tries', 0)) >= COMBAT_PROMPT_MAX_TRIES:
+            return False
+        last_ns = st.get('last_ns')
+        if isinstance(last_ns, (int, float)) and (ctx.now_ns - float(last_ns)) / 1e6 < COMBAT_PROMPT_GAP_MS:
+            return False
+    return True
+
+
+def tap_combat_prompt(ctx) -> Status:
+    """Non-blocking instant side-tap for verified in-combat mission_interact OCR prompt (always returns FAILURE)."""
+    if not combat_prompt_usable(ctx):
+        return FAILURE
+    cfg = _section(ctx, 'prompt')
+    name = cfg.get('control')
+    key = _control_key(ctx, name)
+    norm = _explicit_mission_interact(ctx, cfg)
+    if key is None or norm is None:
+        return FAILURE
+    obj = ctx.snap.get('objective') if isinstance(ctx.snap, dict) else None
+    okey = (obj.get('id') or obj.get('text')) if isinstance(obj, dict) else None
+    prev = ctx.bb.get('_combat_prompt')
+    tries = (int(prev.get('tries', 0)) + 1) if (isinstance(prev, dict) and prev.get('obj') == okey and prev.get('text') == norm) else 1
+    ctx.bb.set('_combat_prompt', {'obj': okey, 'text': norm, 'tries': tries, 'last_ns': ctx.now_ns})
+    if _tap(ctx, name, key, start_talk_hold=False):
+        ctx.emit('bt', 'prompt_pressed', {'text': norm, 'tries': tries, 'in_combat': True})
+    return FAILURE
 
 
 CUE = '(cue)'
@@ -522,6 +630,8 @@ class PressPromptCue:
 
 def register_mission_leaves(registry: Registry) -> None:
     registry.register_condition('prompt_usable', prompt_usable)
+    registry.register_condition('combat_prompt_usable', combat_prompt_usable)
+    registry.register_action('tap_combat_prompt', tap_combat_prompt, instant=True)
     registry.register_condition('prompt_cue_near', prompt_cue_near)
     registry.register_action('press_prompt_cue', PressPromptCue)
     registry.register_condition('dialog_text_denied', dialog_text_denied)

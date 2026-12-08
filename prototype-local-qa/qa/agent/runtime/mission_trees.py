@@ -133,6 +133,9 @@ def mission_library(card, subgoal: Optional[bool] = None) -> dict[str, dict]:
                                   timeout(engage_ms + 500, act('engage_chevron'))))
         if spec['combat'].get('reticle_red') is not None:        # 해골·갈매기표 없이 조준선 빨강만으로 쏜다(U5c, 청록이면 조건이 거짓)
             branches.append(guard('mission_reticle_red', cond('reticle_red_ready'), act('fire_reticle_red')))
+        if subgoal is True and isinstance(spec.get('prompt'), dict) and spec['prompt'].get('semantic') is True:
+            # v5.19: Non-blocking explicit mission_interact [F] tap (never loot/vehicle/cue) during lingering combat
+            branches.append(guard('mission_combat_prompt', cond('combat_prompt_usable'), act('tap_combat_prompt')))
         if subgoal is True and isinstance(spec['combat'].get('visual_aim'), dict) and spec['combat']['visual_aim'].get('enabled') is not False:
             # v5.4 Tier-3 보조 시각 추적(aim-only, 발사 금지): QA_SUBGOAL 모드에서 HUD 마커 소실 직후 조준 연속성 유지
             branches.append(guard('mission_visual_aim', cond('visual_aim_ready'), act('track_visual_aim')))

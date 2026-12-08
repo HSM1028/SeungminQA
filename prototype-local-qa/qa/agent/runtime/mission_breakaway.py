@@ -247,6 +247,17 @@ def _state(ctx, episode: int) -> dict:
         state.update(stored)
     elif end is not None and (ctx.now_ns - end) / 1e6 < _config_values(ctx)['gap_ms']:
         state.update({k: stored[k] for k in ('close_count', 'close_strafes', 'close_side') if k in stored})
+    # v5.19 (subgoal mode): reset close-approach budget when the confirmed quest objective advances mid-combat
+    svcs = getattr(ctx, 'services', None)
+    if isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None:
+        obj_key, obj_txt = _objective(ctx)
+        if isinstance(obj_txt, str) and obj_txt.strip() and obj_key:
+            prev_obj = ctx.bb.get('_breakaway_obj_key')
+            if prev_obj is not None and prev_obj != obj_key and not state.get('running'):
+                state['close_count'] = 0
+                state['close_strafes'] = 0
+                state['close_side'] = None
+            ctx.bb.set('_breakaway_obj_key', obj_key)
     return state
 
 
