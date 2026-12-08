@@ -70,6 +70,7 @@ bb['breakthrough'](다른 잎과 합의한 모양, 루트 stuck 가지도 읽는
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping, Optional
 
 from agent.contracts import Emit, Intent, Status
@@ -287,19 +288,29 @@ def _track(ctx, state: dict, cfg: dict) -> None:
     state['chevron_ns'], state['chevron_last_ns'] = start, last
 
 
+_CLEAR_OBJ_RE = re.compile(
+    r'\b(?:deal with|defeat|neutralize|eliminate|kill|clear the|take out|take down|subdue|destroy)\b'
+)
+_CLEAR_NEG_RE = re.compile(
+    r"\b(?:don'?t|do not|avoid|without)\s+(?:kill|killing|defeat|neutralize|eliminate|destroy|alert)\b"
+)
+
+
+def _is_clear_enemy_objective(text: Any) -> bool:
+    if not isinstance(text, str) or not text.strip():
+        return False
+    low = ' '.join(text.lower().split())
+    return bool(_CLEAR_OBJ_RE.search(low)) and not bool(_CLEAR_NEG_RE.search(low))
+
+
 def _why(ctx, state: dict, cfg: dict) -> Optional[str]:
     """지금 새로 돌파할 까닭 'close'|'hp'|'death'|'chevron'. 까닭이 없거나 그 까닭의 상한·간격에 걸리면 None. close는 close_max·
     close_gap_ms, 나머지는 max_per_combat·gap_ms를 따른다(간격은 어느 돌파든 마지막 끝부터)."""
     svcs = getattr(ctx, 'services', None)
     use_sg = isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
-    # v5.20 (subgoal mode): never run non-shooting breakaway sprints when the quest explicitly asks to clear/defeat enemies!
-    if use_sg:
-        _, otxt = _objective(ctx)
-        if isinstance(otxt, str) and otxt.strip():
-            low_o = ' '.join(otxt.lower().split())
-            for term in ('deal with', 'defeat ', 'neutralize', 'eliminate', 'kill ', 'clear the', 'take out', 'take down', 'subdue ', 'destroy '):
-                if term in low_o:
-                    return None
+    # v5.20/v5.21 (subgoal mode): never run non-shooting breakaway sprints on combat-clear objectives
+    if use_sg and _is_clear_enemy_objective(_objective(ctx)[1]):
+        return None
     end = state['end_ns']
     since_ms = float('inf') if end is None else (ctx.now_ns - end) / 1e6
     bearing = _route_bearing(_signals(ctx))

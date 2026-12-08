@@ -1767,6 +1767,62 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         wb = wr.make_ctx()
         self.assertFalse(weapon_switch_ready(TickContext(wb.bb, wb.snap, wb.now_ns, wb.actuator, wb.emit, {**wb.services, 'subgoal_monitor': object()})))
 
+    def test_v521_head_peek_regex_and_dead_quest_guard(self) -> None:
+        from agent.runtime.mission_breakaway import _is_clear_enemy_objective
+        from agent.runtime.mission_monitor import MissionMonitor
+
+        # 1) One-shot upward head-peek micro-nudge on FINE cyan cover (NEVER shoots cyan; holds on first red!)
+        hc = FakeCard(align_deg=5, turn_gain=0.85, pitch_scale=1.0, cyan_unlock_streak=2,
+                      survive={'lost_ms': 1200, 'glitch_ms': 400, 'cyan_streak': 1})
+        hr = Rig(hc)
+        hr.observe(100, combat=True, enemy_seen=True, enemy_yaw=0.2, enemy_pitch=0.1, hp=160, reticle_state='cyan')
+        def _hctx():
+            b = hr.make_ctx()
+            return TickContext(b.bb, b.snap, b.now_ns, b.actuator, b.emit, {**b.services, 'subgoal_monitor': object()})
+        eng = EngageEnemy()
+        eng.start(_hctx())
+        hr.sent.clear()
+        self.assertIs(eng.tick(_hctx()), Status.RUNNING)  # did NOT exit cyan yet; nudged UP!
+        self.assertTrue(eng._head_peek_tried)
+        self.assertTrue(any(i.kind == 'move' and i.dy < 0 for i in hr.sent))
+        self.assertFalse(any(i.key == 'mouse_left' for i in hr.sent))
+        # First red frame after nudge (pitch=+1.8 deg) holds steady instead of pulling back down onto planter!
+        hr.observe(200, combat=True, enemy_seen=True, enemy_yaw=0.2, enemy_pitch=1.8, hp=160, reticle_state='red')
+        hr.bb.set('reticle_red_streak', {'n': 1, 'frame_id': hr.bb.get('obs').frame_id, 't_ns': hr.make_ctx().now_ns})
+        hr.sent.clear()
+        self.assertIs(eng.tick(_hctx()), Status.RUNNING)
+        self.assertFalse(any(i.kind == 'move' and i.dy > 0 for i in hr.sent))
+        # If instead a solid wall stays cyan at pitch=+1.8, exits cyan cleanly without oscillating!
+        hr2 = Rig(hc)
+        hr2.observe(100, combat=True, enemy_seen=True, enemy_yaw=0.2, enemy_pitch=0.1, hp=160, reticle_state='cyan')
+        def _h2():
+            b = hr2.make_ctx()
+            return TickContext(b.bb, b.snap, b.now_ns, b.actuator, b.emit, {**b.services, 'subgoal_monitor': object()})
+        e2 = EngageEnemy()
+        e2.start(_h2())
+        e2.tick(_h2())
+        hr2.observe(200, combat=True, enemy_seen=True, enemy_yaw=0.2, enemy_pitch=1.8, hp=160, reticle_state='cyan')
+        self.assertIs(e2.tick(_h2()), Status.SUCCESS)  # ended reason='cyan'
+
+        # 2) Reviewer P2 regex: word boundaries & negation prevent 'skill' / "don't kill" false matches
+        self.assertTrue(_is_clear_enemy_objective('Deal with the enemies near the van.'))
+        self.assertTrue(_is_clear_enemy_objective('Defeat'))
+        self.assertFalse(_is_clear_enemy_objective('Use technical skill check.'))
+        self.assertFalse(_is_clear_enemy_objective("Don't kill the guard."))
+        self.assertFalse(_is_clear_enemy_objective('Connect to the van.'))
+
+        # 3) MissionMonitor(subgoal=True) ignores quest OCR transitions while HP == 0 (death-ragdoll aggro drop)
+        qc = FakeCard()
+        qc._mission['quest'] = {'roi': 'quest', 'stable_reads': 2, 'min_change': 0.25, 'min_chars': 5}
+        emitted = []
+        mon = MissionMonitor(qc, lambda s, k, d: emitted.append((k, d)), subgoal=True)
+        bb = Blackboard()
+        bel = SimpleNamespace(state_class='gameplay', since_ns=0)
+        for i in range(1, 4):
+            obs = Observation(i * 500_000_000, i, 'gameplay', 0.95, {'hp': 0})
+            mon.update({'belief': bel, 'obs': obs, 'text': {'quest': {'text': 'Connect to the van.', 't_ns': i * 500_000_000}}}, i * 500_000_000, bb)
+        self.assertEqual([k for k, _ in emitted if k == 'objective_start'], [])
+
 
 if __name__ == '__main__':
     unittest.main()

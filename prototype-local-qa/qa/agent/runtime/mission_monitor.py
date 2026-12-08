@@ -223,6 +223,7 @@ class MissionMonitor:
 
     def __init__(self, card, emit: Emit, *, subgoal: bool = False) -> None:
         self._emit = emit
+        self._subgoal = bool(subgoal)
         mission = self._section(card, 'mission')
         quest = mission.get('quest') if isinstance(mission, Mapping) else None
         self._quest: Optional[dict] = None
@@ -343,6 +344,13 @@ class MissionMonitor:
         since = getattr(belief, 'since_ns', None)
         if getattr(belief, 'state_class', None) != 'gameplay' or (isinstance(since, int) and since > t_ns):
             self._not_gameplay += 1
+            self._run = 0
+            return
+        # v5.21 (subgoal mode): ignore death-ragdoll objective flickers emitted while HP == 0 / hp_dead
+        obs_sig = getattr(snap.get('obs'), 'signals', None)
+        cur_hp_q = obs_sig.get('hp') if isinstance(obs_sig, Mapping) else None
+        if self._subgoal and (self._dead or (self._hp is not None and self._hp <= 0)
+                              or (isinstance(cur_hp_q, (int, float)) and not isinstance(cur_hp_q, bool) and cur_hp_q <= 0)):
             self._run = 0
             return
         norm = _normalize(raw)

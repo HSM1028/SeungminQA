@@ -912,6 +912,7 @@ class EngageEnemy:
         self._cyan_seen_ns: Optional[int] = None      # 이 교전이 조준선 근처에서 청록(지금 또는 붙든)을 마지막으로 본 시각(U5e)
         self._turn_sent = False                       # 마지막 _turn이 move를 실제로 보냈다(U5d)
         self._cyan_n = 0                              # 빨강 없이 센 FINE 안 청록 관측 수(U8c)
+        self._head_peek_tried = False                 # v5.21: 엄폐물 뒤 머리 노림 1회 상향 미세 보정 시도 여부
         self._prev_target_obs: Optional[tuple[int, float, float, int, Optional[int], int]] = None
         self._kite_key: Optional[str] = None
         self._kite_side: str = 'left'
@@ -1266,8 +1267,21 @@ class EngageEnemy:
             self._cyan_lock = True
             self._cyan_seen_ns = ctx.now_ns
             _set_cyan_lock(ctx, True)                     # 다음 교전까지 CYAN_HOLD_MS 잇는다(리뷰 P1 교전 경계)
+        svcs_j = getattr(ctx, 'services', None)
+        use_sg_j = isinstance(svcs_j, Mapping) and svcs_j.get('subgoal_monitor') is not None
         if state == 'cyan':
-            if self._last_fine:                           # 겨눈 곳이 엄폐물: 쏘지 않고 끝낸다(U5). 붙들기면 연속을 채워서(U8c)
+            head_peek_cover = (use_sg_j and self._head_peek_tried
+                               and abs(yaw) <= _fine_deg(cfg) and 0.0 <= pitch <= 2.8)
+            if self._last_fine or head_peek_cover:        # 겨눈 곳이 엄폐물: 쏘지 않고 끝낸다(U5). 붙들기면 연속을 채워서(U8c)
+                # v5.21 (subgoal mode): waist-high cover (planters/counters) hides chest at aim_dy_px=33
+                # while enemy head peeks ~15 px higher. Try ONE upward micro-nudge (-1.9 deg) before ending cyan;
+                # NEVER fires on cyan (keeps _cyan_lock=True until reticle actually turns red!).
+                if (use_sg_j and self._last_fine and not self._head_peek_tried and not _input_rest(ctx)):
+                    self._head_peek_tried = True
+                    if not self._turn(ctx, 0.0, -2.2):
+                        return False
+                    if self._turn_sent:
+                        return True
                 self._cyan_n += 1
                 self._cyan = cfg['survive'] is None or self._cyan_n >= cfg['survive']['cyan_streak']
                 return True
@@ -1277,6 +1291,8 @@ class EngageEnemy:
                 self._cyan = True
             return True
         if not unlocks and (self._cyan_lock or _cyan_locked(ctx, cfg)):   # 모름·없음·아직 안 이어진 빨강: 잠긴 청록이면 쏘지 않는다. FINE 밖이면 미세 조준, 안이면 기다린다(끝내지 않는다)
+            if use_sg_j and self._head_peek_tried and state == 'red' and abs(yaw) <= cfg['align_deg'] and 0.0 <= pitch <= 2.8:
+                return True                               # Hold steady on the peeking red head while streak reaches 2!
             return True if self._last_fine else self._turn(ctx, yaw, pitch)
         return self._fire(ctx, signals)
 
