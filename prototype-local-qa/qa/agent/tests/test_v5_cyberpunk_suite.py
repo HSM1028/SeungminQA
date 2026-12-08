@@ -1163,6 +1163,75 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         b_sg2 = TickContext(b1.bb, b1.snap, b1.now_ns, b1.actuator, b1.emit, {**b1.services, 'subgoal_monitor': object()})
         self.assertTrue(breakaway_ready(b_sg2))
 
+    def test_v514_combat_kiting_watchdog_safe_and_startup_death_neutral(self) -> None:
+        from agent.metrics.naturalness_score import score_events
+        from agent.tests.test_mission_relocate import LCard
+
+        # 1) Point-blank melee rush (near / <=4.5m) backpedals 's' while fighting; mid-range strafes 'a'/'d';
+        #    exiting gameplay (dying/pause) NEVER emits a stray release('s') (input_watchdog compliance!).
+        kc = LCard()
+        kc._controls['back'] = {'key': 's'}
+        kr = Rig(kc)
+        kr.observe(100, combat=True, enemy_seen=True, enemy_yaw=1.0, enemy_pitch=0.0, hp=160)
+        tk = kr.make_ctx().now_ns
+        kr.bb.set('view', {'t_ns': tk})
+        kr.bb.set('threat_dist_band', 'near')
+        kr.bb.set('threat_dist_m', 2.4)
+        def _kctx():
+            b = kr.make_ctx()
+            return TickContext(b.bb, b.snap, b.now_ns, b.actuator, b.emit, {**b.services, 'subgoal_monitor': object()})
+        eng = EngageEnemy()
+        eng.start(_kctx())
+        watch = Watch()
+        self.assertIsNone(watch.feed({'t_ns': 0, 'kind': 'belief_change', 'data': {'to': 'gameplay'}}))
+        self.assertIsNone(watch.feed({'t_ns': 10_000_000, 'kind': 'combat_start', 'data': {}}))
+        kr.sent.clear()
+        eng.tick(_kctx())
+        self.assertTrue(any(i.kind == 'hold' and i.key == 's' and i.tag == 'combat_kite' for i in kr.sent))
+        for it in kr.sent:
+            self.assertIsNone(watch.feed({'t_ns': tk, 'kind': 'intent', 'data': {'kind': it.kind, 'key': it.key, 'ms': it.ms, 'tag': it.tag}}))
+        # Mid-range (10m, right more open) switches cleanly from 's' -> 'd'
+        kr.observe(100, combat=True, enemy_seen=True, enemy_yaw=1.0, enemy_pitch=0.0, hp=160)
+        t2 = kr.make_ctx().now_ns
+        kr.bb.set('view', {'t_ns': t2})
+        kr.bb.set('threat_dist_band', 'mid')
+        kr.bb.set('threat_dist_m', 10.0)
+        kr.bb.set('side_open_left', 0.20)
+        kr.bb.set('side_open_right', 0.85)
+        kr.sent.clear()
+        eng.tick(_kctx())
+        self.assertTrue(any(i.kind == 'release' and i.key == 's' for i in kr.sent))
+        self.assertTrue(any(i.kind == 'hold' and i.key == 'd' and i.tag == 'combat_kite' for i in kr.sent))
+        for it in kr.sent:
+            self.assertIsNone(watch.feed({'t_ns': t2, 'kind': 'intent', 'data': {'kind': it.kind, 'key': it.key, 'ms': it.ms, 'tag': it.tag}}))
+        # Transition straight to death while holding 's' -> halt() MUST NOT emit release('s') outside gameplay!
+        kr.observe(100, combat=True, enemy_seen=True, enemy_yaw=1.0, enemy_pitch=0.0, hp=160)
+        t3 = kr.make_ctx().now_ns
+        kr.bb.set('view', {'t_ns': t3})
+        kr.bb.set('threat_dist_band', 'near')
+        kr.bb.set('threat_dist_m', 2.0)
+        eng.tick(_kctx())
+        kr.sent.clear()
+        kr.bb.set('belief', SimpleNamespace(state='death', state_class='dead', version=9))
+        t4 = t3 + 100_000_000
+        self.assertIsNone(watch.feed({'t_ns': t4, 'kind': 'belief_change', 'data': {'from': 'gameplay', 'to': 'death'}}))
+        base4 = kr.make_ctx()
+        eng.halt(TickContext(base4.bb, {**base4.snap, 'belief': SimpleNamespace(state='death', state_class='dead', version=9)},
+                             t4, base4.actuator, base4.emit, {**base4.services, 'subgoal_monitor': object()}))
+        self.assertFalse(any(i.key == 's' for i in kr.sent))
+        for it in kr.sent:
+            self.assertIsNone(watch.feed({'t_ns': t4, 'kind': 'intent', 'data': {'kind': it.kind, 'key': it.key, 'ms': it.ms, 'tag': it.tag}}))
+
+        # 2) Startup unknown->death does NOT count as an in-session death in naturalness_score
+        sc = score_events([
+            {'t_ns': 0, 'kind': 'belief_change', 'data': {'from': 'unknown', 'to': 'death'}},
+            {'t_ns': 5_000_000_000, 'kind': 'belief_change', 'data': {'from': 'death', 'to': 'loading'}},
+            {'t_ns': 12_000_000_000, 'kind': 'belief_change', 'data': {'from': 'loading', 'to': 'gameplay'}},
+            {'t_ns': 50_000_000_000, 'kind': 'belief_change', 'data': {'from': 'gameplay', 'to': 'dying'}},
+            {'t_ns': 52_000_000_000, 'kind': 'belief_change', 'data': {'from': 'dying', 'to': 'death'}},
+        ])
+        self.assertEqual(sc['raw']['deaths'], 1)
+
 
 if __name__ == '__main__':
     unittest.main()

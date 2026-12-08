@@ -137,13 +137,14 @@ fire_key를 ms 동안 누른다(hold 한 번, 다시 보내지 않는다). 문(�
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import math
 from numbers import Real
 from typing import Any, Optional
 
 from agent.bt.registry import Registry
 from agent.contracts import MAX_MOVE, MOUSE_KEYS, Intent, Status, resolve
-from agent.runtime.leaves import _send_look, look_units
+from agent.runtime.leaves import _key, _send_look, look_units
 from agent.runtime.mission_firehold import (fire_hold_clause, note_tap, pressing, recoil_deg_per_s,
                                              register_firehold_leaves, release_hold,
                                             since_end_ms, start_hold)
@@ -912,6 +913,79 @@ class EngageEnemy:
         self._turn_sent = False                       # 마지막 _turn이 move를 실제로 보냈다(U5d)
         self._cyan_n = 0                              # 빨강 없이 센 FINE 안 청록 관측 수(U8c)
         self._prev_target_obs: Optional[tuple[int, float, float, int, Optional[int], int]] = None
+        self._kite_key: Optional[str] = None
+        self._kite_side: str = 'left'
+        self._kite_side_ns: int = 0
+
+    def _release_kite(self, ctx) -> None:
+        if self._kite_key is None:
+            return
+        k = self._kite_key
+        self._kite_key = None
+        # Watchdog requires every 's' intent (even release) to stay strictly inside gameplay!
+        if _in_gameplay(ctx):
+            ctx.actuator.send(Intent('release', key=k, tag='combat_kite'))
+
+    def _step_kite(self, ctx, signals: Mapping[str, Any]) -> None:
+        """v5.14 active combat footwork (subgoal mode only):
+        - Backpedal-kite ('s') against point-blank melee rushers (<= 4.5 m / 'near').
+        - Gentle circle-strafe ('a'/'d') during un-scoped mid-range gunfights (4.5..16 m).
+        - Stand steady while ADS-sniping far targets or crouched behind cover.
+        """
+        svcs = getattr(ctx, 'services', None)
+        if not (isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None):
+            return
+        bb = getattr(ctx, 'bb', None)
+        if (bb is None or not _can_fire(ctx) or _hp_dead(ctx)
+                or signals.get('in_vehicle') is True
+                or bb.get('crouched') is True or signals.get('stance') == 'crouch'):
+            self._release_kite(ctx)
+            return
+        from agent.perception.depth import depth_cues, threat_cues
+        from agent.runtime.mission_ads import ads_active
+        tc = threat_cues(ctx.snap, ctx.now_ns)
+        band = tc.get('threat_dist_band')
+        dist_m = tc.get('threat_dist_m')
+        near_now = (band == 'near') or (_finite(dist_m) and float(dist_m) <= 4.5)
+        desired_name: Optional[str] = None
+        if near_now:
+            desired_name = 'back'
+        elif not ads_active(ctx) and _finite(dist_m) and 4.5 < float(dist_m) <= 16.0:
+            dc = depth_cues(ctx.snap, ctx.now_ns)
+            sl, sr = dc.get('side_open_left'), dc.get('side_open_right')
+            side: Optional[str] = None
+            if _finite(sl) and _finite(sr):
+                diff = round(float(sr) - float(sl), 3)
+                if diff >= 0.22:
+                    side = 'right'
+                elif -diff >= 0.22:
+                    side = 'left'
+            if side is None:
+                from agent.perception.combat_policy_v5 import select_strafe_side
+                rl = select_strafe_side(bb.get('combat_tactics'), ctx.now_ns, min_margin=0.12)
+                if rl in ('left', 'right'):
+                    side = rl
+            if side is None:
+                if bb.get('blocked') is True or self._kite_side_ns == 0 or (ctx.now_ns - self._kite_side_ns) >= 1_100_000_000:
+                    if self._kite_side_ns != 0:
+                        self._kite_side = 'right' if self._kite_side == 'left' else 'left'
+                    self._kite_side_ns = ctx.now_ns
+                side = self._kite_side
+            else:
+                self._kite_side = side
+                self._kite_side_ns = ctx.now_ns
+            desired_name = side
+        if desired_name is None:
+            self._release_kite(ctx)
+            return
+        dkey = _key(ctx, desired_name)
+        if dkey is None:
+            self._release_kite(ctx)
+            return
+        if self._kite_key is not None and self._kite_key != dkey:
+            self._release_kite(ctx)
+        if ctx.actuator.send(Intent('hold', key=dkey, ms=240, tag='combat_kite')):
+            self._kite_key = dkey
 
     def start(self, ctx) -> None:
         self._reset()
@@ -970,6 +1044,7 @@ class EngageEnemy:
                 and not self._before_last_look(ctx, ctx.snap.get('obs'))
                 and fire_reticle_red(ctx) is not SUCCESS):  # 붙들고 있는 동안 뒤의 빨강 발사 가지를 대신한다(U8c)
             return self._finish(ctx, 'refused', FAILURE)
+        self._step_kite(ctx, _signals(ctx))
         return RUNNING
 
     def halt(self, ctx) -> None:
@@ -1233,6 +1308,7 @@ class EngageEnemy:
         if not superseded and release_hold(ctx, 'engage_end'):  # 누르는 중이면 여기서 놓는다(U10)
             self._pressed = False
         if not superseded:
+            self._release_kite(ctx)
             from agent.runtime.mission_ads import ads_release
             ads_release(ctx, reason)
         if self._pressed and not superseded:

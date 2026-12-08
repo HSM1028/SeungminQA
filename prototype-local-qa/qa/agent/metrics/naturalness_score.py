@@ -89,9 +89,12 @@ def score_events(events: Iterable[Mapping[str, Any]], *, units_per_degree: float
         k = e.get('kind') or ''
         d = e.get('data') or {}
         if k == 'belief_change':
+            prev_b = belief
             belief = str(d.get('to') or d.get('state_class') or belief)
             if belief in ('death', 'dead'):
-                deaths += 1
+                # Only count actual in-session deaths (ignore leftover startup unknown->death before reload)
+                if prev_b in ('gameplay', 'holocall', 'dying'):
+                    deaths += 1
                 held_until_ns.clear()
         elif k == 'intent':
             ik = d.get('kind')
