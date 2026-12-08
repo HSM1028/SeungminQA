@@ -641,11 +641,24 @@ class SubgoalMonitor:
         overhead_mode = trap_state.overhead_mode or elev_up
         if elev_up and not is_trapped:
             # Close objective with confirmed upward UI chevron: take over promptly instead of walking into wall under !
+            # Skip preemptive hijack when the live world marker sits clearly at/below eye level inside the frame
+            # with a visible walking route (e.g. a slightly elevated chest-high console or vehicle port on the same floor);
+            # actual wall blocks still engage via trap_state.trapped.
+            raw_my = signals.get('marker_y')
+            eye_level_direct = (
+                signals.get('marker_seen') is True
+                and signals.get('marker_edge') == 'none'
+                and _is_finite(raw_my)
+                and float(raw_my) >= 0.45
+                and signals.get('route_visible') is True
+            )
             close_m = trap_state.stable_m is None or trap_state.stable_m <= self.cfg.overhead_max_m
-            if close_m:
+            if close_m and not eye_level_direct:
                 is_trapped = True
                 trap_reason = 'elevation_chevron_up'
                 overhead_mode = True
+            elif eye_level_direct:
+                overhead_mode = trap_state.overhead_mode
 
         self._last_trapped = is_trapped
         self._last_trap_reason = trap_reason

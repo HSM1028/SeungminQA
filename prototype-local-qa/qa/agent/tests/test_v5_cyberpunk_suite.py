@@ -2145,6 +2145,33 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         self.assertIs(restore_pitch(pr.make_ctx()), Status.SUCCESS)
         self.assertEqual(sum(i.dy for i in pr.sent if i.kind == 'move'), -200)
 
+    def test_v526_eye_level_direct_marker_skips_preemptive_elevation_hijack(self) -> None:
+        clk = FakeClock()
+        src = FakeFrameSource(clk, _img(30))
+        mon = SubgoalMonitor(FakeCard(), advisor=FakeAdvisor(), frame_source=src)
+        bb = Blackboard()
+        bel = SimpleNamespace(state_class='gameplay', version=1)
+        now = clk()
+        mon._elev_up_until_ns = now + 10_000_000_000  # latched upward UI chevron
+        # Eye-level in-frame marker (my=0.55) with visible walking route -> do NOT preemptively hijack!
+        obs_eye = Observation(now, 1, 'gameplay', 0.95, {
+            'combat': False, 'marker_seen': True, 'marker_edge': 'none', 'marker_x': 0.46, 'marker_y': 0.55,
+            'route_visible': True, 'route_bearing': 8.0,
+        })
+        mon.update({'belief': bel, 'obs': obs_eye, 'objective_dist': {'stable_m': 10, 'stable_t_ns': now}}, now, bb)
+        self.assertFalse(mon._last_trapped)
+        self.assertFalse(mon._last_overhead_mode)
+        # Truly overhead marker (my=0.22) STILL hijacks promptly as elevation_chevron_up!
+        now2 = now + 200_000_000
+        obs_hi = Observation(now2, 2, 'gameplay', 0.95, {
+            'combat': False, 'marker_seen': True, 'marker_edge': 'none', 'marker_x': 0.46, 'marker_y': 0.22,
+            'route_visible': True, 'route_bearing': 8.0,
+        })
+        mon.update({'belief': bel, 'obs': obs_hi, 'objective_dist': {'stable_m': 10, 'stable_t_ns': now2}}, now2, bb)
+        self.assertTrue(mon._last_trapped)
+        self.assertEqual(mon._last_trap_reason, 'elevation_chevron_up')
+        self.assertTrue(mon._last_overhead_mode)
+
 
 if __name__ == '__main__':
     unittest.main()
