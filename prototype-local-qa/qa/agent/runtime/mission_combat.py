@@ -446,10 +446,48 @@ def _fine_deg(cfg: dict) -> float:
     return min(FINE_ALIGN_DEG, cfg['align_deg'])
 
 
+_MELEE_FALLBACK_CLASSES = frozenset({'melee', 'knife', 'blade', 'blunt', 'fists', 'unarmed'})
+MELEE_REACH_M = 4.6
+MELEE_CLOSE_M = 3.8
+MELEE_STANDOFF_M = 2.2
+CYAN_ALIGN_BAIL_N = 6
+
+
 def _ammo_empty(ctx) -> bool:
     """MissionMonitor가 확정한 탄약 없음(bb.ammo_empty가 True 그 자체, U5 탄약)."""
     bb = getattr(ctx, 'bb', None)
     return bb is not None and bb.get('ammo_empty') is True
+
+
+def _melee_fallback_active(ctx) -> bool:
+    """True in subgoal mode when all ranged ammo is empty and a confirmed melee weapon is drawn."""
+    svcs = getattr(ctx, 'services', None)
+    if not (isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None):
+        return False
+    if not _ammo_empty(ctx):
+        return False
+    sigs = _signals(ctx)
+    if sigs.get('weapon_drawn') is not True:
+        return False
+    if sigs.get('ammo_mag') is not None or sigs.get('ammo_reserve') is not None:
+        return False
+    wc = sigs.get('weapon_class')
+    return isinstance(wc, str) and wc.strip().lower() in _MELEE_FALLBACK_CLASSES
+
+
+def _melee_in_reach(ctx, max_m: float = MELEE_REACH_M, *, allow_unknown: bool = False) -> bool:
+    """Check whether the tracked enemy is within melee swing distance using fresh DepthPerception cues."""
+    from agent.perception.depth import threat_cues
+    tc = threat_cues(ctx.snap, ctx.now_ns)
+    dm = tc.get('threat_dist_m')
+    band = tc.get('threat_dist_band')
+    if _finite(dm):
+        return float(dm) <= max_m
+    if band == 'near':
+        return True
+    if band in ('mid', 'far'):
+        return False
+    return allow_unknown
 
 
 def _ammo_reloading(ctx) -> bool:
@@ -464,6 +502,8 @@ def _at_cover(ctx, cfg: dict, target: Optional[tuple[float, float]], running: bo
     끝났거나(_cyan_ended_recently) 자리 옮기기가 도는 중이다(_relocating): 겨눈 곳이 엄폐물이다. 앞의 둘은 붙든 청록으로도 막는다(_cyan_blocked 기준).
     표적이 안 보이는 프레임은 청록만으로는 막지 않는다(조준선 밖 표적과 같다). FINE 밖이거나 지금 모름이면 가드가 열려 잎이 미세 조준을 하거나 기다린다.
     running(도는 교전 붙들기, U8c)이고 survive.cyan_streak가 1보다 크면 FINE 안 청록 한 관측으로는 닫지 않는다(잎의 _judge가 세어 끝낸다)."""
+    if _melee_fallback_active(ctx):
+        return _relocating(ctx)
     if not _cyan_blocked(ctx, cfg):
         return False
     fine = _fine_deg(cfg)
@@ -533,7 +573,7 @@ def _body_block(ctx, cfg: Optional[dict]) -> Optional[str]:
         return 'combat_off'
     if _hp_dead(ctx):                                     # 죽는 화면(38차 145초): 쏘지 않는다
         return 'dead'
-    return 'ammo_empty' if _ammo_empty(ctx) else None
+    return 'ammo_empty' if (_ammo_empty(ctx) and not _melee_fallback_active(ctx)) else None
 
 
 def _yielding(ctx) -> bool:
@@ -794,7 +834,8 @@ def _reticle_red_n(ctx, cfg: Optional[dict]) -> int:
     """지금 조준선 빨강으로 쏠 수 있으면 빨강 연속 관측 수, 문 하나라도 어긋나면 0(모듈 설명 U5c)."""
     if cfg is None or cfg['reticle_streak'] is None:
         return 0
-    if not _can_fire(ctx) or _hp_dead(ctx) or _ammo_empty(ctx) or _ammo_reloading(ctx) or fire_block(ctx) is not None:
+    melee_fb = _melee_fallback_active(ctx)
+    if not _can_fire(ctx) or _hp_dead(ctx) or (_ammo_empty(ctx) and not (melee_fb and _melee_in_reach(ctx, MELEE_REACH_M, allow_unknown=True))) or _ammo_reloading(ctx) or fire_block(ctx) is not None:
         return 0
     if _signals(ctx).get('reticle_state') != 'red':
         return 0
@@ -846,7 +887,8 @@ def fire_reticle_red(ctx) -> Status:
     hold = cfg['fire_hold']
     if hold is not None and pressing(ctx):
         return SUCCESS
-    if hold is not None and _hold_red(ctx):
+    melee_fb = _melee_fallback_active(ctx)
+    if not melee_fb and hold is not None and _hold_red(ctx):
         if not _hold_open(ctx, cfg):
             return SUCCESS
         if not start_hold(ctx, cfg['fire_key'], hold['ms'], None):
@@ -912,6 +954,7 @@ class EngageEnemy:
         self._cyan_seen_ns: Optional[int] = None      # 이 교전이 조준선 근처에서 청록(지금 또는 붙든)을 마지막으로 본 시각(U5e)
         self._turn_sent = False                       # 마지막 _turn이 move를 실제로 보냈다(U5d)
         self._cyan_n = 0                              # 빨강 없이 센 FINE 안 청록 관측 수(U8c)
+        self._cyan_align_n = 0                        # v5.23: align_deg 안 연속 청록 관측 수(무발사 6s 예산 낭비 방지)
         self._head_peek_tried = False                 # v5.21: 엄폐물 뒤 머리 노림 1회 상향 미세 보정 시도 여부
         self._prev_target_obs: Optional[tuple[int, float, float, int, Optional[int], int]] = None
         self._kite_key: Optional[str] = None
@@ -1004,9 +1047,17 @@ class EngageEnemy:
             self._kite_back_ms = 0.0
             self._kite_back_last_ns = None
         desired_name: Optional[str] = None
-        if use_back:
+        if _melee_fallback_active(ctx):
+            # v5.23: When fighting with a fallback melee weapon (empty ranged ammo), close distance instead of backpedaling
+            front_blk = dc.get('front_blocked') is True
+            need_close = (has_dist and float(dist_m) > MELEE_STANDOFF_M) or (not has_dist and band != 'near')
+            if need_close and not front_blk:
+                desired_name = 'forward'
+            else:
+                use_back = False
+        if desired_name is None and use_back:
             desired_name = 'back'
-        elif not ads_active(ctx) and ((has_dist and float(dist_m) <= 16.0) or band == 'near'):
+        elif desired_name is None and not ads_active(ctx) and ((has_dist and float(dist_m) <= 16.0) or band == 'near'):
             side: Optional[str] = None
             if _finite(sl) and _finite(sr):
                 diff = round(float(sr) - float(sl), 3)
@@ -1245,6 +1296,9 @@ class EngageEnemy:
             _set_cyan_lock(ctx, False)
         if unlocks:                                       # 튄 빨강 한 관측은 청록 수를 지우지 않는다
             self._cyan_n = 0
+            self._cyan_align_n = 0
+        elif state == 'red':
+            self._cyan_align_n = 0
         target = self._target(ctx, signals)
         if target is None:
             self._last_aligned = False
@@ -1269,7 +1323,17 @@ class EngageEnemy:
             _set_cyan_lock(ctx, True)                     # 다음 교전까지 CYAN_HOLD_MS 잇는다(리뷰 P1 교전 경계)
         svcs_j = getattr(ctx, 'services', None)
         use_sg_j = isinstance(svcs_j, Mapping) and svcs_j.get('subgoal_monitor') is not None
+        melee_fb = _melee_fallback_active(ctx) if use_sg_j else False
+        if melee_fb and _melee_in_reach(ctx, MELEE_CLOSE_M, allow_unknown=(state == 'red')):
+            return self._fire(ctx, signals)
         if state == 'cyan':
+            if use_sg_j:
+                self._cyan_align_n += 1
+            if melee_fb:
+                if self._cyan_align_n >= 10:
+                    self._cyan = True
+                    return True
+                return True if self._last_fine else self._turn(ctx, yaw, pitch)
             head_peek_cover = (use_sg_j and self._head_peek_tried
                                and abs(yaw) <= _fine_deg(cfg) and 0.0 <= pitch <= 2.8)
             if self._last_fine or head_peek_cover:        # 겨눈 곳이 엄폐물: 쏘지 않고 끝낸다(U5). 붙들기면 연속을 채워서(U8c)
@@ -1285,6 +1349,18 @@ class EngageEnemy:
                 self._cyan_n += 1
                 self._cyan = cfg['survive'] is None or self._cyan_n >= cfg['survive']['cyan_streak']
                 return True
+            # v5.23: Strafe-induced 2..5 deg cyan drift can stall the full 6s engage budget with 0 shots;
+            # try one head-peek at >=5 consecutive aligned cyan reads, then release to relocate at >=6.
+            if use_sg_j and self._shots == 0 and self._cyan_align_n >= CYAN_ALIGN_BAIL_N - 1:
+                if not self._head_peek_tried and not _input_rest(ctx):
+                    self._head_peek_tried = True
+                    if not self._turn(ctx, 0.0, -2.2):
+                        return False
+                    if self._turn_sent:
+                        return True
+                if self._cyan_align_n >= CYAN_ALIGN_BAIL_N:
+                    self._cyan = True
+                    return True
             if not self._turn(ctx, yaw, pitch):           # 조준선에서 2~3도 비킨 표적: 쏘지 않고 미세 조준한다(U5d)
                 return False
             if not self._turn_sent and not _input_rest(ctx):  # 보낼 move가 없다(세로 상한 등): 더 맞출 수 없으니 cyan으로 끝낸다
@@ -1298,14 +1374,17 @@ class EngageEnemy:
 
     def _fire(self, ctx, signals) -> bool:
         cfg = self._cfg
-        if _ammo_empty(ctx) or _ammo_reloading(ctx):       # 탄약 없음·재장전 대기: 누르지 않고 교전은 잇는다(U5 탄약)
+        melee_fb = _melee_fallback_active(ctx)
+        if (_ammo_empty(ctx) and not melee_fb) or _ammo_reloading(ctx):  # 탄약 없음·재장전 대기: 누르지 않고 교전은 잇는다(U5 탄약)
+            return True
+        if melee_fb and not _melee_in_reach(ctx, MELEE_REACH_M, allow_unknown=(signals.get('reticle_state') == 'red')):
             return True
         if fire_block(ctx) is not None:                    # 입력 안전 문(U12): 누르지 않고 교전은 잇는다
             return True
         hold = cfg['fire_hold']
         if hold is not None and pressing(ctx):             # 누르는 동안에는 탭도 새 hold도 보내지 않는다(U10)
             return True
-        if hold is not None and _hold_red(ctx):
+        if not melee_fb and hold is not None and _hold_red(ctx):
             if not _hold_open(ctx, cfg):
                 return True
             self._pressed = True
@@ -1331,6 +1410,7 @@ class EngageEnemy:
         """발사(탭 또는 누름 시작)를 하나 센다."""
         self._last_fire_ns = ctx.now_ns
         self._shots += 1
+        self._cyan_align_n = 0
         self._publish(ctx, '')
         if getattr(ctx, 'bb', None) is not None:
             ctx.bb.set('combat_fire_ns', ctx.now_ns)
@@ -1534,7 +1614,7 @@ def visual_aim_ready(ctx) -> bool:
     """
     spec = _visual_aim_spec(ctx)
     cfg = _config(ctx)
-    if spec is None or cfg is None or not _can_steer(ctx) or _hp_dead(ctx) or _ammo_empty(ctx):
+    if spec is None or cfg is None or not _can_steer(ctx) or _hp_dead(ctx) or (_ammo_empty(ctx) and not _melee_fallback_active(ctx)):
         return False
     signals = _signals(ctx)
     if signals.get('combat') is not True or signals.get('in_vehicle') is True:

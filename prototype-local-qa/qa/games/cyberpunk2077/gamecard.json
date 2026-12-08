@@ -671,9 +671,10 @@
             "templates": [
               {"name": "kongou+dying_night", "class": "pistol", "template": "templates/weapon_akimbo_kongou_dying_night.png"},
               {"name": "dying_night", "class": "pistol", "template": "templates/weapon_dying_night.png"},
-              {"name": "nehan", "class": "melee", "template": "templates/weapon_nehan.png"}
+              {"name": "nehan", "class": "melee", "template": "templates/weapon_nehan.png"},
+              {"name": "satori", "class": "melee", "template": "templates/weapon_satori.png"}
             ],
-            "note": "A1(지각만). 오른쪽 아래 빨간 무기 윤곽 아이콘+이름(1280x720 기준 x 1070~1218, y 642~718)을 빨강 마스크 템플릿으로 읽어 신호 weapon_name·weapon_class('unknown'은 일치 없이 탄약 HUD만 읽힐 때)·weapon_slot(늘 None, HUD에 슬롯 번호가 없다)을 낸다. 54~59차와 12-04~05 저장 프레임: 점수 0.65 이상은 눈 확인에서 전부 정답. 본 무기는 셋뿐이다. 이 절을 지우면 신호가 꺼진다"
+            "note": "A1(지각만). 오른쪽 아래 빨간 무기 윤곽 아이콘+이름(1280x720 기준 x 1070~1218, y 642~718)을 빨강 마스크 템플릿으로 읽어 신호 weapon_name·weapon_class('unknown'은 일치 없이 탄약 HUD만 읽힐 때)·weapon_slot(늘 None, HUD에 슬롯 번호가 없다)을 낸다. 54~59차와 12-04~05 저장 프레임: 점수 0.65 이상은 눈 확인에서 전부 정답. v5.23: 12-08 J/K/M 3세션 합의 마스크로 satori(melee, 24x126, J/K/L/M 점수 0.976~0.996, 마진 0.383~0.405, 권총·nehan <=0.302) 추가. 이 절을 지우면 신호가 꺼진다"
           },
           {
             "detector": "skill_icon",

@@ -29,6 +29,8 @@ DEFAULT_RELEASE_DIST_M = 4.2
 DEFAULT_ALIGN_DEG = 18.0
 DEFAULT_LOST_RELEASE_MS = 550.0
 REENGAGE_CLOSE_GAP_MS = 600.0
+REENGAGE_CYAN_GAP_MS = 750.0
+CYAN_RELEASE_DEBOUNCE_MS = 220.0
 DEFAULT_TURN_SCALE = 0.65
 DEFAULT_PITCH_SCALE = 0.70
 NON_RANGED_CLASSES = frozenset({'melee', 'unarmed', 'blade', 'blunt', 'fists', 'knife', 'none'})
@@ -163,11 +165,29 @@ def ads_release(ctx, reason: str = 'done') -> bool:
     since = st.get('since_ns')
     if _finite(since):
         held_ms = max(0.0, (ctx.now_ns - float(since)) / 1e6)
-    st.update(held=False, since_ns=None, last_release_ns=ctx.now_ns, last_reason=reason)
+    st.update(held=False, since_ns=None, cyan_since_ns=None, last_release_ns=ctx.now_ns, last_reason=reason)
     if getattr(ctx, 'bb', None) is not None:
         ctx.bb.set(BB_KEY, st)
     ctx.emit('bt', 'ads_end', {'reason': reason, 'ms': round(held_ms, 1)})
     return True
+
+
+def _subgoal_mode(ctx) -> bool:
+    svcs = getattr(ctx, 'services', None)
+    return isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
+
+
+def _cyan_should_release(ctx, st: dict[str, Any]) -> bool:
+    """In subgoal mode, bridge brief (<220 ms) 1-frame recoil cyan flickers while already holding ADS."""
+    if not _subgoal_mode(ctx):
+        return True
+    since = st.get('cyan_since_ns')
+    if not _finite(since) or ctx.now_ns < float(since):
+        st['cyan_since_ns'] = ctx.now_ns
+        if getattr(ctx, 'bb', None) is not None:
+            ctx.bb.set(BB_KEY, st)
+        return False
+    return (ctx.now_ns - float(since)) / 1e6 >= CYAN_RELEASE_DEBOUNCE_MS
 
 
 def ads_engage(ctx, *, yaw_deg: float, aligned_ok: bool = True) -> bool:
@@ -187,9 +207,16 @@ def ads_engage(ctx, *, yaw_deg: float, aligned_ok: bool = True) -> bool:
     if _finite(rel_until) and ctx.now_ns < float(rel_until):
         ads_release(ctx, 'reloading')
         return False
+    st = _state(ctx)
+    currently = st.get('held') is True
     if sigs.get('reticle_state') == 'cyan':
-        ads_release(ctx, 'cyan_cover')
-        return False
+        if not currently:
+            return False
+        if _cyan_should_release(ctx, st):
+            ads_release(ctx, 'cyan_cover')
+            return False
+    elif st.get('cyan_since_ns') is not None:
+        st['cyan_since_ns'] = None
     from agent.runtime.mission_gate import trigger_block
     if trigger_block(ctx) is not None:
         ads_release(ctx, 'gate')
@@ -200,8 +227,6 @@ def ads_engage(ctx, *, yaw_deg: float, aligned_ok: bool = True) -> bool:
         return False
 
     dm, band = _threat_dist(ctx)
-    st = _state(ctx)
-    currently = st.get('held') is True
 
     # Require verified fresh mid/far depth distance to prevent point-blank ADS or blind ADS when depth is absent
     if currently:
@@ -211,9 +236,13 @@ def ads_engage(ctx, *, yaw_deg: float, aligned_ok: bool = True) -> bool:
     else:
         if not aligned_ok or abs(float(yaw_deg)) > spec['align_deg']:
             return False
-        # v5.9: Avoid <100ms micro-ADS flashes when a melee charger hovers around min_dist_m
-        if st.get('last_reason') == 'too_close' and _finite(st.get('last_release_ns')):
-            if 0.0 <= (ctx.now_ns - float(st['last_release_ns'])) / 1e6 < REENGAGE_CLOSE_GAP_MS:
+        # v5.9/v5.23: Avoid <100ms micro-ADS flashes when target hovers near min_dist_m or cover edge
+        last_rel = st.get('last_release_ns')
+        if _finite(last_rel):
+            rel_ago = (ctx.now_ns - float(last_rel)) / 1e6
+            if st.get('last_reason') == 'too_close' and 0.0 <= rel_ago < REENGAGE_CLOSE_GAP_MS:
+                return False
+            if st.get('last_reason') == 'cyan_cover' and 0.0 <= rel_ago < REENGAGE_CYAN_GAP_MS:
                 return False
         if band == 'near':
             return False
@@ -262,8 +291,13 @@ def ads_guard(ctx) -> Status:
         ads_release(ctx, 'reloading')
         return FAILURE
     if sigs.get('reticle_state') == 'cyan':
-        ads_release(ctx, 'cyan_cover')
-        return FAILURE
+        if _cyan_should_release(ctx, st):
+            ads_release(ctx, 'cyan_cover')
+            return FAILURE
+    elif st.get('cyan_since_ns') is not None:
+        st['cyan_since_ns'] = None
+        if getattr(ctx, 'bb', None) is not None:
+            ctx.bb.set(BB_KEY, st)
     from agent.runtime.mission_gate import trigger_block
     if trigger_block(ctx) is not None:
         ads_release(ctx, 'gate')

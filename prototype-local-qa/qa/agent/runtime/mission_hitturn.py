@@ -87,6 +87,9 @@ DEFAULT_RADAR_TARGET_MS = 1100.0
 RADAR_FIRE_QUIET_MS = 1000.0
 RADAR_REPEAT_WINDOW_MS = 4500.0
 RADAR_REPEAT_DEG = 25.0
+RADAR_AFTER_HIT_TURN_MS = 1800.0                     # v5.23: let player acquire attacker hit_turn just faced
+RADAR_FLIP_WINDOW_MS = 5000.0                        # v5.23: block +-110 deg alternating radar ping-pong without fresh hit
+RADAR_FLIP_MIN_DEG = 60.0
 
 
 def _send_turn(ctx, units: int) -> bool:
@@ -317,15 +320,24 @@ def _radar_target(ctx, spec: Optional[dict]) -> Optional[tuple[float, float]]:
     edges = [float(t) for t in (last_r_ns, last_h_ns, looked) if _finite(t)]
     if edges and _finite(obs_t) and float(obs_t) <= max(edges) + LOOK_SETTLE_MS * 1_000_000:
         return None
+    # v5.23: Yield to a recent hit_turn so radar_turn never immediately whips away from the attacker
+    if last_h_ns is not None and 0.0 <= (ctx.now_ns - float(last_h_ns)) / 1e6 < RADAR_AFTER_HIT_TURN_MS:
+        return None
     if last_r_ns is not None:
         since_r_ms = (ctx.now_ns - float(last_r_ns)) / 1e6
         gap = spec['scan_gap_ms'] if _route_scanning(ctx) else spec['gap_ms']
         if since_r_ms < gap:
             return None
         # Anti-spin: avoid repeatedly turning toward the exact same wall-occluded minimap bearing
+        # or ping-ponging opposite +-90..140 deg bearings between flanking markers without a fresh hit.
         hit = ctx.bb.get('hit_ns')
         fresh_hit = _finite(hit) and float(hit) > float(last_r_ns) + LOOK_SETTLE_MS * 1_000_000
-        if not fresh_hit and since_r_ms < RADAR_REPEAT_WINDOW_MS and _angle_diff(deg_f, last_r.get('deg')) < RADAR_REPEAT_DEG:
+        prev_deg = last_r.get('deg')
+        if not fresh_hit and since_r_ms < RADAR_REPEAT_WINDOW_MS and _angle_diff(deg_f, prev_deg) < RADAR_REPEAT_DEG:
+            return None
+        if (not fresh_hit and since_r_ms < RADAR_FLIP_WINDOW_MS and _finite(prev_deg)
+                and abs(deg_f) >= RADAR_FLIP_MIN_DEG and abs(float(prev_deg)) >= RADAR_FLIP_MIN_DEG
+                and deg_f * float(prev_deg) < 0.0):
             return None
     if not turn_allowed(ctx, deg_f * spec['gain']):
         return None

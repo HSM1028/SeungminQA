@@ -57,6 +57,8 @@ SUCCESS, FAILURE = Status.SUCCESS, Status.FAILURE
 SWITCH_KEYS = ('1', '2', '3')
 NON_RANGED_CLASSES = frozenset({'melee', 'knife', 'blade', 'blunt', 'fists', 'unarmed'})
 MELEE_BB_KEY = 'combat_weapon_melee'
+EMPTY_MELEE_BB_KEY = '_weapon_empty_melee'
+EMPTY_NO_HUD_SETTLE_MS = 400.0
 MELEE_NO_HUD_MS = 2500.0
 MELEE_AMMO_RECENT_MS = 5000.0
 MELEE_RETRY_GAP_MS = 4000.0
@@ -193,27 +195,88 @@ def _new_empty_read(ctx, last_ns: Any, conf: dict) -> bool:
     return pair is not None
 
 
+def _is_melee_slot(signals: Any, pair: Optional[tuple]) -> bool:
+    """True when a confirmed melee/non-ranged weapon is currently drawn without an ammo counter."""
+    if not isinstance(signals, Mapping) or signals.get('weapon_drawn') is not True:
+        return False
+    if pair is not None and _both_int(pair):
+        return False
+    wcls = _norm_weapon_class(signals.get('weapon_class'))
+    return wcls in NON_RANGED_CLASSES
+
+
+def _is_no_hud_drawn(signals: Any, pair: Optional[tuple]) -> bool:
+    """True when a weapon is drawn with neither a matched class nor an ammo counter (e.g. untemplated melee)."""
+    if not isinstance(signals, Mapping) or signals.get('weapon_drawn') is not True:
+        return False
+    if pair is None or pair[0] is not None or pair[1] is not None:
+        return False
+    return _norm_weapon_class(signals.get('weapon_class')) is None
+
+
+def _remember_empty_melee(ctx, episode: int, slot: str, confirmed: bool) -> None:
+    prev = ctx.bb.get(EMPTY_MELEE_BB_KEY)
+    if (isinstance(prev, Mapping) and prev.get('episode') == episode
+            and prev.get('confirmed') is True and not confirmed):
+        return
+    ctx.bb.set(EMPTY_MELEE_BB_KEY, {'episode': episode, 'slot': slot, 'confirmed': bool(confirmed)})
+
+
+def _saved_empty_melee_slot(ctx, episode: int, keys: list[str]) -> Optional[str]:
+    prev = ctx.bb.get(EMPTY_MELEE_BB_KEY)
+    if isinstance(prev, Mapping) and prev.get('episode') == episode:
+        s = prev.get('slot')
+        if isinstance(s, str) and s in keys:
+            return s
+    return None
+
+
 def _empty_switch_ready(ctx, spec: dict, episode: int) -> bool:
     if ctx.bb.get('ammo_empty') is not True:
         return False
     state = _state(ctx, spec, episode)
     n_keys = len(spec['keys'])
     last = state.get('last_ns')
+    use_sg = _subgoal_mode(ctx)
     if state['tries'] >= n_keys:
-        # v5.18 (subgoal mode): if an earlier switch tap was swallowed by dodge/heal animation
-        # (leaving a no-HUD melee slot) or ammo was later picked up, allow slow 15s re-checks.
-        if not _subgoal_mode(ctx) or state['tries'] >= n_keys + EMPTY_EXTRA_RETRIES:
+        # v5.18/v5.23 (subgoal mode): stay on a confirmed melee weapon once all ranged slots are empty;
+        # otherwise allow slow 15s re-checks in case a switch tap was swallowed or ammo was picked up.
+        if not use_sg or state['tries'] >= n_keys + EMPTY_EXTRA_RETRIES:
             return False
         if not (_finite(last) and (ctx.now_ns - last) / 1e6 >= EMPTY_RETRY_GAP_MS):
             return False
         pair = _fresh_pair(ctx)
+        if pair is None:
+            return False
+        if _is_melee_slot(_signals(ctx), pair):
+            _remember_empty_melee(ctx, episode, state['slot'], True)
+            return False
         # P2-1 fix: do NOT switch off a newly reloaded/non-empty slot during the 1-frame pre-confirm window
-        return pair is not None and not (_both_int(pair) and (pair[0] > 0 or pair[1] > 0))
+        return not (_both_int(pair) and (pair[0] > 0 or pair[1] > 0))
     if not _finite(last):
         pair = _fresh_pair(ctx)
         return pair is not None and _both_int(pair) and pair[0] == 0 and pair[1] == 0
+    elapsed_ms = (ctx.now_ns - last) / 1e6
     conf = _confirmed(ctx)
-    return (conf is not None and (ctx.now_ns - last) / 1e6 >= spec['wait_ms'] and _new_empty_read(ctx, last, conf))
+    if conf is None or elapsed_ms < spec['wait_ms']:
+        return False
+    if use_sg:
+        pair = _fresh_pair(ctx)
+        sigs = _signals(ctx)
+        if pair is not None:
+            is_conf_melee = _is_melee_slot(sigs, pair)
+            is_untemp_melee = _is_no_hud_drawn(sigs, pair)
+            if is_conf_melee:
+                _remember_empty_melee(ctx, episode, state['slot'], True)
+                if state['tries'] == n_keys - 1:
+                    return False  # All slots checked and no ranged ammo found: keep melee equipped!
+            elif is_untemp_melee:
+                if elapsed_ms < spec['wait_ms'] + EMPTY_NO_HUD_SETTLE_MS:
+                    return False  # Allow draw/template settle before classifying as untemplated melee
+                _remember_empty_melee(ctx, episode, state['slot'], False)
+                if state['tries'] == n_keys - 1:
+                    return False
+    return _new_empty_read(ctx, last, conf)
 
 
 def _subgoal_mode(ctx) -> bool:
@@ -342,8 +405,18 @@ def switch_weapon(ctx) -> Status:
         return FAILURE
     keys = spec['keys']
     slot = state['slot']
+    use_sg = _subgoal_mode(ctx)
+    saved_melee = _saved_empty_melee_slot(ctx, episode, keys) if (use_sg and bb_key == 'combat_weapon') else None
     if bb_key == 'combat_weapon' and state['tries'] >= len(keys):
-        target = keys[0]
+        pair = _fresh_pair(ctx)
+        if saved_melee is not None and saved_melee != slot:
+            target = saved_melee
+        elif pair is not None and _both_int(pair) and pair[0] == 0 and pair[1] == 0 and slot == keys[0] and len(keys) > 1:
+            target = keys[(keys.index(slot) + 1) % len(keys)]  # Avoid no-op '1'->'1' when slot 1 is confirmed empty
+        else:
+            target = keys[0]
+    elif bb_key == 'combat_weapon' and use_sg and state['tries'] == len(keys) - 1 and saved_melee is not None and saved_melee != slot:
+        target = saved_melee  # Return to remembered melee slot after final ranged slot proved empty
     else:
         target = keys[(keys.index(slot) + 1) % len(keys)] if slot in keys else keys[0]
     state.update(slot=target, tries=state['tries'] + 1, last_ns=ctx.now_ns)

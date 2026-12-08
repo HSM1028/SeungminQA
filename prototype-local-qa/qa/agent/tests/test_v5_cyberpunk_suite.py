@@ -1061,9 +1061,13 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         ra.observe(2500, combat=True, enemy_seen=False, hp=160, reticle_state='cyan',
                    threat_alert_bearing_deg=-100.0, threat_alert_dist=22.0)
         self.assertFalse(radar_turn_ready(ra.make_ctx()))
-        # Different bearing (+95) passes!
+        # Opposite-sign +-100 deg flip within RADAR_FLIP_WINDOW_MS without fresh hit is blocked (v5.23 anti-ping-pong),
+        # while a distinct same-side bearing (-55, diff=50 >= 25) still passes!
         ra.observe(100, combat=True, enemy_seen=False, hp=160, reticle_state='cyan',
                    threat_alert_bearing_deg=95.0, threat_alert_dist=22.0)
+        self.assertFalse(radar_turn_ready(ra.make_ctx()))
+        ra.observe(100, combat=True, enemy_seen=False, hp=160, reticle_state='cyan',
+                   threat_alert_bearing_deg=-55.0, threat_alert_dist=22.0)
         self.assertTrue(radar_turn_ready(ra.make_ctx()))
 
         # 5) v5.12: hybrid mode skips redundant VLM call while a fresh high-confidence affordance plan walks cleanly,
@@ -1827,6 +1831,185 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
             obs = Observation(i * 500_000_000, i, 'gameplay', 0.95, {'hp': 0})
             mon.update({'belief': bel, 'obs': obs, 'text': {'quest': {'text': 'Connect to the van.', 't_ns': i * 500_000_000}}}, i * 500_000_000, bb)
         self.assertEqual([k for k, _ in emitted if k == 'objective_start'], [])
+
+    def test_v523_melee_fallback_radar_antiflip_ads_debounce_and_cyan_bail(self) -> None:
+        from agent.runtime.mission_ads import ads_active, ads_engage, ads_guard
+        from agent.runtime.mission_breakaway import breakaway_ready
+        from agent.runtime.mission_combat import EngageEnemy, _melee_fallback_active, enemy_engageable, fire_reticle_red
+        from agent.runtime.mission_hitturn import radar_turn_ready, turn_to_radar
+        from agent.runtime.mission_weapon import switch_weapon, weapon_switch_ready
+        from agent.tests.test_mission_relocate import LCard
+
+        # 1) Empty-ammo weapon_switch stays on confirmed melee slot '3' after checking '1' and '2',
+        #    returns to remembered melee slot '2' if slot '3' is empty ranged, and avoids '1'->'1' no-op.
+        wc = FakeCard()
+        wc._mission['weapon'] = {'switch': {'keys': ['1', '2', '3'], 'wait_ms': 1500, 'tap_ms': 80}}
+        wr = Rig(wc)
+        wr.observe(100, combat=True, hp=140, weapon_drawn=True, weapon_class='pistol', ammo_mag=0, ammo_reserve=0)
+        ep = wr.make_ctx().now_ns
+        wr.bb.set('combat_since_ns', ep)
+        wr.bb.set('ammo_empty', True)
+        wr.bb.set('ammo_confirmed', {'mag': 0, 'reserve': 0, 't_ns': ep})
+        def _sg(rig):
+            b = rig.make_ctx()
+            return TickContext(b.bb, b.snap, b.now_ns, b.actuator, b.emit, {**b.services, 'subgoal_monitor': object()})
+        self.assertTrue(weapon_switch_ready(_sg(wr)))
+        switch_weapon(_sg(wr))
+        self.assertEqual(wr.sent[-1].key, '2')
+        wr.observe(1600, combat=True, hp=130, weapon_drawn=True, weapon_class='pistol', ammo_mag=0, ammo_reserve=0)
+        self.assertTrue(weapon_switch_ready(_sg(wr)))
+        switch_weapon(_sg(wr))
+        self.assertEqual(wr.sent[-1].key, '3')
+        # Slot 3 is confirmed melee (e.g. satori) -> STOP switching! Do NOT revert to empty pistol '1'.
+        wr.observe(1600, combat=True, hp=120, weapon_drawn=True, weapon_class='melee', ammo_mag=None, ammo_reserve=None)
+        self.assertFalse(weapon_switch_ready(_sg(wr)))
+        # Legacy mode (no subgoal_monitor) still cycles to '1' per original U6 contract.
+        self.assertTrue(weapon_switch_ready(wr.make_ctx()))
+
+        # Case B: slot '2' is melee, slot '3' is empty rifle -> switches back to '2' (not '1')!
+        wr2 = Rig(wc)
+        wr2.observe(100, combat=True, hp=140, weapon_drawn=True, weapon_class='pistol', ammo_mag=0, ammo_reserve=0)
+        ep2 = wr2.make_ctx().now_ns
+        wr2.bb.set('combat_since_ns', ep2)
+        wr2.bb.set('ammo_empty', True)
+        wr2.bb.set('ammo_confirmed', {'mag': 0, 'reserve': 0, 't_ns': ep2})
+        switch_weapon(_sg(wr2))  # -> '2'
+        wr2.observe(1600, combat=True, hp=135, weapon_drawn=True, weapon_class='melee', ammo_mag=None, ammo_reserve=None)
+        self.assertTrue(weapon_switch_ready(_sg(wr2)))  # still probes slot '3' in case it is loaded
+        switch_weapon(_sg(wr2))  # -> '3'
+        wr2.observe(1600, combat=True, hp=130, weapon_drawn=True, weapon_class='rifle', ammo_mag=0, ammo_reserve=0)
+        self.assertTrue(weapon_switch_ready(_sg(wr2)))
+        switch_weapon(_sg(wr2))
+        self.assertEqual(wr2.sent[-1].key, '2')
+
+        # Case C: 15s extra retry on confirmed empty slot '1' cycles to '2' instead of no-op '1'->'1'
+        wr3 = Rig(wc)
+        wr3.observe(100, combat=True, hp=120, weapon_drawn=True, weapon_class='pistol', ammo_mag=0, ammo_reserve=0)
+        ep3 = wr3.make_ctx().now_ns
+        wr3.bb.set('combat_since_ns', ep3)
+        wr3.bb.set('ammo_empty', True)
+        wr3.bb.set('combat_weapon', {'episode': ep3, 'slot': '1', 'tries': 3, 'last_ns': ep3})
+        wr3.observe(16000, combat=True, hp=110, weapon_drawn=True, weapon_class='pistol', ammo_mag=0, ammo_reserve=0)
+        self.assertTrue(weapon_switch_ready(_sg(wr3)))
+        switch_weapon(_sg(wr3))
+        self.assertEqual(wr3.sent[-1].key, '2')
+
+        # 2) Melee fallback combat closes with 'w' (never 's') and taps mouse_left only within reach (never fire_hold)
+        mc = LCard()
+        mc._controls['forward'] = {'key': 'w'}
+        mc._controls['back'] = {'key': 's'}
+        mc._mission['combat']['fire_hold'] = {'ms': 270, 'gap_ms': 150}
+        mc._mission['combat']['reticle_red'] = {'streak': 2}
+        mr = Rig(mc)
+        mr.observe(100, combat=True, enemy_seen=True, enemy_yaw=0.5, enemy_pitch=0.0, hp=150,
+                   weapon_drawn=True, weapon_class='melee', ammo_mag=None, ammo_reserve=None, reticle_state='cyan')
+        mr.bb.set('ammo_empty', True)
+        mr.bb.set('view', {'t_ns': mr.make_ctx().now_ns})
+        mr.bb.set('threat_dist_m', 9.0)
+        mr.bb.set('threat_dist_band', 'mid')
+        self.assertTrue(_melee_fallback_active(_sg(mr)))
+        self.assertFalse(_melee_fallback_active(mr.make_ctx()))  # legacy stays blocked
+        self.assertTrue(enemy_engageable(_sg(mr)))
+        self.assertFalse(enemy_engageable(mr.make_ctx()))
+        eng = EngageEnemy()
+        eng.start(_sg(mr))
+        mr.sent.clear()
+        eng.tick(_sg(mr))
+        self.assertTrue(any(i.kind == 'hold' and i.key == 'w' for i in mr.sent))
+        self.assertFalse(any(i.key == 'mouse_left' for i in mr.sent))  # 9.0 m is out of melee reach
+        # Close in to 2.5 m -> taps mouse_left (never hold!) even on cyan reticle
+        mr.observe(300, combat=True, enemy_seen=True, enemy_yaw=0.4, enemy_pitch=0.0, hp=145,
+                   weapon_drawn=True, weapon_class='melee', ammo_mag=None, ammo_reserve=None, reticle_state='cyan')
+        mr.bb.set('view', {'t_ns': mr.make_ctx().now_ns})
+        mr.bb.set('threat_dist_m', 2.5)
+        mr.bb.set('threat_dist_band', 'near')
+        mr.sent.clear()
+        eng.tick(_sg(mr))
+        self.assertTrue(any(i.kind == 'tap' and i.key == 'mouse_left' for i in mr.sent))
+        self.assertFalse(any(i.kind == 'hold' and i.key == 'mouse_left' for i in mr.sent))
+        # Red streak with melee_fb via fire_reticle_red also taps instead of fire_hold
+        mr.observe(600, combat=True, enemy_seen=True, enemy_yaw=0.0, enemy_pitch=0.0, hp=140,
+                   weapon_drawn=True, weapon_class='melee', ammo_mag=None, ammo_reserve=None, reticle_state='red')
+        mr.bb.set('view', {'t_ns': mr.make_ctx().now_ns})
+        mr.bb.set('reticle_red_streak', {'n': 3, 'frame_id': mr.bb.get('obs').frame_id, 't_ns': mr.make_ctx().now_ns})
+        mr.sent.clear()
+        self.assertIs(fire_reticle_red(_sg(mr)), Status.SUCCESS)
+        self.assertTrue(any(i.kind == 'tap' and i.key == 'mouse_left' for i in mr.sent))
+        self.assertFalse(any(i.kind == 'hold' and i.key == 'mouse_left' for i in mr.sent))
+
+        # 3) radar_turn yields 1800ms after hit_turn and blocks +-110 deg opposite-sign ping-pong within 5s
+        rc = FakeCard(
+            hit_turn={'min_deg': 60, 'streak': 2, 'gap_ms': 2000, 'hold_ms': 1200, 'gain': 0.5, 'behind_gain': 1.0, 'target_ms': 1000},
+            reflex={'radar_turn': True, 'radar_min_deg': 45, 'radar_max_dist': 48,
+                    'radar_gap_ms': 2200, 'radar_gain': 0.85, 'radar_target_ms': 1100},
+        )
+        rr = Rig(rc)
+        rr.observe(2000, combat=True, enemy_seen=False, hp=160, threat_alert_bearing_deg=-110.0, threat_alert_dist=30.0)
+        rr.bb.set('combat_hit_turn', {'t_ns': rr.make_ctx().now_ns - 700_000_000, 'deg': 160.0, 'frame_id': 0})
+        self.assertFalse(radar_turn_ready(rr.make_ctx()))  # yielded after fresh hit_turn
+        rr.observe(1500, combat=True, enemy_seen=False, hp=160, threat_alert_bearing_deg=-110.0, threat_alert_dist=30.0)
+        self.assertTrue(radar_turn_ready(rr.make_ctx()))
+        self.assertIs(turn_to_radar(rr.make_ctx()), Status.SUCCESS)
+        # 2.5s later opposite +110 deg without fresh hit -> suppressed!
+        rr.observe(2500, combat=True, enemy_seen=False, hp=160, threat_alert_bearing_deg=110.0, threat_alert_dist=25.0)
+        self.assertFalse(radar_turn_ready(rr.make_ctx()))
+        # Fresh hit allows immediate opposite turn once gap_ms passed
+        rr.bb.set('hit_ns', rr.make_ctx().now_ns)
+        self.assertTrue(radar_turn_ready(rr.make_ctx()))
+
+        # 4) ADS bridges single 100ms cyan recoil flicker in subgoal mode, releases at >=220ms, waits 750ms cooldown
+        ac = FakeCard(ads={'enabled': True, 'key': 'mouse_right', 'min_dist_m': 6.0, 'release_dist_m': 4.2, 'align_deg': 16.0})
+        ar = Rig(ac)
+        ar.observe(100, combat=True, enemy_seen=True, hp=160, weapon_class='pistol', reticle_state='red')
+        ar.bb.set('view', {'t_ns': ar.make_ctx().now_ns})
+        ar.bb.set('threat_dist_m', 10.0)
+        ar.bb.set('threat_dist_band', 'mid')
+        self.assertTrue(ads_engage(_sg(ar), yaw_deg=2.0, aligned_ok=True))
+        ar.observe(100, combat=True, enemy_seen=True, hp=160, weapon_class='pistol', reticle_state='cyan')
+        ar.bb.set('view', {'t_ns': ar.make_ctx().now_ns})
+        ads_guard(_sg(ar))
+        self.assertTrue(ads_active(_sg(ar)))  # 1st cyan tick bridged!
+        ar.observe(250, combat=True, enemy_seen=True, hp=160, weapon_class='pistol', reticle_state='cyan')
+        ar.bb.set('view', {'t_ns': ar.make_ctx().now_ns})
+        ads_guard(_sg(ar))
+        self.assertFalse(ads_active(_sg(ar)))  # persisted >=220ms -> released
+        # Re-entry within 750ms after cyan_cover blocked
+        ar.observe(200, combat=True, enemy_seen=True, hp=160, weapon_class='pistol', reticle_state='red')
+        ar.bb.set('view', {'t_ns': ar.make_ctx().now_ns})
+        self.assertFalse(ads_engage(_sg(ar), yaw_deg=1.0, aligned_ok=True))
+        ar.observe(600, combat=True, enemy_seen=True, hp=160, weapon_class='pistol', reticle_state='red')
+        ar.bb.set('view', {'t_ns': ar.make_ctx().now_ns})
+        self.assertTrue(ads_engage(_sg(ar), yaw_deg=1.0, aligned_ok=True))
+
+        # 5) Reviewer P2: hud_fadein does NOT wait 1.2s if a directional hit arc is already visible
+        bc = LCard()
+        bc._mission['retreat'] = {
+            'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000,
+            'breakaway': {'near_m': 80, 'run_ms': 8000, 'hp_hits': 4, 'deaths': 1, 'max_per_combat': 2, 'stall_max': 2},
+        }
+        br = Rig(bc)
+        br.observe(100, combat=True, hp=None, reticle_state='cyan', route_visible=True, route_bearing=10.0, hit_direction_deg=120.0)
+        tb = br.make_ctx().now_ns
+        br.bb.set('combat_since_ns', tb)
+        br.bb.set('objective_dist', {'stable_m': 45, 'stable_t_ns': tb})
+        br.bb.set('breakaway', {'objective_deaths': 1})
+        self.assertTrue(breakaway_ready(_sg(br)))
+
+        # 6) Zero-shot aligned cyan bailout (2..5 deg drift) releases engage early before 6s budget
+        cc = FakeCard()
+        cc._mission['combat']['align_deg'] = 5.0
+        cc._mission['combat']['survive'] = {'lost_ms': 1200, 'glitch_ms': 400, 'cyan_streak': 2}
+        cr = Rig(cc)
+        cr.observe(100, combat=True, enemy_seen=True, enemy_yaw=3.5, enemy_pitch=0.0, hp=160, reticle_state='cyan')
+        ce = EngageEnemy()
+        ce.start(_sg(cr))
+        res = None
+        for _ in range(7):
+            res = ce.tick(_sg(cr))
+            if res is Status.SUCCESS:
+                break
+            cr.observe(250, combat=True, enemy_seen=True, enemy_yaw=3.5, enemy_pitch=0.0, hp=160, reticle_state='cyan')
+        self.assertIs(res, Status.SUCCESS)
 
 
 if __name__ == '__main__':

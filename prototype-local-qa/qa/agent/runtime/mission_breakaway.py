@@ -354,7 +354,9 @@ def _why(ctx, state: dict, cfg: dict) -> Optional[str]:
         hp_ok_death = hp_ratio is not None and hp_ratio >= 0.475
         elapsed_ep_ms = (ctx.now_ns - state['episode']) / 1e6
         early_combat = 0.0 <= elapsed_ep_ms < 10_000.0
-        hud_fadein = hp_ratio is None and not state['hits'] and 0.0 <= elapsed_ep_ms < 1200.0
+        hud_fadein = (hp_ratio is None and not state['hits']
+                      and not _finite(sigs.get('hit_direction_deg'))
+                      and 0.0 <= elapsed_ep_ms < 1200.0)
         if not (use_sg and ((recent_fight and hp_healthy) or (backwards_turn and hp_ok_death)
                             or (early_combat and hp_ok_death) or hud_fadein)):
             return 'death'
