@@ -316,11 +316,17 @@ class CyberpunkCardMarkerTest(unittest.TestCase):
         self.assertEqual(find_lone_chevrons(img, self.params), [])
 
     def test_outside_the_region_or_wrong_shape_is_not_lone(self):
-        for name, img in (('left edge', self.lone(200, 300)), ('bottom', self.lone(660, 600)),
+        for name, img in (('left edge', self.lone(40, 300)), ('bottom', self.lone(660, 600)),
                           ('thin v (fill 0.29)', paste(blank(), chevron_patch(), 660, 300)),
                           ('square blob', paste(blank(), np.ones((6, 6), np.uint8), 660, 300))):
             with self.subTest(name):
                 self.assertFalse(make_signals(self.card_spec)(img)['enemy_chevron'])
+
+    def test_v527_peripheral_flanker_chevron_inside_widened_region(self):
+        # Round O 11715.jpg: shooting flanker at x=0.132, y=0.427 (~168, 307) was clipped by old x>=0.22 region
+        sig = make_signals(self.card_spec)(self.lone(168, 307))
+        self.assertTrue(sig['enemy_chevron'])
+        self.assertAlmostEqual(sig['enemy_chevron_x'], 168 / 1280, delta=0.002)
 
     def test_the_run_54_far_chevron_position_is_inside_the_wider_region(self):
         # 54차 20261205-215246 272.0초: 뒤쪽 갱 머리 위 갈매기표 중심 (424, 464)는 옛 region(x 0.34~0.66, y 0.2~0.63) 밖이라 놓쳤다

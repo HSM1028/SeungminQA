@@ -262,6 +262,19 @@ def _state(ctx, episode: int) -> dict:
                 state['close_strafes'] = 0
                 state['close_side'] = None
                 ctx.bb.set('_breakaway_obj_key', obj_key)
+        # v5.27: Latch clear-enemy objective across 2-line quest HUD swaps within the same combat episode
+        # (and across <=2.5s combat signal flickers), clearing only when a confirmed post-clear action verb arrives.
+        prev_clear = ctx.bb.get('_clear_enemy_ep')
+        if prev_clear is not None and prev_clear != episode:
+            prev_end_ns = ctx.bb.get('_combat_end_ns')
+            if _finite(prev_end_ns) and 0.0 <= (episode - float(prev_end_ns)) / 1e6 <= 2500.0:
+                ctx.bb.set('_clear_enemy_ep', episode)
+            else:
+                ctx.bb.set('_clear_enemy_ep', None)
+        if _is_clear_enemy_objective(obj_txt):
+            ctx.bb.set('_clear_enemy_ep', episode)
+        elif _is_post_clear_objective(obj_txt) and ctx.bb.get('_clear_enemy_ep') == episode:
+            ctx.bb.set('_clear_enemy_ep', None)
     return state
 
 
@@ -294,6 +307,11 @@ _CLEAR_OBJ_RE = re.compile(
 _CLEAR_NEG_RE = re.compile(
     r"\b(?:don'?t|do not|avoid|without)\s+(?:kill|killing|defeat|neutralize|eliminate|destroy|alert)\b"
 )
+_POST_CLEAR_OBJ_RE = re.compile(
+    r'\b(?:connect|jack in|plug in|talk|speak|meet|leave|exit|escape|follow|ride|drive|get in|'
+    r'open|enter|hack|breach|scan|loot|pick up|collect|take|return|call|wait|sit|use|activate|'
+    r'install|upload|download)\b'
+)
 
 
 def _is_clear_enemy_objective(text: Any) -> bool:
@@ -303,18 +321,30 @@ def _is_clear_enemy_objective(text: Any) -> bool:
     return bool(_CLEAR_OBJ_RE.search(low)) and not bool(_CLEAR_NEG_RE.search(low))
 
 
+def _is_post_clear_objective(text: Any) -> bool:
+    if not isinstance(text, str) or not text.strip() or _is_clear_enemy_objective(text):
+        return False
+    low = ' '.join(text.lower().split())
+    return bool(_POST_CLEAR_OBJ_RE.search(low))
+
+
 def _why(ctx, state: dict, cfg: dict) -> Optional[str]:
     """지금 새로 돌파할 까닭 'close'|'hp'|'death'|'chevron'. 까닭이 없거나 그 까닭의 상한·간격에 걸리면 None. close는 close_max·
     close_gap_ms, 나머지는 max_per_combat·gap_ms를 따른다(간격은 어느 돌파든 마지막 끝부터)."""
     svcs = getattr(ctx, 'services', None)
     use_sg = isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
-    # v5.20/v5.21 (subgoal mode): never run non-shooting breakaway sprints on combat-clear objectives
-    if use_sg and _is_clear_enemy_objective(_objective(ctx)[1]):
+    # v5.20/v5.21/v5.27 (subgoal mode): never run non-shooting breakaway sprints on combat-clear objectives;
+    # suppress 'close' breakaway when a clear-enemy line was already latched in this combat episode (2-line HUD swap).
+    obj_txt_w = _objective(ctx)[1]
+    if use_sg and _is_clear_enemy_objective(obj_txt_w):
+        ctx.bb.set('_clear_enemy_ep', state['episode'])
         return None
+    clear_latched = use_sg and ctx.bb.get('_clear_enemy_ep') == state['episode']
     end = state['end_ns']
     since_ms = float('inf') if end is None else (ctx.now_ns - end) / 1e6
     bearing = _route_bearing(_signals(ctx))
-    if (_within_close(_near_dist(ctx, cfg), cfg) and bearing is not None and abs(bearing) <= cfg['close_deg']
+    if (not clear_latched and _within_close(_near_dist(ctx, cfg), cfg) and bearing is not None
+            and abs(bearing) <= cfg['close_deg']
             and state['close_count'] < cfg['close_max'] and since_ms >= cfg['close_gap_ms']):
         return 'close'
     if state['count'] >= cfg['max_per_combat'] or since_ms < cfg['gap_ms']:
@@ -354,8 +384,12 @@ def _why(ctx, state: dict, cfg: dict) -> Optional[str]:
         hp_ok_death = hp_ratio is not None and hp_ratio >= 0.475
         elapsed_ep_ms = (ctx.now_ns - state['episode']) / 1e6
         early_combat = 0.0 <= elapsed_ep_ms < 10_000.0
+        prev_end_ns = ctx.bb.get('_combat_end_ns')
+        combat_flicker = (_finite(prev_end_ns)
+                          and 0.0 <= (state['episode'] - float(prev_end_ns)) / 1e6 <= 2500.0)
         hud_fadein = (hp_ratio is None and not state['hits']
                       and not _finite(sigs.get('hit_direction_deg'))
+                      and not combat_flicker
                       and 0.0 <= elapsed_ep_ms < 1200.0)
         if not (use_sg and ((recent_fight and hp_healthy) or (backwards_turn and hp_ok_death)
                             or (early_combat and hp_ok_death) or hud_fadein)):

@@ -54,8 +54,8 @@ from agent.contracts import Intent, Status
 from agent.perception.combat_policy_v5 import select_strafe_side
 from agent.perception.depth import cover_cues, depth_cues
 from agent.runtime.leaves import _key, _send_look, look_units
-from agent.runtime.mission_combat import (_ammo_empty, _can_fire, _config, _finite, _frame_fresh, _hp_dead, _signals,
-                                          breaking_through)
+from agent.runtime.mission_combat import (_ammo_empty, _can_fire, _config, _finite, _frame_fresh, _hp_dead,
+                                          _in_gameplay, _signals, breaking_through)
 from agent.runtime.mission_crouch import holds_move, stand_before_move
 from agent.runtime.mission_goal import turn_allowed
 from agent.runtime.mission_hitturn import _send_turn, _spec as _hit_spec, scan_hold
@@ -71,6 +71,11 @@ DOOR_CAPTURE_MIN_MS = 180.0                           # 옆걸음 시작 후 최
 DOOR_CENTER_OPEN_MIN = 0.50                           # view.strips 중앙 구간 평균이 이 이상이면 문/틈 진입으로 본다
 OSC_HALF_STEP_FRAC = 0.42                             # a<->d 핑퐁 시 문 중앙에 멈추기 위한 반걸음 비율
 CHAIN_BLOCKED_STOP_MS = 600.0                         # 연쇄 전진 중 막힘이 이만큼 이어지면 조기 종료
+NO_TARGET_STALL_MS = 1300.0                           # v5.27 (subgoal): 표적 미검출 시 자리 옮기기 대기 단축(3000→1300ms)
+CYAN_STALL_MS = 1800.0                                # v5.27 (subgoal): 엄폐물(cyan) 대치 시 자리 옮기기 대기 단축(3000→1800ms)
+WEDGE_BACK_MS = 700                                   # v5.27 (subgoal): 3면 끼임(front+L+R) 1회 후진 탈출 시간
+FRONT_ALERT_MAX_DEG = 45.0                            # v5.27 (subgoal): radar_turn 미만 정면 미니맵 경보 전진 각도 상한
+FRONT_ALERT_MAX_DIST = 68.0                           # v5.27 (subgoal): 정면 미니맵 경보 전진 거리 상한(px)
 _OSC_BB_KEY = '_relocate_osc'
 
 
@@ -149,14 +154,14 @@ def _center_opening_deg(ctx) -> Optional[float]:
 def _osc_state(ctx, episode: int) -> dict:
     raw = ctx.bb.get(_OSC_BB_KEY)
     if not isinstance(raw, dict) or raw.get('episode') != episode:
-        return {'episode': episode, 'last_key': None, 'osc': 0, 'wall_strafes': 0, 'last_end_ns': None}
-    out = {'wall_strafes': 0, **raw}
+        return {'episode': episode, 'last_key': None, 'osc': 0, 'wall_strafes': 0, 'backed': False, 'last_end_ns': None}
+    out = {'wall_strafes': 0, 'backed': False, **raw}
     last_end = out.get('last_end_ns')
     if _finite(last_end):
         for k in ('combat_fire_ns', 'aim_good_ns'):
             ts = ctx.bb.get(k)
             if _finite(ts) and float(ts) > float(last_end):
-                out.update(last_key=None, osc=0, wall_strafes=0)
+                out.update(last_key=None, osc=0, wall_strafes=0, backed=False)
                 break
     return out
 
@@ -164,6 +169,51 @@ def _osc_state(ctx, episode: int) -> dict:
 def _subgoal_mode(ctx) -> bool:
     svcs = getattr(ctx, 'services', None)
     return isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
+
+
+def _restricted_key_ok(ctx) -> bool:
+    """Strictly require live gameplay on both snap and bb.belief for watchdog-restricted keys ('s', 'r')."""
+    if not _in_gameplay(ctx):
+        return False
+    bb = getattr(ctx, 'bb', None)
+    bel = bb.get('belief') if bb is not None else None
+    if bel is not None and getattr(bel, 'state_class', None) != 'gameplay':
+        return False
+    return True
+
+
+def _effective_stall_ms(ctx, relocate: dict) -> float:
+    """In subgoal mode, cut dead idle waits when no target is visible (1.3s) or blocked by cyan cover (1.8s)."""
+    base = float(relocate['stall_ms'])
+    if not _subgoal_mode(ctx):
+        return base
+    sigs = _signals(ctx)
+    if sigs.get('reticle_state') == 'cyan':
+        return min(base, CYAN_STALL_MS)
+    has_target = (
+        sigs.get('enemy_seen') is True
+        or sigs.get('enemy_chevron') is True
+        or sigs.get('enemy_cover') is True
+        or sigs.get('reticle_state') == 'red'
+    )
+    if not has_target:
+        return min(base, NO_TARGET_STALL_MS)
+    return base
+
+
+def _front_alert_bearing(ctx) -> Optional[float]:
+    """Return front minimap alert bearing (<45 deg) when NO_TARGET so relocate advances instead of blind strafing."""
+    sigs = _signals(ctx)
+    if (sigs.get('enemy_seen') is True or sigs.get('enemy_chevron') is True
+            or sigs.get('enemy_cover') is True or sigs.get('reticle_state') in ('red', 'cyan')):
+        return None
+    ab = sigs.get('threat_alert_bearing_deg')
+    if not _finite(ab) or abs(float(ab)) >= FRONT_ALERT_MAX_DEG:
+        return None
+    ad = sigs.get('threat_alert_dist')
+    if _finite(ad) and float(ad) > FRONT_ALERT_MAX_DIST:
+        return None
+    return float(ab)
 
 
 def _open_side(left, right) -> Optional[str]:
@@ -207,9 +257,10 @@ def relocate_ready(ctx) -> bool:
     if not _frame_fresh(ctx):
         return False
     idle_ms = (ctx.now_ns - _progress_ns(ctx, episode, state)) / 1e6
-    if _target_ahead(ctx, idle_ms, relocate['stall_ms']):  # 정면에 쏠 대상이 있으면 사격이 먼저(U7 3, U4c와 같은 원칙)
+    stall_ms = _effective_stall_ms(ctx, relocate)
+    if _target_ahead(ctx, idle_ms, stall_ms):              # 정면에 쏠 대상이 있으면 사격이 먼저(U7 3, U4c와 같은 원칙)
         return False
-    return idle_ms >= relocate['stall_ms']
+    return idle_ms >= stall_ms
 
 
 class CombatRelocate:
@@ -239,12 +290,18 @@ class CombatRelocate:
         use_sg = _subgoal_mode(ctx)
         osc = _osc_state(ctx, episode)
         wall_escape_bearing: Optional[float] = None
+        front_alert_deg: Optional[float] = None
+        wedged_3side = (
+            blocked is True
+            and _finite(side_l) and _finite(side_r)
+            and float(side_l) < SIDE_MARGIN and float(side_r) < SIDE_MARGIN
+        )
         if kind == 'advance' and blocked is True:         # 앞이 막혔으면 벽에 w를 누르지 않고 옆걸음으로 대신한다(U7)
             kind, src = 'strafe', 'depth'
-        # v5.11: Anti-wall-stare recovery — after >=2 consecutive wall-blocked strafes with no shot/hit
-        # progress, turn off the dead-end wall toward the walkable minimap route (or open depth sector)
-        # instead of scraping a solid wall for 45 seconds.
-        if use_sg and blocked is True and int(osc.get('wall_strafes', 0)) >= 2:
+        # v5.11/v5.27: Anti-wall-stare & 3-side wedge escape — break dead-end wall/pillar-vehicle
+        # traps promptly with route/open-sector turn, safe 1-shot 's' backstep, or ±135° turn fallback.
+        ws_cnt = int(osc.get('wall_strafes', 0))
+        if use_sg and blocked is True and ws_cnt >= 2:
             sigs_w = _signals(ctx)
             rb_w = sigs_w.get('route_bearing') if sigs_w.get('route_visible') is True else None
             # P1-4 fix: retreat_open(_deg) lives in cover_cues() and retreat_open is a 0..1 float, not bool
@@ -259,6 +316,26 @@ class CombatRelocate:
                 kind = 'advance'
                 src = 'depth'
                 wall_escape_bearing = ((float(cand_w) + 180.0) % 360.0) - 180.0
+        if use_sg and wedged_3side and wall_escape_bearing is None and ws_cnt >= 1:
+            bk_key = _key(ctx, 'back')
+            if (not bool(osc.get('backed', False)) and bk_key is not None
+                    and (bk_key.lower() not in ('s', 'r') or _restricted_key_ok(ctx))):
+                kind = 'back'
+                src = 'depth'
+            else:
+                first_deg = 135.0 if state['n'] % 2 == 0 else -135.0
+                for cand_deg in (first_deg, -first_deg):
+                    if turn_allowed(ctx, cand_deg * 0.85):
+                        kind = 'advance'
+                        src = 'depth'
+                        wall_escape_bearing = cand_deg
+                        break
+        # v5.27: When NO_TARGET and unblocked with a front (<45 deg) minimap alert, advance toward it.
+        if use_sg and kind == 'strafe' and blocked is not True and wall_escape_bearing is None:
+            fa = _front_alert_bearing(ctx)
+            if fa is not None and _key(ctx, 'forward') is not None:
+                kind = 'advance'
+                front_alert_deg = fa
         self._chain_advance = False
         self._in_chained_advance = False
         self._chain_blocked_ms = 0.0
@@ -271,7 +348,11 @@ class CombatRelocate:
         self._orig_kind = kind
         self._orig_key: Optional[str] = None
         self._open_hint_side: Optional[str] = None
-        if kind == 'strafe':
+        if kind == 'back':
+            key = _key(ctx, 'back')
+            self._orig_key = key
+            self._ms = min(WEDGE_BACK_MS, int(relocate['strafe_ms']))
+        elif kind == 'strafe':
             self._names = ('left', 'right') if state['strafes'] % 2 == 0 else ('right', 'left')
             side = _open_side(side_l, side_r)
             if side is not None:                          # 트인 쪽 먼저(U7), 반대쪽은 막혀 바꿀 때
@@ -303,7 +384,7 @@ class CombatRelocate:
             key = _key(ctx, 'forward')
             self._orig_key = key
             self._ms = relocate['advance_ms']
-            if self._wall_escape:
+            if self._wall_escape or front_alert_deg is not None:
                 self._in_chained_advance = True           # abort early on CHAIN_BLOCKED_STOP_MS if still blocked
         if key is None:
             return
@@ -311,6 +392,9 @@ class CombatRelocate:
         if kind == 'advance':
             if wall_escape_bearing is not None:
                 self._bearing = wall_escape_bearing
+            elif front_alert_deg is not None:
+                if abs(front_alert_deg) > MARKER_ALIGN_DEG:
+                    self._bearing = front_alert_deg
             else:
                 signals = _signals(ctx)
                 if use_sg:
@@ -349,7 +433,7 @@ class CombatRelocate:
         adv_ms = min(self._advance_ms, rem_budget)
         if adv_ms < 250.0:
             return False
-        if self._key is not None:
+        if self._key is not None and (self._key.lower() not in ('s', 'r') or _restricted_key_ok(ctx)):
             ctx.actuator.send(Intent('release', key=self._key, tag='relocate'))
         self._kind = 'advance'
         self._key = fwd
@@ -429,6 +513,8 @@ class CombatRelocate:
                 self._flipped = True
                 self._move_t0 = ctx.now_ns                # 반대쪽도 strafe_ms
                 elapsed = 0.0
+        if self._key is not None and self._key.lower() in ('s', 'r') and not _restricted_key_ok(ctx):
+            return self._finish(ctx, 'combat_off', FAILURE)
         lease = max(1, min(LEASE_MS, int(self._ms - elapsed)))
         if not ctx.actuator.send(Intent('hold', key=self._key, ms=lease, tag='relocate')):
             return self._finish(ctx, 'refused', FAILURE)
@@ -441,7 +527,7 @@ class CombatRelocate:
     def _finish(self, ctx, reason: str, status: Status) -> Status:
         self._active = False
         self._result = status
-        if self._key is not None:
+        if self._key is not None and (self._key.lower() not in ('s', 'r') or _restricted_key_ok(ctx)):
             ctx.actuator.send(Intent('release', key=self._key, tag='relocate'))
         state = _state(ctx, self._episode)
         state['running'] = False
@@ -450,17 +536,24 @@ class CombatRelocate:
             state['n'] += 1
             state['strafes'] += self._orig_kind == 'strafe'
             osc = _osc_state(ctx, self._episode)
-            if self._orig_kind == 'strafe' and not self._in_chained_advance and self._orig_key is not None:
+            if self._orig_kind == 'back':
+                osc['last_key'] = None
+                osc['osc'] = 0
+                osc['backed'] = True
+            elif self._orig_kind == 'strafe' and not self._in_chained_advance and self._orig_key is not None:
                 if osc['last_key'] is not None and self._orig_key != osc['last_key']:
                     osc['osc'] = int(osc.get('osc', 0)) + 1
                 else:
                     osc['osc'] = 0
                 osc['last_key'] = self._orig_key
                 osc['wall_strafes'] = (int(osc.get('wall_strafes', 0)) + 1) if self._started_blocked else 0
+                if not self._started_blocked:
+                    osc['backed'] = False
             else:
                 osc['last_key'] = None
                 osc['osc'] = 0
                 osc['wall_strafes'] = 0
+                osc['backed'] = False
             osc['last_end_ns'] = ctx.now_ns
             ctx.bb.set(_OSC_BB_KEY, osc)
         ctx.bb.set('combat_relocate', state)

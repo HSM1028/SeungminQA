@@ -242,7 +242,8 @@ def _prompt_blocked_effective(ctx, cfg: dict, signals: dict) -> bool:
     blk = prompt_block(ctx)
     if blk is None:
         return False
-    if (blk == 'after_combat' and _subgoal_prompt_mode(ctx)
+    if (blk in ('after_combat', 'threat') and _subgoal_prompt_mode(ctx)
+            and signals.get('combat') is not True
             and signals.get('in_vehicle') is not True and _near_objective_for_prompt(ctx)):
         return _explicit_mission_interact(ctx, cfg) is None
     return True

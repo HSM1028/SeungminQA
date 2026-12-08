@@ -70,6 +70,14 @@ SIDESTEP_TRIGGER_MS = 1_100.0
 CORNER_SLIDE_TRIGGER_MS = 350.0
 SIDESTEP_HOLD_MS = 450.0
 BACKSTEP_HOLD_MS = 280.0
+TURN_SEARCH_BACKSTEP_MS = 360.0
+CLOSE_NAV_DIST_M = 18
+CLOSE_MAX_DIVERGENCE_M = 12
+PERIMETER_ARC_DIST_M = 12
+PERIMETER_ARC_DEG = 55.0
+PERIMETER_ARC_WIDE_DEG = 95.0
+PERIMETER_ARC_COMMIT_S = 5
+CLOSE_FALLBACK_COMMIT_S = 7
 LOW_HEADROOM_CEIL_THRESH = 0.92
 AFFORDANCE_MAX_AGE_MS = 600.0
 AFFORDANCE_WALK_MIN = 0.62
@@ -129,6 +137,21 @@ def _is_finite(val: Any) -> bool:
 
 def _is_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _backstep_gameplay_ok(ctx: Any) -> bool:
+    """Require live gameplay on snap.belief and any initialized bb.belief for watchdog-restricted 's' intents."""
+    snap_bel = ctx.snap.get('belief') if isinstance(ctx.snap, Mapping) else None
+    if getattr(snap_bel, 'state_class', None) != 'gameplay':
+        return False
+    bb = getattr(ctx, 'bb', None)
+    bel = bb.get('belief') if bb is not None else None
+    if bel is not None and getattr(bel, 'state_class', None) != 'gameplay':
+        snap_v = getattr(snap_bel, 'version', 0)
+        bb_v = getattr(bel, 'version', 0)
+        if not (bb_v == 0 and isinstance(snap_v, int) and not isinstance(snap_v, bool) and snap_v > 0):
+            return False
+    return True
 
 
 def _units_per_degree(card: Any) -> float:
@@ -238,6 +261,13 @@ def detect_marker_up_chevron(
     lo_3d = np.array([int(raw_lo[0]), max(60, int(raw_lo[1]) - 20), max(100, int(raw_lo[2]) - 30)], dtype=np.uint8)
     hi = np.array([int(raw_hi[0]), int(raw_hi[1]), int(raw_hi[2])], dtype=np.uint8)
     scale = w / float(qm.get('ref_width', 1280) or 1280)
+
+    # Same-floor eye-level/lower in-frame 3D marker cannot be an overhead upper-floor target;
+    # skip BOTH 3D local crop and minimap cluster checks to prevent false elevation latching.
+    if isinstance(signals, Mapping) and signals.get('marker_seen') is True and signals.get('marker_edge') == 'none':
+        my_chk = signals.get('marker_y')
+        if _is_finite(my_chk) and float(my_chk) >= 0.48:
+            return False
 
     # 1. 3D in-frame marker up-chevron (fast local crop only)
     if isinstance(signals, Mapping) and signals.get('marker_seen') is True and signals.get('marker_edge') == 'none':
@@ -856,6 +886,25 @@ class SubgoalMonitor:
         if plan is None:
             return
 
+        # Backfill start_dist_m on the first valid distance reading so plans created before
+        # OCR stabilized are still guarded by the anti-divergence leash.
+        if plan.start_dist_m is None and stable_m is not None:
+            plan = SubgoalPlan(
+                subgoal_id=plan.subgoal_id,
+                goal_kind=plan.goal_kind,
+                target_world_yaw=plan.target_world_yaw,
+                created_ns=plan.created_ns,
+                commit_until_ns=plan.commit_until_ns,
+                climb_taps=plan.climb_taps,
+                crouch=plan.crouch,
+                source=plan.source,
+                reason=plan.reason,
+                start_dist_m=stable_m,
+                start_marker_y=plan.start_marker_y,
+                overhead_mode=plan.overhead_mode,
+            )
+            self.plan = plan
+
         plan_age_ms = max(0.0, (now_ns - plan.created_ns) / 1e6)
         recent_chev = (
             self.elevation_up
@@ -952,12 +1001,16 @@ class SubgoalMonitor:
                 self._last_vlm_req_ns = None
                 return
 
-        # Anti-divergence leash (tighter when departing a close <=20m overhead interior target!)
+        # Anti-divergence leash (tighter when departing a close target)
         if plan_age_ms >= MIN_DIST_CHECK_MS and stable_m is not None and plan.start_dist_m is not None:
             if plan.overhead_mode:
                 max_div = min(self.cfg.overhead_divergence_m, 25) if plan.start_dist_m <= 20 else self.cfg.overhead_divergence_m
             else:
-                max_div = self.cfg.max_divergence_m
+                max_div = (
+                    min(self.cfg.max_divergence_m, CLOSE_MAX_DIVERGENCE_M)
+                    if plan.start_dist_m <= CLOSE_NAV_DIST_M
+                    else self.cfg.max_divergence_m
+                )
             if stable_m >= plan.start_dist_m + max_div:
                 self.memory.mark_failed(plan.target_world_yaw, now_ns)
                 self.plans_diverged += 1
@@ -1146,6 +1199,82 @@ class SubgoalMonitor:
         overhead_mode: bool,
         trap_reason: str,
     ) -> SubgoalPlan:
+        obs_fb = snap.get('obs') if isinstance(snap, Mapping) else None
+        sigs_fb = getattr(obs_fb, 'signals', None) if obs_fb is not None else None
+        close_non_overhead = (
+            not overhead_mode
+            and not self.elevation_up
+            and stable_m is not None
+            and stable_m <= CLOSE_NAV_DIST_M
+        )
+        obj_rel_deg: Optional[float] = None
+        if close_non_overhead and isinstance(sigs_fb, Mapping):
+            if sigs_fb.get('marker_seen') is True:
+                m_edge = sigs_fb.get('marker_edge')
+                if m_edge == 'none' and _is_finite(sigs_fb.get('marker_bearing')):
+                    obj_rel_deg = wrap_deg(float(sigs_fb['marker_bearing']))
+                elif m_edge == 'left':
+                    obj_rel_deg = -75.0
+                elif m_edge == 'right':
+                    obj_rel_deg = 75.0
+                elif m_edge == 'behind':
+                    obj_rel_deg = 180.0
+            elif sigs_fb.get('route_visible') is True and _is_finite(sigs_fb.get('route_bearing')):
+                obj_rel_deg = wrap_deg(float(sigs_fb['route_bearing']))
+
+        # Generic close-range perimeter arc (<=12m, same floor): when bumped/stalled right next to
+        # an interactive target or obstacle, orbit along a short ±55°/±95° tangent arc instead of
+        # committing a 14s runaway exit into an opposite corridor.
+        if (
+            close_non_overhead
+            and stable_m <= PERIMETER_ARC_DIST_M
+            and trap_reason in ('bump_loop', 'dist_stall', 'route_missing')
+            and obj_rel_deg is not None
+        ):
+            if abs(obj_rel_deg) >= 130.0:
+                face_yaw = (float(current_yaw) + obj_rel_deg) % 360.0
+                if not self.memory.is_blocked(face_yaw, now_ns):
+                    return self._activate_plan(
+                        goal_kind='turn_search',
+                        target_world_yaw=face_yaw,
+                        commit_s=self.cfg.turn_search_commit_s,
+                        climb_taps=0,
+                        crouch=False,
+                        source='depth_fallback',
+                        reason=f'{trap_reason}:close_face_target',
+                        now_ns=now_ns,
+                        snap=snap,
+                        stable_m=stable_m,
+                        marker_y=marker_y,
+                        overhead_mode=overhead_mode,
+                    )
+            else:
+                if depth is not None and depth.right_open > depth.left_open + 0.05:
+                    sign_order = (1.0, -1.0)
+                elif depth is not None and depth.left_open > depth.right_open + 0.05:
+                    sign_order = (-1.0, 1.0)
+                else:
+                    sign_order = (1.0, -1.0) if (self._next_id % 2 == 0) else (-1.0, 1.0)
+                for mag in (PERIMETER_ARC_DEG, PERIMETER_ARC_WIDE_DEG):
+                    for sgn in sign_order:
+                        offset = sgn * mag
+                        arc_yaw = (float(current_yaw) + obj_rel_deg + offset) % 360.0
+                        if not self.memory.is_blocked(arc_yaw, now_ns):
+                            return self._activate_plan(
+                                goal_kind='walk_through_exit',
+                                target_world_yaw=arc_yaw,
+                                commit_s=min(self.cfg.default_commit_s, PERIMETER_ARC_COMMIT_S),
+                                climb_taps=0,
+                                crouch=False,
+                                source='depth_fallback',
+                                reason=f'{trap_reason}:perimeter_arc_{int(round(offset)):+d}',
+                                now_ns=now_ns,
+                                snap=snap,
+                                stable_m=stable_m,
+                                marker_y=marker_y,
+                                overhead_mode=overhead_mode,
+                            )
+
         # v5.1: Prefer <1ms 16-column SpatialAffordanceHead when confident and non-blocked.
         aff = self._fresh_affordance(snap, now_ns)
         if aff is not None:
@@ -1175,14 +1304,25 @@ class SubgoalMonitor:
                         )
             wdeg = getattr(aff, 'best_walk_deg', None)
             wscore = float(getattr(aff, 'best_walk_score', 0.0))
-            if wdeg is not None and wscore >= AFFORDANCE_WALK_MIN:
+            opposite_close = (
+                close_non_overhead
+                and obj_rel_deg is not None
+                and wdeg is not None
+                and abs(wrap_deg(float(wdeg) - obj_rel_deg)) >= 115.0
+            )
+            if wdeg is not None and wscore >= AFFORDANCE_WALK_MIN and not opposite_close:
                 wyaw = (float(current_yaw) + float(wdeg)) % 360.0
                 if not self.memory.is_blocked(wyaw, now_ns):
                     self.plans_affordance += 1
+                    w_commit = (
+                        min(self.cfg.default_commit_s, CLOSE_FALLBACK_COMMIT_S)
+                        if close_non_overhead
+                        else self.cfg.default_commit_s
+                    )
                     return self._activate_plan(
                         goal_kind='walk_through_exit',
                         target_world_yaw=wyaw,
-                        commit_s=self.cfg.default_commit_s,
+                        commit_s=w_commit,
                         climb_taps=0,
                         crouch=False,
                         source='affordance',
@@ -1196,20 +1336,20 @@ class SubgoalMonitor:
 
         prefer_yaw: Optional[float] = None
         if (overhead_mode or self.elevation_up) and (stable_m is None or stable_m <= 25):
-            obs = snap.get('obs') if isinstance(snap, Mapping) else None
-            sigs = getattr(obs, 'signals', None) if obs is not None else None
             elevated = self.is_elevated_climb(now_ns)
-            if isinstance(sigs, Mapping):
-                edge = sigs.get('marker_edge') if sigs.get('marker_seen') is True else None
+            if isinstance(sigs_fb, Mapping):
+                edge = sigs_fb.get('marker_edge') if sigs_fb.get('marker_seen') is True else None
                 if edge == 'behind':
                     prefer_yaw = (float(current_yaw) + 180.0) % 360.0
                 elif elevated and edge in ('left', 'right'):
                     prefer_yaw = (float(current_yaw) + (-75.0 if edge == 'left' else 75.0)) % 360.0
-                elif sigs.get('route_visible') is True and _is_finite(sigs.get('route_bearing')):
-                    rb = wrap_deg(float(sigs['route_bearing']))
+                elif sigs_fb.get('route_visible') is True and _is_finite(sigs_fb.get('route_bearing')):
+                    rb = wrap_deg(float(sigs_fb['route_bearing']))
                     min_rb = 55.0 if elevated else 110.0
                     if abs(rb) >= min_rb:
                         prefer_yaw = (float(current_yaw) + rb) % 360.0
+        elif close_non_overhead and obj_rel_deg is not None:
+            prefer_yaw = (float(current_yaw) + obj_rel_deg) % 360.0
         target_yaw, goal_kind, reason = self.memory.pick_next_heading(
             current_yaw, depth, now_ns, prefer_yaw_deg=prefer_yaw,
         )
@@ -1217,6 +1357,8 @@ class SubgoalMonitor:
             commit_s = self.cfg.turn_search_commit_s
         elif goal_kind == 'parkour_climb':
             commit_s = min(self.cfg.default_commit_s, CLIMB_COMMIT_MAX_S)
+        elif close_non_overhead:
+            commit_s = min(self.cfg.default_commit_s, CLOSE_FALLBACK_COMMIT_S)
         else:
             commit_s = self.cfg.default_commit_s
         climb_taps = 2 if goal_kind == 'parkour_climb' else 0
@@ -1698,8 +1840,8 @@ class ExecuteSubgoal:
         self._sidestep_rem_ms = 0.0
         if self._backstep_rem_ms > 0.0:
             # Watchdog guard (P0-3): never emit an explicit 's' release intent outside gameplay;
-            # the short 280ms lease auto-releases on the OS actuator / release_all cleanly.
-            if resolve(ctx.snap, 'belief.state_class') == 'gameplay':
+            # the short <=280ms lease auto-releases on the OS actuator / release_all cleanly.
+            if _backstep_gameplay_ok(ctx):
                 bk = _key(ctx, 'back')
                 if bk:
                     ctx.actuator.send(Intent('release', key=bk, tag='subgoal'))
@@ -1821,9 +1963,31 @@ class ExecuteSubgoal:
         err_deg = wrap_deg(plan.target_world_yaw - cur_yaw)
         depth = depth_open_sectors(ctx.snap.get('view'), now_ns=now_ns, default_hfov=_card_hfov(card))
 
-        # Mode A: turn_search — rotate smoothly via velocity-profiled S-curve, settle, then advance
+        # Mode A: turn_search — step back once if nose-to-wall, then rotate smoothly and settle
         if plan.goal_kind == 'turn_search':
+            if self._backstep_rem_ms > 0.0:
+                self._backstep_rem_ms = max(0.0, self._backstep_rem_ms - dt_ms)
+                bk = _key(ctx, 'back')
+                if bk and _backstep_gameplay_ok(ctx):
+                    if self._backstep_rem_ms > 0.0:
+                        lease_ms = max(1, min(int(BACKSTEP_HOLD_MS), int(self._backstep_rem_ms)))
+                        ctx.actuator.send(Intent('hold', key=bk, ms=lease_ms, tag='subgoal'))
+                        return RUNNING
+                    ctx.actuator.send(Intent('release', key=bk, tag='subgoal'))
             self._release_move(ctx)
+            if (
+                depth is not None
+                and depth.front_blocked is True
+                and not self._backstep_used
+                and abs(err_deg) > TURN_SEARCH_DONE_DEG
+                and _backstep_gameplay_ok(ctx)
+            ):
+                bk = _key(ctx, 'back')
+                if bk and ctx.actuator.send(Intent('hold', key=bk, ms=int(BACKSTEP_HOLD_MS), tag='subgoal')):
+                    self._backstep_rem_ms = TURN_SEARCH_BACKSTEP_MS
+                    self._backstep_used = True
+                    ctx.emit(SRC, 'turn_search_backstep', {'center_open': round(depth.center_open, 2)})
+                    return RUNNING
             if abs(err_deg) > TURN_SEARCH_DONE_DEG:
                 step = smooth_turn_step_deg(
                     err_deg, self._look_state, now_ns=now_ns, dt_ms=max(25.0, dt_ms or 100.0),
@@ -1892,7 +2056,7 @@ class ExecuteSubgoal:
         if self._backstep_rem_ms > 0.0:
             self._backstep_rem_ms = max(0.0, self._backstep_rem_ms - dt_ms)
             bk = _key(ctx, 'back')
-            if bk and resolve(ctx.snap, 'belief.state_class') == 'gameplay':
+            if bk and _backstep_gameplay_ok(ctx):
                 if self._backstep_rem_ms > 0.0:
                     ctx.actuator.send(Intent('hold', key=bk, ms=int(BACKSTEP_HOLD_MS), tag='subgoal'))
                     return RUNNING
@@ -1912,7 +2076,7 @@ class ExecuteSubgoal:
             and (pre_blocked or self._blocked_ms >= 300.0 or self._stagnant_ms >= 600.0)
             and not self._backstep_used
             and self._backstep_rem_ms <= 0.0
-            and resolve(ctx.snap, 'belief.state_class') == 'gameplay'
+            and _backstep_gameplay_ok(ctx)
         ):
             bk = _key(ctx, 'back')
             if bk:

@@ -35,6 +35,19 @@ INTERACT_TERMS: tuple[str, ...] = (
     'scan', 'climb', 'descend', 'wait', 'answer call', 'knock', 'ring',
 )
 
+# Narrow OCR-typo aliases for high-priority interaction verbs (checked strictly after deny/locked/trap terms).
+INTERACT_OCR_ALIASES: tuple[tuple[str, str], ...] = (
+    ('jackin', 'jack in'),
+    ('jock in', 'jack in'),
+    ('jack ln', 'jack in'),
+    ('jack 1n', 'jack in'),
+    ('conneet', 'connect'),
+    ('connedt', 'connect'),
+    ('cornect', 'connect'),
+    ('personal link', 'connect'),
+    ('plugin', 'plug in'),
+)
+
 LOCKED_TERMS: tuple[str, ...] = (
     'locked', 'unpowered', 'no power', 'unauthorized', 'access denied', 'offline',
     'disabled', 'inaccessible', 'blocked', 'jammed', 'broken', 'sealed',
@@ -149,6 +162,9 @@ def classify_prompt(
     it = _match_any(norm, INTERACT_TERMS)
     if it is not None:
         return PromptVerdict('mission_interact', True, it, norm, f'interact:{it}')
+    for alias, canonical in INTERACT_OCR_ALIASES:
+        if _match_any(norm, (alias,)) is not None:
+            return PromptVerdict('mission_interact', True, canonical, norm, f'interact_ocr:{canonical}')
 
     return PromptVerdict('unknown', False, '', norm, 'unrecognized')
 

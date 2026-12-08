@@ -452,7 +452,8 @@ MELEE_CLOSE_M = 3.8
 MELEE_STANDOFF_M = 2.2
 MELEE_CYAN_APPROACH_N = 24
 MELEE_CYAN_SWING_MAX = 4
-CYAN_ALIGN_BAIL_N = 6
+CYAN_ALIGN_BAIL_N = 4
+CHEVRON_PROACTIVE_MS = 18000.0
 RESTORE_UP_MAX_UNITS = 60
 RESTORE_DOWN_MAX_UNITS = 260
 
@@ -817,13 +818,24 @@ def _recent_hit(ctx, window_ms: float = CHEVRON_HIT_MS) -> bool:
 
 
 def _chevron_hit_ok(ctx, cfg: Optional[dict], running: bool = False) -> bool:
-    """고립 갈매기표의 피격 문: 시작은 chevron_hit_ms 안 피격, 도는 중(survive)은 최근 사격(CHEVRON_HIT_MS)으로도 유지."""
+    """고립 갈매기표의 피격 문: 시작은 chevron_hit_ms 안 피격, 도는 중(survive)은 최근 사격(CHEVRON_HIT_MS)으로도 유지.
+    subgoal 모드 활성 전투(combat is True)에서는 18초 피격·사격 창, 피격 방향 호, 또는 미니맵 경보가 있으면 선제 교전을 허용한다."""
     win = cfg['chevron_hit_ms'] if isinstance(cfg, dict) else CHEVRON_HIT_MS
     if _recent_hit(ctx, win):
         return True
+    bb = getattr(ctx, 'bb', None)
+    fire_ns = bb.get('combat_fire_ns') if bb is not None else None
     if running and isinstance(cfg, dict) and cfg.get('survive') is not None:
-        fire_ns = ctx.bb.get('combat_fire_ns') if getattr(ctx, 'bb', None) is not None else None
         if _finite(fire_ns) and 0 <= (ctx.now_ns - fire_ns) / 1e6 <= CHEVRON_HIT_MS:
+            return True
+    svcs = getattr(ctx, 'services', None)
+    sigs = _signals(ctx)
+    if isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None and sigs.get('combat') is True:
+        if _recent_hit(ctx, CHEVRON_PROACTIVE_MS):
+            return True
+        if _finite(fire_ns) and 0 <= (ctx.now_ns - fire_ns) / 1e6 <= CHEVRON_PROACTIVE_MS:
+            return True
+        if _finite(sigs.get('hit_direction_deg')) or _finite(sigs.get('threat_alert_dist')):
             return True
     return False
 
@@ -1371,8 +1383,8 @@ class EngageEnemy:
                 self._cyan_n += 1
                 self._cyan = cfg['survive'] is None or self._cyan_n >= cfg['survive']['cyan_streak']
                 return True
-            # v5.23: Strafe-induced 2..5 deg cyan drift can stall the full 6s engage budget with 0 shots;
-            # try one head-peek at >=5 consecutive aligned cyan reads, then release to relocate at >=6.
+            # v5.23/v5.27: Strafe-induced 2..5 deg cyan drift can stall the full 6s engage budget with 0 shots;
+            # try one head-peek at >=3 consecutive aligned cyan reads, then release to relocate at >=4.
             if use_sg_j and self._shots == 0 and self._cyan_align_n >= CYAN_ALIGN_BAIL_N - 1:
                 if not self._head_peek_tried and not _input_rest(ctx):
                     self._head_peek_tried = True
@@ -1412,7 +1424,7 @@ class EngageEnemy:
             self._pressed = True
             if not start_hold(ctx, cfg['fire_key'], hold['ms'], id(self)):
                 return False
-            self._shot(ctx, signals)
+            self._shot(ctx, signals, melee_fb=melee_fb)
             return True
         last = self._last_fire_ns                          # 자기 마지막 발사와 bb.combat_fire_ns(다른 교전 잎·fire_reticle_red) 중 늦은 시각
         shared = ctx.bb.get('combat_fire_ns') if getattr(ctx, 'bb', None) is not None else None
@@ -1425,16 +1437,19 @@ class EngageEnemy:
             return False
         if hold is not None:
             note_tap(ctx, cfg['fire_ms'])
-        self._shot(ctx, signals)
+        self._shot(ctx, signals, melee_fb=melee_fb)
         return True
 
-    def _shot(self, ctx, signals) -> None:
+    def _shot(self, ctx, signals, *, melee_fb: bool = False) -> None:
         """발사(탭 또는 누름 시작)를 하나 센다."""
         self._last_fire_ns = ctx.now_ns
         self._shots += 1
         self._cyan_align_n = 0
         self._publish(ctx, '')
-        if getattr(ctx, 'bb', None) is not None:
+        # v5.27 P2-B: melee fallback cyan whiff swings preserve cadence via _last_fire_ns but do not
+        # reset bb.combat_fire_ns, allowing relocate to take over cleanly after MELEE_CYAN_SWING_MAX.
+        cyan_whiff = melee_fb and signals.get('reticle_state') == 'cyan' and signals.get('hit_confirm') is not True
+        if getattr(ctx, 'bb', None) is not None and not cyan_whiff:
             ctx.bb.set('combat_fire_ns', ctx.now_ns)
         self._on_fire(ctx, signals)
 
@@ -1528,7 +1543,15 @@ class EngageEnemy:
                     combat_pitch=_combat_pitch(ctx) + self._pitch_units,
                 )
         else:
-            left = self._undo_pitch(ctx)
+            svcs_f = getattr(ctx, 'services', None)
+            use_sg_f = isinstance(svcs_f, Mapping) and svcs_f.get('subgoal_monitor') is not None
+            # v5.27 P2-A: single-path post-combat pitch clamp in restore_pitch (avoid _undo_pitch + restore_pitch double-clamp).
+            defer_post_combat = (
+                use_sg_f
+                and cfg['keep_pitch_in_combat']
+                and (reason == 'combat_off' or _signals(ctx).get('combat') is not True)
+            )
+            left = self._pitch_units if defer_post_combat else self._undo_pitch(ctx)
             carried_combat = _combat_pitch(ctx) if cfg['keep_pitch_in_combat'] else 0
             if superseded:
                 bb = getattr(ctx, 'bb', None)
