@@ -76,6 +76,8 @@ CYAN_STALL_MS = 1800.0                                # v5.27 (subgoal): 엄폐�
 WEDGE_BACK_MS = 700                                   # v5.27 (subgoal): 3면 끼임(front+L+R) 1회 후진 탈출 시간
 FRONT_ALERT_MAX_DEG = 45.0                            # v5.27 (subgoal): radar_turn 미만 정면 미니맵 경보 전진 각도 상한
 FRONT_ALERT_MAX_DIST = 68.0                           # v5.27 (subgoal): 정면 미니맵 경보 전진 거리 상한(px)
+THREAT_TURN_GUARD_MS = 3500.0                         # v5.29 (subgoal): hit_turn/radar_turn 직후 원거리 GPS 역회전 억제 창
+THREAT_TURN_MAX_DEV_DEG = 40.0                        # v5.29 (subgoal): 최근 위협 회전 뒤 이 각도 이상 벗어난 advance 회전은 strafe로 전환
 _OSC_BB_KEY = '_relocate_osc'
 
 
@@ -229,6 +231,24 @@ def _front_alert_bearing(ctx) -> Optional[float]:
     return float(ab)
 
 
+def _recent_threat_turn(ctx) -> Optional[float]:
+    """Return bearing of most recent hit_turn/radar_turn within THREAT_TURN_GUARD_MS, else None."""
+    bb = getattr(ctx, 'bb', None)
+    if bb is None:
+        return None
+    best_t: Optional[float] = None
+    best_deg: Optional[float] = None
+    for key in ('combat_hit_turn', 'combat_radar_turn'):
+        rec = bb.get(key)
+        if not isinstance(rec, Mapping):
+            continue
+        ts, deg = rec.get('t_ns'), rec.get('deg')
+        if _finite(ts) and _finite(deg) and 0.0 <= (ctx.now_ns - float(ts)) / 1e6 <= THREAT_TURN_GUARD_MS:
+            if best_t is None or float(ts) > best_t:
+                best_t, best_deg = float(ts), float(deg)
+    return best_deg
+
+
 def _open_side(left, right) -> Optional[str]:
     """트인 쪽 'left'|'right'. 오른쪽 - 왼쪽이 SIDE_MARGIN 이상이면 오른쪽, 반대면 왼쪽, 그 밖(신호 없음·차이 작음)은 None."""
     if left is None or right is None:
@@ -349,6 +369,17 @@ class CombatRelocate:
             if fa is not None and _key(ctx, 'forward') is not None:
                 kind = 'advance'
                 front_alert_deg = fa
+        # v5.29: Stop hit_turn/radar_turn <-> relocate(advance) tug-of-war (12/31 in Round Q):
+        # within 3.5s of snapping toward an attacker, never whip >=40 deg away toward a distant GPS route.
+        if use_sg and kind == 'advance' and wall_escape_bearing is None and front_alert_deg is None:
+            if _recent_threat_turn(ctx) is not None:
+                sigs_t = _signals(ctx)
+                cand_t = sigs_t.get('route_bearing') if sigs_t.get('route_visible') is True else None
+                if not _finite(cand_t):
+                    cand_t = sigs_t.get('marker_bearing') if sigs_t.get('marker_seen') is True else None
+                if _finite(cand_t) and abs(float(cand_t)) >= THREAT_TURN_MAX_DEV_DEG:
+                    kind = 'strafe'
+                    src = 'alt'
         self._chain_advance = False
         self._in_chained_advance = False
         self._chain_blocked_ms = 0.0

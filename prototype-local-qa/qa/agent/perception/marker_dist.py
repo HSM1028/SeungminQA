@@ -215,14 +215,17 @@ class MarkerDistReader:
         return abs(m - self._stable_m) > allow
 
     def _shrunk(self, m: int, t_ns: int, edge: str) -> bool:
-        """stable_m의 shrink_frac(1/5) 이하로 줄었고(30 -> 3, 50 -> 5: '0'이 빠진 오독 꼴), 마커가 화면 끝(left·right·behind)에
-        있거나 stable_t_ns부터 walk_mps로 걸어서는 못 줄 만큼 줄었다."""
+        """stable_m의 shrink_frac(1/5) 이하로 줄었거나, 화면 끝(left·right·behind) 마커에서
+        짧은 시간에 절반 이하·12M 이상 급락(예: 햇빛 배경 35M→10M→4M)한 읽기는 jump_reads번 확인한다."""
         s, p = self._stable_m, self._params
-        if s is None or m >= s or m > s * p.shrink_frac:
+        if s is None or m >= s:
             return False
-        if edge != 'none':
-            return True
-        return s - m > p.walk_mps * max(0.0, (t_ns - self._stable_t_ns) / 1e9)
+        dt_s = max(0.0, (t_ns - self._stable_t_ns) / 1e9)
+        if m <= s * p.shrink_frac:
+            return True if edge != 'none' else (s - m > p.walk_mps * dt_s)
+        if edge != 'none' and s >= 15 and m <= s * 0.5 and (s - m) >= 12:
+            return (s - m) > 4.0 * dt_s
+        return False
 
     def _suspect_read(self, m: int) -> bool:
         """확정값과 jump_m보다 크게 다르면서 0이거나 자리가 빠진 꼴이다(500 -> 0·00·50). 확정에 쓰지 않는다."""

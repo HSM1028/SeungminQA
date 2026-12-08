@@ -3,12 +3,40 @@ from __future__ import annotations
 
 import threading
 from collections import deque
-from typing import Any, Callable, Optional
+from contextlib import contextmanager
+from typing import Any, Callable, Iterator, Optional
 
 import numpy as np
 
 from agent.contracts import SELF_MOTION, Clock, Emit, FrameSource, Observation, default_clock, null_emit
 from agent.perception import signals as sg
+
+_HSV_TLS = threading.local()
+
+
+@contextmanager
+def hsv_frame_scope(image: np.ndarray) -> Iterator[None]:
+    """Scope a 1-frame thread-local RGB->HSV cache across detectors on the same immutable frame."""
+    prev = getattr(_HSV_TLS, 'entry', None)
+    _HSV_TLS.entry = [image, None]
+    try:
+        yield
+    finally:
+        _HSV_TLS.entry = prev
+
+
+def rgb_to_hsv_cached(image_rgb: np.ndarray) -> np.ndarray:
+    """Return full-frame OpenCV HSV uint8 array, reusing the scoped conversion inside FastPerception."""
+    import cv2
+
+    entry = getattr(_HSV_TLS, 'entry', None)
+    if entry is not None and entry[0] is image_rgb:
+        cached = entry[1]
+        if cached is None:
+            cached = cv2.cvtColor(np.ascontiguousarray(image_rgb[..., :3]), cv2.COLOR_RGB2HSV)
+            entry[1] = cached
+        return cached
+    return cv2.cvtColor(np.ascontiguousarray(image_rgb[..., :3]), cv2.COLOR_RGB2HSV)
 
 _STAGES = ('grab', 'signals', 'classify', 'publish', 'total')
 _WINDOW = 600  # 단계별로 최근 이만큼의 시간을 남긴다
@@ -100,11 +128,12 @@ class FastPerception:
             self._prev_self_thumb = self_thumb
             if value is not None:
                 out[SELF_MOTION] = value
-        for fn in self._extra:
-            try:
-                out.update(fn(image))
-            except Exception as ex:
-                self._fail(ex)
+        with hsv_frame_scope(image):
+            for fn in self._extra:
+                try:
+                    out.update(fn(image))
+                except Exception as ex:
+                    self._fail(ex)
         return {k: _plain(v) for k, v in out.items()}
 
     def step(self) -> Optional[Observation]:

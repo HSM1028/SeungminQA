@@ -34,7 +34,7 @@ from agent.perception.encoder import (
 )
 
 ENV_VISION_BUS = 'QA_VISION_BUS'
-DEFAULT_VISION_HZ = 8.0
+DEFAULT_VISION_HZ = 12.0
 DEFAULT_GRID_SIZE = 16
 PATCH_DIM_S14 = 384
 

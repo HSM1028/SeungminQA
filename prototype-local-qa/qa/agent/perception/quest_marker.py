@@ -103,9 +103,7 @@ class MarkerObs:
 
 
 def _in_hsv(hsv: np.ndarray, lo: Sequence[int], hi: Sequence[int]) -> np.ndarray:
-    return ((hsv[..., 0] >= lo[0]) & (hsv[..., 0] <= hi[0])
-            & (hsv[..., 1] >= lo[1]) & (hsv[..., 1] <= hi[1])
-            & (hsv[..., 2] >= lo[2]) & (hsv[..., 2] <= hi[2]))
+    return cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8)) != 0
 
 
 def _hole(mask: np.ndarray, x: int, y: int, w: int, h: int) -> float:
@@ -129,7 +127,7 @@ def _place(x: float, y: float, p: MarkerParams) -> MarkerObs:
 def _mask(hsv: np.ndarray, lo: Sequence[int], hi: Sequence[int], params: MarkerParams) -> np.ndarray:
     """색 범위 마스크(0/1). exclude 사각형은 0."""
     h_img, w_img = hsv.shape[:2]
-    mask = _in_hsv(hsv, lo, hi).astype(np.uint8)
+    mask = cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8)) // 255
     for x0, y0, x1, y1 in params.exclude:
         mask[int(y0 * h_img):int(np.ceil(y1 * h_img)), int(x0 * w_img):int(np.ceil(x1 * w_img))] = 0
     return mask
@@ -171,11 +169,12 @@ def _find_ring(rgb: np.ndarray, hsv: np.ndarray, params: MarkerParams) -> Option
 
 def detect_marker(image_rgb: np.ndarray, params: MarkerParams) -> MarkerObs:
     """image_rgb: HxWx3 uint8 RGB 프레임 전체. 마커를 못 찾으면 MarkerObs(seen=False)."""
+    from agent.perception.fast import rgb_to_hsv_cached
     h_img, w_img = image_rgb.shape[:2]
     if h_img == 0 or w_img == 0:
         return MarkerObs(False)
-    rgb = np.ascontiguousarray(image_rgb[..., :3])
-    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    hsv = rgb_to_hsv_cached(image_rgb)
+    rgb = np.ascontiguousarray(image_rgb[..., :3]) if params.ring is not None else image_rgb[..., :3]
     mask = _mask(hsv, params.hsv_lo, params.hsv_hi, params)
 
     scale = w_img / params.ref_width

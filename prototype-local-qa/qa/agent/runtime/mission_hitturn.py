@@ -90,6 +90,8 @@ RADAR_REPEAT_DEG = 25.0
 RADAR_AFTER_HIT_TURN_MS = 1800.0                     # v5.23: let player acquire attacker hit_turn just faced
 RADAR_FLIP_WINDOW_MS = 5000.0                        # v5.23: block +-110 deg alternating radar ping-pong without fresh hit
 RADAR_FLIP_MIN_DEG = 60.0
+SUBGOAL_FLANK_DEG = 115.0                            # v5.29: 115..145 deg rear-flank hit arc snaps ~0.75x in 1 turn
+SUBGOAL_FLANK_GAIN = 0.75
 
 
 def _send_turn(ctx, units: int) -> bool:
@@ -186,9 +188,17 @@ def _running(ctx, name: str) -> bool:
 
 def _gain(ctx, spec: dict) -> tuple[bool, float]:
     """(바로 뒤 큰 돌기인지, 호 각에 곱할 배율). 바로 뒤 연속 수는 MissionMonitor가 센다(bb.hit_dir_streak.behind_n, 카드 behind_deg)."""
-    behind_n = ctx.bb.get('hit_dir_streak').get('behind_n')
+    streak = ctx.bb.get('hit_dir_streak')
+    behind_n = streak.get('behind_n')
     behind = _finite(behind_n) and behind_n >= spec['streak']
-    return behind, spec['behind_gain'] if behind else spec['gain']
+    if behind:
+        return True, spec['behind_gain']
+    svcs = getattr(ctx, 'services', None)
+    if isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None:
+        deg = streak.get('deg')
+        if _finite(deg) and abs(float(deg)) >= SUBGOAL_FLANK_DEG:
+            return False, max(spec['gain'], SUBGOAL_FLANK_GAIN)
+    return False, spec['gain']
 
 
 CYAN_COVER_BYPASS_MS = 3000.0

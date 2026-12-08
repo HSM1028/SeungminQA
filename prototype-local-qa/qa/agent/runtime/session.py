@@ -619,8 +619,20 @@ def run_session(opt: SessionOptions) -> dict:
                 if opt.task and trees_path.exists() else {}
             prior = _load_prior(opt.map_in, opt.map_key, card.game, notes)
             strategy_runner = _strategy_runner(card, opt, bus, emit, notes)
+            eff_hz = opt.hz
+            if opt.hz == 10.0 and os.environ.get('QA_SUBGOAL') == '1':
+                import math
+                raw_hz = os.environ.get('QA_TICK_HZ', '18.0').strip()
+                try:
+                    val_hz = float(raw_hz)
+                    if math.isfinite(val_hz) and 5.0 <= val_hz <= 30.0:
+                        eff_hz = val_hz
+                except ValueError:
+                    pass
+            if eff_hz != opt.hz:
+                notes.append(f'hz: {eff_hz}')
             agent = Agent(card, capture, actuator, clock=clock, emit=emit, advisor=advisor, classifier=classifier,
-                          probe=opt.probe, hz=opt.hz, seed=opt.seed, world_model=opt.world_model,
+                          probe=opt.probe, hz=eff_hz, seed=opt.seed, world_model=opt.world_model,
                           extra_library=game_trees.get('library'), task_subtrees=game_trees.get('tasks'),
                           goal=game_trees.get('default_goal'), prior=prior, strategy=strategy_runner)
             _note_unused_prior(prior, agent.prior, notes)

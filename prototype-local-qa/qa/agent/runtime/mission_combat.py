@@ -454,6 +454,7 @@ MELEE_CYAN_APPROACH_N = 24
 MELEE_CYAN_SWING_MAX = 4
 CYAN_ALIGN_BAIL_N = 4
 CHEVRON_PROACTIVE_MS = 18000.0
+SUBGOAL_LOOK_SETTLE_MS = 45.0
 RESTORE_UP_MAX_UNITS = 60
 RESTORE_DOWN_MAX_UNITS = 260
 
@@ -1194,12 +1195,14 @@ class EngageEnemy:
 
     @staticmethod
     def _before_last_look(ctx, obs) -> bool:
-        """관측 프레임이 마지막 시점 이동 + LOOK_SETTLE_MS보다 앞이다. 마지막 시점 이동 시각을 모르면 거짓."""
+        """관측 프레임이 마지막 시점 이동 + LOOK_SETTLE_MS(subgoal: 45ms)보다 앞이다. 마지막 시점 이동 시각을 모르면 거짓."""
         looked = getattr(ctx.actuator, 'last_look_ns', None)
         t_ns = getattr(obs, 't_ns', None)
         if not isinstance(looked, (int, float)) or not isinstance(t_ns, (int, float)):
             return False
-        return t_ns <= looked + LOOK_SETTLE_MS * 1_000_000
+        svcs = getattr(ctx, 'services', None)
+        settle = SUBGOAL_LOOK_SETTLE_MS if (isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None) else LOOK_SETTLE_MS
+        return t_ns <= looked + settle * 1_000_000
 
     SEEN_KEY = 'last_seen_ns'                         # bb.combat_engage에 본 시각을 쓰는 자리
 
@@ -1706,11 +1709,11 @@ def visual_aim_ready(ctx) -> bool:
     if not _finite(vt) or (ctx.now_ns - float(vt)) / 1e6 > spec['max_age_ms']:
         return False
     fid = va.get('frame_id')
-    # Prevent multi-tick spinning on the exact same 8 Hz visual_aim frame or before look settles
+    # Prevent multi-tick spinning on the exact same 12 Hz visual_aim frame or before look settles
     if fid is not None and bb.get('_vis_aim_last_fid') == fid:
         return False
     last_ns = bb.get('_vis_aim_last_ns')
-    if _finite(last_ns) and 0.0 <= (ctx.now_ns - float(last_ns)) / 1e6 < 180.0:
+    if _finite(last_ns) and 0.0 <= (ctx.now_ns - float(last_ns)) / 1e6 < 90.0:
         return False
     prob = va.get('prob')
     yaw = va.get('yaw_deg')

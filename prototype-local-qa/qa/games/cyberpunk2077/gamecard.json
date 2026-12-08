@@ -1432,7 +1432,7 @@
       "reflex": {
         "hit_min_deg": 45,
         "hit_gap_ms": 2800,
-        "hit_hold_ms": 650,
+        "hit_hold_ms": 950,
         "hit_target_ms": 1050,
         "breakaway_hp_hits": 4,
         "breakaway_run_ms": 8000,

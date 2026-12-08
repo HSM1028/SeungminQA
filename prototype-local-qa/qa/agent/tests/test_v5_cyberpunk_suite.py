@@ -530,9 +530,12 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         # P1-2: pitch clamped to max_pitch_deg (3.0 deg * 10 units/deg = 30) & duplicate frame_id rejected
         self.assertLessEqual(sum(abs(i.dy) for i in rig.sent if i.kind == 'move'), 30)
         self.assertFalse(visual_aim_ready(rig.make_ctx()))  # duplicate frame_id 2 blocked
-        rig.observe(100, combat=True, enemy_seen=False, enemy_chevron=False, hp=150)  # only 100ms < 180ms settle guard
+        rig.observe(60, combat=True, enemy_seen=False, enemy_chevron=False, hp=150)  # 60ms < 90ms settle guard
         rig.bb.set('visual_aim', {'t_ns': rig.make_ctx().now_ns, 'frame_id': 3, 'prob': 0.85, 'yaw_deg': 14.0, 'pitch_deg': 0.0})
         self.assertFalse(visual_aim_ready(rig.make_ctx()))
+        rig.observe(40, combat=True, enemy_seen=False, enemy_chevron=False, hp=150)  # 100ms >= 90ms settle guard
+        rig.bb.set('visual_aim', {'t_ns': rig.make_ctx().now_ns, 'frame_id': 4, 'prob': 0.85, 'yaw_deg': 14.0, 'pitch_deg': 0.0})
+        self.assertTrue(visual_aim_ready(rig.make_ctx()))
 
         # Tactical reload reads mission.combat.tactical_reload (leaving weapon.reload exact 4 keys!)
         rcard = FakeCard(tactical_reload={'frac': 0.35, 'idle_ms': 1500})
@@ -2656,6 +2659,156 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         self.assertTrue(_prompt_blocked_effective(_pctx('Take', combat=False, use_sg=True), cfg_p, {'combat': False}))
         self.assertTrue(_prompt_blocked_effective(_pctx('Jack in', combat=True, use_sg=True), cfg_p, {'combat': True}))
         self.assertTrue(_prompt_blocked_effective(_pctx('Jack in', combat=False, use_sg=False), cfg_p, {'combat': False}))
+
+    def test_v529_fast_loop_tugofwar_shrunk_and_perimeter_protect(self) -> None:
+        import json
+        from pathlib import Path
+        from agent.perception.fast import hsv_frame_scope, rgb_to_hsv_cached
+        from agent.perception.marker_dist import DistParams, MarkerDistReader
+        from agent.perception.quest_marker import MarkerParams
+        from agent.perception.vision_bus import DEFAULT_VISION_HZ
+        from agent.runtime.mission_combat import EngageEnemy
+        from agent.runtime.mission_hitturn import _gain as ht_gain
+        from agent.runtime.mission_relocate import CombatRelocate
+        from agent.runtime.subgoal_leaves import detect_marker_up_chevron
+        from agent.tests.test_mission_combat import FakeCard, Rig
+
+        # 1) Shared thread-local HSV scope: reuses inside scope, never leaks after scope / in-place mutation
+        arr = np.zeros((32, 32, 3), dtype=np.uint8)
+        arr[:, :] = (255, 0, 0)
+        with hsv_frame_scope(arr):
+            h1 = rgb_to_hsv_cached(arr)
+            h2 = rgb_to_hsv_cached(arr)
+            self.assertIs(h1, h2)
+        arr[:, :] = (0, 255, 0)
+        h3 = rgb_to_hsv_cached(arr)
+        self.assertIsNot(h1, h3)
+        self.assertEqual(int(h3[0, 0, 0]), 60)
+
+        # 2) VisionBus default Hz & gamecard hit_hold_ms
+        self.assertEqual(DEFAULT_VISION_HZ, 12.0)
+        gc_path = Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json'
+        gc = json.loads(gc_path.read_text(encoding='utf-8'))
+        self.assertEqual(gc['mission']['combat']['reflex']['hit_hold_ms'], 950)
+
+        # 3) SUBGOAL_LOOK_SETTLE_MS = 45ms vs legacy 100ms
+        sg_mon = SimpleNamespace()
+
+        def _sg(rig: Rig) -> TickContext:
+            c = rig.make_ctx()
+            return TickContext(c.bb, c.snap, c.now_ns, c.actuator, c.emit, {**c.services, 'subgoal_monitor': sg_mon})
+
+        r0 = Rig(FakeCard())
+        r0.observe(100, combat=True, enemy_seen=True, hp=180)
+        c0 = r0.make_ctx()
+        c0.actuator.last_look_ns = c0.snap['obs'].t_ns - 60_000_000  # 60ms after look
+        self.assertTrue(EngageEnemy._before_last_look(c0, c0.snap['obs']))         # legacy (<100ms): wait
+        self.assertFalse(EngageEnemy._before_last_look(_sg(r0), c0.snap['obs']))   # subgoal (>45ms): ready!
+
+        # 4) hit_turn rear-flank 115..145 deg gain=0.75 in subgoal mode vs spec gain=0.5 in legacy
+        r0.bb.set('hit_dir_streak', {'n': 2, 'sign': -1, 'deg': -134.7, 'behind_n': 0})
+        ht_spec = {'streak': 2, 'gain': 0.5, 'behind_gain': 1.0}
+        self.assertEqual(ht_gain(r0.make_ctx(), ht_spec), (False, 0.5))
+        self.assertEqual(ht_gain(_sg(r0), ht_spec), (False, 0.75))
+
+        # 5) relocate(advance) suppresses >=40 deg route_bearing tug-of-war within 3.5s of hit_turn
+        class RCard(FakeCard):
+            def __init__(self) -> None:
+                super().__init__()
+                self._controls = {
+                    'forward': {'key': 'w'}, 'back': {'key': 's'},
+                    'left': {'key': 'a'}, 'right': {'key': 'd'},
+                    'look': {'units_per_degree': 18.95},
+                }
+                self._mission['retreat'] = {
+                    'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000,
+                    'relocate': {'stall_ms': 3000, 'strafe_ms': 1000, 'advance_ms': 2000},
+                }
+
+        rt = Rig(RCard())
+        rt.observe(100, combat=True, enemy_seen=False, hp=150, route_visible=True, route_bearing=82.0)
+        ep = rt.make_ctx().now_ns
+        rt.bb.update({
+            'combat_since_ns': ep, 'combat_seen_ns': ep,
+            'combat_relocate': {'episode': ep, 'n': 1, 'strafes': 1, 'running': False, 'last_end_ns': ep},
+            'combat_hit_turn': {'t_ns': ep - 700_000_000, 'deg': -134.7, 'frame_id': 1},
+            'view': {'t_ns': ep}, 'front_blocked': False, 'side_open_left': 0.6, 'side_open_right': 0.6,
+        })
+        rel = CombatRelocate()
+        rel.start(_sg(rt))
+        st_rel = [d for _, k, d in rt.events if k == 'relocate_start'][-1]
+        self.assertEqual(st_rel['kind'], 'strafe')
+        self.assertEqual(st_rel['bearing'], 0.0)
+        # Legacy mode still advances with +82 deg route turn
+        rt_leg = Rig(RCard())
+        rt_leg.observe(100, combat=True, enemy_seen=False, hp=150, route_visible=True, route_bearing=82.0)
+        epl = rt_leg.make_ctx().now_ns
+        rt_leg.bb.update({
+            'combat_since_ns': epl, 'combat_seen_ns': epl,
+            'combat_relocate': {'episode': epl, 'n': 1, 'strafes': 1, 'running': False, 'last_end_ns': epl},
+            'combat_hit_turn': {'t_ns': epl - 700_000_000, 'deg': -134.7, 'frame_id': 1},
+        })
+        rel_l = CombatRelocate()
+        rel_l.start(rt_leg.make_ctx())
+        self.assertEqual([d for _, k, d in rt_leg.events if k == 'relocate_start'][-1]['kind'], 'advance')
+
+        # 6) marker_dist edge sharp-drop filter blocks Round Q's 25m -> 10m (3.1s, behind edge) washout
+        md = MarkerDistReader(SimpleNamespace(), MarkerParams((15, 120, 170), (35, 255, 255), (10, 20), 80.0),
+                              DistParams(), SimpleNamespace(read=lambda im: ''), Blackboard({}))
+        md._stable_m = 25
+        md._stable_t_ns = 10_000_000_000
+        self.assertTrue(md._shrunk(10, 13_100_000_000, 'behind'))   # 15m drop in 3.1s on edge (>12.4m) -> blocked!
+        self.assertFalse(md._shrunk(10, 13_100_000_000, 'none'))    # center marker allowed (31m walk budget)
+
+        # 7) subgoal_leaves: EYE_LEVEL_CHEVRON_Y=0.41, distant curb guard, perimeter_arc 4s VLM protection, 'not above' clear
+        class QCard(FakeCard):
+            def quest_marker(self):
+                return {'hsv_lo': [15, 120, 170], 'hsv_hi': [35, 255, 255], 'ref_width': 1280}
+
+        img_q = np.zeros((720, 1280, 3), dtype=np.uint8)
+        for cy in (144, 324):
+            img_q[cy - 14:cy - 11, 638:642] = (250, 220, 20)
+        self.assertTrue(detect_marker_up_chevron(img_q, QCard(), {'marker_seen': True, 'marker_edge': 'none', 'marker_x': 0.5, 'marker_y': 0.20}))
+        self.assertFalse(detect_marker_up_chevron(img_q, QCard(), {'marker_seen': True, 'marker_edge': 'none', 'marker_x': 0.5, 'marker_y': 0.45}))
+
+        clk = FakeClock()
+        adv = FakeAdvisor()
+        src = FakeFrameSource(clk, _img(30))
+        mon = SubgoalMonitor(FakeCard(), advisor=adv, frame_source=src)
+        bb = Blackboard({})
+        bel = SimpleNamespace(state_class='gameplay', version=1)
+        now = clk()
+        mon._elev_up_until_ns = now + 10_000_000_000
+        mon.elevation_up = True
+        obs_curb = Observation(now, 1, 'gameplay', 0.95, {
+            'combat': False, 'marker_seen': True, 'marker_edge': 'none', 'marker_x': 0.5, 'marker_y': 0.36,
+            'route_visible': True, 'route_bearing': 2.0,
+        })
+        mon.update({'belief': bel, 'obs': obs_curb, 'objective_dist': {'stable_m': 35, 'stable_t_ns': now}}, now, bb)
+        self.assertFalse(mon._last_trapped)  # distant 35m curb step with live route does NOT hijack!
+
+        # Active perimeter_arc is protected from VLM request & overwrite during first 4s
+        arc_p = mon._activate_plan(
+            goal_kind='walk_through_exit', target_world_yaw=60.0, commit_s=5,
+            climb_taps=0, crouch=False, source='depth_fallback', reason='bump_loop:perimeter_arc_+55',
+            now_ns=now, snap={'belief': bel, 'obs': obs_curb}, stable_m=8, marker_y=0.5, overhead_mode=False,
+        )
+        clk.advance(1600)
+        mon._maybe_request_vlm(
+            snap={'belief': bel, 'obs': obs_curb}, now_ns=clk(), current_yaw=0.0, depth=None,
+            stable_m=8, marker_y=0.5, overhead_mode=False, trap_reason='bump_loop',
+        )
+        self.assertEqual(len(adv.requests), 0)
+        mon._pending_ticket = 77
+        mon._pending_req_yaw = 0.0
+        adv.push_result(
+            {'goal_kind': 'walk_through_exit', 'target_x': 0.5, 'commit_s': 12, 'climb_taps': 0, 'crouch': False,
+             'reason': 'Open entrance ahead; overhead goal is inside, not above.'},
+            ticket=77,
+        )
+        mon._poll_vlm({'belief': bel, 'obs': obs_curb}, clk(), 0.0, None)
+        self.assertEqual(mon.plan.subgoal_id, arc_p.subgoal_id)  # NOT overwritten at 1.6s!
+        self.assertFalse(mon.elevation_up)                        # 'not above' cleared stale elevation_up!
 
 
 if __name__ == '__main__':

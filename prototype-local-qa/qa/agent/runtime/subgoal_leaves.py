@@ -77,6 +77,8 @@ PERIMETER_ARC_DIST_M = 12
 PERIMETER_ARC_DEG = 55.0
 PERIMETER_ARC_WIDE_DEG = 95.0
 PERIMETER_ARC_COMMIT_S = 5
+PERIMETER_ARC_PROTECT_MS = 4_000.0
+EYE_LEVEL_CHEVRON_Y = 0.41
 CLOSE_FALLBACK_COMMIT_S = 7
 LOW_HEADROOM_CEIL_THRESH = 0.92
 AFFORDANCE_MAX_AGE_MS = 600.0
@@ -271,7 +273,7 @@ def detect_marker_up_chevron(
     # skip BOTH 3D local crop and minimap cluster checks to prevent false elevation latching.
     if isinstance(signals, Mapping) and signals.get('marker_seen') is True and signals.get('marker_edge') == 'none':
         my_chk = signals.get('marker_y')
-        if _is_finite(my_chk) and float(my_chk) >= 0.48:
+        if _is_finite(my_chk) and float(my_chk) >= EYE_LEVEL_CHEVRON_Y:
             return False
 
     # 1. 3D in-frame marker up-chevron (fast local crop only)
@@ -680,12 +682,15 @@ class SubgoalMonitor:
             # with a visible walking route (e.g. a slightly elevated chest-high console or vehicle port on the same floor);
             # actual wall blocks still engage via trap_state.trapped.
             raw_my = signals.get('marker_y')
-            eye_level_direct = (
+            in_frame_my = (
                 signals.get('marker_seen') is True
                 and signals.get('marker_edge') == 'none'
                 and _is_finite(raw_my)
-                and float(raw_my) >= 0.45
                 and signals.get('route_visible') is True
+            )
+            eye_level_direct = in_frame_my and (
+                float(raw_my) >= 0.40
+                or (trap_state.stable_m is not None and trap_state.stable_m >= 25 and float(raw_my) >= 0.34)
             )
             close_m = trap_state.stable_m is None or trap_state.stable_m <= self.cfg.overhead_max_m
             if close_m and not eye_level_direct:
@@ -1400,6 +1405,13 @@ class SubgoalMonitor:
             return
         if self._last_vlm_req_ns is not None and (now_ns - self._last_vlm_req_ns) / 1e6 < self.cfg.vlm_min_gap_ms:
             return
+        # Protect close-range perimeter_arc orbits from premature VLM replacement during their first 4s.
+        if (
+            self.plan is not None
+            and ':perimeter_arc_' in self.plan.reason
+            and 0.0 <= (now_ns - self.plan.created_ns) / 1e6 < PERIMETER_ARC_PROTECT_MS
+        ):
+            return
         # v5.6: In 'emergency' mode, skip slow VLM calls while the fast v5.1 AffordanceHead is confident and progressing.
         vlm_mode = os.environ.get(ENV_VLM_MODE, 'hybrid').strip().lower()
         if vlm_mode == 'emergency':
@@ -1529,6 +1541,24 @@ class SubgoalMonitor:
                 commit_s = min(commit_s, CLIMB_COMMIT_MAX_S)
             crouch = bool(data['crouch'])
             reason = str(data['reason'])
+            reason_low = reason.lower()
+            if (
+                self.elevation_up
+                and goal_kind == 'walk_through_exit'
+                and (self._last_marker_y is None or self._last_marker_y >= 0.36)
+                and any(p in reason_low for p in ('not above', 'no upward', 'same floor'))
+            ):
+                self._elev_up_until_ns = 0
+                self.elevation_up = False
+                self._chev_hits.clear()
+
+            # Protect close-range perimeter_arc orbit during its first PERIMETER_ARC_PROTECT_MS!
+            if (
+                self.plan is not None
+                and ':perimeter_arc_' in self.plan.reason
+                and 0.0 <= (now_ns - self.plan.created_ns) / 1e6 < PERIMETER_ARC_PROTECT_MS
+            ):
+                continue
 
             # Protect an active parkour_climb during its first CLIMB_PROTECT_MS from horizontal overwrite!
             if (
