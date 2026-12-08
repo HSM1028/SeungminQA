@@ -123,6 +123,13 @@ STAG_SAMPLE_MS = 250.0
 STAG_LAG_MS = 2_000.0
 FLOOR_DROP_Y = 0.36
 FLOOR_DROP_STREAK = 2
+FLOOR_DROP_MIN_AGE_MS = 1_200.0
+FLOOR_DROP_MIN_MS = 350.0
+COLD_START_CHEVRON_GRACE_MS = 2_500.0
+EDGE_LOWER_CHEVRON_Y = 0.50
+DIRECT_PUSH_PROBE_COMMIT_S = 4
+DIRECT_PUSH_PROBE_PROTECT_MS = 3_500.0
+BEHIND_GUARD_DIST_M = 35
 ALT_GAIN_MARKER_DY = 0.06
 LOW_LIGHT_LUMA_THRESH = 65.0
 VERY_DARK_LUMA_THRESH = 35.0
@@ -270,12 +277,16 @@ def detect_marker_up_chevron(
     hi = np.array([int(raw_hi[0]), int(raw_hi[1]), int(raw_hi[2])], dtype=np.uint8)
     scale = w / float(qm.get('ref_width', 1280) or 1280)
 
-    # Same-floor eye-level/lower in-frame 3D marker cannot be an overhead upper-floor target;
-    # skip BOTH 3D local crop and minimap cluster checks to prevent false elevation latching.
-    if isinstance(signals, Mapping) and signals.get('marker_seen') is True and signals.get('marker_edge') == 'none':
+    # Same-floor eye-level/lower in-frame 3D marker (or clearly lower side-edge marker) cannot be an
+    # overhead upper-floor target; skip BOTH 3D local crop and minimap cluster checks.
+    if isinstance(signals, Mapping) and signals.get('marker_seen') is True:
+        me_chk = signals.get('marker_edge')
         my_chk = signals.get('marker_y')
-        if _is_finite(my_chk) and float(my_chk) >= EYE_LEVEL_CHEVRON_Y:
-            return False
+        if _is_finite(my_chk) and 0.0 <= float(my_chk) <= 1.0:
+            if me_chk == 'none' and float(my_chk) >= EYE_LEVEL_CHEVRON_Y:
+                return False
+            if me_chk in ('left', 'right') and float(my_chk) >= EDGE_LOWER_CHEVRON_Y:
+                return False
 
     # 1. 3D in-frame marker up-chevron (fast local crop only)
     if isinstance(signals, Mapping) and signals.get('marker_seen') is True and signals.get('marker_edge') == 'none':
@@ -369,6 +380,10 @@ class SubgoalMonitor:
         self._plan_room_shifted = False
         self._last_desc_ns: Optional[int] = None
         self._floor_drop_streak = 0
+        self._floor_drop_since_ns: Optional[int] = None
+        self._floor_drop_last_fid: Any = None
+        self._gameplay_since_ns: Optional[int] = None
+        self._last_plan_progressed: bool = False
         self._plan_best_marker_y: Optional[float] = None
         self._plan_climb_extended = False
         self._last_climb_ns: Optional[int] = None
@@ -403,6 +418,8 @@ class SubgoalMonitor:
         self._pending_req_marker_y: Optional[float] = None
         self._pending_req_side: Optional[str] = None
         self._pending_req_depth: Optional[DepthSectors] = None
+        self._pending_req_had_plan: bool = False
+        self._pending_req_was_trapped: bool = False
         self._last_vlm_req_ns: Optional[int] = None
         self._turn_search_streak: int = 0
         self._recent_blocked_streak: int = 0
@@ -433,6 +450,10 @@ class SubgoalMonitor:
         self._plan_room_shifted = False
         self._last_desc_ns = None
         self._floor_drop_streak = 0
+        self._floor_drop_since_ns = None
+        self._floor_drop_last_fid = None
+        self._gameplay_since_ns = None
+        self._last_plan_progressed = False
         self._plan_best_marker_y = None
         self._plan_climb_extended = False
         self._last_climb_ns = None
@@ -446,6 +467,8 @@ class SubgoalMonitor:
         self._pending_ticket = None
         self._pending_req_side = None
         self._pending_req_depth = None
+        self._pending_req_had_plan = False
+        self._pending_req_was_trapped = False
         self._turn_search_streak = 0
         self._recent_blocked_streak = 0
         self._last_progress_ns = None
@@ -639,11 +662,15 @@ class SubgoalMonitor:
 
         # Pause cleanly during non-gameplay, combat, talk_hold, or root unstuck ladder execution
         stuck_active = bool(bb.get('stuck') is True or snap.get('stuck') is True)
+        if state_cls != 'gameplay':
+            self._gameplay_since_ns = None
         if state_cls != 'gameplay' or not isinstance(signals, Mapping) or in_combat or talk_active or stuck_active:
             if not stuck_active:
                 self._drain_advisor()
             self.trap.update(snap, now_ns, bumps=bumps, subgoal_running=(self.plan is not None))
             return self._publish(bb, now_ns, False, 'unstuck' if stuck_active else '')
+        if self._gameplay_since_ns is None:
+            self._gameplay_since_ns = now_ns
 
         # Track objective ID changes
         obj = snap.get('objective')
@@ -669,10 +696,7 @@ class SubgoalMonitor:
         # 0. Update multi-frame UI elevation up-chevron (^) detector
         elev_up = self._update_chevron(snap, now_ns, signals)
 
-        # 1. Poll async VLM advisor (non-blocking)
-        self._poll_vlm(snap, now_ns, current_yaw, depth)
-
-        # 2. Update deterministic trap detector (augmented by confirmed UI up-chevron)
+        # 1. Update deterministic trap detector BEFORE polling VLM so orphaned replies drop when untrapped (v5.31 N5)
         trap_state = self.trap.update(snap, now_ns, bumps=bumps, subgoal_running=(self.plan is not None))
         is_trapped = trap_state.trapped
         trap_reason = trap_state.reason
@@ -680,25 +704,32 @@ class SubgoalMonitor:
         if elev_up and not is_trapped:
             # Close objective with confirmed upward UI chevron: take over promptly instead of walking into wall under !
             # Skip preemptive hijack when the live world marker sits clearly at/below eye level inside the frame
-            # with a visible walking route (e.g. a slightly elevated chest-high console or vehicle port on the same floor);
-            # actual wall blocks still engage via trap_state.trapped.
+            # with a visible walking route, OR on cold-start before distance stabilizes (v5.31 N3).
             raw_my = signals.get('marker_y')
+            route_vis_now = signals.get('route_visible') is True
+            valid_my = _is_finite(raw_my) and 0.0 <= float(raw_my) <= 1.0
             in_frame_my = (
                 signals.get('marker_seen') is True
                 and signals.get('marker_edge') == 'none'
-                and _is_finite(raw_my)
-                and signals.get('route_visible') is True
+                and valid_my
+                and route_vis_now
             )
             eye_level_direct = in_frame_my and (
                 float(raw_my) >= 0.40
                 or (trap_state.stable_m is not None and trap_state.stable_m >= 25 and float(raw_my) >= 0.34)
             )
-            close_m = trap_state.stable_m is None or trap_state.stable_m <= self.cfg.overhead_max_m
+            gp_age_ms = 0.0 if self._gameplay_since_ns is None else max(0.0, (now_ns - self._gameplay_since_ns) / 1e6)
+            if route_vis_now and self.plan is None:
+                close_m = trap_state.stable_m is not None and trap_state.stable_m <= self.cfg.overhead_max_m
+            elif trap_state.stable_m is not None:
+                close_m = trap_state.stable_m <= self.cfg.overhead_max_m
+            else:
+                close_m = self.plan is not None or self.plans_started > 0 or gp_age_ms >= COLD_START_CHEVRON_GRACE_MS
             if close_m and not eye_level_direct:
                 is_trapped = True
                 trap_reason = 'elevation_chevron_up'
                 overhead_mode = True
-            elif eye_level_direct:
+            elif eye_level_direct or (route_vis_now and trap_state.stable_m is None):
                 overhead_mode = trap_state.overhead_mode
 
         self._last_trapped = is_trapped
@@ -712,9 +743,21 @@ class SubgoalMonitor:
             self._last_marker_side_ns = now_ns
             self._last_marker_side_yaw = current_yaw
 
+        # 2. Poll async VLM advisor (non-blocking; ignores orphaned replies when untrapped with no active plan)
+        self._poll_vlm(snap, now_ns, current_yaw, depth, is_trapped=is_trapped)
+
         # 3. Monitor active subgoal lifecycle (early success, altitude extension, room shift, divergence, timeout)
+        self._last_plan_progressed = False
         if self.plan is not None:
             self._check_active_plan(snap, now_ns, current_yaw, signals, depth, trap_state.stable_m, trap_state.marker_y)
+        if self._last_plan_progressed:
+            # v5.31 N2: do not spawn a duplicate plan in the same tick after early progress cleared trap state
+            is_trapped = False
+            trap_reason = ''
+            overhead_mode = False
+            self._last_trapped = False
+            self._last_trap_reason = ''
+            self._last_overhead_mode = False
 
         # 4. If trapped and no active subgoal, commit immediately via depth fallback + request VLM
         if self.plan is None and is_trapped:
@@ -938,15 +981,23 @@ class SubgoalMonitor:
                     self._elev_up_until_ns = 0
                     self.elevation_up = False
                 self._finish_plan('dist_progressed', now_ns, progressed=True)
+                self._pending_ticket = -1
+                self._last_plan_progressed = True
                 return
 
         # Early success 2: overhead marker dropped toward eye level (changed floor!)
-        marker_in_frame = signals.get('marker_seen') is True and signals.get('marker_edge') == 'none' and marker_y is not None
+        marker_in_frame = (
+            signals.get('marker_seen') is True
+            and signals.get('marker_edge') == 'none'
+            and marker_y is not None
+            and 0.0 <= marker_y <= 1.0
+        )
         if (
             marker_in_frame
             and plan.goal_kind == 'parkour_climb'
             and not self._plan_climb_extended
             and self._plan_best_marker_y is not None
+            and 0.0 <= self._plan_best_marker_y <= 1.0
             and marker_y >= self._plan_best_marker_y + ALT_GAIN_MARKER_DY
         ):
             # Altitude gain mid-climb (marker dropped closer to eye level): extend +4s for multi-step climb!
@@ -969,20 +1020,36 @@ class SubgoalMonitor:
             self._last_vlm_req_ns = None
             plan = self.plan
 
+        genuinely_overhead_start = plan.overhead_mode or (
+            plan.start_marker_y is not None and 0.0 <= plan.start_marker_y < self.cfg.overhead_top_y
+        )
         if (
             marker_in_frame
-            and (plan.overhead_mode or (plan.start_marker_y is not None and plan.start_marker_y < self.cfg.overhead_top_y))
+            and plan_age_ms >= FLOOR_DROP_MIN_AGE_MS
+            and genuinely_overhead_start
             and not self.elevation_up
             and marker_y >= FLOOR_DROP_Y
         ):
-            self._floor_drop_streak += 1
-            if self._floor_drop_streak >= FLOOR_DROP_STREAK:
+            cur_fid = getattr(snap.get('obs'), 'frame_id', None)
+            if cur_fid is None or cur_fid != self._floor_drop_last_fid:
+                self._floor_drop_last_fid = cur_fid
+                self._floor_drop_streak += 1
+                if self._floor_drop_since_ns is None:
+                    self._floor_drop_since_ns = now_ns
+            drop_elapsed_ms = (
+                0.0 if self._floor_drop_since_ns is None else max(0.0, (now_ns - self._floor_drop_since_ns) / 1e6)
+            )
+            if self._floor_drop_streak >= FLOOR_DROP_STREAK and drop_elapsed_ms >= FLOOR_DROP_MIN_MS:
                 self.memory.clear()
                 self.trap.clear_trap()
                 self._finish_plan('floor_changed', now_ns, progressed=True)
+                self._pending_ticket = -1
+                self._last_plan_progressed = True
                 return
         else:
             self._floor_drop_streak = 0
+            self._floor_drop_since_ns = None
+            self._floor_drop_last_fid = None
 
         # Anti-overshoot check: during close overhead parkour_climb, if the player already
         # vaulted over the step into wide-open flat space with the objective behind, stop
@@ -1095,6 +1162,7 @@ class SubgoalMonitor:
             self._finish_plan('superseded', now_ns)
         sub_id = self._next_id
         self._next_id += 1
+        clean_my = float(marker_y) if (_is_finite(marker_y) and 0.0 <= float(marker_y) <= 1.0) else None
         plan = SubgoalPlan(
             subgoal_id=sub_id,
             goal_kind=goal_kind,
@@ -1106,7 +1174,7 @@ class SubgoalMonitor:
             source=source,
             reason=str(reason)[:140],
             start_dist_m=stable_m,
-            start_marker_y=marker_y,
+            start_marker_y=clean_my,
             overhead_mode=bool(overhead_mode),
         )
         self.plan = plan
@@ -1126,7 +1194,9 @@ class SubgoalMonitor:
         self._plan_room_shifted = False
         self._last_desc_ns = None
         self._floor_drop_streak = 0
-        self._plan_best_marker_y = marker_y
+        self._floor_drop_since_ns = None
+        self._floor_drop_last_fid = None
+        self._plan_best_marker_y = clean_my
         self._plan_climb_extended = False
         self.plans_started += 1
         if self._last_progress_ns is None:
@@ -1170,11 +1240,15 @@ class SubgoalMonitor:
             'room_shifted': self._plan_room_shifted,
             'desc_shift': round(self._plan_max_desc_shift, 3),
         })
+        if result != 'superseded':
+            self._pending_ticket = -1
         self.plan = None
         self._plan_start_desc = None
         self._plan_start_thumb = None
         self._plan_aligned_ns = None
         self._floor_drop_streak = 0
+        self._floor_drop_since_ns = None
+        self._floor_drop_last_fid = None
         self._plan_best_marker_y = None
         self._plan_climb_extended = False
 
@@ -1260,6 +1334,26 @@ class SubgoalMonitor:
                         overhead_mode=overhead_mode,
                     )
             else:
+                # v5.31 N4: On close route_missing, walk directly toward the marker first (no sprint, no trap_front
+                # deflection) so proximity-triggered sliding doors can open; fall back to perimeter_arc only once
+                # physical stagnation blacklists target_yaw in FailedHeadingMemory.
+                if trap_reason == 'route_missing' and abs(obj_rel_deg) < 110.0:
+                    direct_yaw = (float(current_yaw) + obj_rel_deg) % 360.0
+                    if not self.memory.is_blocked(direct_yaw, now_ns):
+                        return self._activate_plan(
+                            goal_kind='walk_through_exit',
+                            target_world_yaw=direct_yaw,
+                            commit_s=min(self.cfg.default_commit_s, DIRECT_PUSH_PROBE_COMMIT_S),
+                            climb_taps=0,
+                            crouch=False,
+                            source='depth_fallback',
+                            reason='route_missing:direct_push_probe',
+                            now_ns=now_ns,
+                            snap=snap,
+                            stable_m=stable_m,
+                            marker_y=marker_y,
+                            overhead_mode=overhead_mode,
+                        )
                 if depth is not None and depth.right_open > depth.left_open + 0.05:
                     sign_order = (1.0, -1.0)
                 elif depth is not None and depth.left_open > depth.right_open + 0.05:
@@ -1406,13 +1500,13 @@ class SubgoalMonitor:
             return
         if self._last_vlm_req_ns is not None and (now_ns - self._last_vlm_req_ns) / 1e6 < self.cfg.vlm_min_gap_ms:
             return
-        # Protect close-range perimeter_arc orbits from premature VLM replacement during their first 4s.
-        if (
-            self.plan is not None
-            and ':perimeter_arc_' in self.plan.reason
-            and 0.0 <= (now_ns - self.plan.created_ns) / 1e6 < PERIMETER_ARC_PROTECT_MS
-        ):
-            return
+        # Protect close-range perimeter_arc / direct_push_probe from premature VLM replacement.
+        if self.plan is not None:
+            age_v = (now_ns - self.plan.created_ns) / 1e6
+            if ':perimeter_arc_' in self.plan.reason and 0.0 <= age_v < PERIMETER_ARC_PROTECT_MS:
+                return
+            if ':direct_push_probe' in self.plan.reason and 0.0 <= age_v < DIRECT_PUSH_PROBE_PROTECT_MS:
+                return
         # v5.6: In 'emergency' mode, skip slow VLM calls while the fast v5.1 AffordanceHead is confident and progressing.
         vlm_mode = os.environ.get(ENV_VLM_MODE, 'hybrid').strip().lower()
         if vlm_mode == 'emergency':
@@ -1496,6 +1590,8 @@ class SubgoalMonitor:
         self._pending_req_marker_y = marker_y
         self._pending_req_side = obj_side
         self._pending_req_depth = depth
+        self._pending_req_had_plan = self.plan is not None
+        self._pending_req_was_trapped = bool(self._last_trapped)
         self._last_vlm_req_ns = now_ns
         self.vlm_requests += 1
 
@@ -1515,6 +1611,8 @@ class SubgoalMonitor:
         now_ns: int,
         current_yaw: float,
         depth: Optional[DepthSectors],
+        *,
+        is_trapped: bool = True,
     ) -> None:
         if self._advisor is None:
             return
@@ -1528,6 +1626,13 @@ class SubgoalMonitor:
                 continue
             if not res.ok or not isinstance(res.data, Mapping):
                 self.vlm_rejected += 1
+                continue
+            # v5.31 N5: drop orphaned VLM replies when the originating plan/trap cleared before reply arrived
+            if (
+                self.plan is None
+                and not is_trapped
+                and (self._pending_req_had_plan or self._pending_req_was_trapped)
+            ):
                 continue
             data = res.data
             goal_kind = str(data['goal_kind'])
@@ -1552,7 +1657,7 @@ class SubgoalMonitor:
                 )
             )
             if (
-                self.elevation_up
+                (self.elevation_up or req_overhead)
                 and goal_kind == 'walk_through_exit'
                 and (self._last_marker_y is None or self._last_marker_y >= 0.36)
                 and ('not above' in reason_low or 'no upward' in reason_low or _same_floor_pos)
@@ -1563,13 +1668,13 @@ class SubgoalMonitor:
                 self._pending_req_overhead = False
                 req_overhead = False
 
-            # Protect close-range perimeter_arc orbit during its first PERIMETER_ARC_PROTECT_MS!
-            if (
-                self.plan is not None
-                and ':perimeter_arc_' in self.plan.reason
-                and 0.0 <= (now_ns - self.plan.created_ns) / 1e6 < PERIMETER_ARC_PROTECT_MS
-            ):
-                continue
+            # Protect close-range perimeter_arc / direct_push_probe during their initial window!
+            if self.plan is not None:
+                age_p = (now_ns - self.plan.created_ns) / 1e6
+                if ':perimeter_arc_' in self.plan.reason and 0.0 <= age_p < PERIMETER_ARC_PROTECT_MS:
+                    continue
+                if ':direct_push_probe' in self.plan.reason and 0.0 <= age_p < DIRECT_PUSH_PROBE_PROTECT_MS:
+                    continue
 
             # Protect an active parkour_climb during its first CLIMB_PROTECT_MS from horizontal overwrite!
             if (
@@ -1677,6 +1782,33 @@ class SubgoalMonitor:
                 same_as_failed = (
                     just_failed_yaw is not None and angle_diff_deg(target_yaw, just_failed_yaw) < 30.0
                 )
+                # v5.31 N5: Universal objective_side=='behind' guard for close/mid exits (regardless of req_overhead)
+                live_obs_chk = snap.get('obs')
+                live_sig_chk = getattr(live_obs_chk, 'signals', None) if live_obs_chk is not None else None
+                live_side_chk = (
+                    (self._marker_side(live_sig_chk) or self._route_side(live_sig_chk))
+                    if isinstance(live_sig_chk, Mapping) else None
+                )
+                is_behind_exit = (
+                    goal_kind == 'walk_through_exit'
+                    and (self._pending_req_dist_m is None or self._pending_req_dist_m <= BEHIND_GUARD_DIST_M)
+                    and (self._pending_req_side == 'behind' or live_side_chk == 'behind')
+                )
+                if is_behind_exit:
+                    for b_off in (180.0, 95.0, -95.0):
+                        byaw = (self._pending_req_yaw + b_off) % 360.0
+                        if (
+                            not self.memory.is_blocked(byaw, now_ns)
+                            and not self.memory.was_scanned_recently(byaw, now_ns)
+                        ):
+                            self.memory.mark_scanned(self._pending_req_yaw, now_ns)
+                            target_yaw = byaw
+                            goal_kind = 'turn_search'
+                            commit_s = min(commit_s, self.cfg.turn_search_commit_s)
+                            climb_taps = 0
+                            reason = 'scan_toward_overhead_behind' if req_overhead else 'scan_toward_behind'
+                            source = 'vlm_shifted'
+                            break
                 if (
                     goal_kind == 'walk_through_exit'
                     and req_overhead
@@ -1757,7 +1889,11 @@ class SubgoalMonitor:
                 live_obs = snap.get('obs')
                 live_sig = getattr(live_obs, 'signals', None) if live_obs is not None else None
                 raw_live_my = live_sig.get('marker_y') if isinstance(live_sig, Mapping) else None
-                live_my = float(raw_live_my) if _is_finite(raw_live_my) and live_sig.get('marker_seen') is True else self._pending_req_marker_y
+                live_my = (
+                    float(raw_live_my)
+                    if (_is_finite(raw_live_my) and live_sig.get('marker_seen') is True and 0.0 <= float(raw_live_my) <= 1.0)
+                    else self._pending_req_marker_y
+                )
                 self._activate_plan(
                     goal_kind=goal_kind,
                     target_world_yaw=target_yaw,
@@ -2134,12 +2270,19 @@ class ExecuteSubgoal:
                     return RUNNING
 
         # Aligned: gentle smooth heading-hold + bounded doorway centering + trap_front avoidance
+        is_direct_probe = ':direct_push_probe' in plan.reason
+        is_perimeter_arc = ':perimeter_arc_' in plan.reason
         steer_deg = err_deg * (0.45 if open_curve else 0.40)
-        if depth is not None and plan.goal_kind in ('walk_through_exit', 'climb_stairs'):
+        if not is_direct_probe and depth is not None and plan.goal_kind in ('walk_through_exit', 'climb_stairs'):
             asym = depth.right_open - depth.left_open
             if abs(asym) >= 0.12:
                 steer_deg += max(-8.0, min(8.0, asym * 10.0))
-        if aff_fresh and plan.goal_kind == 'walk_through_exit' and getattr(aff_snap, 'trap_front', False) is True:
+        if (
+            not is_direct_probe
+            and aff_fresh
+            and plan.goal_kind == 'walk_through_exit'
+            and getattr(aff_snap, 'trap_front', False) is True
+        ):
             wdeg = getattr(aff_snap, 'best_walk_deg', None)
             wscore = float(getattr(aff_snap, 'best_walk_score', 0.0) or 0.0)
             if _is_finite(wdeg) and wscore >= AFFORDANCE_WALK_MIN and 6.0 <= abs(float(wdeg)) <= 38.0:
@@ -2156,10 +2299,12 @@ class ExecuteSubgoal:
             if ctx.actuator.send(Intent('hold', key=fk, ms=HOLD_LEASE_MS, tag='subgoal')):
                 self._holding_fwd = True
 
-        # Sprint when standing & aligned on normal locomotion — never sprint during parkour_climb
-        # or immediately after vaulting onto a narrow elevated crate/shelf (prevents overshooting off the edge)
+        # Sprint when standing & aligned on normal locomotion — never sprint during parkour_climb,
+        # close-range direct_push_probe / perimeter_arc (v5.31 N4), or immediately after vaulting
         want_sprint = (
             not self._crouched
+            and not is_direct_probe
+            and not is_perimeter_arc
             and plan.goal_kind in ('walk_through_exit', 'climb_stairs')
             and not (plan.overhead_mode and monitor.recently_vaulted(now_ns))
             and abs(err_deg) <= ALIGN_SPRINT_DEG

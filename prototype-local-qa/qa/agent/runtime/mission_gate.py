@@ -100,13 +100,41 @@ def _trigger_reason(state: Mapping, now_ns: int) -> Optional[str]:
 _NON_RANGED_CLASSES = frozenset({'melee', 'knife', 'blade', 'blunt', 'fists', 'unarmed'})
 
 
-def _fire_reason(spec: dict, state: Mapping, signals: Mapping, now_ns: int) -> Optional[str]:
+def _confirmed_empty_melee(ctx, signals: Mapping) -> bool:
+    """v5.31 C2: True in subgoal mode when ammo is empty and this combat episode confirmed a melee fallback slot."""
+    svcs = getattr(ctx, 'services', None)
+    if not (isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None):
+        return False
+    bb = getattr(ctx, 'bb', None)
+    if bb is None or bb.get('ammo_empty') is not True:
+        return False
+    if signals.get('ammo_mag') is not None or signals.get('ammo_reserve') is not None:
+        return False
+    wcls = signals.get('weapon_class')
+    if isinstance(wcls, str):
+        wl = wcls.strip().lower()
+        if wl and wl != 'unknown' and wl not in _NON_RANGED_CLASSES:
+            return False
+    since = bb.get('combat_since_ns')
+    mem = bb.get('_weapon_empty_melee')
+    if not (isinstance(mem, Mapping) and mem.get('confirmed') is True and _finite(since) and mem.get('episode') == int(since)):
+        return False
+    cw = bb.get('combat_weapon')
+    if isinstance(cw, Mapping) and cw.get('episode') == int(since) and cw.get('slot') is not None:
+        if cw.get('slot') != mem.get('slot'):
+            return False
+    return True
+
+
+def _fire_reason(spec: dict, state: Mapping, signals: Mapping, now_ns: int, *, melee_remembered: bool = False) -> Optional[str]:
     reason = _trigger_reason(state, now_ns)
     if reason is not None:
         return reason
     wcls = signals.get('weapon_class')
     if (isinstance(wcls, str) and wcls.strip().lower() in _NON_RANGED_CLASSES
             and signals.get('weapon_drawn') is True):
+        return None
+    if melee_remembered:
         return None
     since = state.get('unknown_since_ns')
     if (_finite(since) and (now_ns - since) / 1e6 > spec['unknown_rest_ms']
@@ -148,7 +176,10 @@ def trigger_block(ctx) -> Optional[str]:
 def fire_block(ctx) -> Optional[str]:
     """발사를 쉬어야 하는 이유: trigger_block 또는 reticle_unknown. 아니면 None."""
     found = _context(ctx)
-    return None if found is None else _fire_reason(found[0], found[1], _signals(ctx.snap), ctx.now_ns)
+    if found is None:
+        return None
+    sigs = _signals(ctx.snap)
+    return _fire_reason(found[0], found[1], sigs, ctx.now_ns, melee_remembered=_confirmed_empty_melee(ctx, sigs))
 
 
 # ---------------------------------------------------------------- 상태(틱 스레드)

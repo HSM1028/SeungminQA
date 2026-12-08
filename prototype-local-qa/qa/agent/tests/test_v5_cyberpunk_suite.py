@@ -2858,6 +2858,412 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         self.assertTrue(mon.elevation_up)
         self.assertTrue(mon.plan.overhead_mode)
 
+    def test_v531_combat_turret_skill_and_melee_fixes(self) -> None:
+        import math
+        from agent.perception.enemy_marker import EnemyParams, make_signals as make_enemy_signals
+        from agent.perception.weapon_hud import RED_GB_MAX, _blur, match_weapon
+        from agent.runtime.mission_combat import (
+            EngageChevron, EngageEnemy, _at_cover, _config, _melee_fallback_active, cover_turn_ready,
+            fire_reticle_red, turn_to_cover,
+        )
+        from agent.runtime.mission_crouch import _crouch_reason
+        from agent.runtime.mission_gate import fire_block
+        from agent.runtime.mission_monitor import MissionMonitor
+        from agent.runtime.mission_relocate import _progress_ns, _target_ahead
+        from agent.runtime.mission_skill import combat_skill
+        from agent.tests.test_mission_combat import FakeCard, Rig
+
+        sg_mon = SimpleNamespace()
+
+        def _sg(rig: Rig) -> TickContext:
+            c = rig.make_ctx()
+            return TickContext(c.bb, c.snap, c.now_ns, c.actuator, c.emit, {**c.services, 'subgoal_monitor': sg_mon})
+
+        # C1: weapon_hud RED_GB_MAX rejects sunlit forearm skin (199,119,78) while matching HUD red (230,45,50)
+        self.assertAlmostEqual(RED_GB_MAX, 0.55, places=3)
+        tmpl_raw = np.zeros((16, 32), dtype=np.float32)
+        tmpl_raw[5:11, 4:28] = 1.0
+        tmpls = [('satori', 'melee', _blur(tmpl_raw))]
+        wspec = {'red': [120, 45, 45], 'min_pixels': 20, 'match_min': 0.55, 'margin': 0.05}
+        crop_skin = np.full((24, 48, 3), (199, 119, 78), dtype=np.uint8)
+        crop_skin[9:15, 12:36] = (230, 45, 50)
+        self.assertEqual(match_weapon(crop_skin, tmpls, wspec), ('satori', 'melee'))
+
+        # C2: stabilized _melee_fallback_active + safety_gate bypass on 1-frame weapon_class dropout
+        mc = FakeCard()
+        mc._mission['safety_gate'] = {'after_combat_ms': 10000, 'threat_ms': 2000, 'confirm': 2, 'stale_ms': 5000, 'unknown_rest_ms': 1000}
+        mr = Rig(mc)
+        mr.observe(100, combat=True, weapon_drawn=None, weapon_class=None, ammo_mag=None, ammo_reserve=None, reticle_state='unknown', hp=180)
+        ep = mr.make_ctx().now_ns
+        mr.bb.set('combat_since_ns', ep)
+        mr.bb.set('ammo_empty', True)
+        mr.bb.set('_weapon_empty_melee', {'episode': ep, 'slot': '3', 'confirmed': True})
+        mr.bb.set('combat_weapon', {'episode': ep, 'slot': '3', 'tries': 3, 'last_ns': ep})
+        mr.bb.set('safety_gate', {'unknown_since_ns': ep - 5_000_000_000})
+        self.assertTrue(_melee_fallback_active(_sg(mr)))
+        self.assertIsNone(fire_block(_sg(mr)))
+        # Slot mismatch invalidates remembered melee
+        mr.bb.set('combat_weapon', {'episode': ep, 'slot': '1', 'tries': 3, 'last_ns': ep})
+        self.assertFalse(_melee_fallback_active(_sg(mr)))
+        self.assertEqual(fire_block(_sg(mr)), 'reticle_unknown')
+        # Confirmed ranged ammo invalidates remembered melee
+        mr.bb.set('combat_weapon', {'episode': ep, 'slot': '3', 'tries': 3, 'last_ns': ep})
+        mr.observe(100, combat=True, weapon_drawn=True, weapon_class='melee', ammo_mag=0, ammo_reserve=0, reticle_state='unknown', hp=180)
+        self.assertFalse(_melee_fallback_active(_sg(mr)))
+
+        # C3: _at_cover does not abort running engage on stale combat_cyan_end_ns, blocks relocate flicker, clears on red fire
+        cc = FakeCard()
+        cc._mission['combat']['survive'] = {'lost_ms': 800, 'glitch_ms': 300, 'cyan_streak': 2}
+        cc._mission['combat']['reticle_red'] = {'streak': 1}
+        cc._mission['combat']['cyan_unlock_streak'] = 2
+        cr = Rig(cc)
+        cr.observe(100, combat=True, enemy_seen=True, enemy_yaw=3.0, enemy_pitch=0.0, reticle_state='unknown', hp=180)
+        t_ep = cr.make_ctx().now_ns
+        cr.bb.set('combat_since_ns', t_ep)
+        cr.bb.set('combat_cyan_end_ns', t_ep)
+        cfg_c = _config(_sg(cr))
+        self.assertTrue(_at_cover(_sg(cr), cfg_c, (3.0, 0.0), running=False))
+        cr.observe(100, combat=True, enemy_seen=True, enemy_yaw=3.0, enemy_pitch=0.0, reticle_state='cyan', hp=180)
+        self.assertFalse(_at_cover(_sg(cr), cfg_c, (3.0, 0.0), running=True))
+        # While relocating, unknown/1-red stays blocked; 2-red unlocks
+        cr.bb.set('combat_relocate', {'episode': t_ep, 'running': True})
+        cr.observe(100, combat=True, enemy_seen=True, enemy_yaw=0.0, enemy_pitch=0.0, reticle_state='red', hp=180)
+        fid_r = cr.make_ctx().snap['obs'].frame_id
+        cr.bb.set('reticle_red_streak', {'frame_id': fid_r, 'n': 1, 't_ns': cr.make_ctx().now_ns})
+        self.assertTrue(_at_cover(_sg(cr), cfg_c, (0.0, 0.0), running=False))
+        cr.bb.set('reticle_red_streak', {'frame_id': fid_r, 'n': 2, 't_ns': cr.make_ctx().now_ns})
+        self.assertFalse(_at_cover(_sg(cr), cfg_c, (0.0, 0.0), running=False))
+        self.assertIs(fire_reticle_red(_sg(cr)), Status.SUCCESS)
+        self.assertIsNone(cr.bb.get('combat_cyan_end_ns'))
+
+        # C4: melee fallback suppresses crouch_reason and stands up inside _step_kite
+        crc = FakeCard()
+        crc._mission['crouch'] = {'key': 'c', 'tap_ms': 120, 'hp_below': 100, 'reload_ms': 2000, 'gap_ms': 2000,
+                                  'settle_ms': 2500, 'end_min_ms': 500, 'end_max_ms': 2500, 'uncover_ms': 5000,
+                                  'move_rest_ms': 5000, 'hold_move_ms': 5000, 'low_reads': 1}
+        crr = Rig(crc)
+        crr.observe(100, combat=True, weapon_drawn=True, weapon_class='melee', hp=50, hit_direction_deg=10.0)
+        crr.bb.set('ammo_empty', True)
+        crr.bb.set('crouched', True)
+        crr.bb.set('combat_crouch', {'tap_ns': None, 'moved_ns': None, 'low_n': 3, 'by_us': True, 'on_ns': crr.make_ctx().now_ns,
+                                     'uncover_ns': None, 'uncover_seen_ns': None, 'combat_ns': None, 'last_frame': None})
+        self.assertIsNone(_crouch_reason(_sg(crr), crc._mission['crouch'], crr.bb.get('combat_crouch')))
+        eng_k = EngageEnemy()
+        eng_k._step_kite(_sg(crr), crr.make_ctx().snap['obs'].signals)
+        self.assertTrue(any(i.kind == 'tap' and i.key == 'c' for i in crr.sent))
+        self.assertFalse(crr.bb.get('crouched'))
+
+        # C5: Q blocked on empty ammo / melee / unknown reticle; allowed on live red; gadget blocked on front_blocked
+        sc = FakeCard()
+        sc._mission['skill'] = {
+            'special': {'key': 'q', 'tap_ms': 80, 'cooldown_ms': 21000, 'align_deg': 5, 'near_m': 10},
+            'gadget': {'key': 'mouse_middle', 'tap_ms': 80, 'cooldown_ms': 31000, 'align_deg': 6, 'dist_m': [8, 25]},
+        }
+        sr = Rig(sc)
+        sr.observe(100, combat=True, enemy_seen=True, enemy_yaw=1.0, enemy_pitch=0.0, reticle_state='unknown',
+                   weapon_drawn=True, weapon_class='pistol', gadget_ready=True, hp=180)
+        t_s = sr.make_ctx().now_ns
+        sr.bb.update({'view': {'t_ns': t_s}, 'threat_dist_band': 'near', 'threat_dist_m': 5.0, 'front_blocked': False})
+        sr.bb.set('combat_skill', {'last': {}, 'reads': [{'t_ns': t_s - 200_000_000, 'band': 'near', 'dist': 5.0},
+                                                         {'t_ns': t_s, 'band': 'near', 'dist': 5.0}]})
+        combat_skill(_sg(sr))
+        self.assertFalse(any(i.key == 'q' for i in sr.sent))  # unknown reticle blocked!
+        # Live red with melee weapon -> still blocked!
+        sr.observe(100, combat=True, enemy_seen=True, enemy_yaw=1.0, enemy_pitch=0.0, reticle_state='red',
+                   weapon_drawn=True, weapon_class='melee', hp=180)
+        t_s2 = sr.make_ctx().now_ns
+        sr.bb.update({'view': {'t_ns': t_s2}, 'threat_dist_band': 'near', 'threat_dist_m': 5.0, 'front_blocked': False})
+        sr.bb.set('combat_skill', {'last': {}, 'reads': [{'t_ns': t_s2 - 200_000_000, 'band': 'near', 'dist': 5.0},
+                                                         {'t_ns': t_s2, 'band': 'near', 'dist': 5.0}]})
+        combat_skill(_sg(sr))
+        self.assertFalse(any(i.key == 'q' for i in sr.sent))
+        # Live red with pistol + ammo -> fires Q!
+        sr.observe(100, combat=True, enemy_seen=True, enemy_yaw=1.0, enemy_pitch=0.0, reticle_state='red',
+                   weapon_drawn=True, weapon_class='pistol', hp=180)
+        t_s3 = sr.make_ctx().now_ns
+        sr.bb.update({'view': {'t_ns': t_s3}, 'threat_dist_band': 'near', 'threat_dist_m': 5.0, 'front_blocked': False})
+        sr.bb.set('combat_skill', {'last': {}, 'reads': [{'t_ns': t_s3 - 200_000_000, 'band': 'near', 'dist': 5.0},
+                                                         {'t_ns': t_s3, 'band': 'near', 'dist': 5.0}]})
+        combat_skill(_sg(sr))
+        self.assertTrue(any(i.key == 'q' for i in sr.sent))
+        # Gadget blocked when front_blocked is True, allowed when front_blocked is False
+        sr.sent.clear()
+        sr.observe(100, combat=True, enemy_seen=True, enemy_yaw=1.0, enemy_pitch=0.0, reticle_state='unknown',
+                   weapon_drawn=True, weapon_class='pistol', gadget_ready=True, hp=180)
+        t_s4 = sr.make_ctx().now_ns
+        sr.bb.update({'view': {'t_ns': t_s4}, 'threat_dist_band': 'mid', 'threat_dist_m': 14.0, 'front_blocked': True})
+        sr.bb.set('combat_skill', {'last': {}, 'reads': [{'t_ns': t_s4 - 200_000_000, 'band': 'mid', 'dist': 14.0},
+                                                         {'t_ns': t_s4, 'band': 'mid', 'dist': 14.0}]})
+        combat_skill(_sg(sr))
+        self.assertFalse(any(i.key == 'mouse_middle' for i in sr.sent))
+        sr.bb.update({'view': {'t_ns': t_s4}, 'threat_dist_band': 'mid', 'threat_dist_m': 14.0, 'front_blocked': False})
+        combat_skill(_sg(sr))
+        self.assertTrue(any(i.key == 'mouse_middle' for i in sr.sent))
+
+        # C6: survive fire_reticle_red increments EngageEnemy._shots
+        fc = FakeCard()
+        fc._mission['combat']['survive'] = {'lost_ms': 1000, 'glitch_ms': 300, 'cyan_streak': 2}
+        fc._mission['combat']['reticle_red'] = {'streak': 1}
+        fr = Rig(fc)
+        fr.observe(100, combat=True, enemy_seen=True, enemy_yaw=0.0, enemy_pitch=0.0, reticle_state='red', hp=180)
+        eng_s = EngageEnemy()
+        eng_s.start(_sg(fr))
+        fr.observe(300, combat=True, enemy_seen=False, reticle_state='red', hp=180)
+        fr.bb.set('reticle_red_streak', {'frame_id': fr.make_ctx().snap['obs'].frame_id, 'n': 2, 't_ns': fr.make_ctx().now_ns})
+        self.assertIs(eng_s.tick(_sg(fr)), Status.RUNNING)
+        self.assertEqual(eng_s._shots, 1)
+
+        # C7: ego-motion-compensated chevron_track keeps n=2 across a 10 deg right camera turn
+        class _MCard(FakeCard):
+            def combat_hud(self):
+                return {'checks': []}
+            def enemy_marker(self):
+                return {'hfov_deg': 80.0}
+        mcard = _MCard()
+        mcard._controls['look'] = {'units_per_degree': 18.95}
+        mmon = MissionMonitor(mcard, lambda *a: None, subgoal=True)
+        mbb = Blackboard()
+        mbel = SimpleNamespace(state_class='gameplay')
+        f_px = 640.0 / math.tan(math.radians(40.0))
+        x1 = 0.60
+        yaw1 = math.atan((x1 * 1280.0 - 640.0) / f_px)
+        x2 = (640.0 + f_px * math.tan(yaw1 - math.radians(10.0))) / 1280.0
+        o1 = Observation(1_000_000_000, 1, 'gameplay', 0.9, {'combat': True, 'enemy_chevron': True, 'enemy_chevron_x': x1, 'enemy_chevron_y': 0.45})
+        o2 = Observation(1_060_000_000, 2, 'gameplay', 0.9, {'combat': True, 'enemy_chevron': True, 'enemy_chevron_x': x2, 'enemy_chevron_y': 0.45})
+        mmon.update({'belief': mbel, 'obs': o1}, o1.t_ns, mbb, look_xy=(0, 0))
+        mmon.update({'belief': mbel, 'obs': o2}, o2.t_ns, mbb, look_xy=(190, 0))
+        self.assertEqual(mbb.get('chevron_track')['n'], 2)
+        self.assertEqual(set(mbb.get('chevron_track').keys()), {'frame_id', 'n', 'x', 'y'})
+
+        # C8: elevated turret diamond pitch servo + -5 deg probe + hpbar streak-2 (aim-only, zero fire)
+        tc_card = FakeCard()
+        tc_card._mission['combat']['keep_pitch_in_combat'] = True
+        tr = Rig(tc_card)
+        tr.observe(100, combat=True, enemy_seen=False, enemy_cover=True, enemy_cover_yaw=4.2, enemy_cover_pitch=-13.6, reticle_state='unknown', hp=180)
+        self.assertFalse(cover_turn_ready(tr.make_ctx()))      # legacy: |4.2| <= 5.0 -> False
+        self.assertTrue(cover_turn_ready(_sg(tr)))             # subgoal: |-13.6| > 5.0 -> True
+        self.assertIs(turn_to_cover(_sg(tr)), Status.SUCCESS)
+        moves_t = [i for i in tr.sent if i.kind == 'move']
+        self.assertTrue(moves_t and moves_t[-1].dy < 0)
+        self.assertFalse(any(i.kind == 'tap' for i in tr.sent))
+        # Aligned diamond with non-red reticle issues ONE upward probe (-5 deg)
+        tr.sent.clear()
+        tr.observe(200, combat=True, enemy_seen=False, enemy_cover=True, enemy_cover_yaw=1.0, enemy_cover_pitch=0.5, reticle_state='unknown', hp=180)
+        self.assertIs(turn_to_cover(_sg(tr)), Status.SUCCESS)
+        self.assertTrue(any(i.kind == 'move' and i.dy < 0 for i in tr.sent))
+        tr.observe(200, combat=True, enemy_seen=False, enemy_cover=True, enemy_cover_yaw=1.0, enemy_cover_pitch=0.5, reticle_state='unknown', hp=180)
+        self.assertFalse(cover_turn_ready(_sg(tr)))  # probe cooldown active
+        # enemy_marker emits cover pitch + hpbar on synthetic horizontal red bar
+        em_fn = make_enemy_signals({
+            'ranges': [[[0, 150, 150], [8, 255, 255]]], 'w_px': [12, 24], 'h_px': [12, 24], 'hfov_deg': 80.0,
+            'cover': {'w_px': [12, 24], 'h_px': [12, 24], 'fill': [0.4, 1.0], 'aspect': [0.7, 1.4]},
+        })
+        bar_img = np.zeros((360, 640, 3), dtype=np.uint8)
+        bar_img[110:112, 340:364] = (230, 30, 30)  # scaled 24x2 px bar (48x4 at 1280)
+        em_out = em_fn(bar_img)
+        self.assertIn('enemy_cover_pitch', em_out)
+        self.assertTrue(em_out['enemy_hpbar'])
+
+        # C9: melee skips _credit_recoil; ReactiveFallback live pitch handover preserves tick-1 pitch with zero double-count
+        pc = FakeCard()
+        pc._mission['combat']['keep_pitch_in_combat'] = True
+        pr = Rig(pc)
+        pr.observe(100, combat=True, enemy_seen=True, enemy_yaw=0.0, enemy_pitch=10.0, weapon_drawn=True, weapon_class='melee', hp=180)
+        pr.bb.set('ammo_empty', True)
+        em1 = EngageEnemy()
+        em1.start(_sg(pr))
+        em1._pitch_units = 50
+        em1._pitch_deg = 2.5
+        em1._prev_target_obs = (pr.make_ctx().now_ns - 100_000_000, 0.0, 2.0, 50, 0, 0)
+        pr.bb.set('combat_fire_ns', pr.make_ctx().now_ns)
+        em1._credit_recoil(_sg(pr), 0.0, 8.0)
+        self.assertEqual(em1._pitch_units, 50)  # skipped!
+        # Handover: e_old active with +120 units -> e_new starts BEFORE e_old.halt()
+        pr.bb.set('ammo_empty', False)
+        pr.observe(100, combat=True, enemy_seen=True, enemy_yaw=0.0, enemy_pitch=0.0, hp=180)
+        e_old = EngageChevron()
+        e_old.start(_sg(pr))
+        e_old._pitch_units = 120
+        e_old._sync_live_pitch(_sg(pr))
+        e_new = EngageEnemy()
+        e_new.start(_sg(pr))
+        self.assertEqual(e_new._pitch_units, 120)  # claimed on tick 1!
+        e_old.halt(_sg(pr))
+        self.assertEqual(pr.bb.get('combat_engage').get('combat_pitch_units', 0), 0)  # zero double-count!
+
+        # C10: relocate treats melee fallback as able to attack; fast 18Hz frames don't prematurely bail <700ms
+        rc_c = FakeCard()
+        rc_c._mission['combat']['hit_turn'] = {'min_deg': 60, 'target_ms': 1500}
+        rr = Rig(rc_c)
+        rr.observe(100, combat=True, weapon_drawn=True, weapon_class='melee', reticle_state='unknown', hp=180)
+        t_r = rr.make_ctx().now_ns
+        rr.bb.set('ammo_empty', True)
+        rr.bb.set('combat_fire_ns', t_r)
+        rr.bb.set('combat_target_ns', t_r)
+        self.assertEqual(_progress_ns(_sg(rr), t_r - 1_000_000_000, {}), t_r)
+        self.assertTrue(_target_ahead(_sg(rr), 500.0, 3000.0))
+
+    def test_v531_nav_perf_scorecard_prompt_and_rl_fixes(self) -> None:
+        from agent.metrics.naturalness_score import score_events
+        from agent.perception.combat_policy_v5 import select_strafe_side
+        from agent.runtime.mission_leaves import PressPrompt
+        from agent.runtime.route_leaves import FollowMinimapRoute
+        from agent.runtime.subgoal_leaves import ExecuteSubgoal, SubgoalMonitor, detect_marker_up_chevron
+        from agent.tests.test_mission_leaves import Harness, ns
+        from agent.world.subgoal_memory import SubgoalConfig, TrapDetector
+
+        # N1 & N2: sentinel marker_y=-1.0 -> None, near_or_over=False on same-floor, clear_trap clears _over_last_ns
+        td = TrapDetector(SubgoalConfig())
+        bel = SimpleNamespace(state_class='gameplay', version=1)
+        obs_unseen = Observation(1_000_000_000, 1, 'gameplay', 0.9, {'combat': False, 'marker_seen': False, 'marker_y': -1.0, 'route_visible': False})
+        st1 = td.update({'belief': bel, 'obs': obs_unseen, 'objective_dist': {'stable_m': 15, 'stable_t_ns': 1_000_000_000}}, 1_000_000_000)
+        self.assertIsNone(st1.marker_y)
+        td._over_last_ns = 1_000_000_000
+        td._no_route_ms = 5_000.0
+        td.clear_trap()
+        self.assertIsNone(td._over_last_ns)
+        self.assertEqual(td._no_route_ms, 0.0)
+        # Same-floor dist_stall at 15m without recent_overhead -> overhead_mode=False
+        td._dist_stall_ms = td.cfg.dist_stall_ms + 100.0
+        obs_eye = Observation(2_000_000_000, 2, 'gameplay', 0.9, {'combat': False, 'marker_seen': True, 'marker_edge': 'none', 'marker_y': 0.48, 'route_visible': True})
+        st2 = td.update({'belief': bel, 'obs': obs_eye, 'objective_dist': {'stable_m': 15, 'stable_t_ns': 2_000_000_000}}, 2_000_000_000)
+        self.assertTrue(st2.trapped)
+        self.assertFalse(st2.overhead_mode)
+
+        # N2: floor_changed requires plan_age >= 1200ms, distinct frame_id, and >= 350ms sustained drop
+        clk = FakeClock()
+        src = FakeFrameSource(clk, _img(40))
+        adv = FakeAdvisor()
+        mon = SubgoalMonitor(FakeCard(), advisor=adv, frame_source=src)
+        bb = Blackboard()
+        mon._activate_plan(
+            goal_kind='walk_through_exit', target_world_yaw=0.0, commit_s=10,
+            climb_taps=0, crouch=False, source='depth_fallback', reason='overhead_marker:open',
+            now_ns=clk(), snap={}, stable_m=15, marker_y=0.18, overhead_mode=True,
+        )
+        obs_drop1 = Observation(clk(), 10, 'gameplay', 0.9, {'combat': False, 'marker_seen': True, 'marker_edge': 'none', 'marker_y': 0.45, 'route_visible': True})
+        clk.advance(100)
+        mon._check_active_plan({'belief': bel, 'obs': obs_drop1}, clk(), 0.0, obs_drop1.signals, None, 15, 0.45)
+        self.assertIsNotNone(mon.plan)  # too young (<1200ms)
+        clk.advance(1_200)
+        mon._check_active_plan({'belief': bel, 'obs': obs_drop1}, clk(), 0.0, obs_drop1.signals, None, 15, 0.45)
+        clk.advance(100)
+        obs_drop2 = Observation(clk(), 11, 'gameplay', 0.9, {'combat': False, 'marker_seen': True, 'marker_edge': 'none', 'marker_y': 0.45, 'route_visible': True})
+        mon._check_active_plan({'belief': bel, 'obs': obs_drop2}, clk(), 0.0, obs_drop2.signals, None, 15, 0.45)
+        self.assertIsNotNone(mon.plan)  # < 350ms drop duration!
+        clk.advance(300)
+        obs_drop3 = Observation(clk(), 12, 'gameplay', 0.9, {'combat': False, 'marker_seen': True, 'marker_edge': 'none', 'marker_y': 0.45, 'route_visible': True})
+        mon._check_active_plan({'belief': bel, 'obs': obs_drop3}, clk(), 0.0, obs_drop3.signals, None, 15, 0.45)
+        self.assertIsNone(mon.plan)  # confirmed floor_changed!
+        self.assertTrue(mon._last_plan_progressed)
+
+        # N3: cold-start stable_m=None with route_visible=True does NOT hijack elevation_chevron_up
+        mon3 = SubgoalMonitor(FakeCard(), advisor=adv, frame_source=src)
+        mon3._elev_up_until_ns = clk() + 10_000_000_000
+        obs_cold = Observation(clk(), 20, 'gameplay', 0.9, {'combat': False, 'marker_seen': True, 'marker_edge': 'left', 'marker_y': 0.735, 'route_visible': True})
+        mon3.update({'belief': bel, 'obs': obs_cold}, clk(), bb)
+        self.assertFalse(mon3._last_trapped)
+        self.assertFalse(detect_marker_up_chevron(_img(40), FakeCard(), obs_cold.signals))
+
+        # N4: close route_missing tries direct_push_probe (no sprint) first, then perimeter_arc once blacklisted
+        mon4 = SubgoalMonitor(FakeCard(), advisor=adv, frame_source=src)
+        obs_door = Observation(clk(), 30, 'gameplay', 0.9, {'combat': False, 'marker_seen': True, 'marker_edge': 'none', 'marker_bearing': 4.0, 'marker_y': 0.46, 'route_visible': False})
+        p_dir = mon4._start_fallback_plan(
+            snap={'belief': bel, 'obs': obs_door}, now_ns=clk(), current_yaw=0.0, depth=None,
+            stable_m=10, marker_y=0.46, overhead_mode=False, trap_reason='route_missing',
+        )
+        self.assertEqual(p_dir.reason, 'route_missing:direct_push_probe')
+        act_d = ExecuteSubgoal()
+        game_d = SimGame(clk)
+        ctx_d = TickContext(bb, {'belief': bel, 'obs': obs_door, 'blocked': False}, clk(), game_d, lambda *a: None, {'card': FakeCard(), 'subgoal_monitor': mon4})
+        act_d.start(ctx_d)
+        clk.advance(100)
+        act_d.tick(TickContext(bb, {'belief': bel, 'obs': obs_door, 'blocked': False}, clk(), game_d, lambda *a: None, {'card': FakeCard(), 'subgoal_monitor': mon4}))
+        self.assertFalse(any(i.kind == 'hold' and i.key == 'shift' for i in game_d.intents))
+        mon4.memory.mark_failed(p_dir.target_world_yaw, clk())
+        mon4.plan = None
+        p_arc = mon4._start_fallback_plan(
+            snap={'belief': bel, 'obs': obs_door}, now_ns=clk(), current_yaw=0.0, depth=None,
+            stable_m=10, marker_y=0.46, overhead_mode=False, trap_reason='route_missing',
+        )
+        self.assertIn(':perimeter_arc_', p_arc.reason)
+
+        # N5: universal behind guard (even when req_overhead=False) + orphaned VLM reply drop
+        mon5 = SubgoalMonitor(FakeCard(), advisor=adv, frame_source=src)
+        mon5._pending_ticket = 91
+        mon5._pending_req_yaw = 0.0
+        mon5._pending_req_overhead = False
+        mon5._pending_req_dist_m = 20
+        mon5._pending_req_side = 'behind'
+        mon5._pending_req_had_plan = False
+        mon5._pending_req_was_trapped = False
+        adv.push_result({'goal_kind': 'walk_through_exit', 'target_x': 0.5, 'commit_s': 10, 'climb_taps': 0, 'crouch': False, 'reason': 'exit ahead'}, ticket=91)
+        mon5._poll_vlm({'belief': bel, 'obs': obs_door}, clk(), 0.0, None, is_trapped=True)
+        self.assertEqual(mon5.plan.goal_kind, 'turn_search')
+        self.assertEqual(mon5.plan.reason, 'scan_toward_behind')
+        mon5.plan = None
+        mon5._pending_ticket = 92
+        mon5._pending_req_had_plan = True
+        adv.push_result({'goal_kind': 'walk_through_exit', 'target_x': 0.5, 'commit_s': 10, 'climb_taps': 0, 'crouch': False, 'reason': 'stale'}, ticket=92)
+        mon5._poll_vlm({'belief': bel, 'obs': obs_eye}, clk(), 0.0, None, is_trapped=False)
+        self.assertIsNone(mon5.plan)  # orphaned reply dropped!
+
+        # M1: naturalness_score uses input_sent moves & excludes operator_pause window
+        sc_m = score_events([
+            {'t_ns': 0, 'kind': 'belief_change', 'data': {'from': 'unknown', 'to': 'gameplay'}},
+            {'t_ns': 100_000_000, 'kind': 'input_sent', 'data': {'key': 'w', 'down': True}},
+            {'t_ns': 200_000_000, 'kind': 'input_sent', 'data': {'key': None, 'down': None, 'dx': 50, 'dy': 0}},
+            {'t_ns': 1_000_000_000, 'kind': 'input_rejected', 'data': {'reason': 'operator_pause'}},
+            {'t_ns': 1_500_000_000, 'kind': 'intent', 'data': {'kind': 'move', 'dx': 900}},
+        ])
+        self.assertEqual(sc_m['raw']['turn_ticks'], 1)
+        self.assertEqual(sc_m['raw']['snap_ge30_ratio'], 0.0)
+        self.assertGreaterEqual(sc_m['raw']['paused_s'], 0.4)
+        # FollowMinimapRoute pauses on input_rest=True
+        rm_leaf = FollowMinimapRoute()
+        rm_bb = Blackboard({'input_rest': True})
+        rm_ctx = TickContext(rm_bb, {'input_rest': True, 'obs': obs_eye}, clk(), SimGame(clk), lambda *a: None, {'card': FakeCard()})
+        self.assertIs(rm_leaf.tick(rm_ctx), Status.RUNNING)
+
+        # I1: PressPrompt._wait_read reuses <=600ms fresh OCR entry after last_look_ns in subgoal mode
+        h_p = Harness()
+        h_p.services['subgoal_monitor'] = object()
+        h_p.put_text('Press F to open', 900)
+        h_p.act.last_look_ns = ns(700)
+        p_leaf = PressPrompt()
+        p_leaf.start(h_p.ctx(1000))
+        self.assertIs(p_leaf.tick(h_p.ctx(1100)), Status.RUNNING)
+        self.assertEqual(h_p.act.kinds(), [('tap', 'f')])
+
+        # L2: Agent decouples FastPerception to 12 Hz in subgoal mode when hz=18.0, and throttles _stuck_v5 to 100ms
+        from agent.runtime.agent import Agent
+        from agent.world.gamecard import GameCard
+        ag_clk = FakeClock()
+        ag_src = FakeFrameSource(ag_clk, _img(40))
+        arena_card = GameCard.load(Path(__file__).resolve().parents[2] / 'games' / 'arena' / 'gamecard.json')
+        ag = Agent(arena_card, ag_src, SimGame(ag_clk), clock=ag_clk, hz=18.0, world_model=False, subgoal=True, depth=False, vision_bus=False)
+        self.assertEqual(ag.perception._period_ns, int(1e9 / 12.0))
+        pushed: list[int] = []
+        ag._stuck_v5 = SimpleNamespace(
+            stuck_thresh=0.65, stuck_streak_ms=0.0,
+            reset=lambda: None,
+            push=lambda vec, t: (pushed.append(t) or None),
+        )
+        from agent.contracts import Belief
+        bel_ag = Belief('gameplay', 'gameplay', 0, 1, 0.95)
+        obs_ag = Observation(ag_clk(), 1, 'gameplay', 0.9, {'combat': False, 'self_motion': 0.0})
+        ag.bb.update({'obs': obs_ag, 'belief': bel_ag})
+        ag._monitors(ag.bb.snapshot(), bel_ag, 1_000_000_000)
+        ag._monitors(ag.bb.snapshot(), bel_ag, 1_055_000_000)  # +55ms (<100ms): skipped!
+        ag._monitors(ag.bb.snapshot(), bel_ag, 1_110_000_000)  # +110ms (>=100ms): pushed!
+        self.assertEqual(pushed, [1_000_000_000, 1_110_000_000])
+
+        # ML1: select_strafe_side conditional balance works under dominant hold_engage
+        tac_bias = {'t_ns': 1_000_000_000, 'probs': {'hold_engage': 0.70, 'strafe_left': 0.04, 'strafe_right': 0.09}}
+        tac_flat = {'t_ns': 1_000_000_000, 'probs': {'hold_engage': 0.70, 'strafe_left': 0.060, 'strafe_right': 0.061}}
+        self.assertEqual(select_strafe_side(tac_bias, 1_100_000_000), 'right')
+        self.assertIsNone(select_strafe_side(tac_flat, 1_100_000_000))
+
 
 if __name__ == '__main__':
     unittest.main()

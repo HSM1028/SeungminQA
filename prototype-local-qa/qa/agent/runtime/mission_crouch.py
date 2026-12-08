@@ -68,8 +68,8 @@ from typing import Any, Mapping, Optional
 from agent.contracts import Emit, Intent, Status
 from agent.perception.depth import cover_cues, depth_cues
 from agent.runtime.mission_combat import (MAX_TAP_MS, MIN_TAP_MS, _ammo_reloading, _can_fire, _config, _finite,
-                                          _frame_fresh, _hp_dead, _in_gameplay, _input_rest, _pos, _signals, _skull_target,
-                                          breaking_through)
+                                          _frame_fresh, _hp_dead, _in_gameplay, _input_rest, _melee_fallback_active,
+                                          _pos, _signals, _skull_target, breaking_through)
 
 FAILURE = Status.FAILURE
 
@@ -299,7 +299,7 @@ def _crouch_reason(ctx, spec: dict, state: dict) -> Optional[str]:
     """지금 웅크릴 이유('reload'|'low_hp'|'hit'). 문이 하나라도 닫혀 있으면 None(모듈 설명 4)."""
     if not _can_fire(ctx) or not _frame_fresh(ctx) or _hp_dead(ctx) or _combat_held(ctx) is False:
         return None
-    if breaking_through(ctx):                                # 돌파 중(R17)에는 앉지 않는다(달리기를 늦춘다)
+    if breaking_through(ctx) or _melee_fallback_active(ctx):  # 돌파 중(R17)·근접 폴백 중(v5.31 C4)에는 앉지 않는다
         return None
     age =_since_ms(ctx.now_ns, state['tap_ns'])
     if age is not None and age < spec['gap_ms']:
@@ -403,7 +403,7 @@ def stand_before_move(ctx) -> None:
 def holds_move(ctx) -> bool:
     """우리가 웅크린 지 hold_move_ms 안이라 자리 옮기기를 새로 시작하지 않는다(U8c: 시작하면 바로 일으켜 세운다). 상한이 지나면 옮긴다."""
     spec = crouch_clause(_mission(ctx))
-    if spec is None or ctx.bb.get('crouched') is not True:
+    if spec is None or ctx.bb.get('crouched') is not True or _melee_fallback_active(ctx):
         return False
     state = _record(ctx.bb)
     since = _since_ms(ctx.now_ns, state['on_ns'])

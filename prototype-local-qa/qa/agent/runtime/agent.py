@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import deque
 import dataclasses
 import math
+import os
 import threading
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
@@ -190,6 +191,8 @@ class Agent:
         self._subgoal_stuck_since_ns: Optional[int] = None
         self._stuck_v5: Any = None
         self._stuck_v5_prev_dx: int = 0
+        self._stuck_v5_prev_dy: int = 0
+        self._stuck_v5_last_ns: int = 0
         self._stuck_v5_prev_thumb: Optional[str] = None
         self._stuck_v5_alert_ns: int = 0
         self._err_lock = threading.Lock()
@@ -399,9 +402,21 @@ class Agent:
         # 스레드나 모델을 가진 탐지기는 함수에 close()를 둔다. shutdown이 부른다
         self._signal_closers = [fn.close for fn in (*built, *plugin_signals) if callable(getattr(fn, 'close', None))]
         extra_signals = [*built, *plugin_signals, *(extra_signals or [])]
+        # v5.31 L2: Decouple FastPerception rate (default 12 Hz in subgoal mode) from 18 Hz BT loop to cut CPU/RAM contention
+        perc_hz = float(hz)
+        raw_phz = os.environ.get('QA_PERC_HZ', '').strip()
+        if raw_phz:
+            try:
+                v_phz = float(raw_phz)
+                if math.isfinite(v_phz) and v_phz >= 1.0:
+                    perc_hz = v_phz
+            except ValueError:
+                pass
+        elif self._subgoal_on and perc_hz > 12.0:
+            perc_hz = 12.0
         self.perception = FastPerception(
             source, classifier or build_classifier(card), self._on_observation,
-            clock=clock, emit=emit, hz=hz, extra_signals=extra_signals,
+            clock=clock, emit=emit, hz=perc_hz, extra_signals=extra_signals,
             motion_roi=card.motion_roi())
         # 느린 지각: 화면의 글자(과제 문구, 상호작용 안내)를 읽는다. OCR이 없으면 글자 없이 돈다
         rois = (card.data.get('screen') or {}).get('text_rois') or {}
@@ -561,7 +576,12 @@ class Agent:
             if belief.state_class != 'gameplay':
                 self._stuck_v5.reset()
                 self._stuck_v5_prev_thumb = None
-            else:
+                self._stuck_v5_last_ns = 0
+                self._stuck_v5_prev_dx = int(getattr(self.actuator, 'look_dx_total', 0) or 0)
+                self._stuck_v5_prev_dy = int(getattr(self.actuator, 'look_dy_total', 0) or 0)
+            elif (now - self._stuck_v5_last_ns) >= 100_000_000:
+                # v5.31 L2: Throttle StuckWindowTracker to 10 Hz (20 steps = 2.0s), matching its training cadence
+                self._stuck_v5_last_ns = now
                 from agent.perception.stuck_head import encode_step
                 from agent.world.subgoal_memory import depth_open_sectors, thumb_diff
                 obs_s = getattr(snap.get('obs'), 'signals', None) or {}
@@ -623,7 +643,11 @@ class Agent:
         if self.input_feed is not None:
             self.bb.set('input_events', self.input_feed())
         if self.mission is not None:
-            self.mission.update(snap, now, self.bb)
+            cur_lxy = (
+                int(getattr(self.actuator, 'look_dx_total', 0) or 0),
+                int(getattr(self.actuator, 'look_dy_total', 0) or 0),
+            )
+            self.mission.update(snap, now, self.bb, look_xy=cur_lxy)
         if self._combat_rl is not None:
             try:
                 if belief.state_class != 'gameplay':

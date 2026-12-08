@@ -55,7 +55,8 @@ from agent.perception.combat_policy_v5 import select_strafe_side
 from agent.perception.depth import cover_cues, depth_cues
 from agent.runtime.leaves import _key, _send_look, look_units
 from agent.runtime.mission_combat import (_ammo_empty, _can_fire, _config, _cyan_ended_recently, _finite,
-                                          _frame_fresh, _hp_dead, _in_gameplay, _signals, breaking_through)
+                                          _frame_fresh, _hp_dead, _in_gameplay, _melee_fallback_active, _signals,
+                                          breaking_through)
 from agent.runtime.mission_crouch import holds_move, stand_before_move
 from agent.runtime.mission_goal import turn_allowed
 from agent.runtime.mission_hitturn import _send_turn, _spec as _hit_spec, scan_hold
@@ -100,7 +101,8 @@ def _progress_ns(ctx, episode: int, state: dict) -> float:
     """진척 시각: 전투 시작, 조준선 빨강·명중, 발사, 앞 자리 옮기기 끝 가운데 늦은 것(이 전투 안의 것만).
     탄약이 없으면(_ammo_empty) 빨강·명중·발사는 진척이 아니다."""
     times = [episode]
-    shooting = () if _ammo_empty(ctx) else (ctx.bb.get('aim_good_ns'), ctx.bb.get('combat_fire_ns'))
+    cant_attack = _ammo_empty(ctx) and not _melee_fallback_active(ctx)
+    shooting = () if cant_attack else (ctx.bb.get('aim_good_ns'), ctx.bb.get('combat_fire_ns'))
     for t in (*shooting, state.get('last_end_ns')):
         if _finite(t) and t >= episode:
             times.append(t)
@@ -269,7 +271,8 @@ def _target_ahead(ctx, idle_ms: float, stall_ms: float) -> bool:
     hit_turn 절이 없으면(대상 시각을 안 쓴다) 늘 거짓이다. 깊이와 상관없는 문이라 depth가 꺼진 실행에서도 돈다."""
     spec = _hit_spec(ctx)
     target = ctx.bb.get('combat_target_ns')
-    if spec is None or not _finite(target) or _signals(ctx).get('reticle_state') == 'cyan' or _ammo_empty(ctx):
+    if (spec is None or not _finite(target) or _signals(ctx).get('reticle_state') == 'cyan'
+            or (_ammo_empty(ctx) and not _melee_fallback_active(ctx))):
         return False
     if idle_ms >= stall_ms + TARGET_DEFER_MAX_MS:
         return False

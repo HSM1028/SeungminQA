@@ -154,7 +154,19 @@ def _ammo(card: Any, shared: dict) -> Optional[Callable]:
     spec = _spec(card, 'ammo')
     if spec is None:
         return None
-    signals = _mod('ammo_hud').make_signals(spec, card.base_dir)
+    import threading
+    raw_signals = _mod('ammo_hud').make_signals(spec, card.base_dir)
+    tls = threading.local()
+
+    def signals(image: Any) -> dict:
+        # v5.31 L1: deduplicate ammo_hud when weapon_hud checks ammo_present on the same frame object
+        last = getattr(tls, 'last', None)
+        if last is not None and last[0] is image:
+            return dict(last[1])
+        res = raw_signals(image)
+        tls.last = (image, res)
+        return dict(res)
+
     shared['ammo_present'] = lambda image: signals(image)['ammo_mag'] is not None   # 무기 판독이 쓴다
     return signals
 

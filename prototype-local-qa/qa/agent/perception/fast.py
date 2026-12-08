@@ -112,19 +112,29 @@ class FastPerception:
             self._last_error = f'{type(ex).__name__}: {ex}'
 
     def _compute_signals(self, image: np.ndarray) -> dict[str, Any]:
-        thumb = sg.thumbnail(image)
+        # v5.31 L1: single full-frame INTER_AREA downscale (64x36 -> 32x18 -> 8x8) avoids 3x full-frame PIL resizes
+        if self._self_mask is not None:
+            self_u8 = sg._resize_gray_u8(image, sg.SELF_MOTION_SIZE)
+            self_thumb = self_u8.astype(np.float32) * np.float32(1.0 / 255.0)
+            thumb_u8 = sg._resize_gray_u8(self_u8, (32, 18))
+            thumb = thumb_u8.astype(np.float32) * np.float32(1.0 / 255.0)
+            place = sg.place_fingerprint_from_gray(self_u8)
+        else:
+            thumb_u8 = sg._resize_gray_u8(image, (32, 18))
+            thumb = thumb_u8.astype(np.float32) * np.float32(1.0 / 255.0)
+            self_thumb = None
+            place = sg.place_fingerprint_from_gray(thumb_u8)
         fx, fy = sg.flow_bias(self._prev_thumb, thumb)
         out: dict[str, Any] = {
             'motion': sg.motion(self._prev_thumb, thumb),
             'dark': sg.darkness(thumb),
             'letterbox': sg.letterbox(image),
-            'place': sg.place_fingerprint(image),
+            'place': place,
             'flow_x': fx,
             'flow_y': fy,
         }
         self._prev_thumb = thumb
-        if self._self_mask is not None:
-            self_thumb = sg.thumbnail(image, sg.SELF_MOTION_SIZE)
+        if self._self_mask is not None and self_thumb is not None:
             value = sg.masked_motion(self._prev_self_thumb, self_thumb, self._self_mask, self._self_stat)
             self._prev_self_thumb = self_thumb
             if value is not None:

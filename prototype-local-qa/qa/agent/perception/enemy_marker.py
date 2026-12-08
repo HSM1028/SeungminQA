@@ -204,7 +204,7 @@ def _mask(image_rgb: np.ndarray, params: EnemyParams) -> np.ndarray:
     hsv = rgb_to_hsv_cached(image_rgb)
     mask = np.zeros((h_img, w_img), np.uint8)
     for lo, hi in params.ranges:
-        mask |= cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8)) // 255
+        mask |= cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8))
     for x0, y0, x1, y1 in params.exclude:
         mask[int(y0 * h_img):int(np.ceil(y1 * h_img)), int(x0 * w_img):int(np.ceil(x1 * w_img))] = 0
     return mask
@@ -310,10 +310,12 @@ def find_lone_chevrons(image_rgb: np.ndarray, params: EnemyParams) -> list[LoneC
 
 def _lone(image_rgb: np.ndarray, comps: list[tuple], skulls: list[EnemyCandidate], scale: float,
           params: EnemyParams) -> list[LoneChevron]:
+    from agent.perception.fast import rgb_to_hsv_cached
     lc = params.lone_chevron
     h_img, w_img = image_rgb.shape[:2]
     rx0, ry0, rx1, ry1 = lc.region
     chev = params.chevron
+    full_hsv: Optional[np.ndarray] = None
     out = []
     for x, y, w, h, area, cx, cy in comps:
         if not (lc.w_px[0] * scale <= w <= lc.w_px[1] * scale and lc.h_px[0] * scale <= h <= lc.h_px[1] * scale
@@ -326,16 +328,87 @@ def _lone(image_rgb: np.ndarray, comps: list[tuple], skulls: list[EnemyCandidate
             continue                                    # 해골에 딸린 갈매기표
         r = max(1, int(round(lc.ring_px * scale)))
         x0, y0, x1, y1 = max(0, x - r), max(0, y - r), min(w_img, x + w + r), min(h_img, y + h + r)
-        hsv = cv2.cvtColor(np.ascontiguousarray(image_rgb[y0:y1, x0:x1, :3]), cv2.COLOR_RGB2HSV)
+        if full_hsv is None:
+            full_hsv = rgb_to_hsv_cached(image_rgb)
+        hsv = full_hsv[y0:y1, x0:x1]
         loose = np.zeros(hsv.shape[:2], np.uint8)
         for lo, hi in lc.loose_ranges:
-            loose |= cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8)) // 255
+            loose |= cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8))
         loose[y - y0:y - y0 + h, x - x0:x - x0 + w] = 0
         n_ring = (y1 - y0) * (x1 - x0) - w * h
-        ring = float(loose.sum()) / n_ring if n_ring > 0 else 1.0
+        ring = float(np.count_nonzero(loose)) / n_ring if n_ring > 0 else 1.0
         if ring < lc.ring_max:
             out.append(LoneChevron(x, y, w, h, cx, cy, ring))
     return out
+
+
+_HPBAR_LO1 = np.array((0, 135, 170), np.uint8)
+_HPBAR_HI1 = np.array((8, 255, 255), np.uint8)
+_HPBAR_LO2 = np.array((172, 135, 170), np.uint8)
+_HPBAR_HI2 = np.array((179, 255, 255), np.uint8)
+_HPBAR_RING_LO1 = np.array((0, 80, 100), np.uint8)
+_HPBAR_RING_HI1 = np.array((10, 255, 255), np.uint8)
+_HPBAR_RING_LO2 = np.array((170, 80, 100), np.uint8)
+_HPBAR_RING_HI2 = np.array((179, 255, 255), np.uint8)
+
+
+def _find_hpbar(image_rgb: np.ndarray, params: EnemyParams) -> Optional[tuple[float, float]]:
+    """Aim-only horizontal red enemy/turret HP-bar cue (yaw_deg, pitch_deg), or None."""
+    from agent.perception.fast import rgb_to_hsv_cached
+    h_img, w_img = image_rgb.shape[:2]
+    if h_img < 32 or w_img < 32:
+        return None
+    scale = w_img / params.ref_width
+    ry0, ry1 = int(0.12 * h_img), int(0.78 * h_img)
+    rx0, rx1 = int(0.10 * w_img), int(0.90 * w_img)
+    if ry1 <= ry0 or rx1 <= rx0:
+        return None
+    full_hsv = rgb_to_hsv_cached(image_rgb)
+    sub_hsv = full_hsv[ry0:ry1, rx0:rx1]
+    mask = cv2.inRange(sub_hsv, _HPBAR_LO1, _HPBAR_HI1) | cv2.inRange(sub_hsv, _HPBAR_LO2, _HPBAR_HI2)
+    for ex0, ey0, ex1, ey1 in params.exclude:
+        px0 = max(0, int(ex0 * w_img) - rx0)
+        py0 = max(0, int(ey0 * h_img) - ry0)
+        px1 = min(rx1 - rx0, int(np.ceil(ex1 * w_img)) - rx0)
+        py1 = min(ry1 - ry0, int(np.ceil(ey1 * h_img)) - ry0)
+        if px1 > px0 and py1 > py0:
+            mask[py0:py1, px0:px1] = 0
+    n, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    w_lo, w_hi = 12.0 * scale, 80.0 * scale
+    h_lo, h_hi = 2.0 * scale, 6.0 * scale
+    pad = max(2, int(round(6.0 * scale)))
+    f = (w_img / 2.0) / math.tan(math.radians(params.hfov_deg) / 2.0)
+    aim_dy = 16.0 * scale
+    best: Optional[tuple[float, float, float]] = None
+    for i in range(1, n):
+        w = int(stats[i, cv2.CC_STAT_WIDTH])
+        h = int(stats[i, cv2.CC_STAT_HEIGHT])
+        if not (w_lo <= w <= w_hi and h_lo <= h <= h_hi):
+            continue
+        if w / h < 2.6:
+            continue
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        if area / (w * h) < 0.55:
+            continue
+        x = int(stats[i, cv2.CC_STAT_LEFT]) + rx0
+        y = int(stats[i, cv2.CC_STAT_TOP]) + ry0
+        gx0, gy0 = max(0, x - pad), max(0, y - pad)
+        gx1, gy1 = min(w_img, x + w + pad), min(h_img, y + h + pad)
+        n_ring = (gx1 - gx0) * (gy1 - gy0) - w * h
+        if n_ring <= 0:
+            continue
+        rhsv = full_hsv[gy0:gy1, gx0:gx1]
+        rmask = cv2.inRange(rhsv, _HPBAR_RING_LO1, _HPBAR_RING_HI1) | cv2.inRange(rhsv, _HPBAR_RING_LO2, _HPBAR_RING_HI2)
+        rmask[y - gy0:y - gy0 + h, x - gx0:x - gx0 + w] = 0
+        if np.count_nonzero(rmask) / n_ring > 0.14:
+            continue
+        cx, cy = x + w / 2.0, y + h / 2.0
+        yaw = math.degrees(math.atan((cx - w_img / 2.0) / f))
+        pitch = math.degrees(math.atan((cy + aim_dy - h_img / 2.0) / f))
+        key = yaw * yaw + pitch * pitch
+        if best is None or key < best[0]:
+            best = (key, yaw, pitch)
+    return None if best is None else (best[1], best[2])
 
 
 MARK_SIDE_PX = 5     # 명중 X 화소의 가로 양옆 표본 거리(ref_width 기준 px). 얇은 대각선이면 양옆이 빨강이 아니다
@@ -369,7 +442,13 @@ def find_crosshair(image_rgb: np.ndarray, params: EnemyParams) -> Optional[tuple
     guard = half + max(2, int(round(2 * s)))
     if cx - reach < 0 or cy - max(guard, reach) < 0 or cx + reach >= w_img or cy + max(guard, reach) >= h_img:
         return None
-    z = np.asarray(image_rgb).astype(np.int16)
+    # v5.31 L1: crop local reticle patch before int16 cast (~100x faster, bit-exact)
+    bound_y = max(guard, reach) + 2
+    bound_x = reach + 2
+    px0, px1 = max(0, cx - bound_x), min(w_img, cx + bound_x + 1)
+    py0, py1 = max(0, cy - bound_y), min(h_img, cy + bound_y + 1)
+    z = np.asarray(image_rgb[py0:py1, px0:px1, :3], dtype=np.int16)
+    cx, cy = cx - px0, cy - py0
     r, g, b = z[..., 0], z[..., 1], z[..., 2]
     lo, hi = int(round(xh.tick_dx_px[0] * s)), int(round(xh.tick_dx_px[1] * s))
     g_lo = max(lo, int(round((xh.mark_d_px[1] + 3) * s)))     # 바깥 줄은 X 대각선이 닿지 않는 dx만
@@ -488,9 +567,27 @@ def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
             'enemy_pitch': float(obs.pitch_deg),
         }
         if params.cover is not None:
-            yaws = [_angles(c, w_img, h_img, params)[0] for c in cover]
-            out['enemy_cover'] = bool(yaws)
-            out['enemy_cover_yaw'] = float(min(yaws, key=abs)) if yaws else 0.0
+            f_cov = (w_img / 2.0) / math.tan(math.radians(params.hfov_deg) / 2.0) if w_img > 0 else 1.0
+            best_cov = None
+            for c in cover:
+                cyaw = math.degrees(math.atan((c.cx - w_img / 2.0) / f_cov))
+                cpitch = math.degrees(math.atan((c.cy - h_img / 2.0) / f_cov))
+                ckey = (abs(cyaw), abs(cpitch))
+                if best_cov is None or ckey < best_cov[0]:
+                    best_cov = (ckey, c, cyaw, cpitch)
+            out['enemy_cover'] = best_cov is not None
+            out['enemy_cover_yaw'] = float(best_cov[2]) if best_cov else 0.0
+            out['enemy_cover_pitch'] = float(best_cov[3]) if best_cov else 0.0
+            out['enemy_cover_x'] = float(best_cov[1].cx / w_img) if best_cov and w_img > 0 else -1.0
+            out['enemy_cover_y'] = float(best_cov[1].cy / h_img) if best_cov and h_img > 0 else -1.0
+            hpbar = (
+                _find_hpbar(np.asarray(image), params)
+                if (h_img > 0 and w_img > 0 and not obs.seen and not cover and not lone)
+                else None
+            )
+            out['enemy_hpbar'] = hpbar is not None
+            out['enemy_hpbar_yaw'] = float(hpbar[0]) if hpbar else 0.0
+            out['enemy_hpbar_pitch'] = float(hpbar[1]) if hpbar else 0.0
         if params.lone_chevron is not None:
             best = None
             dy = params.lone_chevron.aim_dy_px * (w_img / params.ref_width)

@@ -42,11 +42,20 @@ from agent.contracts import Intent, Status
 from agent.perception import depth
 from agent.perception.combat_policy_v5 import select_strafe_side
 from agent.runtime.leaves import _key
-from agent.runtime.mission_combat import (MAX_TAP_MS, MIN_TAP_MS, _can_fire, _config, _finite, _frame_fresh, _hp_dead, _pos,
-                                          _signals, _skull_target)
+from agent.runtime.mission_combat import (MAX_TAP_MS, MIN_TAP_MS, _ammo_empty, _can_fire, _chevron_target, _config,
+                                          _cyan_blocked, _cyan_locked, _finite, _frame_fresh, _hp_dead,
+                                          _melee_fallback_active, _pos, _red_unlocks, _signals, _skull_target)
 from agent.runtime.mission_crouch import _held, _mission, _moving
+from agent.runtime.mission_gate import fire_block
 from agent.runtime.mission_relocate import _open_side
 from agent.world.gamecard import SKILL_DEFAULTS, SKILL_KEYS
+
+_NON_RANGED_CLASSES = frozenset({'melee', 'knife', 'blade', 'blunt', 'fists', 'unarmed'})
+
+
+def _subgoal_mode(ctx) -> bool:
+    svcs = getattr(ctx, 'services', None)
+    return isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
 
 FAILURE = Status.FAILURE
 
@@ -129,12 +138,22 @@ def _near(read: dict) -> bool:
 def _aim(ctx, align_deg: float) -> Optional[tuple]:
     """겨눈 표적의 (yaw, pitch): 해골, 해골이 없으면 갈매기표. 둘 다 align_deg 안이고 조준선이 청록이 아닐 때만, 아니면 None."""
     signals = _signals(ctx)
+    use_sg = _subgoal_mode(ctx)
     target = _skull_target(ctx)
-    if target is None and signals.get('enemy_chevron') is True:
-        target = (signals.get('enemy_chevron_yaw'), signals.get('enemy_chevron_pitch'))
+    if target is None:
+        if use_sg:
+            target = _chevron_target(ctx)
+        elif signals.get('enemy_chevron') is True:
+            target = (signals.get('enemy_chevron_yaw'), signals.get('enemy_chevron_pitch'))
     if target is None or not all(_finite(v) and abs(v) <= align_deg for v in target):
         return None
-    return None if signals.get('reticle_state') == 'cyan' else target
+    if signals.get('reticle_state') == 'cyan':
+        return None
+    if use_sg:
+        cfg = _config(ctx)
+        if cfg is not None and (_cyan_blocked(ctx, cfg) or _cyan_locked(ctx, cfg)):
+            return None
+    return target
 
 
 def _dodge(ctx, spec: dict, reads: list) -> Optional[tuple]:
@@ -180,6 +199,21 @@ def _special(ctx, spec: dict, reads: list) -> Optional[tuple]:
 
     if not _twice(reads, close):
         return None
+    if _subgoal_mode(ctx):
+        # v5.31 C5: never fire empty-air Q (require ranged weapon with ammo, no safety_gate block, live red reticle)
+        if _ammo_empty(ctx) or _melee_fallback_active(ctx):
+            return None
+        sigs = _signals(ctx)
+        wcls = sigs.get('weapon_class')
+        if isinstance(wcls, str) and wcls.strip().lower() in _NON_RANGED_CLASSES:
+            return None
+        if fire_block(ctx) is not None or sigs.get('reticle_state') != 'red':
+            return None
+        cfg = _config(ctx)
+        skull = _skull_target(ctx)
+        skull_aligned = skull is not None and all(_finite(v) and abs(v) <= spec['align_deg'] for v in skull)
+        if not ((cfg is not None and _red_unlocks(ctx, cfg)) or skull_aligned):
+            return None
     target = _aim(ctx, spec['align_deg'])
     if target is None:
         return None
@@ -194,6 +228,11 @@ def _gadget(ctx, spec: dict, reads: list) -> Optional[tuple]:
 
     if _signals(ctx).get('gadget_ready') is not True or not _twice(reads, throwable):
         return None
+    if _subgoal_mode(ctx):
+        if depth.depth_cues(ctx.snap, ctx.now_ns).get('front_blocked') is True:
+            return None
+        if not _melee_fallback_active(ctx) and fire_block(ctx) is not None:
+            return None
     target = _aim(ctx, spec['align_deg'])
     if target is None:
         return None
@@ -206,6 +245,10 @@ CHECKS = {'dodge': _dodge, 'special': _special, 'gadget': _gadget}
 def _gate_open(ctx) -> bool:
     """공통 문(모듈 설명)."""
     if _config(ctx) is None or not _can_fire(ctx) or not _frame_fresh(ctx) or _hp_dead(ctx):
+        return False
+    bb = getattr(ctx, 'bb', None)
+    bel = bb.get('belief') if bb is not None else None
+    if bel is not None and getattr(bel, 'state_class', None) != 'gameplay':
         return False
     from agent.runtime.mission_weapon import weapon_switch_settling
     if weapon_switch_settling(ctx):

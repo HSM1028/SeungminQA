@@ -762,6 +762,10 @@ class FollowMinimapRoute:
         return status
 
     def _tick(self, ctx, yaw_total: Optional[int]) -> Status:
+        bb = getattr(ctx, 'bb', None)
+        if (bb is not None and bb.get('input_rest') is True) or ctx.snap.get('input_rest') is True:
+            self._stop(ctx)
+            return self._running(ctx)
         obs = ctx.snap.get('obs')
         signals = getattr(obs, 'signals', None) or {}
         bearing = signals.get('route_bearing')

@@ -187,9 +187,15 @@ def select_strafe_side(
     *,
     max_age_ms: float = 600.0,
     min_margin: float = 0.12,
+    cond_margin: float = 0.30,
+    min_mass: float = 0.04,
     allow_back: bool = False,
 ) -> Optional[str]:
-    """Return ``'left'``, ``'right'`` (or ``'back'`` when ``allow_back``) from fresh ``bb['combat_tactics']``."""
+    """Return ``'left'``, ``'right'`` (or ``'back'`` when ``allow_back``) from fresh ``bb['combat_tactics']``.
+
+    v5.31 ML1: Uses conditional strafe balance ``(pr - pl) / (pr + pl)`` when ``pl + pr >= min_mass``
+    so dominant ``hold_engage`` probability (~0.70) does not suppress genuine left/right preference.
+    """
     if not isinstance(tactics, Mapping):
         return None
     t_ns = tactics.get('t_ns')
@@ -202,8 +208,8 @@ def select_strafe_side(
     pr = probs.get('strafe_right')
     if not (_is_finite(pl) and _is_finite(pr)):
         return None
-    pl_f, pr_f = float(pl), float(pr)
-    pb_f = float(probs.get('retreat_back')) if (allow_back and _is_finite(probs.get('retreat_back'))) else -1.0
+    pl_f, pr_f = max(0.0, float(pl)), max(0.0, float(pr))
+    pb_f = max(0.0, float(probs.get('retreat_back'))) if (allow_back and _is_finite(probs.get('retreat_back'))) else -1.0
     if allow_back and pb_f >= max(pl_f, pr_f) + min_margin:
         return 'back'
     diff = pr_f - pl_f
@@ -211,6 +217,14 @@ def select_strafe_side(
         return 'right'
     if -diff >= min_margin:
         return 'left'
+    mass = pl_f + pr_f
+    eff_cond = max(float(cond_margin), float(min_margin))
+    if mass >= min_mass:
+        rel = diff / (mass + 1e-6)
+        if rel >= eff_cond:
+            return 'right'
+        if -rel >= eff_cond:
+            return 'left'
     return None
 
 

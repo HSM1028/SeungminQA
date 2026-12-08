@@ -497,7 +497,13 @@ class PressPrompt:
         return entry
 
     def _wait_read(self, ctx) -> Status:
-        entry = self._after(ctx, self._t0)
+        svcs = getattr(ctx, 'services', None)
+        use_sg = isinstance(svcs, dict) and svcs.get('subgoal_monitor') is not None
+        # v5.31 I1 (subgoal mode): reuse triggering OCR entry when already after last_look_ns and <=600ms fresh
+        floor_ns = (self._t0 - 600_000_000) if use_sg else self._t0
+        entry = self._after(ctx, floor_ns)
+        if use_sg and entry is not None and (ctx.now_ns - entry['t_ns']) / 1e6 > 600.0:
+            entry = None
         norm = _usable_text(ctx, self._cfg, entry)
         if norm is not None:
             return self._press(ctx, norm)

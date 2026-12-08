@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from typing import Optional, Sequence
 
+import cv2
 import numpy as np
 from PIL import Image
 
@@ -41,10 +42,24 @@ def mean_luma(image: np.ndarray) -> float:
     return float(_luma_sub(image).mean())
 
 
+def _resize_gray_u8(image: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    """Fast box-area grayscale downscale to size=(w, h) uint8 (v5.31 L1)."""
+    arr = np.asarray(image, dtype=np.uint8)
+    w, h = int(size[0]), int(size[1])
+    if arr.ndim == 3:
+        arr = arr[..., :3]
+        if arr.shape[0] > h * 2 or arr.shape[1] > w * 2:
+            small = cv2.resize(arr, (w, h), interpolation=cv2.INTER_AREA)
+            return cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
+        gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+        return cv2.resize(gray, (w, h), interpolation=cv2.INTER_AREA)
+    return cv2.resize(arr, (w, h), interpolation=cv2.INTER_AREA)
+
+
 def thumbnail(image: np.ndarray, size: tuple[int, int] = (32, 18)) -> np.ndarray:
     """size=(너비, 높이)의 회색조 썸네일. float32, 0..1, 모양 (높이, 너비)."""
-    gray = _resize(image, size).convert('L')
-    return np.asarray(gray, dtype=np.float32) / 255.0
+    gray = _resize_gray_u8(image, size)
+    return gray.astype(np.float32) * np.float32(1.0 / 255.0)
 
 
 def motion(prev_thumb: Optional[np.ndarray], thumb: np.ndarray) -> float:
@@ -117,15 +132,22 @@ def roi(image: np.ndarray, rect: Sequence[float]) -> np.ndarray:
     return image[py0:py1, px0:px1]
 
 
-def place_fingerprint(image: np.ndarray, hash_size: int = 8) -> str:
-    """평균 해시(aHash)를 16진 문자열로. hash_size의 제곱 비트. 거친 지문이다."""
-    gray = _resize(image, (hash_size, hash_size)).convert('L')
-    v = np.asarray(gray, dtype=np.int64).ravel()
+def place_fingerprint_from_gray(gray_u8: np.ndarray, hash_size: int = 8) -> str:
+    """평균 해시(aHash)를 이미 축소된 회색조 uint8 배열에서 계산한다(v5.31 L1)."""
+    small = gray_u8 if gray_u8.shape == (hash_size, hash_size) else cv2.resize(
+        gray_u8, (hash_size, hash_size), interpolation=cv2.INTER_AREA
+    )
+    v = np.asarray(small, dtype=np.int64).ravel()
     bits = v * v.size > v.sum()  # 평균보다 밝으면 1. 정수 비교라 균일 이미지가 흔들리지 않는다
     value = 0
     for b in bits:
         value = (value << 1) | int(b)
     return format(value, f'0{(v.size + 3) // 4}x')
+
+
+def place_fingerprint(image: np.ndarray, hash_size: int = 8) -> str:
+    """평균 해시(aHash)를 16진 문자열로. hash_size의 제곱 비트. 거친 지문이다."""
+    return place_fingerprint_from_gray(_resize_gray_u8(image, (hash_size, hash_size)), hash_size)
 
 
 def fingerprint_distance(a: str, b: str) -> int:

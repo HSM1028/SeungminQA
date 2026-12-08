@@ -31,6 +31,16 @@ def score_events(events: Iterable[Mapping[str, Any]], *, units_per_degree: float
         return {'total': 0.0, 'breakdown': {}, 'raw': {'events': 0}}
 
     has_input_sent = any(e.get('kind') == 'input_sent' for e in evs)
+    has_move_sent = any(
+        e.get('kind') == 'input_sent' and float((e.get('data') or {}).get('dx') or 0.0) != 0.0
+        for e in evs
+    )
+    has_rejected_pause = any(
+        e.get('kind') == 'input_rejected'
+        and str((e.get('data') or {}).get('reason') or '') in ('operator_pause', 'not_foreground')
+        for e in evs
+    )
+    use_sent_moves = has_move_sent or has_rejected_pause
     phys_held: set[str] = set()
     held_until_ns: dict[str, int] = {}
     belief = 'unknown'
@@ -54,6 +64,8 @@ def score_events(events: Iterable[Mapping[str, Any]], *, units_per_degree: float
     vlm_wait_s = 0.0
     slm_in_flight = 0
     slm_calls = 0
+    paused_until_ns: int = 0
+    paused_s = 0.0
 
     # Aggregate zero-delay sub-chunks within each 50 ms tick window so splitting a snap never games the score (P1-8b)
     dx_buckets: dict[int, tuple[float, bool]] = {}
@@ -83,11 +95,14 @@ def score_events(events: Iterable[Mapping[str, Any]], *, units_per_degree: float
             if last_t is not None and t >= last_t:
                 dt = min((t - last_t) / 1e9, 1.0)
                 if belief in ('gameplay', 'holocall'):
-                    gameplay_s += dt
-                    if in_turn_search:
-                        turn_search_s += dt
-                    if slm_in_flight > 0 and not _moving_at(t):
-                        vlm_wait_s += dt
+                    if has_input_sent and t <= paused_until_ns:
+                        paused_s += dt
+                    else:
+                        gameplay_s += dt
+                        if in_turn_search:
+                            turn_search_s += dt
+                        if slm_in_flight > 0 and not _moving_at(t):
+                            vlm_wait_s += dt
             last_t = t
 
         k = e.get('kind') or ''
@@ -104,12 +119,25 @@ def score_events(events: Iterable[Mapping[str, Any]], *, units_per_degree: float
                 phys_held.clear()
                 held_until_ns.clear()
         elif k == 'input_sent':
+            paused_until_ns = 0
             skey = str(d.get('key') or '').lower()
             if skey:
                 if d.get('down') is True:
                     phys_held.add(skey)
                 elif d.get('down') is False:
                     phys_held.discard(skey)
+            else:
+                # v5.31 M1: score delivered mouse moves instead of rejected operator_pause/not_foreground intents
+                sdx = float(d.get('dx') or 0.0)
+                if sdx != 0.0 and belief in ('gameplay', 'holocall') and isinstance(t, int):
+                    b_id = t // 50_000_000
+                    prev_dx, prev_mv = dx_buckets.get(b_id, (0.0, False))
+                    dx_buckets[b_id] = (prev_dx + sdx, prev_mv or _moving_at(t))
+        elif k == 'input_rejected':
+            r_why = str(d.get('reason') or '')
+            if r_why in ('operator_pause', 'not_foreground') and isinstance(t, int):
+                paused_until_ns = max(paused_until_ns, t + 1_000_000_000)
+                phys_held.clear()
         elif k == 'input_released':
             for rkey in (d.get('keys') or ()):
                 phys_held.discard(str(rkey).lower())
@@ -132,7 +160,7 @@ def score_events(events: Iterable[Mapping[str, Any]], *, units_per_degree: float
                 held_until_ns.pop(key, None)
             elif ik == 'release_all':
                 held_until_ns.clear()
-            elif ik == 'move':
+            elif ik == 'move' and not use_sent_moves:
                 dx = float(d.get('dx') or 0.0)
                 if dx != 0.0 and belief in ('gameplay', 'holocall') and isinstance(t, int):
                     b_id = t // 50_000_000
@@ -224,6 +252,7 @@ def score_events(events: Iterable[Mapping[str, Any]], *, units_per_degree: float
         'raw': {
             'span_s': round(((t_last - t0) / 1e9), 1) if (t0 is not None and t_last is not None) else 0.0,
             'gameplay_s': round(gameplay_s, 1),
+            'paused_s': round(paused_s, 1),
             'turn_ticks': turn_ticks,
             'mean_look_deg': round(mean_deg, 1),
             'snap_ge30_ratio': round(snap_ratio, 3),

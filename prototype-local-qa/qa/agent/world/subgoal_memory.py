@@ -486,6 +486,8 @@ class TrapDetector:
     def clear_trap(self) -> None:
         """Clear current trap latches after a successful escape/progress event."""
         self._overhead_ms = 0.0
+        self._over_last_ns = None
+        self._no_route_ms = 0.0
         self._motion_stall_ms = 0.0
         self._spin_ms = 0.0
         self._stationary_ms = 0.0
@@ -551,7 +553,11 @@ class TrapDetector:
         marker_seen = signals.get('marker_seen') is True
         marker_edge = signals.get('marker_edge')
         raw_my = signals.get('marker_y')
-        marker_y = float(raw_my) if _is_finite(raw_my) else None
+        marker_y = (
+            float(raw_my)
+            if (marker_seen and _is_finite(raw_my) and 0.0 <= float(raw_my) <= 1.0)
+            else None
+        )
 
         # Check genuine distance progress -> reset trap latches!
         if stable_m is not None:
@@ -640,7 +646,8 @@ class TrapDetector:
         # Evaluate triggers in priority order
         reason = ''
         overhead_mode = False
-        near_or_over = bool(recent_overhead or (stable_m is not None and stable_m <= self.cfg.overhead_max_m))
+        # v5.31 N2: never tag same-floor close traps (e.g. eye-level marker at <=35m) as overhead_mode
+        near_or_over = bool(recent_overhead)
         if self._overhead_ms >= self.cfg.overhead_trigger_ms:
             reason = 'overhead_marker'
             overhead_mode = True

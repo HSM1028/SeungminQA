@@ -112,8 +112,16 @@ def _in_range(a: np.ndarray, lo: int, hi: int) -> np.ndarray:
 
 
 def _in_hsv(hsv: np.ndarray, lo: Sequence[int], hi: Sequence[int]) -> np.ndarray:
-    return (_in_range(hsv[..., 0], lo[0], hi[0]) & _in_range(hsv[..., 1], lo[1], hi[1])
-            & _in_range(hsv[..., 2], lo[2], hi[2]))
+    return cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8)) != 0
+
+
+def _hsv_roi(rgb: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> np.ndarray:
+    """Reuse thread-local full-frame HSV inside FastPerception, or convert only the minimap ROI standalone."""
+    from agent.perception.fast import _HSV_TLS
+    entry = getattr(_HSV_TLS, 'entry', None)
+    if entry is not None and entry[0] is rgb and entry[1] is not None:
+        return entry[1][y0:y1, x0:x1]
+    return cv2.cvtColor(np.ascontiguousarray(rgb[y0:y1, x0:x1, :3]), cv2.COLOR_RGB2HSV)
 
 
 def _find_arrow(mask: np.ndarray, area: tuple[int, int]) -> Optional[tuple[float, float]]:
@@ -168,11 +176,10 @@ def detect_route(rgb: np.ndarray, roi: Sequence[float], *, params: RouteParams) 
     """rgb: HxWx3 uint8 RGB 프레임 전체. roi: (x0, y0, x1, y1) 프레임 비율. params: 카드의 색·픽셀 값."""
     h, w = rgb.shape[:2]
     x0, y0, x1, y1 = int(roi[0] * w), int(roi[1] * h), int(roi[2] * w), int(roi[3] * h)
-    crop = np.ascontiguousarray(rgb[y0:y1, x0:x1, :3])
-    if crop.size == 0:
+    if y1 <= y0 or x1 <= x0:
         return RouteObs(arrow=None, visible=False)
-    hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)
-    cut = int(crop.shape[0] * (1.0 - params.bottom_band))
+    hsv = _hsv_roi(rgb, x0, y0, x1, y1)
+    cut = int(hsv.shape[0] * (1.0 - params.bottom_band))
 
     arrow_mask = _in_hsv(hsv, params.arrow_lo, params.arrow_hi).astype(np.uint8)
     arrow_mask[cut:] = 0
@@ -314,11 +321,11 @@ def threat_icons(rgb: np.ndarray, roi: Sequence[float], arrow: Optional[tuple[fl
         return None
     h, w = rgb.shape[:2]
     x0, y0, x1, y1 = int(roi[0] * w), int(roi[1] * h), int(roi[2] * w), int(roi[3] * h)
-    crop = np.ascontiguousarray(rgb[y0:y1, x0:x1, :3])
-    if crop.size == 0:
+    if y1 <= y0 or x1 <= x0:
         return None
-    ch = crop.shape[0]
-    mask = _in_hsv(cv2.cvtColor(crop, cv2.COLOR_RGB2HSV), hsv_lo, hsv_hi).astype(np.uint8)
+    hsv = _hsv_roi(rgb, x0, y0, x1, y1)
+    ch = hsv.shape[0]
+    mask = cv2.inRange(hsv, np.array(hsv_lo, np.uint8), np.array(hsv_hi, np.uint8))
     mask[:int(top_band * ch)] = 0
     mask[int((1.0 - bottom_band) * ch):] = 0
     n, _, stats, cent = cv2.connectedComponentsWithStats(mask, connectivity=8)
@@ -349,15 +356,13 @@ def threat_alerts(rgb: np.ndarray, roi: Sequence[float], arrow: Optional[tuple[f
         return None
     h, w = rgb.shape[:2]
     x0, y0, x1, y1 = int(roi[0] * w), int(roi[1] * h), int(roi[2] * w), int(roi[3] * h)
-    crop = np.ascontiguousarray(rgb[y0:y1, x0:x1, :3])
-    if crop.size == 0:
+    if y1 <= y0 or x1 <= x0:
         return None
-    ch = crop.shape[0]
-    hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)
-    on = np.zeros(hsv.shape[:2], dtype=bool)
+    hsv = _hsv_roi(rgb, x0, y0, x1, y1)
+    ch = hsv.shape[0]
+    mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
     for lo, hi in hsv_ranges:
-        on |= _in_hsv(hsv, lo, hi)
-    mask = on.astype(np.uint8)
+        mask |= cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8))
     mask[:int(top_band * ch)] = 0
     mask[int((1.0 - bottom_band) * ch):] = 0
     n, _, stats, cent = cv2.connectedComponentsWithStats(mask, connectivity=8)

@@ -277,6 +277,28 @@ class MissionMonitor:
         hp_spec = self._section(card, 'hp_number')
         self._hit_tol = _num(hp_spec.get('tol'), 3.0, 0.0) if isinstance(hp_spec, Mapping) else 3.0
         self._track: Optional[dict] = None          # 고립 갈매기표 연속 관측
+        # v5.31 C7: camera scale parameters for ego-motion-compensated chevron tracking
+        look_ctrl = None
+        ctrl_fn = getattr(card, 'control', None)
+        if callable(ctrl_fn):
+            try:
+                look_ctrl = ctrl_fn('look')
+            except Exception:
+                look_ctrl = None
+        upd_raw = look_ctrl.get('units_per_degree') if isinstance(look_ctrl, Mapping) else None
+        self._look_upd: Optional[float] = (
+            float(upd_raw) if isinstance(upd_raw, (int, float)) and not isinstance(upd_raw, bool) and math.isfinite(upd_raw) and upd_raw > 0 else None
+        )
+        em_spec = self._section(card, 'enemy_marker')
+        cam_spec = self._section(card, 'camera')
+        hfov_raw = (em_spec.get('hfov_deg') if isinstance(em_spec, Mapping) else None) or (
+            cam_spec.get('hfov_deg') if isinstance(cam_spec, Mapping) else None
+        )
+        self._hfov_deg: float = _num(hfov_raw, 80.0, 20.0)
+        ps_raw = combat_spec.get('pitch_scale') if isinstance(combat_spec, Mapping) else None
+        self._pitch_scale: float = (
+            float(ps_raw) if isinstance(ps_raw, (int, float)) and not isinstance(ps_raw, bool) and math.isfinite(ps_raw) and abs(ps_raw) > 1e-6 else 1.0
+        )
         self._last_t: Optional[int] = None          # 마지막으로 센 글자 기록의 t_ns
         self._cand = ''                             # 후보 글자(정규화)
         self._run = 0
@@ -309,7 +331,7 @@ class MissionMonitor:
     def enabled(self) -> bool:
         return self._quest is not None or self._combat
 
-    def update(self, snap: Mapping[str, Any], now_ns: int, bb) -> None:
+    def update(self, snap: Mapping[str, Any], now_ns: int, bb, *, look_xy: Optional[tuple[int, int]] = None) -> None:
         if not self.enabled or not isinstance(snap, Mapping):
             return
         if bb is not None:
@@ -317,7 +339,7 @@ class MissionMonitor:
         if self._quest is not None:
             self._update_quest(snap, now_ns, bb)
         if self._combat:
-            self._update_combat(snap, now_ns, bb)
+            self._update_combat(snap, now_ns, bb, look_xy=look_xy)
         if self._crouch is not None:
             watch_crouch(self._crouch, snap, now_ns, bb, self._emit)
         if self._gate is not None:
@@ -419,12 +441,12 @@ class MissionMonitor:
 
     # ------------------------------------------------------------ 전투
 
-    def _update_combat(self, snap: Mapping[str, Any], now_ns: int, bb=None) -> None:
+    def _update_combat(self, snap: Mapping[str, Any], now_ns: int, bb=None, *, look_xy: Optional[tuple[int, int]] = None) -> None:
         obs = snap.get('obs')
         signals = getattr(obs, 'signals', None)
         if not isinstance(signals, Mapping):
             return
-        self._update_hit_and_chevron(obs, signals, now_ns, bb)
+        self._update_hit_and_chevron(obs, signals, now_ns, bb, look_xy=look_xy)
         self._update_ammo(snap, obs, signals, now_ns, bb)
         self._update_reticle(snap, obs, signals, now_ns, bb)
         self._update_hit_dir(snap, obs, signals, now_ns, bb)
@@ -480,7 +502,7 @@ class MissionMonitor:
         return (signals.get('enemy_chevron') is True and track is not None
                 and track['n'] >= HOLD_CHEVRON_STREAK)
 
-    def _update_hit_and_chevron(self, obs, signals: Mapping, now_ns: int, bb) -> None:
+    def _update_hit_and_chevron(self, obs, signals: Mapping, now_ns: int, bb, *, look_xy: Optional[tuple[int, int]] = None) -> None:
         hp = signals.get('hp')
         if isinstance(hp, (int, float)) and not isinstance(hp, bool) and math.isfinite(hp):
             if self._hp is not None and 0 < hp < self._hp - self._hit_tol and bb is not None:
@@ -502,13 +524,38 @@ class MissionMonitor:
         if (signals.get('enemy_chevron') is True and isinstance(signals.get('combat'), bool)
                 and _num(x, -1.0, -1.0) >= 0 and _num(y, -1.0, -1.0) >= 0):
             prev = self._track
-            near = (prev is not None and prev['n'] > 0 and abs(x - prev['x']) * 1280 <= CHEVRON_TRACK_PX
-                    and abs(y - prev['y']) * 720 <= CHEVRON_TRACK_PX)
-            self._track = {'frame_id': frame_id, 'n': prev['n'] + 1 if near else 1, 'x': float(x), 'y': float(y)}
+            near = False
+            if prev is not None and prev['n'] > 0:
+                px, py = prev['x'] * 1280.0, prev['y'] * 720.0
+                cx, cy = float(x) * 1280.0, float(y) * 720.0
+                tol_x = float(CHEVRON_TRACK_PX)
+                tol_y = float(CHEVRON_TRACK_PX)
+                prev_lxy = prev.get('look_xy')
+                if (self._subgoal and self._look_upd is not None and look_xy is not None and prev_lxy is not None
+                        and (look_xy[0] != prev_lxy[0] or look_xy[1] != prev_lxy[1])):
+                    d_yaw = (look_xy[0] - prev_lxy[0]) / self._look_upd
+                    d_pitch = (look_xy[1] - prev_lxy[1]) / (self._look_upd * self._pitch_scale)
+                    if abs(d_yaw) <= 40.0 and abs(d_pitch) <= 30.0:
+                        f = 640.0 / math.tan(math.radians(self._hfov_deg) / 2.0)
+                        pred_yaw = math.atan((px - 640.0) / f) - math.radians(d_yaw)
+                        pred_pitch = math.atan((py - 360.0) / f) - math.radians(d_pitch)
+                        if abs(pred_yaw) < 1.35 and abs(pred_pitch) < 1.2:
+                            px = 640.0 + f * math.tan(pred_yaw)
+                            py = 360.0 + f * math.tan(pred_pitch)
+                            # Allow bounded slack for WGC frame-capture phase skew during active camera turns
+                            tol_x = CHEVRON_TRACK_PX + min(30.0, abs(d_yaw) * 2.5)
+                            tol_y = CHEVRON_TRACK_PX + min(30.0, abs(d_pitch) * 2.5)
+                            near = (abs(cx - px) <= tol_x and abs(cy - py) <= tol_y) or (
+                                abs(cx - prev['x'] * 1280.0) <= CHEVRON_TRACK_PX
+                                and abs(cy - prev['y'] * 720.0) <= CHEVRON_TRACK_PX
+                            )
+                if not near:
+                    near = abs(cx - prev['x'] * 1280.0) <= CHEVRON_TRACK_PX and abs(cy - prev['y'] * 720.0) <= CHEVRON_TRACK_PX
+            self._track = {'frame_id': frame_id, 'n': prev['n'] + 1 if near else 1, 'x': float(x), 'y': float(y), 'look_xy': look_xy}
         else:
-            self._track = {'frame_id': frame_id, 'n': 0, 'x': -1.0, 'y': -1.0}
+            self._track = {'frame_id': frame_id, 'n': 0, 'x': -1.0, 'y': -1.0, 'look_xy': look_xy}
         if bb is not None:
-            bb.set('chevron_track', dict(self._track))
+            bb.set('chevron_track', {k: self._track[k] for k in ('frame_id', 'n', 'x', 'y')})
 
     def _update_reticle(self, snap: Mapping[str, Any], obs, signals: Mapping, now_ns: int, bb) -> None:
         """조준선 빨강 연속 관측 수(모듈 설명 U5c). 카드에 crosshair 지각이 없으면(reticle_state 신호가 없으면) bb 키를 건드리지 않는다."""

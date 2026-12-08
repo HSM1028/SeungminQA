@@ -125,9 +125,9 @@ def _place(x: float, y: float, p: MarkerParams) -> MarkerObs:
 
 
 def _mask(hsv: np.ndarray, lo: Sequence[int], hi: Sequence[int], params: MarkerParams) -> np.ndarray:
-    """색 범위 마스크(0/1). exclude 사각형은 0."""
+    """색 범위 마스크(0/255 uint8). exclude 사각형은 0."""
     h_img, w_img = hsv.shape[:2]
-    mask = cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8)) // 255
+    mask = cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8))
     for x0, y0, x1, y1 in params.exclude:
         mask[int(y0 * h_img):int(np.ceil(y1 * h_img)), int(x0 * w_img):int(np.ceil(x1 * w_img))] = 0
     return mask
@@ -145,7 +145,6 @@ def _find_ring(rgb: np.ndarray, hsv: np.ndarray, params: MarkerParams) -> Option
     pad = max(1, round(RING_PAD * scale))
     mask = _mask(hsv, ring.hsv_lo, ring.hsv_hi, params)
     n, _, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(mask, np.ones((3, 3), np.uint8)), connectivity=8)
-    gray = None
     best: Optional[tuple[float, float, float]] = None   # (score, cx, cy)
     for i in range(1, n):
         x, y = int(stats[i, cv2.CC_STAT_LEFT]), int(stats[i, cv2.CC_STAT_TOP])
@@ -153,15 +152,16 @@ def _find_ring(rgb: np.ndarray, hsv: np.ndarray, params: MarkerParams) -> Option
         if not (0.3 * tw <= w <= 1.8 * tw and 0.4 * th <= h <= 1.8 * th):
             continue
         x0, y0 = max(0, x - pad), max(0, y - pad)
-        if gray is None:
-            gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-        win = gray[y0:y + h + pad, x0:x + w + pad]
-        if win.shape[0] < th or win.shape[1] < tw:
+        win_rgb = rgb[y0:y + h + pad, x0:x + w + pad]
+        if win_rgb.shape[0] < th or win_rgb.shape[1] < tw:
             continue
+        # v5.31 L1: convert only candidate bounding box instead of full 1280x720 RGB2GRAY
+        win = cv2.cvtColor(np.ascontiguousarray(win_rgb), cv2.COLOR_RGB2GRAY)
         _, score, _, (lx, ly) = cv2.minMaxLoc(cv2.matchTemplate(win, tmpl, cv2.TM_CCOEFF_NORMED))
         if not score > ring.gt or (best is not None and score <= best[0]):
             continue
-        if mask[y0 + ly:y0 + ly + th, x0 + lx:x0 + lx + tw].mean() < RING_MIN_FRAC:
+        patch = mask[y0 + ly:y0 + ly + th, x0 + lx:x0 + lx + tw]
+        if np.count_nonzero(patch) < RING_MIN_FRAC * patch.size:
             continue
         best = (score, x0 + lx + tw / 2.0, y0 + ly + th / 2.0)
     return None if best is None else best[1:]
@@ -174,7 +174,7 @@ def detect_marker(image_rgb: np.ndarray, params: MarkerParams) -> MarkerObs:
     if h_img == 0 or w_img == 0:
         return MarkerObs(False)
     hsv = rgb_to_hsv_cached(image_rgb)
-    rgb = np.ascontiguousarray(image_rgb[..., :3]) if params.ring is not None else image_rgb[..., :3]
+    rgb = image_rgb[..., :3]
     mask = _mask(hsv, params.hsv_lo, params.hsv_hi, params)
 
     scale = w_img / params.ref_width

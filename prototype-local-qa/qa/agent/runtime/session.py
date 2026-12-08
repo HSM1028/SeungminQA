@@ -86,6 +86,40 @@ class SessionOptions:
     extra: dict = field(default_factory=dict)
 
 
+_THREADS_CAPPED = False
+
+
+def _cap_worker_threads(default_threads: int = 2) -> None:
+    """v5.31 L1: Prevent OpenCV/PyTorch thread pools (default 16-32 threads) from thrashing CPUs during live capture."""
+    global _THREADS_CAPPED
+    if _THREADS_CAPPED:
+        return
+    _THREADS_CAPPED = True
+    import sys
+    raw = os.environ.get('QA_NUM_THREADS', '').strip()
+    n = default_threads
+    if raw:
+        try:
+            v = int(raw)
+            if v >= 1:
+                n = v
+        except ValueError:
+            pass
+    os.environ.setdefault('OMP_NUM_THREADS', str(n))
+    os.environ.setdefault('MKL_NUM_THREADS', str(n))
+    try:
+        import cv2
+        cv2.setNumThreads(n)
+    except Exception:
+        pass
+    torch_mod = sys.modules.get('torch')
+    if torch_mod is not None:
+        try:
+            torch_mod.set_num_threads(n)
+        except Exception:
+            pass
+
+
 def find_window_by_prefix(prefix: str) -> int:
     """제목이 prefix로 시작하는 보이는 최상위 창. 하나일 때만 돌려준다(없거나 여럿이면 0)."""
     import ctypes
@@ -507,6 +541,7 @@ def run_session(opt: SessionOptions) -> dict:
     agent = None
     notes: list[str] = []
     try:
+        _cap_worker_threads()
         classifier = None
         if opt.driver != 'slm_only':
             # 카드가 kNN을 지정하면 규칙 → kNN 체인이다. 템플릿·kNN 자료가 틀리면 게임을 띄우기 전에 error로 끝낸다

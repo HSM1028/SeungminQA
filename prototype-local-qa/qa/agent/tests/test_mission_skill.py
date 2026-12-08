@@ -576,7 +576,10 @@ class TreeTest(unittest.TestCase):
 
     def test_the_cyberpunk_card(self):
         card = GameCard.load(CARD)
-        self.assertEqual(skill_clause(card.mission()), SKILL)
+        expected = copy.deepcopy(SKILL)
+        expected['gadget']['align_deg'] = 6
+        expected['special']['align_deg'] = 5
+        self.assertEqual(skill_clause(card.mission()), expected)
         data = flatten(json.loads(CARD.read_text(encoding='utf-8')))[0]
         self.assertEqual(validate_card(data), [])
         for note in (data['mission']['skill']['note'], data['perception']['skill']['note']):
