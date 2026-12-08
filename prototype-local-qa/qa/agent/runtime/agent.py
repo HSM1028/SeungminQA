@@ -192,12 +192,18 @@ class Agent:
         self._stuck_v5_prev_dx: int = 0
         self._stuck_v5_prev_thumb: Optional[str] = None
         self._stuck_v5_alert_ns: int = 0
+        self._err_lock = threading.Lock()
         self._stuck_v5_ckpt: Optional[Path] = None
+        self._stuck_v5_loading: bool = False
         self._combat_rl: Any = None
         self._combat_rl_ckpt: Optional[Path] = None
+        self._combat_rl_loading: bool = False
         self._combat_rl_last_ns: int = 0
         self._combat_rl_last_hit_ns: Optional[int] = None
         self._combat_rl_hits_ns: deque[int] = deque()
+        self._combat_rl_hp_frac: Optional[float] = None
+        self._combat_rl_hd: Optional[tuple[int, float]] = None
+        self._combat_rl_ti: Optional[tuple[int, float, Optional[float]]] = None
         if self._subgoal_on and world_model:
             from agent.perception.vision_bus import default_models_dir
             gid = str(getattr(card, 'game', '') or card.data.get('game', '') or '').strip()
@@ -212,7 +218,7 @@ class Agent:
         self.recovery = RecoveryMonitor(card, emit)
         self.progress = ProgressMonitor(card, emit)
         # 퀘스트 문구 변화(목표 사건)와 전투 시작·끝. 카드에 mission.quest도 perception.combat도 없으면 만들지 않는다
-        self.mission = MissionMonitor(card, emit) \
+        self.mission = MissionMonitor(card, emit, subgoal=self._subgoal_on) \
             if (card.mission() or {}).get('quest') is not None or card.combat_hud() is not None else None
         self.input_feed = input_feed(emit) if self.mission is not None else None   # 입력 거절 되먹임(U8c)
         # 거리 변화로 route_bias를 내는 생산자. 카드에 mission.dist_bias와 perception.marker_dist가 모두 있을 때만 만든다
@@ -616,56 +622,76 @@ class Agent:
         if self.mission is not None:
             self.mission.update(snap, now, self.bb)
         if self._combat_rl is not None:
-            if belief.state_class != 'gameplay':
-                self._combat_rl_hits_ns.clear()
-                self._combat_rl_last_hit_ns = None
-            else:
-                obs_rl = getattr(snap.get('obs'), 'signals', None) or {}
-                if obs_rl.get('combat') is True and (now - self._combat_rl_last_ns) >= 100_000_000:
-                    self._combat_rl_last_ns = now
-                    from agent.perception.combat_policy_v5 import encode_combat_state
-                    from agent.perception.depth import depth_cues, threat_cues
-                    h_ns = self.bb.get('hit_ns')
-                    if isinstance(h_ns, (int, float)) and not isinstance(h_ns, bool) and math.isfinite(float(h_ns)):
-                        h_int = int(h_ns)
-                        if self._combat_rl_last_hit_ns is None or h_int > self._combat_rl_last_hit_ns:
-                            self._combat_rl_last_hit_ns = h_int
-                            self._combat_rl_hits_ns.append(h_int)
-                        hit_age_s: Optional[float] = max(0.0, (now - h_int) / 1e9)
-                    else:
-                        hit_age_s = None
-                    while self._combat_rl_hits_ns and (now - self._combat_rl_hits_ns[0]) > 5_000_000_000:
-                        self._combat_rl_hits_ns.popleft()
-                    dc = depth_cues(snap, now)
-                    tc = threat_cues(snap, now)
-                    es = obs_rl.get('enemy_seen') is True
-                    ec = obs_rl.get('enemy_chevron') is True
-                    ev_cov = obs_rl.get('enemy_cover') is True
-                    eyaw = (obs_rl.get('enemy_yaw') if es else
-                            obs_rl.get('enemy_chevron_yaw') if ec else
-                            obs_rl.get('enemy_cover_yaw') if ev_cov else None)
-                    cvec = encode_combat_state(
-                        hp_frac=obs_rl.get('hp_frac'),
-                        hit_age_s=hit_age_s,
-                        hit_count_5s=float(len(self._combat_rl_hits_ns)),
-                        hit_dir_deg=obs_rl.get('hit_direction_deg'),
-                        enemy_seen=es,
-                        enemy_chevron=ec,
-                        enemy_cover=ev_cov,
-                        enemy_yaw_deg=eyaw,
-                        reticle_state=obs_rl.get('reticle_state'),
-                        threat_icon_bearing_deg=(obs_rl.get('threat_alert_bearing_deg')
-                                                 if obs_rl.get('threat_alert_bearing_deg') is not None
-                                                 else obs_rl.get('threat_icon_bearing_deg')),
-                        threat_icon_dist_px=(obs_rl.get('threat_alert_dist')
-                                             if obs_rl.get('threat_alert_bearing_deg') is not None
-                                             else obs_rl.get('threat_icon_dist')),
-                        front_blocked=dc.get('front_blocked'),
-                        side_open_left=dc.get('side_open_left'),
-                        side_open_right=dc.get('side_open_right'),
-                        threat_dist_m=tc.get('threat_dist_m'),
-                    )
-                    self.bb.set('combat_tactics', self._combat_rl.predict(cvec, t_ns=now).to_bb())
+            try:
+                if belief.state_class != 'gameplay':
+                    if belief.state_class in ('death', 'dead', 'loading', 'menu', 'main_menu'):
+                        self._combat_rl_hits_ns.clear()
+                    self._combat_rl_hp_frac = None
+                    self._combat_rl_hd = None
+                    self._combat_rl_ti = None
+                else:
+                    obs_rl = getattr(snap.get('obs'), 'signals', None) or {}
+                    if obs_rl.get('combat') is True and (now - self._combat_rl_last_ns) >= 100_000_000:
+                        self._combat_rl_last_ns = now
+                        from agent.perception.combat_policy_v5 import _is_finite, encode_combat_state
+                        from agent.perception.depth import depth_cues, threat_cues
+                        h_ns = self.bb.get('hit_ns')
+                        if _is_finite(h_ns):
+                            h_int = int(h_ns)
+                            if self._combat_rl_last_hit_ns is None or h_int > self._combat_rl_last_hit_ns:
+                                self._combat_rl_last_hit_ns = h_int
+                                self._combat_rl_hits_ns.append(h_int)
+                            hit_age_s: Optional[float] = max(0.0, (now - h_int) / 1e9)
+                        else:
+                            hit_age_s = None
+                        while self._combat_rl_hits_ns and (now - self._combat_rl_hits_ns[0]) > 5_000_000_000:
+                            self._combat_rl_hits_ns.popleft()
+                        hf_raw = obs_rl.get('hp_frac')
+                        if _is_finite(hf_raw) and 0.0 <= float(hf_raw) <= 1.2:
+                            self._combat_rl_hp_frac = min(1.0, float(hf_raw))
+                        hd_raw = obs_rl.get('hit_direction_deg')
+                        if _is_finite(hd_raw):
+                            self._combat_rl_hd = (now, float(hd_raw))
+                        hd_val = (self._combat_rl_hd[1]
+                                  if self._combat_rl_hd is not None and (now - self._combat_rl_hd[0]) <= 1_500_000_000
+                                  else None)
+                        tab, tad = obs_rl.get('threat_alert_bearing_deg'), obs_rl.get('threat_alert_dist')
+                        tib, tid = obs_rl.get('threat_icon_bearing_deg'), obs_rl.get('threat_icon_dist')
+                        if _is_finite(tab):
+                            self._combat_rl_ti = (now, float(tab), float(tad) if _is_finite(tad) else None)
+                        elif _is_finite(tib):
+                            self._combat_rl_ti = (now, float(tib), float(tid) if _is_finite(tid) else None)
+                        ti_ok = self._combat_rl_ti is not None and (now - self._combat_rl_ti[0]) <= 1_500_000_000
+                        dc = depth_cues(snap, now)
+                        tc = threat_cues(snap, now)
+                        es = obs_rl.get('enemy_seen') is True
+                        ec = obs_rl.get('enemy_chevron') is True
+                        ev_cov = obs_rl.get('enemy_cover') is True
+                        eyaw = (obs_rl.get('enemy_yaw') if es else
+                                obs_rl.get('enemy_chevron_yaw') if ec else
+                                obs_rl.get('enemy_cover_yaw') if ev_cov else None)
+                        cvec = encode_combat_state(
+                            hp_frac=self._combat_rl_hp_frac,
+                            hit_age_s=hit_age_s,
+                            hit_count_5s=float(len(self._combat_rl_hits_ns)),
+                            hit_dir_deg=hd_val,
+                            enemy_seen=es,
+                            enemy_chevron=ec,
+                            enemy_cover=ev_cov,
+                            enemy_yaw_deg=eyaw,
+                            reticle_state=obs_rl.get('reticle_state'),
+                            threat_icon_bearing_deg=self._combat_rl_ti[1] if ti_ok else None,
+                            threat_icon_dist_px=self._combat_rl_ti[2] if ti_ok else None,
+                            front_blocked=dc.get('front_blocked'),
+                            side_open_left=dc.get('side_open_left'),
+                            side_open_right=dc.get('side_open_right'),
+                            threat_dist_m=tc.get('threat_dist_m'),
+                        )
+                        self.bb.set('combat_tactics', self._combat_rl.predict(cvec, t_ns=now).to_bb())
+            except Exception as ex:              # noqa: BLE001
+                with self._err_lock:
+                    self.monitor_errors += 1
+                    self.last_monitor_error = f'combat_rl_pred: {type(ex).__name__}: {ex}'
         if self.talk_hold is not None:                # 감시자 뒤: 같은 틱에 바뀐 bb.objective를 본다
             self.talk_hold.update(snap, now, self.bb)
         if self.damage_reflex is not None:
@@ -712,7 +738,8 @@ class Agent:
                 self.place.start()
             if self.vision_bus is not None:
                 self.vision_bus.start()
-            if self._stuck_v5 is None and self._stuck_v5_ckpt is not None:
+            if self._stuck_v5 is None and self._stuck_v5_ckpt is not None and not self._stuck_v5_loading:
+                self._stuck_v5_loading = True
                 # Load lightweight CPU checkpoint on a daemon thread so run() never stalls or eats t_end (I1)
                 ckpt_ref = self._stuck_v5_ckpt
                 def _load_stuck_bg() -> None:
@@ -720,18 +747,25 @@ class Agent:
                         from agent.perception.stuck_head import StuckWindowTracker, TemporalStuckHead
                         self._stuck_v5 = StuckWindowTracker(TemporalStuckHead.load(ckpt_ref))
                     except Exception as ex:
-                        self.monitor_errors += 1
-                        self.last_monitor_error = f'stuck_v5: {type(ex).__name__}: {ex}'
+                        with self._err_lock:
+                            self.monitor_errors += 1
+                            self.last_monitor_error = f'stuck_v5: {type(ex).__name__}: {ex}'
+                    finally:
+                        self._stuck_v5_loading = False
                 threading.Thread(target=_load_stuck_bg, name='stuck-v5-load', daemon=True).start()
-            if self._combat_rl is None and self._combat_rl_ckpt is not None:
+            if self._combat_rl is None and self._combat_rl_ckpt is not None and not self._combat_rl_loading:
+                self._combat_rl_loading = True
                 rl_ref = self._combat_rl_ckpt
                 def _load_rl_bg() -> None:
                     try:
                         from agent.perception.combat_policy_v5 import CombatPolicyHead
                         self._combat_rl = CombatPolicyHead.load(rl_ref)
                     except Exception as ex:
-                        self.monitor_errors += 1
-                        self.last_monitor_error = f'combat_rl: {type(ex).__name__}: {ex}'
+                        with self._err_lock:
+                            self.monitor_errors += 1
+                            self.last_monitor_error = f'combat_rl: {type(ex).__name__}: {ex}'
+                    finally:
+                        self._combat_rl_loading = False
                 threading.Thread(target=_load_rl_bg, name='combat-rl-load', daemon=True).start()
         try:
             next_ns = self.clock()

@@ -76,6 +76,7 @@ DEFAULT_GAIN = 1.0
 DEFAULT_TARGET_MS = 1000.0
 DEFAULT_BEHIND_GAIN = 1.0
 DEFAULT_SCAN_GAP_MS = 6000.0
+BEHIND_REPEAT_GAP_MS = 3200.0                        # v5.15: prevent 180<->180 sandwich whip every 1.6s when flanked both sides
 RETURN_DEG = 30.0                                    # 새 피격 없이 다시 돌려면 마지막 돌기 각과 이만큼(원형 차이) 달라야 한다
 SMOOTH_CHUNK_UNITS = 280
 DEFAULT_RADAR_MIN_DEG = 45.0
@@ -238,7 +239,12 @@ def _turn_deg(ctx, spec: Optional[dict]) -> Optional[float]:
     if edges and oldest <= max(edges) + LOOK_SETTLE_MS * 1_000_000:   # 최근 streak관측에 시점 이동 전(또는 직후 안정 전) 관측이 낀다
         return None
     if last is not None:
-        if (ctx.now_ns - last['t_ns']) / 1e6 < (spec['scan_gap_ms'] if _route_scanning(ctx) else spec['gap_ms']):
+        base_gap = spec['scan_gap_ms'] if _route_scanning(ctx) else spec['gap_ms']
+        svcs = getattr(ctx, 'services', None)
+        if (isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
+                and _finite(last.get('deg')) and abs(float(last['deg'])) >= 145.0 and _gain(ctx, spec)[0]):
+            base_gap = max(base_gap, BEHIND_REPEAT_GAP_MS)
+        if (ctx.now_ns - last['t_ns']) / 1e6 < base_gap:
             return None                                              # 훑기 중에는 간격이 더 길다(R9: 돌기가 훑기를 끊는다)
         hit = ctx.bb.get('hit_ns')
         if not (_finite(hit) and hit > last['t_ns'] + LOOK_SETTLE_MS * 1_000_000) and _angle_diff(deg, last.get('deg')) < RETURN_DEG:

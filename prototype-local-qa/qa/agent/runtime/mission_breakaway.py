@@ -287,8 +287,19 @@ def _why(ctx, state: dict, cfg: dict) -> Optional[str]:
     sigs = _signals(ctx)
     svcs = getattr(ctx, 'services', None)
     use_sg = isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
+    # P1-11 fix: Unknown HP (OCR failure) is treated conservatively (False), and thresholds use max_hp ratio
+    hp_frac_raw = sigs.get('hp_frac')
     hp_val = sigs.get('hp')
-    hp_healthy = (not _finite(hp_val)) or float(hp_val) >= 85.0
+    hp_ratio: Optional[float] = None
+    if _finite(hp_frac_raw) and 0.0 <= float(hp_frac_raw) <= 1.2:
+        hp_ratio = float(hp_frac_raw)
+    elif _finite(hp_val):
+        card_hp = svcs.get('card') if isinstance(svcs, Mapping) else None
+        hp_fn = getattr(card_hp, 'hp_number', None)
+        hp_spec = hp_fn() if callable(hp_fn) else None
+        max_hp = float(hp_spec['max_hp']) if (isinstance(hp_spec, Mapping) and _finite(hp_spec.get('max_hp')) and float(hp_spec['max_hp']) > 0) else 200.0
+        hp_ratio = float(hp_val) / max_hp
+    hp_healthy = hp_ratio is not None and hp_ratio >= 0.425
     fire_ns = ctx.bb.get('combat_fire_ns')
     aim_ns = ctx.bb.get('aim_good_ns')
     recent_fight = any(_finite(ts) and 0 <= (ctx.now_ns - float(ts)) / 1e6 <= 2000.0 for ts in (fire_ns, aim_ns))
@@ -304,9 +315,9 @@ def _why(ctx, state: dict, cfg: dict) -> Optional[str]:
     flag = ctx.bb.get('breakaway')
     deaths = flag.get('objective_deaths') if isinstance(flag, dict) else None
     if _is_int(deaths) and deaths >= cfg['min_deaths']:
-        # v5.13: Don't sprint backwards (>=115 deg) into crossfire right in the middle of winning a fight
+        # v5.13/v5.15: Don't sprint backwards (>=115 deg) into crossfire right in the middle of winning a fight
         backwards_turn = bearing is not None and abs(bearing) >= 115.0
-        hp_ok_death = (not _finite(hp_val)) or float(hp_val) >= 95.0
+        hp_ok_death = hp_ratio is not None and hp_ratio >= 0.475
         if not (use_sg and ((recent_fight and hp_healthy) or (backwards_turn and hp_ok_death))):
             return 'death'
     start = state['chevron_ns']

@@ -915,22 +915,38 @@ class EngageEnemy:
         self._prev_target_obs: Optional[tuple[int, float, float, int, Optional[int], int]] = None
         self._kite_key: Optional[str] = None
         self._kite_side: str = 'left'
-        self._kite_side_ns: int = 0
+        self._kite_side_ns: Optional[int] = None
+
+    @staticmethod
+    def _kite_restricted_ok(ctx) -> bool:
+        """Strictly require live gameplay on both snap and bb.belief for watchdog-restricted keys ('s', 'r')."""
+        if not _in_gameplay(ctx):
+            return False
+        bb = getattr(ctx, 'bb', None)
+        bel = bb.get('belief') if bb is not None else None
+        if bel is not None and getattr(bel, 'state_class', None) != 'gameplay':
+            return False
+        return True
 
     def _release_kite(self, ctx) -> None:
         if self._kite_key is None:
             return
         k = self._kite_key
         self._kite_key = None
-        # Watchdog requires every 's' intent (even release) to stay strictly inside gameplay!
-        if _in_gameplay(ctx):
+        bb = getattr(ctx, 'bb', None)
+        if bb is not None and bb.get('_combat_kite_owner') == id(self):
+            bb.set('_combat_kite_owner', None)
+        # Release 'a'/'d' unconditionally so leaving gameplay never leaves a stuck strafe;
+        # watchdog forbids even release('s'/'r') outside verified gameplay.
+        if k.lower() not in ('s', 'r') or self._kite_restricted_ok(ctx):
             ctx.actuator.send(Intent('release', key=k, tag='combat_kite'))
 
     def _step_kite(self, ctx, signals: Mapping[str, Any]) -> None:
-        """v5.14 active combat footwork (subgoal mode only):
+        """v5.14/v5.15 active combat footwork (subgoal mode only):
         - Backpedal-kite ('s') against point-blank melee rushers (<= 4.5 m / 'near').
         - Gentle circle-strafe ('a'/'d') during un-scoped mid-range gunfights (4.5..16 m).
         - Stand steady while ADS-sniping far targets or crouched behind cover.
+        - Yield 250 ms after a fresh dodge tap so kiting never cancels dodge's dash key.
         """
         svcs = getattr(ctx, 'services', None)
         if not (isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None):
@@ -940,6 +956,10 @@ class EngageEnemy:
                 or signals.get('in_vehicle') is True
                 or bb.get('crouched') is True or signals.get('stance') == 'crouch'):
             self._release_kite(ctx)
+            return
+        sk = bb.get('combat_skill')
+        dodge_ns = sk.get('last', {}).get('dodge') if isinstance(sk, Mapping) and isinstance(sk.get('last'), Mapping) else None
+        if _finite(dodge_ns) and 0 <= (ctx.now_ns - int(dodge_ns)) < 250_000_000:
             return
         from agent.perception.depth import depth_cues, threat_cues
         from agent.runtime.mission_ads import ads_active
@@ -966,9 +986,11 @@ class EngageEnemy:
                 if rl in ('left', 'right'):
                     side = rl
             if side is None:
-                if bb.get('blocked') is True or self._kite_side_ns == 0 or (ctx.now_ns - self._kite_side_ns) >= 1_100_000_000:
-                    if self._kite_side_ns != 0:
-                        self._kite_side = 'right' if self._kite_side == 'left' else 'left'
+                age_ns = None if self._kite_side_ns is None else (ctx.now_ns - self._kite_side_ns)
+                if age_ns is None:
+                    self._kite_side_ns = ctx.now_ns
+                elif age_ns >= 1_100_000_000 or (bb.get('blocked') is True and age_ns >= 350_000_000):
+                    self._kite_side = 'right' if self._kite_side == 'left' else 'left'
                     self._kite_side_ns = ctx.now_ns
                 side = self._kite_side
             else:
@@ -979,13 +1001,14 @@ class EngageEnemy:
             self._release_kite(ctx)
             return
         dkey = _key(ctx, desired_name)
-        if dkey is None:
+        if dkey is None or (dkey.lower() in ('s', 'r') and not self._kite_restricted_ok(ctx)):
             self._release_kite(ctx)
             return
         if self._kite_key is not None and self._kite_key != dkey:
             self._release_kite(ctx)
         if ctx.actuator.send(Intent('hold', key=dkey, ms=240, tag='combat_kite')):
             self._kite_key = dkey
+            bb.set('_combat_kite_owner', id(self))
 
     def start(self, ctx) -> None:
         self._reset()
@@ -1311,6 +1334,8 @@ class EngageEnemy:
             self._release_kite(ctx)
             from agent.runtime.mission_ads import ads_release
             ads_release(ctx, reason)
+        elif getattr(ctx, 'bb', None) is not None and ctx.bb.get('_combat_kite_owner') == id(self):
+            self._release_kite(ctx)
         if self._pressed and not superseded:
             ctx.actuator.send(Intent('release', key=cfg['fire_key'], tag='fire'))
         self._pressed = False

@@ -212,21 +212,25 @@ def _subgoal_mode(ctx) -> bool:
 
 def _no_hud_confirmed(ctx, episode: int) -> bool:
     """Require MELEE_NO_HUD_STREAK distinct frames without ranged/ammo HUD (blocks 1-frame ADS/muzzle flicker)."""
-    ads = ctx.bb.get('combat_ads')
-    if isinstance(ads, Mapping) and ads.get('active') is True:
+    from agent.runtime.mission_ads import ads_active
+    if ads_active(ctx):
         return False
     ranged_ns = ctx.bb.get('_weapon_ranged_ns')
     if _finite(ranged_ns) and float(ranged_ns) >= episode and (ctx.now_ns - float(ranged_ns)) / 1e6 < MELEE_RANGED_MEMORY_MS:
         return False
     fid = getattr(ctx.snap.get('obs'), 'frame_id', None)
+    if fid is None:
+        return False
     tr = ctx.bb.get('_weapon_no_hud')
-    if not isinstance(tr, dict) or tr.get('episode') != episode:
+    prev_t = tr.get('t_ns') if isinstance(tr, dict) else None
+    gap_stale = not (_finite(prev_t) and 0.0 <= (ctx.now_ns - float(prev_t)) / 1e6 <= 2500.0)
+    if not isinstance(tr, dict) or tr.get('episode') != episode or gap_stale:
         n = 1
-    elif fid is not None and tr.get('fid') == fid:
+    elif tr.get('fid') == fid:
         n = int(tr.get('n', 1))
     else:
         n = int(tr.get('n', 0)) + 1
-    ctx.bb.set('_weapon_no_hud', {'episode': episode, 'fid': fid, 'n': n})
+    ctx.bb.set('_weapon_no_hud', {'episode': episode, 'fid': fid, 'n': n, 't_ns': ctx.now_ns})
     return n >= MELEE_NO_HUD_STREAK
 
 
@@ -330,6 +334,8 @@ def switch_weapon(ctx) -> Status:
     target = keys[(keys.index(slot) + 1) % len(keys)] if slot in keys else keys[0]
     state.update(slot=target, tries=state['tries'] + 1, last_ns=ctx.now_ns)
     ctx.bb.set(bb_key, state)
+    if bb_key == MELEE_BB_KEY:
+        ctx.bb.set('_weapon_no_hud', {'episode': episode, 'fid': None, 'n': 0, 't_ns': ctx.now_ns})
     conf = _confirmed(ctx) or {}
     if ctx.actuator.send(Intent('tap', key=target, ms=spec['tap_ms'], tag='weapon')):
         ctx.emit('bt', 'weapon_switch', {'from': slot, 'to': target, 'mag': conf.get('mag'), 'reserve': conf.get('reserve')})

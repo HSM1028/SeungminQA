@@ -30,10 +30,14 @@ def score_events(events: Iterable[Mapping[str, Any]], *, units_per_degree: float
     if not evs:
         return {'total': 0.0, 'breakdown': {}, 'raw': {'events': 0}}
 
+    has_input_sent = any(e.get('kind') == 'input_sent' for e in evs)
+    phys_held: set[str] = set()
     held_until_ns: dict[str, int] = {}
     belief = 'unknown'
 
     def _moving_at(ts: int | None) -> bool:
+        if has_input_sent:
+            return bool(phys_held & MOVE_KEYS)
         if ts is None:
             return bool(held_until_ns.keys() & MOVE_KEYS)
         for mk in MOVE_KEYS:
@@ -90,21 +94,36 @@ def score_events(events: Iterable[Mapping[str, Any]], *, units_per_degree: float
         d = e.get('data') or {}
         if k == 'belief_change':
             prev_b = belief
+            if prev_b == 'unknown' and isinstance(d.get('from'), str):
+                prev_b = d['from']
             belief = str(d.get('to') or d.get('state_class') or belief)
-            if belief in ('death', 'dead'):
+            if belief in ('death', 'dead', 'loading', 'main_menu'):
                 # Only count actual in-session deaths (ignore leftover startup unknown->death before reload)
-                if prev_b in ('gameplay', 'holocall', 'dying'):
+                if belief in ('death', 'dead') and prev_b in ('gameplay', 'holocall', 'dying'):
                     deaths += 1
+                phys_held.clear()
                 held_until_ns.clear()
+        elif k == 'input_sent':
+            skey = str(d.get('key') or '').lower()
+            if skey:
+                if d.get('down') is True:
+                    phys_held.add(skey)
+                elif d.get('down') is False:
+                    phys_held.discard(skey)
+        elif k == 'input_released':
+            for rkey in (d.get('keys') or ()):
+                phys_held.discard(str(rkey).lower())
         elif k == 'intent':
             ik = d.get('kind')
-            key = str(d.get('key') or '')
+            key = str(d.get('key') or '').lower()
             tag = str(d.get('tag') or '')
             if ik == 'hold' and key:
                 raw_ms = d.get('ms')
-                dur_ms = float(raw_ms) if isinstance(raw_ms, (int, float)) and raw_ms > 0 else 6000.0
+                dur_ms = (float(raw_ms)
+                          if isinstance(raw_ms, (int, float)) and not isinstance(raw_ms, bool) and raw_ms > 0
+                          else 6000.0)
                 dur_ms = min(dur_ms, 6000.0)
-                if isinstance(t, int):
+                if isinstance(t, int) and not isinstance(t, bool):
                     until = t + int(dur_ms * 1_000_000)
                     held_until_ns[key] = max(held_until_ns.get(key, 0), until)
                 else:

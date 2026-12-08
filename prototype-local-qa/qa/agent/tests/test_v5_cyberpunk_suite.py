@@ -1232,6 +1232,218 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         ])
         self.assertEqual(sc['raw']['deaths'], 1)
 
+    def test_v515_reviewer_p1_fixes(self) -> None:
+        import torch
+        from agent.eval.train_combat_rl_v5 import extract_combat_transitions
+        from agent.metrics.naturalness_score import score_events
+        from agent.perception.combat_policy_v5 import ACTION_TO_IDX, CombatPolicyHead, STATE_DIM
+        from agent.runtime.mission_breakaway import breakaway_ready
+        from agent.runtime.mission_hitturn import hit_turn_ready, turn_to_hit
+        from agent.runtime.mission_monitor import MissionMonitor
+        from agent.runtime.mission_relocate import CombatRelocate
+        from agent.runtime.mission_trees import mission_library
+        from agent.runtime.mission_weapon import switch_weapon, weapon_switch_ready
+        from agent.tests.test_mission_relocate import LCard
+
+        # 1) P1-1: Naturalness score uses physical input_sent/input_released (single initial hold, no renewal intents!)
+        phys_evs = [
+            {'t_ns': 0, 'kind': 'belief_change', 'data': {'from': 'unknown', 'to': 'gameplay'}},
+            {'t_ns': 50_000_000, 'kind': 'intent', 'data': {'kind': 'hold', 'key': 'w', 'ms': 100}},
+            {'t_ns': 50_000_000, 'kind': 'input_sent', 'data': {'key': 'w', 'down': True}},
+        ]
+        for i in range(1, 7):
+            phys_evs.append({'t_ns': i * 500_000_000, 'kind': 'intent', 'data': {'kind': 'move', 'dx': 120}})
+        phys_evs.append({'t_ns': 3_500_000_000, 'kind': 'input_released', 'data': {'keys': ['w']}})
+        phys_evs.append({'t_ns': 4_000_000_000, 'kind': 'intent', 'data': {'kind': 'move', 'dx': 120}})
+        sc_p = score_events(phys_evs)
+        self.assertAlmostEqual(sc_p['raw']['move_turn_overlap_ratio'], 6 / 7, places=2)
+        # Addendum P2-4: partial slice timeline honors data['from'] when initial belief is unknown
+        sc_slice = score_events([{'t_ns': 1_000_000_000, 'kind': 'belief_change', 'data': {'from': 'gameplay', 'to': 'death'}}])
+        self.assertEqual(sc_slice['raw']['deaths'], 1)
+
+        # 2) Addendum P1-1 / P2-2 / P2-3: combat_kite 350ms blocked dwell, dodge yield, and non-'s' release on exit
+        kc = LCard()
+        kc._controls['back'] = {'key': 's'}
+        kr = Rig(kc)
+        kr.observe(100, combat=True, enemy_seen=True, enemy_yaw=0.5, enemy_pitch=0.0, hp=160)
+        def _kctx():
+            b = kr.make_ctx()
+            return TickContext(b.bb, b.snap, b.now_ns, b.actuator, b.emit, {**b.services, 'subgoal_monitor': object()})
+        kr.bb.set('view', {'t_ns': kr.make_ctx().now_ns})
+        kr.bb.set('threat_dist_band', 'mid')
+        kr.bb.set('threat_dist_m', 9.0)
+        kr.bb.set('blocked', True)
+        eng = EngageEnemy()
+        eng.start(_kctx())
+        eng.tick(_kctx())
+        first_side = eng._kite_side
+        # At +100ms & +200ms while blocked=True, must NOT oscillate (< 350ms dwell)
+        for _ in range(2):
+            kr.observe(100, combat=True, enemy_seen=True, enemy_yaw=0.5, enemy_pitch=0.0, hp=160)
+            kr.bb.set('view', {'t_ns': kr.make_ctx().now_ns})
+            eng.tick(_kctx())
+            self.assertEqual(eng._kite_side, first_side)
+        # At +400ms total (>= 350ms dwell), flips once cleanly
+        kr.observe(200, combat=True, enemy_seen=True, enemy_yaw=0.5, enemy_pitch=0.0, hp=160)
+        kr.bb.set('view', {'t_ns': kr.make_ctx().now_ns})
+        eng.tick(_kctx())
+        self.assertNotEqual(eng._kite_side, first_side)
+        # Fresh dodge yields _step_kite for 250ms without releasing the active dash key
+        kr.observe(100, combat=True, enemy_seen=True, enemy_yaw=0.5, enemy_pitch=0.0, hp=160)
+        td = kr.make_ctx().now_ns
+        kr.bb.set('view', {'t_ns': td})
+        kr.bb.set('combat_skill', {'last': {'dodge': td - 50_000_000}, 'reads': []})
+        kr.bb.set('threat_dist_band', 'far')
+        kr.bb.set('threat_dist_m', 30.0)
+        kr.sent.clear()
+        eng.tick(_kctx())
+        self.assertFalse(any(i.tag == 'combat_kite' for i in kr.sent))
+        # Exiting gameplay DOES release 'a'/'d' (non-'s'/'r') so strafe never sticks
+        kr.sent.clear()
+        b_dead = kr.make_ctx()
+        eng.halt(TickContext(b_dead.bb, {**b_dead.snap, 'belief': SimpleNamespace(state='death', state_class='dead', version=9)},
+                             b_dead.now_ns + 50_000_000, b_dead.actuator, b_dead.emit, {**b_dead.services, 'subgoal_monitor': object()}))
+        self.assertTrue(any(i.kind == 'release' and i.key in ('a', 'd') and i.tag == 'combat_kite' for i in kr.sent))
+
+        # 3) P1-3: weapon_switch resets _weapon_no_hud on melee switch and respects ads_active ('held': True)
+        wc = FakeCard()
+        wc._mission['weapon'] = {'switch': {'keys': ['1', '2', '3'], 'wait_ms': 1500, 'tap_ms': 80}}
+        wr = Rig(wc)
+        wr.observe(100, combat=True, hp=160, weapon_drawn=True, weapon_class='melee', ammo_mag=None, ammo_reserve=None)
+        wep = wr.make_ctx().now_ns
+        wr.bb.set('combat_since_ns', wep)
+        wr.bb.set('_weapon_no_hud', {'episode': wep, 'fid': 1, 'n': 3, 't_ns': wep})
+        def _wctx():
+            b = wr.make_ctx()
+            return TickContext(b.bb, b.snap, b.now_ns, b.actuator, b.emit, {**b.services, 'subgoal_monitor': object()})
+        self.assertTrue(weapon_switch_ready(_wctx()))
+        switch_weapon(_wctx())
+        self.assertEqual(wr.bb.get('_weapon_no_hud')['n'], 0)
+        # ADS held blocks no-HUD increment on bare weapon_class=None
+        wr.observe(2000, combat=True, hp=160, weapon_drawn=True, weapon_class=None, ammo_mag=None, ammo_reserve=None)
+        wr.bb.set('combat_ads', {'held': True, 'until_ns': wr.make_ctx().now_ns + 200_000_000})
+        self.assertFalse(weapon_switch_ready(_wctx()))
+
+        # 4) P1-4: wall-stare escape reads float retreat_open from cover_cues (not boolean is True)
+        rc = LCard()
+        rc._mission['retreat'] = {
+            'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000,
+            'relocate': {'stall_ms': 2500, 'strafe_ms': 900, 'advance_ms': 1800},
+        }
+        rr = Rig(rc)
+        rr.observe(100, combat=True, hp=180, reticle_state='cyan', route_visible=False)
+        tr = rr.make_ctx().now_ns
+        rr.bb.set('combat_since_ns', tr)
+        rr.bb.set('_relocate_osc', {'episode': tr, 'last_key': 'a', 'osc': 0, 'wall_strafes': 2, 'last_end_ns': tr})
+        rr.bb.set('front_blocked', True)
+        rr.bb.set('side_open_left', 0.05)
+        rr.bb.set('side_open_right', 0.05)
+        rr.bb.set('retreat_open', 0.85)
+        rr.bb.set('retreat_open_deg', 135.0)
+        rr.bb.set('view', {'t_ns': tr, 'strips': [0.0] * 16})
+        rb = rr.make_ctx()
+        rctx = TickContext(rb.bb, rb.snap, tr, rb.actuator, rb.emit, {**rb.services, 'subgoal_monitor': object()})
+        rel = CombatRelocate()
+        rel.start(rctx)
+        self.assertTrue(rel._wall_escape)
+        self.assertEqual(rel._kind, 'advance')
+
+        # 5) P1-5: MissionMonitor(subgoal=True) picks up reflex.hit_min_deg=45
+        mc = FakeCard(hit_turn={'min_deg': 90, 'streak': 2, 'gap_ms': 4000, 'hold_ms': 1500, 'target_ms': 1000, 'gain': 0.5},
+                      reflex={'hit_min_deg': 45})
+        self.assertAlmostEqual(MissionMonitor(mc, lambda *a, **k: None, subgoal=False)._hit_min, 90.0)
+        self.assertAlmostEqual(MissionMonitor(mc, lambda *a, **k: None, subgoal=True)._hit_min, 45.0)
+
+        # 6) P1-6: mission_radar_turn is guarded by combat_on when retreat is configured
+        cp_path = Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json'
+        trees = mission_library(GameCard.load(cp_path), subgoal=True)
+        txt = json.dumps(trees)
+        self.assertIn('radar_turn_guard', txt)
+        self.assertIn('combat_on', txt)
+        self.assertIn('radar_turn_ready', txt)
+        # P2-4: heal_hp_frac == 1.0 rejected by validate_card
+        bad_heal = json.loads(cp_path.read_text(encoding='utf-8'))
+        bad_heal['mission']['combat']['reflex']['heal_hp_frac'] = 1.0
+        self.assertTrue(any('heal_hp_frac' in e for e in validate_card(bad_heal)))
+
+        # 7) P1-11: unread HP (hp=None) is NOT assumed healthy -> allows fail-safe breakaway;
+        #    confirmed hp_frac >= 0.475 suppresses backwards death breakaway, while < 0.475 allows it.
+        bc = LCard()
+        bc._mission['retreat'] = {
+            'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000,
+            'breakaway': {'near_m': 80, 'run_ms': 8000, 'hp_hits': 4, 'deaths': 1, 'max_per_combat': 2, 'stall_max': 2},
+        }
+        br = Rig(bc)
+        br.observe(100, combat=True, hp=None, reticle_state='cyan', route_visible=True, route_bearing=170.0)
+        tb = br.make_ctx().now_ns
+        br.bb.set('combat_since_ns', tb)
+        br.bb.set('objective_dist', {'stable_m': 40, 'stable_t_ns': tb})
+        br.bb.set('breakaway', {'objective_deaths': 1})
+        b0 = br.make_ctx()
+        self.assertTrue(breakaway_ready(TickContext(b0.bb, b0.snap, tb, b0.actuator, b0.emit, {**b0.services, 'subgoal_monitor': object()})))
+        br.observe(100, combat=True, hp=150, hp_frac=0.50, reticle_state='cyan', route_visible=True, route_bearing=170.0)
+        b1 = br.make_ctx()
+        self.assertFalse(breakaway_ready(TickContext(b1.bb, b1.snap, b1.now_ns, b1.actuator, b1.emit, {**b1.services, 'subgoal_monitor': object()})))
+        br.observe(100, combat=True, hp=105, hp_frac=0.35, reticle_state='cyan', route_visible=True, route_bearing=170.0)
+        b2 = br.make_ctx()
+        self.assertTrue(breakaway_ready(TickContext(b2.bb, b2.snap, b2.now_ns, b2.actuator, b2.emit, {**b2.services, 'subgoal_monitor': object()})))
+
+        # 8) BEHIND_REPEAT_GAP_MS suppresses rapid back-to-back 180 deg sandwich whip & keeps exact 3-key bb dict
+        hc = FakeCard(hit_turn={'min_deg': 45, 'streak': 2, 'gap_ms': 1500, 'hold_ms': 600, 'target_ms': 700, 'gain': 0.5, 'behind_gain': 1.0})
+        hr = Rig(hc)
+        hr.observe(100, combat=True, hp=140, reticle_state='cyan', hit_direction_deg=170.0)
+        th = hr.make_ctx().now_ns
+        hr.bb.set('hit_ns', th)
+        hr.bb.set('hit_dir_streak', {'n': 2, 'sign': 1, 'deg': 170.0, 'behind_n': 2, 'frame_id': hr.bb.get('obs').frame_id, 'recent_ns': [th - 100_000_000, th]})
+        def _hctx():
+            b = hr.make_ctx()
+            return TickContext(b.bb, b.snap, b.now_ns, b.actuator, b.emit, {**b.services, 'subgoal_monitor': object()})
+        self.assertIs(turn_to_hit(_hctx()), Status.SUCCESS)
+        self.assertEqual(set(hr.bb.get('combat_hit_turn').keys()), {'t_ns', 'deg', 'frame_id'})
+        hr.observe(2000, combat=True, hp=120, reticle_state='cyan', hit_direction_deg=-172.0)
+        th2 = hr.make_ctx().now_ns
+        hr.bb.set('hit_ns', th2)
+        hr.bb.set('hit_dir_streak', {'n': 2, 'sign': -1, 'deg': -172.0, 'behind_n': 2, 'frame_id': hr.bb.get('obs').frame_id, 'recent_ns': [th2 - 100_000_000, th2]})
+        self.assertFalse(hit_turn_ready(_hctx()))  # 2000ms < 3200ms behind repeat gap
+
+        # 9) P2-1: CombatPolicyHead.load rejects mismatched state_dim
+        with tempfile.TemporaryDirectory() as td:
+            bad_pt = Path(td) / 'bad.pt'
+            torch.save({'state_dim': STATE_DIM + 3, 'num_actions': 6, 'hidden': 128, 'state_dict': {}}, bad_pt)
+            with self.assertRaises(ValueError):
+                CombatPolicyHead.load(bad_pt)
+
+        # 10) P1-2 / P1-7 / P1-8: causal states[b], physical input_sent action, single trailing death across gap
+        with tempfile.TemporaryDirectory() as td:
+            tl = Path(td) / 'timeline.jsonl'
+            rows = [
+                {'t_ns': 0, 'kind': 'belief_change', 'data': {'to': 'gameplay'}},
+                {'t_ns': 10_000_000, 'kind': 'combat_start', 'data': {}},
+                {'t_ns': 20_000_000, 'kind': 'observation', 'data': {'signals': {'hp': 200, 'enemy_seen': False}}},
+                {'t_ns': 110_000_000, 'kind': 'input_sent', 'data': {'key': 'a', 'down': True}},
+                # Inside bin 6 (600..700ms): enemy_seen flips True — MUST NOT leak into states of bin 6!
+                {'t_ns': 650_000_000, 'kind': 'observation', 'data': {'signals': {'hp': 200, 'enemy_seen': True}}},
+                # End combat -> ep_ids == -1 gap -> trailing combat_death inside 3s horizon (plus dying once)
+                {'t_ns': 950_000_000, 'kind': 'combat_end', 'data': {}},
+                {'t_ns': 1_200_000_000, 'kind': 'combat_death', 'data': {}},
+                {'t_ns': 1_500_000_000, 'kind': 'session_end', 'data': {}},
+                {'t_ns': 1_510_000_000, 'kind': 'noop', 'data': {}},
+                {'t_ns': 1_520_000_000, 'kind': 'noop', 'data': {}},
+            ]
+            tl.write_text('\n'.join(json.dumps(r) for r in rows), encoding='utf-8')
+            tr_data = extract_combat_transitions(tl)
+            self.assertIsNotNone(tr_data)
+            # Physical 'a' held continuously without renewal intents
+            self.assertIn(ACTION_TO_IDX['strafe_left'], tr_data['actions'].tolist())
+            # Trailing death attributed with danger=1.0 and return near -8*gamma^k (NOT double -16!)
+            self.assertTrue(bool((tr_data['danger'] == 1.0).all()))
+            self.assertGreater(float(tr_data['returns'].min()), -9.0)
+            self.assertLess(float(tr_data['returns'].min()), -6.5)
+            self.assertLess(float(tr_data['returns'].max()), -4.0)
+            # Pre-bin causal check: enemy_seen (state col 7) is 0 before bin 7 and 1 at bin 7+
+            self.assertEqual(float(tr_data['states'][5, 7]), 0.0)
+            self.assertEqual(float(tr_data['states'][6, 7]), 1.0)
+
 
 if __name__ == '__main__':
     unittest.main()

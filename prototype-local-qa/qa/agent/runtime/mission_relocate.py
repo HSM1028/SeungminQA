@@ -52,13 +52,14 @@ from typing import Any, Optional
 
 from agent.contracts import Intent, Status
 from agent.perception.combat_policy_v5 import select_strafe_side
-from agent.perception.depth import depth_cues
+from agent.perception.depth import cover_cues, depth_cues
 from agent.runtime.leaves import _key, _send_look, look_units
 from agent.runtime.mission_combat import (_ammo_empty, _can_fire, _config, _finite, _frame_fresh, _hp_dead, _signals,
                                           breaking_through)
 from agent.runtime.mission_crouch import holds_move, stand_before_move
+from agent.runtime.mission_goal import turn_allowed
 from agent.runtime.mission_hitturn import _send_turn, _spec as _hit_spec, scan_hold
-from agent.runtime.mission_retreat import LEASE_MS, _episode, _spec, combat_on
+from agent.runtime.mission_retreat import LEASE_MS, RETREAT_OPEN_MIN, _body_yaw_deg, _episode, _spec, combat_on
 
 SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
 
@@ -125,15 +126,17 @@ def _center_opening_deg(ctx) -> Optional[float]:
     center_mean = sum(vals[lo:hi]) / max(1, hi - lo)
     if center_mean < DOOR_CENTER_OPEN_MIN:
         return None
-    # Smooth 3-tap peak index inside the open doorway
+    # Smooth 3-tap peak index centered inside the open doorway band (P2-3: avoid extreme edge outliers)
+    search_lo, search_hi = max(0, lo - 1), min(n, hi + 1)
     best_i, best_s = n // 2, -1.0
-    for i in range(n):
+    for i in range(search_lo, search_hi):
         l_v = vals[max(0, i - 1)]
         r_v = vals[min(n - 1, i + 1)]
         sc = 0.25 * l_v + 0.50 * vals[i] + 0.25 * r_v
         if sc > best_s:
             best_s, best_i = sc, i
-    card = ctx.services.get('card') if isinstance(getattr(ctx, 'services', None), dict) else None
+    svcs = getattr(ctx, 'services', None)
+    card = svcs.get('card') if isinstance(svcs, Mapping) else None
     hfov = 80.0
     if card is not None and callable(getattr(card, 'camera', None)):
         hv = (card.camera() or {}).get('hfov_deg')
@@ -244,9 +247,14 @@ class CombatRelocate:
         if use_sg and blocked is True and int(osc.get('wall_strafes', 0)) >= 2:
             sigs_w = _signals(ctx)
             rb_w = sigs_w.get('route_bearing') if sigs_w.get('route_visible') is True else None
-            cues_w = depth_cues(ctx.snap, ctx.now_ns)
-            ro_w = cues_w.get('retreat_open_deg') if cues_w.get('retreat_open') is True else None
-            cand_w = rb_w if (_finite(rb_w) and abs(float(rb_w)) >= 40.0) else (ro_w if (_finite(ro_w) and abs(float(ro_w)) >= 45.0) else None)
+            # P1-4 fix: retreat_open(_deg) lives in cover_cues() and retreat_open is a 0..1 float, not bool
+            cc_w = cover_cues(ctx.snap, ctx.now_ns, _body_yaw_deg(ctx))
+            ro_score = cc_w.get('retreat_open')
+            ro_deg = cc_w.get('retreat_open_deg')
+            ro_w = (float(ro_deg) if (_finite(ro_deg) and _finite(ro_score) and float(ro_score) > RETREAT_OPEN_MIN
+                                      and abs(float(ro_deg)) >= 45.0 and turn_allowed(ctx, float(ro_deg) * 0.85))
+                    else None)
+            cand_w = rb_w if (_finite(rb_w) and abs(float(rb_w)) >= 40.0) else ro_w
             if cand_w is not None:
                 kind = 'advance'
                 src = 'depth'
@@ -349,7 +357,10 @@ class CombatRelocate:
             sigs = _signals(ctx)
             rb = sigs.get('route_bearing') if sigs.get('route_visible') is True else None
             mb = sigs.get('marker_bearing') if sigs.get('marker_seen') is True else None
-            cand = mb if _finite(mb) and abs(float(mb)) <= 45.0 else (rb if _finite(rb) and abs(float(rb)) <= 55.0 else None)
+            if _subgoal_mode(ctx):
+                cand = rb if (_finite(rb) and abs(float(rb)) <= 55.0) else (mb if (_finite(mb) and abs(float(mb)) <= 45.0) else None)
+            else:
+                cand = mb if (_finite(mb) and abs(float(mb)) <= 45.0) else (rb if (_finite(rb) and abs(float(rb)) <= 55.0) else None)
             if cand is not None and abs(float(cand)) > MARKER_ALIGN_DEG:
                 turn_deg = max(-35.0, min(35.0, float(cand) * 0.7))
         if abs(turn_deg) >= 6.0:

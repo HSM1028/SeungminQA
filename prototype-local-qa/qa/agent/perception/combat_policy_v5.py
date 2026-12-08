@@ -300,6 +300,8 @@ class CombatPolicyHead:
         if tuple(payload.get('actions') or ()) != ACTIONS:
             raise ValueError(f'Incompatible combat action space at {p}: {payload.get("actions")}')
         sdim = int(payload['state_dim'])
+        if sdim != STATE_DIM:
+            raise ValueError(f'Incompatible combat state_dim at {p}: got {sdim}, expected {STATE_DIM}')
         hdim = int(payload['hidden_dim'])
         net = make_combat_awr_module(state_dim=sdim, hidden_dim=hdim, n_actions=N_ACTIONS)
         net.load_state_dict(payload['state_dict'], strict=True)

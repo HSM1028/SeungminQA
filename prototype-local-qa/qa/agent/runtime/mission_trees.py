@@ -140,8 +140,11 @@ def mission_library(card, subgoal: Optional[bool] = None) -> dict[str, dict]:
             branches.append(guard('mission_hit_turn', cond('hit_turn_ready'), act('turn_to_hit')))
             branches.append(guard('mission_hit_hold', cond('hit_turn_holding'), act('noop')))
         if subgoal is True and isinstance(spec['combat'].get('reflex'), dict) and spec['combat']['reflex'].get('radar_turn') is True:
-            # v5.10 근접 미니맵 위협 아이콘 선제 회전(aim-only, 발사 금지): 정면 표적이 없을 때 측·후방 적 선제 포착
-            branches.append(guard('mission_radar_turn', cond('radar_turn_ready'), act('turn_to_radar')))
+            # v5.10/v5.15 근접 미니맵 위협 아이콘 선제 회전(aim-only, 발사 금지): combat_on 가드로 hold_max_ms 만료 뒤 route 탈출 보호
+            r_ready = cond('radar_turn_ready')
+            if 'retreat' in spec:
+                r_ready = seq('radar_turn_guard', cond('combat_on'), r_ready)
+            branches.append(guard('mission_radar_turn', r_ready, act('turn_to_radar')))
         if isinstance(marker, dict) and marker.get('cover') is not None:   # 엄폐물 뒤 적 쪽으로 돌기만 한다(쏘지 않는다)
             ready = cond('cover_turn_ready')
             if 'retreat' in spec:                                  # 전투 유지 상한 뒤에는 경로 가지와 시점을 다투지 않는다

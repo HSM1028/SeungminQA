@@ -221,7 +221,7 @@ def _num(value: Any, default: float, low: float) -> float:
 class MissionMonitor:
     """퀘스트 문구 변화와 전투 가장자리를 사건으로 낸다."""
 
-    def __init__(self, card, emit: Emit) -> None:
+    def __init__(self, card, emit: Emit, *, subgoal: bool = False) -> None:
         self._emit = emit
         mission = self._section(card, 'mission')
         quest = mission.get('quest') if isinstance(mission, Mapping) else None
@@ -256,8 +256,13 @@ class MissionMonitor:
         self._red_seen = False                      # reticle_state 신호를 한 번이라도 받았다
         combat_spec = mission.get('combat') if isinstance(mission, Mapping) else None
         hit_turn = combat_spec.get('hit_turn') if isinstance(combat_spec, Mapping) else None
-        self._hit_min: Optional[float] = (          # 피격 방향 연속(U4b): 카드에 mission.combat.hit_turn 절이 있을 때만
-            _num(hit_turn.get('min_deg'), HIT_TURN_MIN_DEG, 0.0) or HIT_TURN_MIN_DEG if isinstance(hit_turn, Mapping) else None)
+        rfx = combat_spec.get('reflex') if (subgoal and isinstance(combat_spec, Mapping) and isinstance(combat_spec.get('reflex'), Mapping)) else None
+        base_min = _num(hit_turn.get('min_deg'), HIT_TURN_MIN_DEG, 0.0) or HIT_TURN_MIN_DEG if isinstance(hit_turn, Mapping) else None
+        if base_min is not None and rfx is not None:
+            r_min = _num(rfx.get('hit_min_deg'), base_min, 0.0)
+            if r_min is not None and 0.0 < r_min < 180.0:
+                base_min = r_min
+        self._hit_min: Optional[float] = base_min
         self._behind_deg = (                        # 바로 뒤 연속(U4c): 연속 관측이 모두 이 각을 넘으면 behind_n이 센다
             _num(hit_turn.get('behind_deg'), HIT_BEHIND_CARD_DEG, 0.0) or HIT_BEHIND_CARD_DEG if isinstance(hit_turn, Mapping) else None)
         self._hit_behind_n = 0                      # 같은 연속 안에서 |각| > behind_deg로 이어진 관측 수

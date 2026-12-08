@@ -217,7 +217,7 @@ def _heal_spec(ctx) -> Optional[dict]:
             if isinstance(mt, int) and not isinstance(mt, bool) and mt >= 1:
                 out['max_taps'] = mt
             hf = rfx.get('heal_hp_frac')
-            if _finite(hf) and 0.0 < float(hf) <= 1.0:
+            if _finite(hf) and 0.0 < float(hf) < 1.0:
                 out['hp_frac'] = float(hf)
             mg = rfx.get('heal_min_gap_ms')
             if _finite(mg) and float(mg) > 0.0:
