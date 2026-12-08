@@ -450,7 +450,11 @@ _MELEE_FALLBACK_CLASSES = frozenset({'melee', 'knife', 'blade', 'blunt', 'fists'
 MELEE_REACH_M = 4.6
 MELEE_CLOSE_M = 3.8
 MELEE_STANDOFF_M = 2.2
+MELEE_CYAN_APPROACH_N = 24
+MELEE_CYAN_SWING_MAX = 4
 CYAN_ALIGN_BAIL_N = 6
+RESTORE_UP_MAX_UNITS = 60
+RESTORE_DOWN_MAX_UNITS = 260
 
 
 def _ammo_empty(ctx) -> bool:
@@ -677,9 +681,18 @@ def _move_running(ctx) -> bool:
 def restore_pitch(ctx) -> Status:
     """남은 세로 회전의 반대 방향을 MAX_MOVE 크기씩 보내 되돌린다. 발사는 하지 않는다.
     다 보내면 SUCCESS, 보내기가 거절되면 남은 만큼을 두고 FAILURE. 되돌릴 게 없거나 되돌려도 되는 상황이 아니어도 FAILURE."""
+    if _config(ctx) is None or not _can_steer(ctx) or _input_rest(ctx):
+        return FAILURE
     out_of_combat = _signals(ctx).get('combat') is not True
-    left = _pending(ctx) + (_combat_pitch(ctx) if out_of_combat else 0)
-    if left == 0 or _config(ctx) is None or not _can_steer(ctx) or _input_rest(ctx):
+    raw_cp = _combat_pitch(ctx) if out_of_combat else 0
+    svcs = getattr(ctx, 'services', None)
+    use_sg = isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
+    cp = max(-RESTORE_DOWN_MAX_UNITS, min(RESTORE_UP_MAX_UNITS, raw_cp)) if (use_sg and out_of_combat and raw_cp != 0) else raw_cp
+    left = _pending(ctx) + cp
+    if left == 0:
+        if use_sg and out_of_combat and raw_cp != 0:
+            _set_pending(ctx, 0, clear_combat=True)
+            return SUCCESS
         return FAILURE
     while left != 0:
         step = max(-MAX_MOVE, min(MAX_MOVE, -left))
@@ -955,6 +968,7 @@ class EngageEnemy:
         self._turn_sent = False                       # 마지막 _turn이 move를 실제로 보냈다(U5d)
         self._cyan_n = 0                              # 빨강 없이 센 FINE 안 청록 관측 수(U8c)
         self._cyan_align_n = 0                        # v5.23: align_deg 안 연속 청록 관측 수(무발사 6s 예산 낭비 방지)
+        self._melee_cyan_swings = 0                   # v5.24: 유리·벽 너머 근접 헛스윙 연속 상한(P2-3)
         self._head_peek_tried = False                 # v5.21: 엄폐물 뒤 머리 노림 1회 상향 미세 보정 시도 여부
         self._prev_target_obs: Optional[tuple[int, float, float, int, Optional[int], int]] = None
         self._kite_key: Optional[str] = None
@@ -1033,7 +1047,8 @@ class EngageEnemy:
         back_cap_ms = 1300.0 if (reloading_now or low_hp_now) else 900.0
         point_blank = (float(dist_m) <= back_range_m) if has_dist else (band == 'near')
         side_escape_ok = (_finite(sl) and float(sl) >= 0.55) or (_finite(sr) and float(sr) >= 0.55)
-        use_back = point_blank and (ctx.now_ns >= self._kite_back_cd_until_ns or not side_escape_ok)
+        melee_fb_kite = _melee_fallback_active(ctx)
+        use_back = (not melee_fb_kite) and point_blank and (ctx.now_ns >= self._kite_back_cd_until_ns or not side_escape_ok)
         if use_back:
             if self._kite_back_last_ns is not None and ctx.now_ns >= self._kite_back_last_ns:
                 self._kite_back_ms += min((ctx.now_ns - self._kite_back_last_ns) / 1e6, 250.0)
@@ -1047,14 +1062,12 @@ class EngageEnemy:
             self._kite_back_ms = 0.0
             self._kite_back_last_ns = None
         desired_name: Optional[str] = None
-        if _melee_fallback_active(ctx):
-            # v5.23: When fighting with a fallback melee weapon (empty ranged ammo), close distance instead of backpedaling
+        if melee_fb_kite:
+            # v5.23/v5.24: When fighting with a fallback melee weapon (empty ranged ammo), close distance instead of backpedaling
             front_blk = dc.get('front_blocked') is True
             need_close = (has_dist and float(dist_m) > MELEE_STANDOFF_M) or (not has_dist and band != 'near')
             if need_close and not front_blk:
                 desired_name = 'forward'
-            else:
-                use_back = False
         if desired_name is None and use_back:
             desired_name = 'back'
         elif desired_name is None and not ads_active(ctx) and ((has_dist and float(dist_m) <= 16.0) or band == 'near'):
@@ -1297,8 +1310,10 @@ class EngageEnemy:
         if unlocks:                                       # 튄 빨강 한 관측은 청록 수를 지우지 않는다
             self._cyan_n = 0
             self._cyan_align_n = 0
+            self._melee_cyan_swings = 0
         elif state == 'red':
             self._cyan_align_n = 0
+            self._melee_cyan_swings = 0
         target = self._target(ctx, signals)
         if target is None:
             self._last_aligned = False
@@ -1325,12 +1340,19 @@ class EngageEnemy:
         use_sg_j = isinstance(svcs_j, Mapping) and svcs_j.get('subgoal_monitor') is not None
         melee_fb = _melee_fallback_active(ctx) if use_sg_j else False
         if melee_fb and _melee_in_reach(ctx, MELEE_CLOSE_M, allow_unknown=(state == 'red')):
-            return self._fire(ctx, signals)
+            if state == 'cyan' and self._melee_cyan_swings >= MELEE_CYAN_SWING_MAX:
+                self._cyan = True
+                return True  # v5.24 P2-3: avoid endlessly slashing thin glass/railing at <=3.8 m
+            prev_shots = self._shots
+            ok = self._fire(ctx, signals)
+            if ok and state == 'cyan' and self._shots > prev_shots:
+                self._melee_cyan_swings += 1
+            return ok
         if state == 'cyan':
             if use_sg_j:
                 self._cyan_align_n += 1
             if melee_fb:
-                if self._cyan_align_n >= 10:
+                if self._cyan_align_n >= MELEE_CYAN_APPROACH_N:
                     self._cyan = True
                     return True
                 return True if self._last_fine else self._turn(ctx, yaw, pitch)

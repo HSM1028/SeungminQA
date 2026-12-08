@@ -231,6 +231,23 @@ def _saved_empty_melee_slot(ctx, episode: int, keys: list[str]) -> Optional[str]
     return None
 
 
+def _holding_remembered_melee(ctx, episode: int, slot: str, signals: Any, pair: Optional[tuple]) -> bool:
+    """True when slot was already observed as melee this episode and current frame is NOT confirmed empty ranged.
+
+    Blocks 1-frame heal/dodge/stagger flickers (weapon_drawn!=True, weapon_class=None/'unknown', partial OCR)
+    from dropping a live melee fallback slot back onto an empty pistol (v5.24 reviewer P1 fix).
+    """
+    prev = ctx.bb.get(EMPTY_MELEE_BB_KEY)
+    if not (isinstance(prev, Mapping) and prev.get('episode') == episode and prev.get('slot') == slot):
+        return False
+    if pair is not None and _both_int(pair):
+        return False  # Explicit ammo digits visible -> ranged weapon (e.g. swallowed switch tap)
+    wcls = _norm_weapon_class(signals.get('weapon_class') if isinstance(signals, Mapping) else None)
+    if wcls is not None and wcls not in NON_RANGED_CLASSES and wcls != 'unknown':
+        return False  # Confirmed ranged weapon icon visible
+    return prev.get('confirmed') is True or (pair is not None and pair[0] is None and pair[1] is None)
+
+
 def _empty_switch_ready(ctx, spec: dict, episode: int) -> bool:
     if ctx.bb.get('ammo_empty') is not True:
         return False
@@ -239,8 +256,8 @@ def _empty_switch_ready(ctx, spec: dict, episode: int) -> bool:
     last = state.get('last_ns')
     use_sg = _subgoal_mode(ctx)
     if state['tries'] >= n_keys:
-        # v5.18/v5.23 (subgoal mode): stay on a confirmed melee weapon once all ranged slots are empty;
-        # otherwise allow slow 15s re-checks in case a switch tap was swallowed or ammo was picked up.
+        # v5.18/v5.23/v5.24 (subgoal mode): stay on a confirmed melee weapon once all ranged slots are empty;
+        # ignore 1-frame heal/dodge HUD flickers while holding remembered melee slot; otherwise 15s re-check.
         if not use_sg or state['tries'] >= n_keys + EMPTY_EXTRA_RETRIES:
             return False
         if not (_finite(last) and (ctx.now_ns - last) / 1e6 >= EMPTY_RETRY_GAP_MS):
@@ -248,8 +265,11 @@ def _empty_switch_ready(ctx, spec: dict, episode: int) -> bool:
         pair = _fresh_pair(ctx)
         if pair is None:
             return False
-        if _is_melee_slot(_signals(ctx), pair):
+        sigs = _signals(ctx)
+        if _is_melee_slot(sigs, pair):
             _remember_empty_melee(ctx, episode, state['slot'], True)
+            return False
+        if _holding_remembered_melee(ctx, episode, state['slot'], sigs, pair):
             return False
         # P2-1 fix: do NOT switch off a newly reloaded/non-empty slot during the 1-frame pre-confirm window
         return not (_both_int(pair) and (pair[0] > 0 or pair[1] > 0))
@@ -276,6 +296,8 @@ def _empty_switch_ready(ctx, spec: dict, episode: int) -> bool:
                 _remember_empty_melee(ctx, episode, state['slot'], False)
                 if state['tries'] == n_keys - 1:
                     return False
+            elif state['tries'] == n_keys - 1 and _holding_remembered_melee(ctx, episode, state['slot'], sigs, pair):
+                return False  # P1 fix: keep melee through brief heal/dodge/stagger HUD flicker
     return _new_empty_read(ctx, last, conf)
 
 
@@ -409,10 +431,11 @@ def switch_weapon(ctx) -> Status:
     saved_melee = _saved_empty_melee_slot(ctx, episode, keys) if (use_sg and bb_key == 'combat_weapon') else None
     if bb_key == 'combat_weapon' and state['tries'] >= len(keys):
         pair = _fresh_pair(ctx)
-        if saved_melee is not None and saved_melee != slot:
-            target = saved_melee
-        elif pair is not None and _both_int(pair) and pair[0] == 0 and pair[1] == 0 and slot == keys[0] and len(keys) > 1:
-            target = keys[(keys.index(slot) + 1) % len(keys)]  # Avoid no-op '1'->'1' when slot 1 is confirmed empty
+        is_zero_pair = pair is not None and _both_int(pair) and pair[0] == 0 and pair[1] == 0
+        if saved_melee is not None and (saved_melee != slot or is_zero_pair):
+            target = saved_melee  # Also re-press saved_melee immediately if prior return tap was swallowed
+        elif is_zero_pair and slot in keys and len(keys) > 1:
+            target = keys[(keys.index(slot) + 1) % len(keys)]  # Full round-robin across all slots (P2-1)
         else:
             target = keys[0]
     elif bb_key == 'combat_weapon' and use_sg and state['tries'] == len(keys) - 1 and saved_melee is not None and saved_melee != slot:

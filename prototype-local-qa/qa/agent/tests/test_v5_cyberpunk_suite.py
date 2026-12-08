@@ -2011,6 +2011,132 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
             cr.observe(250, combat=True, enemy_seen=True, enemy_yaw=3.5, enemy_pitch=0.0, hp=160, reticle_state='cyan')
         self.assertIs(res, Status.SUCCESS)
 
+    def test_v524_reviewer_p1_p2_and_pitch_restore_clamp(self) -> None:
+        from agent.runtime.mission_ads import ads_active, ads_engage, ads_guard
+        from agent.runtime.mission_combat import EngageEnemy, pitch_restore_pending, restore_pitch
+        from agent.runtime.mission_weapon import switch_weapon, weapon_switch_ready
+        from agent.tests.test_mission_relocate import LCard
+
+        def _sg(rig):
+            b = rig.make_ctx()
+            return TickContext(b.bb, b.snap, b.now_ns, b.actuator, b.emit, {**b.services, 'subgoal_monitor': object()})
+
+        # 1) P1: 1-frame heal/dodge flicker (weapon_drawn=None, weapon_class='unknown', partial OCR)
+        #    MUST NOT drop confirmed melee slot '3' back onto empty pistol '1'!
+        wc = FakeCard()
+        wc._mission['weapon'] = {'switch': {'keys': ['1', '2', '3'], 'wait_ms': 1500, 'tap_ms': 80}}
+        wr = Rig(wc)
+        wr.observe(100, combat=True, hp=140, weapon_drawn=True, weapon_class='pistol', ammo_mag=0, ammo_reserve=0)
+        ep = wr.make_ctx().now_ns
+        wr.bb.set('combat_since_ns', ep)
+        wr.bb.set('ammo_empty', True)
+        wr.bb.set('ammo_confirmed', {'mag': 0, 'reserve': 0, 't_ns': ep})
+        switch_weapon(_sg(wr))  # 1->2
+        wr.observe(1600, combat=True, hp=135, weapon_drawn=True, weapon_class='pistol', ammo_mag=0, ammo_reserve=0)
+        switch_weapon(_sg(wr))  # 2->3
+        wr.observe(1600, combat=True, hp=130, weapon_drawn=True, weapon_class='melee', ammo_mag=None, ammo_reserve=None)
+        self.assertFalse(weapon_switch_ready(_sg(wr)))  # locks slot '3' as confirmed melee
+        # Flicker A: MaxDoc heal hides weapon_drawn -> MUST stay on '3'
+        wr.observe(100, combat=True, hp=125, weapon_drawn=None, weapon_class=None, ammo_mag=None, ammo_reserve=None)
+        self.assertFalse(weapon_switch_ready(_sg(wr)))
+        # Flicker B: weapon_class='unknown' + partial OCR (None, 0) -> MUST stay on '3'
+        wr.observe(100, combat=True, hp=125, weapon_drawn=True, weapon_class='unknown', ammo_mag=None, ammo_reserve=0)
+        self.assertFalse(weapon_switch_ready(_sg(wr)))
+        # Real swallowed tap (confirmed empty ranged (0, 0) on '3') -> DOES switch!
+        wr.observe(100, combat=True, hp=120, weapon_drawn=True, weapon_class='pistol', ammo_mag=0, ammo_reserve=0)
+        self.assertTrue(weapon_switch_ready(_sg(wr)))
+
+        # 2) P2-1: swallowed return tap to saved_melee re-presses saved_melee immediately (15s, not 30s),
+        #    and when saved_melee is None, full round-robin covers slot '3' too (1->2->3->1).
+        wr2 = Rig(wc)
+        wr2.observe(100, combat=True, hp=120, weapon_drawn=True, weapon_class='pistol', ammo_mag=0, ammo_reserve=0)
+        ep2 = wr2.make_ctx().now_ns
+        wr2.bb.set('combat_since_ns', ep2)
+        wr2.bb.set('ammo_empty', True)
+        wr2.bb.set('_weapon_empty_melee', {'episode': ep2, 'slot': '2', 'confirmed': True})
+        wr2.bb.set('combat_weapon', {'episode': ep2, 'slot': '2', 'tries': 3, 'last_ns': ep2})
+        wr2.observe(16000, combat=True, hp=110, weapon_drawn=True, weapon_class='pistol', ammo_mag=0, ammo_reserve=0)
+        self.assertTrue(weapon_switch_ready(_sg(wr2)))
+        switch_weapon(_sg(wr2))
+        self.assertEqual(wr2.sent[-1].key, '2')
+
+        wr3 = Rig(wc)
+        wr3.observe(100, combat=True, hp=120, weapon_drawn=True, weapon_class='pistol', ammo_mag=0, ammo_reserve=0)
+        ep3 = wr3.make_ctx().now_ns
+        wr3.bb.set('combat_since_ns', ep3)
+        wr3.bb.set('ammo_empty', True)
+        wr3.bb.set('combat_weapon', {'episode': ep3, 'slot': '2', 'tries': 4, 'last_ns': ep3})
+        wr3.observe(16000, combat=True, hp=110, weapon_drawn=True, weapon_class='pistol', ammo_mag=0, ammo_reserve=0)
+        switch_weapon(_sg(wr3))
+        self.assertEqual(wr3.sent[-1].key, '3')
+
+        # 3) P2-2: ADS cyan<->unknown flicker does NOT reset the 220ms cyan_cover debounce timer
+        ac = FakeCard(ads={'enabled': True, 'key': 'mouse_right', 'min_dist_m': 6.0, 'release_dist_m': 4.2, 'align_deg': 16.0})
+        ar = Rig(ac)
+        ar.observe(100, combat=True, enemy_seen=True, hp=160, weapon_class='pistol', reticle_state='red')
+        ar.bb.set('view', {'t_ns': ar.make_ctx().now_ns})
+        ar.bb.set('threat_dist_m', 10.0)
+        ar.bb.set('threat_dist_band', 'mid')
+        self.assertTrue(ads_engage(_sg(ar), yaw_deg=1.0, aligned_ok=True))
+        ar.observe(100, combat=True, enemy_seen=True, hp=160, weapon_class='pistol', reticle_state='cyan')
+        ar.bb.set('view', {'t_ns': ar.make_ctx().now_ns})
+        ads_guard(_sg(ar))
+        self.assertTrue(ads_active(_sg(ar)))
+        ar.observe(120, combat=True, enemy_seen=True, hp=160, weapon_class='pistol', reticle_state='unknown')
+        ar.bb.set('view', {'t_ns': ar.make_ctx().now_ns})
+        ads_guard(_sg(ar))  # unknown must NOT reset cyan_since_ns!
+        ar.observe(120, combat=True, enemy_seen=True, hp=160, weapon_class='pistol', reticle_state='cyan')
+        ar.bb.set('view', {'t_ns': ar.make_ctx().now_ns})
+        ads_guard(_sg(ar))  # elapsed 240ms >= 220ms -> releases!
+        self.assertFalse(ads_active(_sg(ar)))
+
+        # 4) P2-3: melee fallback stops slashing thin cover on cyan after 4 consecutive cyan swings
+        mc = LCard()
+        mc._controls['forward'] = {'key': 'w'}
+        mc._controls['back'] = {'key': 's'}
+        mc._mission['combat']['engage_ms'] = 8000
+        mc._mission['combat']['fire_interval_ms'] = 250
+        mr = Rig(mc)
+        mr.observe(100, combat=True, enemy_seen=True, enemy_yaw=0.2, enemy_pitch=0.0, hp=150,
+                   weapon_drawn=True, weapon_class='melee', ammo_mag=None, ammo_reserve=None, reticle_state='cyan')
+        mr.bb.set('ammo_empty', True)
+        mr.bb.set('view', {'t_ns': mr.make_ctx().now_ns})
+        mr.bb.set('threat_dist_m', 2.4)
+        mr.bb.set('threat_dist_band', 'near')
+        eng = EngageEnemy()
+        eng.start(_sg(mr))
+        res = None
+        for _ in range(8):
+            res = eng.tick(_sg(mr))
+            if res is Status.SUCCESS:
+                break
+            mr.observe(500, combat=True, enemy_seen=True, enemy_yaw=0.2, enemy_pitch=0.0, hp=150,
+                       weapon_drawn=True, weapon_class='melee', ammo_mag=None, ammo_reserve=None, reticle_state='cyan')
+            mr.bb.set('view', {'t_ns': mr.make_ctx().now_ns})
+        self.assertIs(res, Status.SUCCESS)
+        self.assertEqual(eng._melee_cyan_swings, 4)
+        self.assertEqual([d['reason'] for _, k, d in mr.events if k == 'engage_end'][-1], 'cyan')
+
+        # 5) Post-combat sky-fling clamp: +460 recoil counter-pitch units capped to <=60 upward undo in subgoal mode
+        pr = Rig(FakeCard())
+        pr.observe(100, combat=False, enemy_seen=False, hp=200)
+        pr.bb.set('combat_engage', {'pitch_pending_units': 0, 'combat_pitch_units': 460})
+        self.assertTrue(pitch_restore_pending(_sg(pr)))
+        pr.sent.clear()
+        self.assertIs(restore_pitch(_sg(pr)), Status.SUCCESS)
+        total_dy = sum(i.dy for i in pr.sent if i.kind == 'move')
+        self.assertEqual(total_dy, -60)  # NOT -460 sky-fling!
+        self.assertFalse(pitch_restore_pending(_sg(pr)))
+        # Opposite cancel case (pending=-60, raw_cp=+460 -> clamped left=0) clears cleanly without spinning
+        pr.bb.set('combat_engage', {'pitch_pending_units': -60, 'combat_pitch_units': 460})
+        self.assertIs(restore_pitch(_sg(pr)), Status.SUCCESS)
+        self.assertFalse(pitch_restore_pending(_sg(pr)))
+        # Legacy mode preserves exact raw_cp undo
+        pr.bb.set('combat_engage', {'pitch_pending_units': 0, 'combat_pitch_units': 200})
+        pr.sent.clear()
+        self.assertIs(restore_pitch(pr.make_ctx()), Status.SUCCESS)
+        self.assertEqual(sum(i.dy for i in pr.sent if i.kind == 'move'), -200)
+
 
 if __name__ == '__main__':
     unittest.main()

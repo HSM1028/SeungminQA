@@ -215,8 +215,10 @@ def ads_engage(ctx, *, yaw_deg: float, aligned_ok: bool = True) -> bool:
         if _cyan_should_release(ctx, st):
             ads_release(ctx, 'cyan_cover')
             return False
-    elif st.get('cyan_since_ns') is not None:
+    elif sigs.get('reticle_state') == 'red' and st.get('cyan_since_ns') is not None:
         st['cyan_since_ns'] = None
+        if getattr(ctx, 'bb', None) is not None:
+            ctx.bb.set(BB_KEY, st)
     from agent.runtime.mission_gate import trigger_block
     if trigger_block(ctx) is not None:
         ads_release(ctx, 'gate')
@@ -294,7 +296,7 @@ def ads_guard(ctx) -> Status:
         if _cyan_should_release(ctx, st):
             ads_release(ctx, 'cyan_cover')
             return FAILURE
-    elif st.get('cyan_since_ns') is not None:
+    elif sigs.get('reticle_state') == 'red' and st.get('cyan_since_ns') is not None:
         st['cyan_since_ns'] = None
         if getattr(ctx, 'bb', None) is not None:
             ctx.bb.set(BB_KEY, st)
