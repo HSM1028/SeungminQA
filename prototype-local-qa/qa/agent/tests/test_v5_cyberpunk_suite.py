@@ -3264,6 +3264,129 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         self.assertEqual(select_strafe_side(tac_bias, 1_100_000_000), 'right')
         self.assertIsNone(select_strafe_side(tac_flat, 1_100_000_000))
 
+    def test_v532_dual_reviewer_p1_fixes(self) -> None:
+        from agent.contracts import Intent
+        from agent.metrics.naturalness_score import score_events
+        from agent.perception.combat_policy_v5 import select_strafe_side
+        from agent.perception.signals import _resize_gray_u8
+        from agent.runtime.mission_combat import cover_turn_ready, turn_to_cover
+        from agent.runtime.mission_leaves import PressPrompt
+        from agent.runtime.monitors import TrackingActuator
+        from agent.runtime.subgoal_leaves import SubgoalMonitor
+        from agent.tests.test_mission_combat import FakeCard as CFakeCard, Rig
+        from agent.tests.test_mission_leaves import Harness, ns
+
+        # R1 P1-1: TrackingActuator accumulates look_dy_total alongside look_dx_total
+        clk = FakeClock()
+        ta = TrackingActuator(SimGame(clk), lambda *a: None, clk)
+        ta.send(Intent('move', dx=40, dy=-25, tag='look'))
+        ta.send(Intent('move', dx=-10, dy=15, tag='look'))
+        self.assertEqual((ta.look_dx_total, ta.look_dy_total), (30, -10))
+
+        # R1 P1-2 & P1-3: stuck HUD cooldown not erased by need_pitch; red reticle & probe hold suppress pullback
+        sg_mon = SimpleNamespace()
+        rc = CFakeCard()
+        rc._mission['combat']['keep_pitch_in_combat'] = True
+        r = Rig(rc)
+        def _sg() -> TickContext:
+            c = r.make_ctx()
+            return TickContext(c.bb, c.snap, c.now_ns, c.actuator, c.emit, {**c.services, 'subgoal_monitor': sg_mon})
+        r.observe(100, combat=True, enemy_seen=False, enemy_cover=True, enemy_cover_yaw=15.0, enemy_cover_pitch=-12.0,
+                  route_visible=True, route_bearing=10.0, reticle_state='unknown', hp=180)
+        r.bb.set('combat_cover_turn', {'frame_id': 0, 'yaw': 15.0, 't_ns': r.make_ctx().now_ns - 100_000_000, 'same_n': 2, 'rb': 0.0})
+        self.assertFalse(cover_turn_ready(_sg()))
+        self.assertIsNotNone(r.bb.get('combat_cover_turn').get('cool_until_ns'))
+        # Live red reticle never pulled off by turn_to_cover
+        r.bb.set('combat_cover_turn', None)
+        r.observe(200, combat=True, enemy_seen=False, enemy_cover=True, enemy_cover_yaw=12.0, enemy_cover_pitch=-12.0,
+                  reticle_state='red', hp=180)
+        self.assertFalse(cover_turn_ready(_sg()))
+        # Probe hold: after -5 deg probe, diamond shifted to pitch=+7.5 stays steady for COVER_PROBE_HOLD_MS
+        r.observe(200, combat=True, enemy_seen=False, enemy_cover=True, enemy_cover_yaw=0.5, enemy_cover_pitch=2.5,
+                  reticle_state='unknown', hp=180)
+        self.assertIs(turn_to_cover(_sg()), Status.SUCCESS)
+        r.observe(150, combat=True, enemy_seen=False, enemy_cover=True, enemy_cover_yaw=0.5, enemy_cover_pitch=7.5,
+                  reticle_state='unknown', hp=180)
+        self.assertFalse(cover_turn_ready(_sg()))
+
+        # R2 P1-4: naturalness_score ignores key release (down=False) for clearing pause & handles 0 input_sent
+        sc_rel = score_events([
+            {'t_ns': 0, 'kind': 'belief_change', 'data': {'from': 'unknown', 'to': 'gameplay'}},
+            {'t_ns': 100_000_000, 'kind': 'input_rejected', 'data': {'reason': 'operator_pause'}},
+            {'t_ns': 150_000_000, 'kind': 'input_sent', 'data': {'key': 'w', 'down': False}},
+            {'t_ns': 900_000_000, 'kind': 'observation', 'data': {}},
+        ])
+        self.assertGreaterEqual(sc_rel['raw']['paused_s'], 0.7)
+        sc_zero = score_events([
+            {'t_ns': 0, 'kind': 'belief_change', 'data': {'from': 'unknown', 'to': 'gameplay'}},
+            {'t_ns': 100_000_000, 'kind': 'input_rejected', 'data': {'reason': 'not_foreground'}},
+            {'t_ns': 900_000_000, 'kind': 'observation', 'data': {}},
+        ])
+        self.assertGreaterEqual(sc_zero['raw']['paused_s'], 0.7)
+
+        # R2 P1-5, P1-6, P1-7 & P2-9: expired preserves prefetch ticket, reset sets -1, live behind uses current_yaw, stalled fid
+        src = FakeFrameSource(clk, _img(40))
+        adv = FakeAdvisor()
+        mon = SubgoalMonitor(FakeCard(), advisor=adv, frame_source=src)
+        bel = SimpleNamespace(state_class='gameplay', version=1)
+        mon._activate_plan(
+            goal_kind='walk_through_exit', target_world_yaw=0.0, commit_s=4,
+            climb_taps=0, crouch=False, source='depth_fallback', reason='route_missing:direct_push_probe',
+            now_ns=clk(), snap={}, stable_m=10, marker_y=0.45, overhead_mode=False,
+        )
+        mon._pending_ticket = 11
+        mon._finish_plan('expired', clk())
+        self.assertEqual(mon._pending_ticket, 11)
+        mon.reset()
+        self.assertEqual(mon._pending_ticket, -1)
+        # Live behind after rotating from req_yaw=0 to current_yaw=180 -> flips to 0 deg (NOT 180!)
+        mon._pending_ticket = 12
+        mon._pending_req_yaw = 0.0
+        mon._pending_req_side = 'ahead'
+        mon._pending_req_overhead = False
+        mon._pending_req_dist_m = 15
+        mon._pending_req_had_plan = False
+        mon._pending_req_was_trapped = False
+        obs_b = Observation(clk(), 50, 'gameplay', 0.9, {'combat': False, 'marker_seen': True, 'marker_edge': 'behind', 'route_visible': False})
+        adv.push_result({'goal_kind': 'walk_through_exit', 'target_x': 0.5, 'commit_s': 8, 'climb_taps': 0, 'crouch': False, 'reason': 'exit'}, ticket=12)
+        mon._poll_vlm({'belief': bel, 'obs': obs_b}, clk(), 180.0, None, is_trapped=True)
+        self.assertEqual(mon.plan.goal_kind, 'turn_search')
+        self.assertAlmostEqual(mon.plan.target_world_yaw, 0.0, delta=0.5)
+        # Stalled frame_id cannot trigger floor_changed on wall clock alone
+        mon._activate_plan(
+            goal_kind='walk_through_exit', target_world_yaw=0.0, commit_s=10,
+            climb_taps=0, crouch=False, source='depth_fallback', reason='overhead_marker:open',
+            now_ns=clk(), snap={}, stable_m=12, marker_y=0.18, overhead_mode=True,
+        )
+        clk.advance(1_300)
+        o_f1 = Observation(clk(), 60, 'gameplay', 0.9, {'combat': False, 'marker_seen': True, 'marker_edge': 'none', 'marker_y': 0.45})
+        mon._check_active_plan({'belief': bel, 'obs': o_f1}, clk(), 0.0, o_f1.signals, None, 12, 0.45)
+        clk.advance(80)
+        o_f2 = Observation(clk(), 61, 'gameplay', 0.9, {'combat': False, 'marker_seen': True, 'marker_edge': 'none', 'marker_y': 0.45})
+        mon._check_active_plan({'belief': bel, 'obs': o_f2}, clk(), 0.0, o_f2.signals, None, 12, 0.45)
+        clk.advance(400)
+        mon._check_active_plan({'belief': bel, 'obs': o_f2}, clk(), 0.0, o_f2.signals, None, 12, 0.45)  # same fid=61!
+        self.assertIsNotNone(mon.plan)
+
+        # R2 P1-8: PressPrompt fast-path never double-taps identical OCR t_ns across halt->start
+        h_p = Harness()
+        h_p.services['subgoal_monitor'] = object()
+        h_p.put_text('Press F to open', 900)
+        h_p.act.last_look_ns = ns(700)
+        pl = PressPrompt()
+        pl.start(h_p.ctx(1000))
+        pl.tick(h_p.ctx(1050))
+        pl.halt(h_p.ctx(1100))
+        pl.start(h_p.ctx(1150))
+        pl.tick(h_p.ctx(1200))
+        self.assertEqual(len([k for k in h_p.act.kinds() if k == ('tap', 'f')]), 1)
+
+        # R2 P2-6 & P2-8: allow_back priority & _resize_gray_u8 1-ch/empty safety
+        tac_bk = {'t_ns': 1_000_000_000, 'probs': {'hold_engage': 0.85, 'retreat_back': 0.10, 'strafe_left': 0.01, 'strafe_right': 0.04}}
+        self.assertEqual(select_strafe_side(tac_bk, 1_100_000_000, allow_back=True), 'back')
+        self.assertEqual(_resize_gray_u8(np.zeros((16, 16, 1), np.uint8), (8, 8)).shape, (8, 8))
+        self.assertEqual(_resize_gray_u8(np.zeros((0, 0, 3), np.uint8), (8, 8)).shape, (8, 8))
+
 
 if __name__ == '__main__':
     unittest.main()

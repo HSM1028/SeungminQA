@@ -452,6 +452,7 @@ class PressPrompt:
     """
 
     def __init__(self) -> None:
+        self._last_consumed_t_ns: float = -1.0  # v5.32 P1: survives halt->start so fast-path never double-taps same OCR entry
         self._reset()
 
     def _reset(self) -> None:
@@ -499,14 +500,18 @@ class PressPrompt:
     def _wait_read(self, ctx) -> Status:
         svcs = getattr(ctx, 'services', None)
         use_sg = isinstance(svcs, dict) and svcs.get('subgoal_monitor') is not None
-        # v5.31 I1 (subgoal mode): reuse triggering OCR entry when already after last_look_ns and <=600ms fresh
-        floor_ns = (self._t0 - 600_000_000) if use_sg else self._t0
+        # v5.31 I1 / v5.32 P1 (subgoal mode): reuse triggering OCR entry when after last_look_ns,
+        # <=600ms fresh, and strictly newer than any previously consumed OCR entry (no halt->start double-tap).
+        floor_ns = max(self._t0 - 600_000_000, self._last_consumed_t_ns) if use_sg else self._t0
         entry = self._after(ctx, floor_ns)
         if use_sg and entry is not None and (ctx.now_ns - entry['t_ns']) / 1e6 > 600.0:
             entry = None
         norm = _usable_text(ctx, self._cfg, entry)
         if norm is not None:
-            return self._press(ctx, norm)
+            st = self._press(ctx, norm)
+            if self._pressed and entry is not None:
+                self._last_consumed_t_ns = max(self._last_consumed_t_ns, float(entry['t_ns']))
+            return st
         if (ctx.now_ns - self._t0) / 1e6 >= _num(self._cfg, 'fresh_ms', FRESH_MS):
             return self._end(FAILURE)
         return RUNNING

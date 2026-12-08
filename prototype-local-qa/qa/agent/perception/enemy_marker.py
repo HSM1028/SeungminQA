@@ -198,7 +198,7 @@ class EnemyObs:
 
 
 def _mask(image_rgb: np.ndarray, params: EnemyParams) -> np.ndarray:
-    """ranges 합집합 마스크(uint8 0/1)에서 exclude 사각형을 0으로 만든다."""
+    """ranges 합집합 마스크(uint8 0/255)에서 exclude 사각형을 0으로 만든다."""
     from agent.perception.fast import rgb_to_hsv_cached
     h_img, w_img = image_rgb.shape[:2]
     hsv = rgb_to_hsv_cached(image_rgb)

@@ -16,9 +16,9 @@ _HSV_TLS = threading.local()
 
 @contextmanager
 def hsv_frame_scope(image: np.ndarray) -> Iterator[None]:
-    """Scope a 1-frame thread-local RGB->HSV cache across detectors on the same immutable frame."""
+    """Scope a 1-frame thread-local RGB->HSV + detector memo cache across detectors on the same immutable frame."""
     prev = getattr(_HSV_TLS, 'entry', None)
-    _HSV_TLS.entry = [image, None]
+    _HSV_TLS.entry = [image, None, {}]
     try:
         yield
     finally:

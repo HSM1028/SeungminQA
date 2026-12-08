@@ -154,18 +154,21 @@ def _ammo(card: Any, shared: dict) -> Optional[Callable]:
     spec = _spec(card, 'ammo')
     if spec is None:
         return None
-    import threading
+    from agent.perception.fast import _HSV_TLS
     raw_signals = _mod('ammo_hud').make_signals(spec, card.base_dir)
-    tls = threading.local()
+    cache_key = ('ammo', id(raw_signals))
 
     def signals(image: Any) -> dict:
-        # v5.31 L1: deduplicate ammo_hud when weapon_hud checks ammo_present on the same frame object
-        last = getattr(tls, 'last', None)
-        if last is not None and last[0] is image:
-            return dict(last[1])
-        res = raw_signals(image)
-        tls.last = (image, res)
-        return dict(res)
+        # v5.31 L1 / v5.32 P2: deduplicate ammo_hud strictly inside hsv_frame_scope (no dangling frame ref!)
+        entry = getattr(_HSV_TLS, 'entry', None)
+        if entry is not None and entry[0] is image and len(entry) >= 3:
+            memo = entry[2]
+            if cache_key in memo:
+                return dict(memo[cache_key])
+            res = raw_signals(image)
+            memo[cache_key] = res
+            return dict(res)
+        return raw_signals(image)
 
     shared['ammo_present'] = lambda image: signals(image)['ammo_mag'] is not None   # 무기 판독이 쓴다
     return signals

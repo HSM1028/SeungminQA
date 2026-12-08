@@ -545,10 +545,7 @@ class MissionMonitor:
                             # Allow bounded slack for WGC frame-capture phase skew during active camera turns
                             tol_x = CHEVRON_TRACK_PX + min(30.0, abs(d_yaw) * 2.5)
                             tol_y = CHEVRON_TRACK_PX + min(30.0, abs(d_pitch) * 2.5)
-                            near = (abs(cx - px) <= tol_x and abs(cy - py) <= tol_y) or (
-                                abs(cx - prev['x'] * 1280.0) <= CHEVRON_TRACK_PX
-                                and abs(cy - prev['y'] * 720.0) <= CHEVRON_TRACK_PX
-                            )
+                            near = abs(cx - px) <= tol_x and abs(cy - py) <= tol_y
                 if not near:
                     near = abs(cx - prev['x'] * 1280.0) <= CHEVRON_TRACK_PX and abs(cy - prev['y'] * 720.0) <= CHEVRON_TRACK_PX
             self._track = {'frame_id': frame_id, 'n': prev['n'] + 1 if near else 1, 'x': float(x), 'y': float(y), 'look_xy': look_xy}

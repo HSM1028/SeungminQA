@@ -219,6 +219,12 @@ def select_strafe_side(
         return 'left'
     mass = pl_f + pr_f
     eff_cond = max(float(cond_margin), float(min_margin))
+    if allow_back and pb_f >= 0.0:
+        mass3 = mass + pb_f
+        if pb_f > max(pl_f, pr_f):
+            if mass3 >= min_mass and (pb_f - max(pl_f, pr_f)) / (mass3 + 1e-6) >= eff_cond:
+                return 'back'
+            return None
     if mass >= min_mass:
         rel = diff / (mass + 1e-6)
         if rel >= eff_cond:

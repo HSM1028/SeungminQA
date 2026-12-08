@@ -1,4 +1,4 @@
-"""빠른 지각의 순수 신호 함수. numpy와 Pillow만 쓴다.
+"""빠른 지각의 순수 신호 함수. numpy, OpenCV, Pillow를 쓴다.
 
 이미지는 (H, W, 3) uint8 RGB 배열이다. 썸네일은 회색조 float32 0..1 이다.
 """
@@ -46,7 +46,14 @@ def _resize_gray_u8(image: np.ndarray, size: tuple[int, int]) -> np.ndarray:
     """Fast box-area grayscale downscale to size=(w, h) uint8 (v5.31 L1)."""
     arr = np.asarray(image, dtype=np.uint8)
     w, h = int(size[0]), int(size[1])
+    if arr.size == 0 or arr.shape[0] == 0 or arr.shape[1] == 0:
+        return np.zeros((h, w), dtype=np.uint8)
     if arr.ndim == 3:
+        ch = arr.shape[2]
+        if ch == 1:
+            return cv2.resize(arr[..., 0], (w, h), interpolation=cv2.INTER_AREA)
+        if ch == 2:
+            return cv2.resize(arr[..., 0], (w, h), interpolation=cv2.INTER_AREA)
         arr = arr[..., :3]
         if arr.shape[0] > h * 2 or arr.shape[1] > w * 2:
             small = cv2.resize(arr, (w, h), interpolation=cv2.INTER_AREA)

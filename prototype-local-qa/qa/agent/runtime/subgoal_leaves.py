@@ -464,7 +464,7 @@ class SubgoalMonitor:
         self._last_marker_side = None
         self._last_marker_side_ns = None
         self._last_marker_side_yaw = None
-        self._pending_ticket = None
+        self._pending_ticket = -1  # v5.32 P1: invalidate any in-flight VLM request from before death/loading reset
         self._pending_req_side = None
         self._pending_req_depth = None
         self._pending_req_had_plan = False
@@ -729,7 +729,7 @@ class SubgoalMonitor:
                 is_trapped = True
                 trap_reason = 'elevation_chevron_up'
                 overhead_mode = True
-            elif eye_level_direct or (route_vis_now and trap_state.stable_m is None):
+            elif eye_level_direct or not close_m:
                 overhead_mode = trap_state.overhead_mode
 
         self._last_trapped = is_trapped
@@ -1036,16 +1036,14 @@ class SubgoalMonitor:
                 self._floor_drop_streak += 1
                 if self._floor_drop_since_ns is None:
                     self._floor_drop_since_ns = now_ns
-            drop_elapsed_ms = (
-                0.0 if self._floor_drop_since_ns is None else max(0.0, (now_ns - self._floor_drop_since_ns) / 1e6)
-            )
-            if self._floor_drop_streak >= FLOOR_DROP_STREAK and drop_elapsed_ms >= FLOOR_DROP_MIN_MS:
-                self.memory.clear()
-                self.trap.clear_trap()
-                self._finish_plan('floor_changed', now_ns, progressed=True)
-                self._pending_ticket = -1
-                self._last_plan_progressed = True
-                return
+                drop_elapsed_ms = max(0.0, (now_ns - self._floor_drop_since_ns) / 1e6)
+                if self._floor_drop_streak >= FLOOR_DROP_STREAK and drop_elapsed_ms >= FLOOR_DROP_MIN_MS:
+                    self.memory.clear()
+                    self.trap.clear_trap()
+                    self._finish_plan('floor_changed', now_ns, progressed=True)
+                    self._pending_ticket = -1
+                    self._last_plan_progressed = True
+                    return
         else:
             self._floor_drop_streak = 0
             self._floor_drop_since_ns = None
@@ -1240,7 +1238,7 @@ class SubgoalMonitor:
             'room_shifted': self._plan_room_shifted,
             'desc_shift': round(self._plan_max_desc_shift, 3),
         })
-        if result != 'superseded':
+        if result not in ('superseded', 'expired'):
             self._pending_ticket = -1
         self.plan = None
         self._plan_start_desc = None
@@ -1795,13 +1793,15 @@ class SubgoalMonitor:
                     and (self._pending_req_side == 'behind' or live_side_chk == 'behind')
                 )
                 if is_behind_exit:
+                    # v5.32 P1: anchor 180-deg flip to current_yaw when triggered by live_side_chk after rotation
+                    base_yaw = current_yaw if (live_side_chk == 'behind' and self._pending_req_side != 'behind') else self._pending_req_yaw
                     for b_off in (180.0, 95.0, -95.0):
-                        byaw = (self._pending_req_yaw + b_off) % 360.0
+                        byaw = (base_yaw + b_off) % 360.0
                         if (
                             not self.memory.is_blocked(byaw, now_ns)
                             and not self.memory.was_scanned_recently(byaw, now_ns)
                         ):
-                            self.memory.mark_scanned(self._pending_req_yaw, now_ns)
+                            self.memory.mark_scanned(base_yaw, now_ns)
                             target_yaw = byaw
                             goal_kind = 'turn_search'
                             commit_s = min(commit_s, self.cfg.turn_search_commit_s)
@@ -1849,8 +1849,6 @@ class SubgoalMonitor:
                             source = 'vlm_shifted'
                         else:
                             opp_delta = -OPPOSITE_EXIT_TURN_DEG
-                    elif req_side == 'behind':
-                        opp_delta = 180.0
                     if opp_delta is not None:
                         pref_yaw = (self._pending_req_yaw + opp_delta) % 360.0
                         if (

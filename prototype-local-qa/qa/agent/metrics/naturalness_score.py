@@ -95,7 +95,7 @@ def score_events(events: Iterable[Mapping[str, Any]], *, units_per_degree: float
             if last_t is not None and t >= last_t:
                 dt = min((t - last_t) / 1e9, 1.0)
                 if belief in ('gameplay', 'holocall'):
-                    if has_input_sent and t <= paused_until_ns:
+                    if (has_input_sent or has_rejected_pause) and t <= paused_until_ns:
                         paused_s += dt
                     else:
                         gameplay_s += dt
@@ -119,16 +119,20 @@ def score_events(events: Iterable[Mapping[str, Any]], *, units_per_degree: float
                 phys_held.clear()
                 held_until_ns.clear()
         elif k == 'input_sent':
-            paused_until_ns = 0
             skey = str(d.get('key') or '').lower()
             if skey:
                 if d.get('down') is True:
+                    paused_until_ns = 0
                     phys_held.add(skey)
                 elif d.get('down') is False:
+                    # v5.32 P1: key release bypasses pause gate in input_proc; never clear paused_until_ns on release
                     phys_held.discard(skey)
             else:
                 # v5.31 M1: score delivered mouse moves instead of rejected operator_pause/not_foreground intents
                 sdx = float(d.get('dx') or 0.0)
+                sdy = float(d.get('dy') or 0.0)
+                if sdx != 0.0 or sdy != 0.0 or d.get('x') is not None:
+                    paused_until_ns = 0
                 if sdx != 0.0 and belief in ('gameplay', 'holocall') and isinstance(t, int):
                     b_id = t // 50_000_000
                     prev_dx, prev_mv = dx_buckets.get(b_id, (0.0, False))

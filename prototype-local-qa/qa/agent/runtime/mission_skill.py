@@ -231,7 +231,7 @@ def _gadget(ctx, spec: dict, reads: list) -> Optional[tuple]:
     if _subgoal_mode(ctx):
         if depth.depth_cues(ctx.snap, ctx.now_ns).get('front_blocked') is True:
             return None
-        if not _melee_fallback_active(ctx) and fire_block(ctx) is not None:
+        if fire_block(ctx) is not None:
             return None
     target = _aim(ctx, spec['align_deg'])
     if target is None:

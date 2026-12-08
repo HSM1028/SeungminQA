@@ -458,7 +458,9 @@ CYAN_PEEK_MIN_MS = 550.0
 CYAN_BAIL_MIN_MS = 700.0
 COVER_PROBE_PITCH_DEG = -5.0
 COVER_PROBE_COOLDOWN_MS = 2500.0
+COVER_PROBE_HOLD_MS = 750.0
 HPBAR_STREAK = 2
+HPBAR_TRACK_TTL_MS = 1000.0
 CHEVRON_PROACTIVE_MS = 18000.0
 SUBGOAL_LOOK_SETTLE_MS = 60.0
 RESTORE_UP_MAX_UNITS = 60
@@ -780,23 +782,36 @@ def _cover_target(ctx) -> Optional[tuple[float, float, str]]:
         return None
     signals = _signals(ctx)
     use_sg = _is_subgoal_mode(ctx)
+    if use_sg and signals.get('reticle_state') == 'red':
+        return None  # v5.32 P1-3: never pull aim off a live red reticle (let RETICLE_STREAK reach 2)
     yaw = signals.get('enemy_cover_yaw')
     if signals.get('enemy_cover') is True and _finite(yaw):
+        if use_sg and bb is not None:
+            tr_c = bb.get('_hpbar_track')
+            if isinstance(tr_c, dict) and tr_c.get('n', 0) != 0:
+                bb.set('_hpbar_track', {'fid': obs.frame_id, 'n': 0, 't_ns': ctx.now_ns, 'ep': bb.get('combat_since_ns')})
         yaw_f = float(yaw)
         raw_pitch = signals.get('enemy_cover_pitch')
         pitch_f = float(raw_pitch) if (use_sg and _finite(raw_pitch)) else 0.0
+        probe_ns = last.get('probe_ns') if isinstance(last, dict) else None
+        probe_holding = (
+            use_sg and _finite(probe_ns) and 0 <= (ctx.now_ns - float(probe_ns)) / 1e6 < COVER_PROBE_HOLD_MS
+        )
         need_yaw = abs(yaw_f) > COVER_ALIGN_DEG
         need_pitch = use_sg and abs(pitch_f) > COVER_ALIGN_DEG and not _input_rest(ctx)
+        # v5.32 P1-3: hold upward probe pitch during COVER_PROBE_HOLD_MS instead of pulling right back down to pedestal
+        if probe_holding and 0.0 < pitch_f <= COVER_ALIGN_DEG + abs(COVER_PROBE_PITCH_DEG) + 1.0:
+            need_pitch = False
+            pitch_f = 0.0
         if not need_yaw and not need_pitch:
-            if use_sg and signals.get('reticle_state') != 'red' and not _input_rest(ctx):
-                probe_ns = last.get('probe_ns') if isinstance(last, dict) else None
+            if use_sg and not _move_running(ctx) and not _input_rest(ctx):
                 if not (_finite(probe_ns) and 0 <= (ctx.now_ns - float(probe_ns)) / 1e6 < COVER_PROBE_COOLDOWN_MS):
                     return 0.0, COVER_PROBE_PITCH_DEG, 'diamond_probe'
             return None
         if need_yaw and isinstance(last, dict):
             cool = last.get('cool_until_ns')
             if _finite(cool) and ctx.now_ns < cool and _finite(last.get('yaw')) and abs(yaw_f - float(last['yaw'])) <= COVER_STUCK_DELTA_DEG:
-                return (0.0, pitch_f, 'diamond') if need_pitch else None
+                return None  # v5.32 P1-2: keep stuck-HUD cooldown intact (do not overwrite with yaw=0 pitch-only turn)
             same_n = last.get('same_n', 0)
             prev_yaw = last.get('yaw')
             prev_t = last.get('t_ns')
@@ -811,24 +826,31 @@ def _cover_target(ctx) -> Optional[tuple[float, float, str]]:
                 and abs(yaw_f - float(prev_yaw)) <= COVER_STUCK_DELTA_DEG
             ):
                 bb.set('combat_cover_turn', dict(last, cool_until_ns=ctx.now_ns + int(COVER_STUCK_COOLDOWN_MS * 1e6)))
-                return (0.0, pitch_f, 'diamond') if need_pitch else None
+                return None
         return yaw_f, (pitch_f if use_sg else 0.0), 'diamond'
-    if use_sg and bb is not None and signals.get('enemy_hpbar') is True:
+    if use_sg and bb is not None and not _move_running(ctx) and signals.get('enemy_hpbar') is True:
         hy, hp = signals.get('enemy_hpbar_yaw'), signals.get('enemy_hpbar_pitch')
         if _finite(hy) and _finite(hp):
             tr = bb.get('_hpbar_track')
             fid = obs.frame_id
-            if isinstance(tr, dict) and tr.get('fid') == fid:
+            ep_cur = bb.get('combat_since_ns')
+            fresh_tr = (
+                isinstance(tr, dict)
+                and tr.get('ep') == ep_cur
+                and _finite(tr.get('t_ns'))
+                and 0 <= (ctx.now_ns - float(tr['t_ns'])) / 1e6 <= HPBAR_TRACK_TTL_MS
+            )
+            if fresh_tr and tr.get('fid') == fid:
                 hn = int(tr.get('n', 1))
             else:
-                hn = (int(tr.get('n', 0)) + 1) if isinstance(tr, dict) else 1
-                bb.set('_hpbar_track', {'fid': fid, 'n': hn})
+                hn = (int(tr.get('n', 0)) + 1) if fresh_tr else 1
+                bb.set('_hpbar_track', {'fid': fid, 'n': hn, 't_ns': ctx.now_ns, 'ep': ep_cur})
             if hn >= HPBAR_STREAK and (abs(float(hy)) > COVER_ALIGN_DEG or (abs(float(hp)) > COVER_ALIGN_DEG and not _input_rest(ctx))):
                 return float(hy), float(hp), 'hpbar'
     elif use_sg and bb is not None and 'enemy_hpbar' in signals:
         tr = bb.get('_hpbar_track')
         if isinstance(tr, dict) and tr.get('n', 0) != 0:
-            bb.set('_hpbar_track', {'fid': obs.frame_id, 'n': 0})
+            bb.set('_hpbar_track', {'fid': obs.frame_id, 'n': 0, 't_ns': ctx.now_ns, 'ep': bb.get('combat_since_ns')})
     return None
 
 
@@ -881,6 +903,8 @@ def turn_to_cover(ctx) -> Status:
         'frame_id': ctx.snap.get('obs').frame_id, 'yaw': yaw, 't_ns': ctx.now_ns, 'same_n': same_n, 'rb': cur_rb,
         'probe_ns': ctx.now_ns if src == 'diamond_probe' else (prev.get('probe_ns') if isinstance(prev, dict) else None),
     }
+    if isinstance(prev, dict) and _finite(prev.get('cool_until_ns')) and ctx.now_ns < prev['cool_until_ns']:
+        rec['cool_until_ns'] = prev['cool_until_ns']
     if bb is not None:
         bb.set('combat_cover_turn', rec)
     if use_sg and dx == 0 and dy == 0:
@@ -1270,6 +1294,10 @@ class EngageEnemy:
         self._t0 = ctx.now_ns
         bb = getattr(ctx, 'bb', None)
         live_claim = 0
+        if bb is not None:
+            stale_cl = bb.get('combat_pitch_claimed')
+            if isinstance(stale_cl, Mapping) and stale_cl.get('owner') == id(self):
+                bb.set('combat_pitch_claimed', None)
         if bb is not None and cfg['keep_pitch_in_combat'] and _signals(ctx).get('combat') is True:
             st_prev = _state(ctx)
             live = bb.get('combat_pitch_live')

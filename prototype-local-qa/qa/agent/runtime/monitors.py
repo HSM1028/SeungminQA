@@ -74,6 +74,7 @@ class TrackingActuator:
         self._last_sent: dict[str, int] = {}     # key -> 마지막으로 누른 시각(ns)
         self.last_look_ns = -10**18
         self._look_dx_total = 0
+        self._look_dy_total = 0
         self.sent = 0
         self.refused = 0
 
@@ -81,6 +82,11 @@ class TrackingActuator:
     def look_dx_total(self) -> int:
         with self._lock:
             return self._look_dx_total
+
+    @property
+    def look_dy_total(self) -> int:
+        with self._lock:
+            return self._look_dy_total
 
     def send(self, intent: Intent) -> bool:
         with self._lock:
@@ -104,6 +110,7 @@ class TrackingActuator:
             elif intent.kind == 'move':
                 self.last_look_ns = now
                 self._look_dx_total += intent.dx
+                self._look_dy_total += intent.dy
             data = {'kind': intent.kind, 'key': intent.key, 'ms': intent.ms, 'dx': intent.dx,
                     'dy': intent.dy, 'x': intent.x, 'y': intent.y, 'tag': intent.tag}
             if fresh:                                # 기한만 늘리는 hold는 다시 적지 않는다
