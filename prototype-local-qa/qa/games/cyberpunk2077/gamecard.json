@@ -1430,9 +1430,9 @@
       },
       "reflex": {
         "hit_min_deg": 45,
-        "hit_gap_ms": 1600,
-        "hit_hold_ms": 800,
-        "hit_target_ms": 700,
+        "hit_gap_ms": 2200,
+        "hit_hold_ms": 650,
+        "hit_target_ms": 1050,
         "breakaway_hp_hits": 4,
         "breakaway_run_ms": 8000,
         "breakaway_stall_max": 2,
@@ -1442,9 +1442,9 @@
         "radar_gap_ms": 2200,
         "radar_gain": 0.85,
         "radar_target_ms": 1100,
-        "heal_max_taps": 8,
-        "heal_hp_frac": 0.58,
-        "heal_min_gap_ms": 9000
+        "heal_max_taps": 30,
+        "heal_hp_frac": 0.62,
+        "heal_min_gap_ms": 8500
       },
       "visual_aim": {
         "enabled": true,

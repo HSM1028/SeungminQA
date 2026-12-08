@@ -1539,6 +1539,22 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         rel.start(TickContext(rb.bb, rb.snap, tr, rb.actuator, rb.emit, {**rb.services, 'subgoal_monitor': object()}))
         self.assertEqual(rel._key, 'd')
 
+        # 5) v5.17: Emergency 2nd inhaler charge fires after 4s when HP keeps dropping <= 38% (not when steady/above)
+        from agent.runtime.mission_retreat import _hp_due
+        hc = FakeCard(reflex={'heal_max_taps': 30, 'heal_hp_frac': 0.62, 'heal_min_gap_ms': 8500})
+        hr = Rig(hc)
+        hr.observe(100, combat=True, hp=100)
+        t_h0 = hr.make_ctx().now_ns
+        hspec = {'hp_frac': 0.62, 'min_gap_ms': 8500}
+        hst = {'heal_last_ns': t_h0, 'heal_last_hp': 110, 'heal_armed': False}
+        hr.advance(4500)
+        hb = hr.make_ctx()
+        hctx_sg = TickContext(hb.bb, hb.snap, hb.now_ns, hb.actuator, hb.emit, {**hb.services, 'subgoal_monitor': object()})
+        self.assertFalse(_hp_due(hctx_sg, hspec, dict(hst), 90, 200))   # 45% > 38% -> waits full 8.5s
+        self.assertTrue(_hp_due(hctx_sg, hspec, dict(hst), 70, 200))    # 35% <= 38% & < 110 -> allows emergency 2nd charge!
+        self.assertFalse(_hp_due(hctx_sg, hspec, {'heal_last_ns': t_h0, 'heal_last_hp': 60, 'heal_armed': False}, 70, 200))  # recovering (70 > 60) -> waits!
+        self.assertFalse(_hp_due(hb, hspec, dict(hst), 70, 200))        # legacy mode -> waits full 8.5s
+
 
 if __name__ == '__main__':
     unittest.main()

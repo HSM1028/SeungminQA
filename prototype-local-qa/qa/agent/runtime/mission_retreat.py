@@ -254,6 +254,10 @@ def heal_ready(ctx) -> bool:
     heal, episode = _heal_spec(ctx), _episode(ctx)
     if heal is None or episode is None or not _can_fire(ctx):
         return False
+    bb = getattr(ctx, 'bb', None)
+    bel = bb.get('belief') if bb is not None else None
+    if bel is not None and getattr(bel, 'state_class', None) != 'gameplay':
+        return False
     return _state(ctx, episode).get('heals', 0) < heal.get('max_taps', HEAL_MAX_TAPS)
 
 
@@ -268,9 +272,15 @@ def _hp_due(ctx, heal: dict, state: dict, hp: int, max_hp: int) -> bool:
     last = state.get('heal_last_ns')
     if last is None:
         return True
-    if (ctx.now_ns - last) / 1e6 < heal.get('min_gap_ms', HEAL_GAP_MS):
-        return False
     last_hp = state.get('heal_last_hp')
+    gap_ms = float(heal.get('min_gap_ms', HEAL_GAP_MS))
+    svcs = getattr(ctx, 'services', None)
+    use_sg = isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
+    # v5.17: Emergency 2nd inhaler charge when HP keeps dropping to critical (<= 38%) under heavy burst fire
+    if use_sg and max_hp > 0 and (hp / float(max_hp)) <= 0.38 and last_hp is not None and hp < last_hp:
+        gap_ms = min(gap_ms, 4000.0)
+    if (ctx.now_ns - last) / 1e6 < gap_ms:
+        return False
     return bool(state.get('heal_armed')) or last_hp is None or hp < last_hp
 
 
