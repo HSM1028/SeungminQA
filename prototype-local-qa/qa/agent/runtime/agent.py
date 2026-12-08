@@ -654,8 +654,12 @@ class Agent:
                         enemy_cover=ev_cov,
                         enemy_yaw_deg=eyaw,
                         reticle_state=obs_rl.get('reticle_state'),
-                        threat_icon_bearing_deg=obs_rl.get('threat_icon_bearing_deg'),
-                        threat_icon_dist_px=obs_rl.get('threat_icon_dist'),
+                        threat_icon_bearing_deg=(obs_rl.get('threat_alert_bearing_deg')
+                                                 if obs_rl.get('threat_alert_bearing_deg') is not None
+                                                 else obs_rl.get('threat_icon_bearing_deg')),
+                        threat_icon_dist_px=(obs_rl.get('threat_alert_dist')
+                                             if obs_rl.get('threat_alert_bearing_deg') is not None
+                                             else obs_rl.get('threat_icon_dist')),
                         front_blocked=dc.get('front_blocked'),
                         side_open_left=dc.get('side_open_left'),
                         side_open_right=dc.get('side_open_right'),

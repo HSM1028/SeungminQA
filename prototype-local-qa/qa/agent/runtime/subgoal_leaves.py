@@ -59,7 +59,7 @@ SUBGOAL_SUBTREE_TIMEOUT_MS = 30_000
 MAX_TURN_STEP_DEG = 35.0
 ALIGN_START_DEG = 18.0
 ALIGN_STOP_DEG = 34.0
-MOVE_WHILE_TURN_DEG = 38.0
+MOVE_WHILE_TURN_DEG = 46.0
 ALIGN_SPRINT_DEG = 14.0
 TURN_SEARCH_DONE_DEG = 12.0
 TURN_SEARCH_SETTLE_MS = 400.0
@@ -1256,6 +1256,26 @@ class SubgoalMonitor:
                 and (self.plan is None or self.plan.source == 'affordance')
             ):
                 return
+        elif vlm_mode == 'hybrid':
+            # v5.12: Do not fire redundant 2s VLM requests immediately on top of a fresh high-confidence
+            # affordance exit plan when the passage ahead is clear and not physically stuck.
+            if (
+                self.plan is not None
+                and self.plan.source == 'affordance'
+                and self.plan.goal_kind == 'walk_through_exit'
+                and 0.0 <= (now_ns - self.plan.created_ns) / 1e6 < 5_000.0
+                and not overhead_mode
+                and self._recent_blocked_streak < 2
+                and not _stuck_v5_active(snap, now_ns)
+            ):
+                aff_h = self._fresh_affordance(snap, now_ns)
+                if (
+                    aff_h is not None
+                    and float(getattr(aff_h, 'best_walk_score', 0.0)) >= 0.78
+                    and not getattr(aff_h, 'trap_front', False)
+                    and not getattr(aff_h, 'hazard_front', False)
+                ):
+                    return
         img = _latest_image(snap, self._frame_source)
         if img is None:
             return

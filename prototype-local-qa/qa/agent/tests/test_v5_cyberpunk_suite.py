@@ -1066,6 +1066,37 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
                    threat_alert_bearing_deg=95.0, threat_alert_dist=22.0)
         self.assertTrue(radar_turn_ready(ra.make_ctx()))
 
+        # 5) v5.12: hybrid mode skips redundant VLM call while a fresh high-confidence affordance plan walks cleanly,
+        #    and escalates immediately when stuck_v5 activates or trap_front appears.
+        clk = FakeClock()
+        src = FakeFrameSource(clk, _img(30))
+        adv_h = FakeAdvisor()
+        mon_h = SubgoalMonitor(FakeCard(), advisor=adv_h, frame_source=src)
+        bel_h = SimpleNamespace(state_class='gameplay', version=1)
+        obs_h = Observation(clk(), 1, 'gameplay', 0.95, {})
+        pr_clear = np.zeros((16, 4), dtype=np.float32)
+        pr_clear[6:11, 0] = 0.92
+        aff_clear = summarize_affordance(pr_clear, t_ns=clk(), hfov_deg=80.0)
+        mon_h._activate_plan(
+            goal_kind='walk_through_exit', target_world_yaw=0.0, commit_s=12,
+            climb_taps=0, crouch=False, source='affordance', reason='bump_loop:affordance_open_0.92',
+            now_ns=clk(), snap={'belief': bel_h, 'obs': obs_h}, stable_m=50, marker_y=0.5, overhead_mode=False,
+        )
+        with mock.patch.dict(os.environ, {'QA_VLM_MODE': 'hybrid'}):
+            mon_h._maybe_request_vlm(
+                snap={'belief': bel_h, 'obs': obs_h, 'affordance': aff_clear},
+                now_ns=clk(), current_yaw=0.0, depth=None,
+                stable_m=50, marker_y=0.5, overhead_mode=False, trap_reason='bump_loop',
+            )
+            self.assertEqual(len(adv_h.requests), 0)
+            sv_blk = {'t_ns': clk(), 'p_stuck': 0.92, 'p_false_freeze': 0.02, 'streak_ms': 2000.0}
+            mon_h._maybe_request_vlm(
+                snap={'belief': bel_h, 'obs': obs_h, 'affordance': aff_clear, 'stuck_v5': sv_blk},
+                now_ns=clk(), current_yaw=0.0, depth=None,
+                stable_m=50, marker_y=0.5, overhead_mode=False, trap_reason='bump_loop',
+            )
+            self.assertEqual(len(adv_h.requests), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

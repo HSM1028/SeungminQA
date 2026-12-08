@@ -112,7 +112,7 @@ def extract_combat_transitions(tl_path: Path) -> Optional[dict[str, np.ndarray]]
     if n_bins < 15 or n_bins > 25_000:
         return None
 
-    held: set[str] = set()
+    held_until_ns: dict[str, int] = {}
     belief = 'unknown'
     in_combat = False
     episode_id = 0
@@ -172,7 +172,7 @@ def extract_combat_transitions(tl_path: Path) -> Optional[dict[str, np.ndarray]]
                     bin_death = True
                 belief = to_s
                 if belief in ('death', 'dead', 'loading', 'main_menu', 'pause_menu'):
-                    held.clear()
+                    held_until_ns.clear()
                     retreat_running = False
                     last_hp = None
                     last_hp_frac = None
@@ -206,11 +206,14 @@ def extract_combat_transitions(tl_path: Path) -> Optional[dict[str, np.ndarray]]
                 ik = d.get('kind')
                 key = str(d.get('key') or '')
                 if ik == 'hold' and key:
-                    held.add(key)
+                    raw_ms = d.get('ms')
+                    dur_ms = min(6000.0, float(raw_ms)) if (_finite(raw_ms) and float(raw_ms) > 0.0) else 6000.0
+                    until = tns + int(dur_ms * 1_000_000)
+                    held_until_ns[key] = max(held_until_ns.get(key, 0), until)
                 elif ik == 'release' and key:
-                    held.discard(key)
+                    held_until_ns.pop(key, None)
                 elif ik == 'release_all':
-                    held.clear()
+                    held_until_ns.clear()
                 elif ik == 'move':
                     abs_dx += abs(float(d.get('dx') or 0.0))
             elif k == 'view':
@@ -273,9 +276,14 @@ def extract_combat_transitions(tl_path: Path) -> Optional[dict[str, np.ndarray]]
                     if last_ret in ('cyan', 'unknown', 'none') and ret == 'red' and in_combat:
                         bin_ret_gain = True
                     last_ret = ret
-                tib = s.get('threat_icon_bearing_deg')
-                tid = s.get('threat_icon_dist')
-                if _finite(tib):
+                # Prefer active red alerted hostile icon when present; fall back to pre-alert icon
+                tab, tad = s.get('threat_alert_bearing_deg'), s.get('threat_alert_dist')
+                tib, tid = s.get('threat_icon_bearing_deg'), s.get('threat_icon_dist')
+                if _finite(tab):
+                    last_ti_deg = float(tab)
+                    last_ti_dist = float(tad) if _finite(tad) else None
+                    last_ti_ns = tns
+                elif _finite(tib):
                     last_ti_deg = float(tib)
                     last_ti_dist = float(tid) if _finite(tid) else None
                     last_ti_ns = tns
@@ -314,10 +322,11 @@ def extract_combat_transitions(tl_path: Path) -> Optional[dict[str, np.ndarray]]
             threat_dist_m=last_td_m,
         )
 
-        has_a = 'a' in held
-        has_d = 'd' in held
-        has_w = 'w' in held
-        has_s = 's' in held
+        bt_mid = bt_end - BIN_NS // 2
+        has_a = held_until_ns.get('a', 0) > bt_mid
+        has_d = held_until_ns.get('d', 0) > bt_mid
+        has_w = held_until_ns.get('w', 0) > bt_mid
+        has_s = held_until_ns.get('s', 0) > bt_mid
         if bin_hit_turn or (abs_dx >= 220.0 and not bin_shot_any and not (has_a or has_d or has_s)):
             act_name = 'turn_flank'
         elif has_s or (retreat_running and not (has_a or has_d)):
@@ -450,16 +459,17 @@ def _wis_eval(
 
 
 def _load_fixed_holdout_names(mdir: Path) -> Optional[set[str]]:
-    rep = mdir / 'v5_stuck_report.json'
-    if not rep.is_file():
-        return None
-    try:
-        data = json.loads(rep.read_text(encoding='utf-8'))
-        names = data.get('holdout_sessions')
-        if isinstance(names, list) and names:
-            return {str(x) for x in names}
-    except Exception:
-        return None
+    for fname in ('v5_combat_rl_report.json', 'v5_stuck_report.json'):
+        rep = mdir / fname
+        if not rep.is_file():
+            continue
+        try:
+            data = json.loads(rep.read_text(encoding='utf-8'))
+            names = data.get('holdout_sessions')
+            if isinstance(names, list) and names:
+                return {str(x) for x in names}
+        except Exception:
+            continue
     return None
 
 
