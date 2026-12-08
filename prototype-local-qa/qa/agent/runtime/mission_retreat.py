@@ -72,6 +72,7 @@ heal_low_ns·heal_low_hp(낮은 읽기 수, 마지막 낮은 읽기의 시각·�
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, Optional
 
 from agent.contracts import Intent, Status
@@ -201,7 +202,28 @@ def draw_weapon(ctx) -> Status:
 def _heal_spec(ctx) -> Optional[dict]:
     spec = _spec(ctx)
     heal = spec.get('heal') if spec is not None else None
-    return heal if isinstance(heal, dict) and heal.get('key') else None
+    if not (isinstance(heal, dict) and heal.get('key')):
+        return None
+    svcs = getattr(ctx, 'services', None)
+    if isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None:
+        card = svcs.get('card')
+        mission_fn = getattr(card, 'mission', None)
+        mission = mission_fn() if callable(mission_fn) else None
+        combat = mission.get('combat') if isinstance(mission, dict) else None
+        rfx = combat.get('reflex') if isinstance(combat, dict) and isinstance(combat.get('reflex'), dict) else None
+        if rfx is not None:
+            out = dict(heal)
+            mt = rfx.get('heal_max_taps')
+            if isinstance(mt, int) and not isinstance(mt, bool) and mt >= 1:
+                out['max_taps'] = mt
+            hf = rfx.get('heal_hp_frac')
+            if _finite(hf) and 0.0 < float(hf) <= 1.0:
+                out['hp_frac'] = float(hf)
+            mg = rfx.get('heal_min_gap_ms')
+            if _finite(mg) and float(mg) > 0.0:
+                out['min_gap_ms'] = float(mg)
+            return out
+    return heal
 
 
 def _heal_slot(ctx, heal: dict, episode: int) -> int:

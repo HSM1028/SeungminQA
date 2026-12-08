@@ -1097,6 +1097,72 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
             )
             self.assertEqual(len(adv_h.requests), 1)
 
+    def test_v513_rechargeable_heal_weapon_antiflicker_and_death_breakaway_guard(self) -> None:
+        from agent.runtime.mission_breakaway import breakaway_ready
+        from agent.runtime.mission_retreat import _heal_spec, heal_ready
+        from agent.runtime.mission_weapon import weapon_switch_ready
+        from agent.tests.test_mission_relocate import LCard
+
+        # 1) Rechargeable heal overrides apply ONLY in subgoal mode (legacy keeps max_taps=2)
+        hc = FakeCard(reflex={'heal_max_taps': 8, 'heal_hp_frac': 0.58, 'heal_min_gap_ms': 9000})
+        hc._mission['retreat'] = {
+            'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000,
+            'heal': {'key': 'x', 'max_taps': 2, 'hp_frac': 0.75, 'min_gap_ms': 2000},
+        }
+        hr = Rig(hc)
+        hr.observe(100, combat=True, hp=100)
+        ep = hr.make_ctx().now_ns
+        hr.bb.set('combat_since_ns', ep)
+        hr.bb.set('combat_retreat', {'episode': ep, 'heals': 2})
+        ctx_leg = hr.make_ctx()
+        self.assertEqual(_heal_spec(ctx_leg)['max_taps'], 2)
+        self.assertFalse(heal_ready(ctx_leg))
+        ctx_sg = TickContext(hr.bb, ctx_leg.snap, ep, ctx_leg.actuator, ctx_leg.emit,
+                             {**ctx_leg.services, 'subgoal_monitor': object()})
+        self.assertEqual(_heal_spec(ctx_sg)['max_taps'], 8)
+        self.assertAlmostEqual(_heal_spec(ctx_sg)['hp_frac'], 0.58, places=2)
+        self.assertTrue(heal_ready(ctx_sg))
+
+        # 2) weapon_switch_ready ignores 1-frame ADS/muzzle weapon_class=None flicker in subgoal mode,
+        #    while still switching immediately on confirmed melee class ('melee').
+        wc = FakeCard()
+        wc._mission['weapon'] = {'switch': {'keys': ['1', '2', '3'], 'wait_ms': 1500, 'tap_ms': 80}}
+        wr = Rig(wc)
+        wr.observe(100, combat=True, hp=160, weapon_drawn=True, weapon_class='pistol', ammo_mag=12, ammo_reserve=90)
+        wep = wr.make_ctx().now_ns
+        wr.bb.set('combat_since_ns', wep)
+        wr.bb.set('ammo_confirmed', {'mag': 12, 'reserve': 90, 't_ns': wep})
+        def _wctx():
+            b = wr.make_ctx()
+            return TickContext(b.bb, b.snap, b.now_ns, b.actuator, b.emit, {**b.services, 'subgoal_monitor': object()})
+        self.assertFalse(weapon_switch_ready(_wctx()))  # records _weapon_ranged_ns
+        # 6s later, 1-frame flicker to weapon_class=None, ammo=None MUST NOT cycle to slot 2/3!
+        wr.observe(6000, combat=True, hp=150, weapon_drawn=True, weapon_class=None, ammo_mag=None, ammo_reserve=None)
+        self.assertFalse(weapon_switch_ready(_wctx()))
+        # Confirmed melee class STILL switches immediately!
+        wr.observe(100, combat=True, hp=150, weapon_drawn=True, weapon_class='melee', ammo_mag=None, ammo_reserve=None)
+        self.assertTrue(weapon_switch_ready(_wctx()))
+
+        # 3) Backwards (>=115 deg) 'death' breakaway suppressed while healthy (hp>=95), allowed when low HP (<95)
+        bc = LCard()
+        bc._mission['retreat'] = {
+            'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000,
+            'breakaway': {'near_m': 80, 'run_ms': 8000, 'hp_hits': 4, 'deaths': 1, 'max_per_combat': 2, 'stall_max': 2},
+        }
+        br = Rig(bc)
+        br.observe(100, combat=True, hp=140, reticle_state='cyan', route_visible=True, route_bearing=168.0)
+        tb = br.make_ctx().now_ns
+        br.bb.set('combat_since_ns', tb)
+        br.bb.set('objective_dist', {'stable_m': 45, 'stable_t_ns': tb})
+        br.bb.set('breakaway', {'objective_deaths': 1})
+        b0 = br.make_ctx()
+        b_sg = TickContext(b0.bb, b0.snap, tb, b0.actuator, b0.emit, {**b0.services, 'subgoal_monitor': object()})
+        self.assertFalse(breakaway_ready(b_sg))
+        br.observe(100, combat=True, hp=70, reticle_state='cyan', route_visible=True, route_bearing=168.0)
+        b1 = br.make_ctx()
+        b_sg2 = TickContext(b1.bb, b1.snap, b1.now_ns, b1.actuator, b1.emit, {**b1.services, 'subgoal_monitor': object()})
+        self.assertTrue(breakaway_ready(b_sg2))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1441,7 +1441,10 @@
         "radar_max_dist": 48,
         "radar_gap_ms": 2200,
         "radar_gain": 0.85,
-        "radar_target_ms": 1100
+        "radar_target_ms": 1100,
+        "heal_max_taps": 8,
+        "heal_hp_frac": 0.58,
+        "heal_min_gap_ms": 9000
       },
       "visual_aim": {
         "enabled": true,

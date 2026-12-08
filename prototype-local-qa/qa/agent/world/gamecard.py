@@ -1432,10 +1432,13 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                     out.append(f'{w}.combat.reflex: 객체여야 함')
                 else:
                     for k in ('hit_min_deg', 'hit_gap_ms', 'hit_hold_ms', 'hit_target_ms', 'breakaway_run_ms',
-                              'radar_min_deg', 'radar_max_dist', 'radar_gap_ms', 'radar_gain', 'radar_target_ms'):
+                              'radar_min_deg', 'radar_max_dist', 'radar_gap_ms', 'radar_gain', 'radar_target_ms',
+                              'heal_min_gap_ms'):
                         pos('combat.reflex', rfx, k, False)
-                    for k in ('breakaway_hp_hits', 'breakaway_stall_max'):
+                    for k in ('breakaway_hp_hits', 'breakaway_stall_max', 'heal_max_taps'):
                         pos('combat.reflex', rfx, k, True)
+                    if 'heal_hp_frac' in rfx and (not _num(rfx['heal_hp_frac']) or not 0 < rfx['heal_hp_frac'] <= 1):
+                        out.append(f'{w}.combat.reflex.heal_hp_frac: 0 초과 1 이하 숫자여야 함')
                     if 'radar_turn' in rfx and not isinstance(rfx['radar_turn'], bool):
                         out.append(f'{w}.combat.reflex.radar_turn: 불리언이어야 함')
             va = sec.get('visual_aim')

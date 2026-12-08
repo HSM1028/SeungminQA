@@ -61,6 +61,8 @@ MELEE_NO_HUD_MS = 2500.0
 MELEE_AMMO_RECENT_MS = 5000.0
 MELEE_RETRY_GAP_MS = 4000.0
 MELEE_NONE_GRACE_MS = 1200.0
+MELEE_NO_HUD_STREAK = 4
+MELEE_RANGED_MEMORY_MS = 15000.0
 MELEE_MAX_CYCLES = 2
 SWITCH_SETTLE_MS = 600.0
 DEFAULT_WAIT_MS = 1500.0
@@ -203,6 +205,31 @@ def _empty_switch_ready(ctx, spec: dict, episode: int) -> bool:
     return (conf is not None and (ctx.now_ns - last) / 1e6 >= spec['wait_ms'] and _new_empty_read(ctx, last, conf))
 
 
+def _subgoal_mode(ctx) -> bool:
+    svcs = getattr(ctx, 'services', None)
+    return isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
+
+
+def _no_hud_confirmed(ctx, episode: int) -> bool:
+    """Require MELEE_NO_HUD_STREAK distinct frames without ranged/ammo HUD (blocks 1-frame ADS/muzzle flicker)."""
+    ads = ctx.bb.get('combat_ads')
+    if isinstance(ads, Mapping) and ads.get('active') is True:
+        return False
+    ranged_ns = ctx.bb.get('_weapon_ranged_ns')
+    if _finite(ranged_ns) and float(ranged_ns) >= episode and (ctx.now_ns - float(ranged_ns)) / 1e6 < MELEE_RANGED_MEMORY_MS:
+        return False
+    fid = getattr(ctx.snap.get('obs'), 'frame_id', None)
+    tr = ctx.bb.get('_weapon_no_hud')
+    if not isinstance(tr, dict) or tr.get('episode') != episode:
+        n = 1
+    elif fid is not None and tr.get('fid') == fid:
+        n = int(tr.get('n', 1))
+    else:
+        n = int(tr.get('n', 0)) + 1
+    ctx.bb.set('_weapon_no_hud', {'episode': episode, 'fid': fid, 'n': n})
+    return n >= MELEE_NO_HUD_STREAK
+
+
 def _melee_switch_ready(ctx, spec: dict, episode: int) -> bool:
     """Switch off a melee/no-ammo weapon in active combat until a ranged slot with ammo is equipped."""
     if ctx.bb.get('ammo_empty') is True:
@@ -211,7 +238,11 @@ def _melee_switch_ready(ctx, spec: dict, episode: int) -> bool:
     if pair is None:
         return False
     signals = _signals(ctx)
+    use_sg = _subgoal_mode(ctx)
     if _is_ranged_equipped(signals, pair):
+        if use_sg:
+            ctx.bb.set('_weapon_ranged_ns', ctx.now_ns)
+            ctx.bb.set('_weapon_no_hud', {'episode': episode, 'fid': None, 'n': 0})
         return False
     state = _melee_state(ctx, spec, episode)
     n_keys = len(spec['keys'])
@@ -231,6 +262,12 @@ def _melee_switch_ready(ctx, spec: dict, episode: int) -> bool:
             conf = _confirmed(ctx)
             if conf is not None and _finite(conf.get('t_ns')) and (ctx.now_ns - conf['t_ns']) / 1e6 < MELEE_AMMO_RECENT_MS:
                 return False
+            if use_sg:
+                if conf is not None and (conf['mag'] > 0 or conf['reserve'] > 0) and _finite(conf.get('t_ns')) and float(conf['t_ns']) >= episode:
+                    if (ctx.now_ns - float(conf['t_ns'])) / 1e6 < MELEE_RANGED_MEMORY_MS:
+                        return False
+                if not _no_hud_confirmed(ctx, episode):
+                    return False
             return True
         return False
     need_wait = max(spec['wait_ms'], MELEE_RETRY_GAP_MS) if state['tries'] == n_keys else spec['wait_ms']
@@ -243,7 +280,9 @@ def _melee_switch_ready(ctx, spec: dict, episode: int) -> bool:
         return pair[0] == 0 and pair[1] == 0
     # Guard against 1-frame weapon_class=None flicker long after a ranged weapon was already equipped:
     # bare wcls=None only continues cycling inside the immediate post-switch verification window.
-    return wcls is None and elapsed_ms <= need_wait + MELEE_NONE_GRACE_MS
+    if not (wcls is None and elapsed_ms <= need_wait + MELEE_NONE_GRACE_MS):
+        return False
+    return _no_hud_confirmed(ctx, episode) if use_sg else True
 
 
 def weapon_switch_settling(ctx, window_ms: float = SWITCH_SETTLE_MS) -> bool:

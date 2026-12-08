@@ -284,21 +284,31 @@ def _why(ctx, state: dict, cfg: dict) -> Optional[str]:
         return 'close'
     if state['count'] >= cfg['max_per_combat'] or since_ms < cfg['gap_ms']:
         return None
+    sigs = _signals(ctx)
+    svcs = getattr(ctx, 'services', None)
+    use_sg = isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
+    hp_val = sigs.get('hp')
+    hp_healthy = (not _finite(hp_val)) or float(hp_val) >= 85.0
+    fire_ns = ctx.bb.get('combat_fire_ns')
+    aim_ns = ctx.bb.get('aim_good_ns')
+    recent_fight = any(_finite(ts) and 0 <= (ctx.now_ns - float(ts)) / 1e6 <= 2000.0 for ts in (fire_ns, aim_ns))
     if len(state['hits']) >= cfg['hp_hits']:
         # Never turn back on an enemy while actively landing shots on a live red reticle (v5.9)
-        sigs = _signals(ctx)
-        fire_ns = ctx.bb.get('combat_fire_ns')
         actively_hitting = (
             sigs.get('reticle_state') == 'red'
             and _finite(fire_ns)
             and 0 <= (ctx.now_ns - float(fire_ns)) / 1e6 <= 1000.0
         )
-        if not actively_hitting:
+        if not actively_hitting and not (use_sg and recent_fight and hp_healthy):
             return 'hp'
     flag = ctx.bb.get('breakaway')
     deaths = flag.get('objective_deaths') if isinstance(flag, dict) else None
     if _is_int(deaths) and deaths >= cfg['min_deaths']:
-        return 'death'
+        # v5.13: Don't sprint backwards (>=115 deg) into crossfire right in the middle of winning a fight
+        backwards_turn = bearing is not None and abs(bearing) >= 115.0
+        hp_ok_death = (not _finite(hp_val)) or float(hp_val) >= 95.0
+        if not (use_sg and ((recent_fight and hp_healthy) or (backwards_turn and hp_ok_death))):
+            return 'death'
     start = state['chevron_ns']
     if start is not None and (ctx.now_ns - start) / 1e6 >= cfg['chevron_ms']:
         return 'chevron'
