@@ -916,6 +916,9 @@ class EngageEnemy:
         self._kite_key: Optional[str] = None
         self._kite_side: str = 'left'
         self._kite_side_ns: Optional[int] = None
+        self._kite_back_ms: float = 0.0
+        self._kite_back_last_ns: Optional[int] = None
+        self._kite_back_cd_until_ns: int = 0
 
     @staticmethod
     def _kite_restricted_ok(ctx) -> bool:
@@ -933,6 +936,7 @@ class EngageEnemy:
             return
         k = self._kite_key
         self._kite_key = None
+        self._kite_back_last_ns = None
         bb = getattr(ctx, 'bb', None)
         if bb is not None and bb.get('_combat_kite_owner') == id(self):
             bb.set('_combat_kite_owner', None)
@@ -942,9 +946,11 @@ class EngageEnemy:
             ctx.actuator.send(Intent('release', key=k, tag='combat_kite'))
 
     def _step_kite(self, ctx, signals: Mapping[str, Any]) -> None:
-        """v5.14/v5.15 active combat footwork (subgoal mode only):
-        - Backpedal-kite ('s') against point-blank melee rushers (<= 4.5 m / 'near').
-        - Gentle circle-strafe ('a'/'d') during un-scoped mid-range gunfights (4.5..16 m).
+        """v5.14–v5.16 active combat footwork (subgoal mode only):
+        - Backpedal-kite ('s') against point-blank melee rushers (<= 3.0 m), capped at 900 ms
+          before mixing in a 700 ms lateral strafe when a side is open (prevents endlessly backing down stairs).
+        - Gentle circle-strafe ('a'/'d') during un-scoped close/mid gunfights (<= 16 m), biased toward
+          open depth, offline RL combat_tactics, or walkable minimap route_bearing.
         - Stand steady while ADS-sniping far targets or crouched behind cover.
         - Yield 250 ms after a fresh dodge tap so kiting never cancels dodge's dash key.
         """
@@ -964,15 +970,30 @@ class EngageEnemy:
         from agent.perception.depth import depth_cues, threat_cues
         from agent.runtime.mission_ads import ads_active
         tc = threat_cues(ctx.snap, ctx.now_ns)
+        dc = depth_cues(ctx.snap, ctx.now_ns)
+        sl, sr = dc.get('side_open_left'), dc.get('side_open_right')
         band = tc.get('threat_dist_band')
         dist_m = tc.get('threat_dist_m')
-        near_now = (band == 'near') or (_finite(dist_m) and float(dist_m) <= 4.5)
+        has_dist = _finite(dist_m)
+        point_blank = (float(dist_m) <= 3.0) if has_dist else (band == 'near')
+        side_escape_ok = (_finite(sl) and float(sl) >= 0.55) or (_finite(sr) and float(sr) >= 0.55)
+        use_back = point_blank and (ctx.now_ns >= self._kite_back_cd_until_ns or not side_escape_ok)
+        if use_back:
+            if self._kite_back_last_ns is not None and ctx.now_ns >= self._kite_back_last_ns:
+                self._kite_back_ms += min((ctx.now_ns - self._kite_back_last_ns) / 1e6, 250.0)
+            self._kite_back_last_ns = ctx.now_ns
+            if self._kite_back_ms >= 900.0 and side_escape_ok:
+                self._kite_back_ms = 0.0
+                self._kite_back_last_ns = None
+                self._kite_back_cd_until_ns = ctx.now_ns + 700_000_000
+                use_back = False
+        else:
+            self._kite_back_ms = 0.0
+            self._kite_back_last_ns = None
         desired_name: Optional[str] = None
-        if near_now:
+        if use_back:
             desired_name = 'back'
-        elif not ads_active(ctx) and _finite(dist_m) and 4.5 < float(dist_m) <= 16.0:
-            dc = depth_cues(ctx.snap, ctx.now_ns)
-            sl, sr = dc.get('side_open_left'), dc.get('side_open_right')
+        elif not ads_active(ctx) and ((has_dist and float(dist_m) <= 16.0) or band == 'near'):
             side: Optional[str] = None
             if _finite(sl) and _finite(sr):
                 diff = round(float(sr) - float(sl), 3)
@@ -985,6 +1006,13 @@ class EngageEnemy:
                 rl = select_strafe_side(bb.get('combat_tactics'), ctx.now_ns, min_margin=0.12)
                 if rl in ('left', 'right'):
                     side = rl
+            if side is None and bb.get('blocked') is not True and signals.get('route_visible') is True:
+                rb = signals.get('route_bearing')
+                if _finite(rb) and 20.0 <= abs(float(rb)) <= 110.0:
+                    cand = 'right' if float(rb) > 0.0 else 'left'
+                    open_v = sr if cand == 'right' else sl
+                    if not _finite(open_v) or float(open_v) >= 0.30:
+                        side = cand
             if side is None:
                 age_ns = None if self._kite_side_ns is None else (ctx.now_ns - self._kite_side_ns)
                 if age_ns is None:

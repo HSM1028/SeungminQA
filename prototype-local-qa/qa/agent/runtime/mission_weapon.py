@@ -342,17 +342,30 @@ def switch_weapon(ctx) -> Status:
     return FAILURE
 
 
+def _safe_reload_gameplay(ctx) -> bool:
+    """Require live gameplay on both snap and bb.belief before emitting watchdog-restricted 'r'."""
+    if not _in_gameplay(ctx):
+        return False
+    bb = getattr(ctx, 'bb', None)
+    bel = bb.get('belief') if bb is not None else None
+    if bel is not None and getattr(bel, 'state_class', None) != 'gameplay':
+        return False
+    return True
+
+
 def reload_ready(ctx) -> bool:
     """카드에 mission.weapon.reload가 있고, 신선한 게임 화면에서 체력 0이 아니고, 확정 탄창이 mag_max 이하·예비 > 0이고, 게임 자동 재장전 대기가
     지났고, 지금 신호가 확정과 같고, 이 확정(t_ns)에 아직 r을 안 눌렀고, 마지막 r 뒤 gap_ms가 지났다."""
     spec = _reload_spec(ctx)
-    if spec is None or not _in_gameplay(ctx) or _hp_dead(ctx) or not _frame_fresh(ctx):
+    if spec is None or not _safe_reload_gameplay(ctx) or _hp_dead(ctx) or not _frame_fresh(ctx):
         return False
     conf = _confirmed(ctx)
     if conf is None or conf['reserve'] <= 0:
         return False
     signals = _signals(ctx)
-    # Track highest observed magazine size per weapon slot for opt-in tactical reloads (v5.5)
+    svcs = getattr(ctx, 'services', None)
+    use_sg = isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
+    # Track highest observed magazine size per weapon slot for opt-in tactical reloads (v5.5/v5.16)
     need_reload = conf['mag'] <= spec['mag_max']
     if not need_reload and spec['tactical_frac'] > 0.0 and conf['mag'] > 0:
         wstate = ctx.bb.get('combat_weapon')
@@ -363,24 +376,42 @@ def reload_ready(ctx) -> bool:
         slot = str(slot_src.get('slot', '1'))
         ep = _episode(ctx)
         peaks_box = ctx.bb.get('weapon_mag_peaks')
-        if not isinstance(peaks_box, dict) or peaks_box.get('_ep') != ep:
-            peaks: dict[str, Any] = {'_ep': ep}
+        # v5.16: Preserve magazine peak across combat_end (ep -> None) so post-combat reloads actually fire!
+        if isinstance(peaks_box, dict):
+            prev_ep = peaks_box.get('_ep')
+            if ep is not None and prev_ep is not None and prev_ep != ep and not use_sg:
+                peaks: dict[str, Any] = {'_ep': ep}
+            else:
+                peaks = dict(peaks_box)
+                if ep is not None:
+                    peaks['_ep'] = ep
         else:
-            peaks = dict(peaks_box)
+            peaks = {'_ep': ep}
         prev_peak = int(peaks.get(slot, 0) or 0)
         cur_mag = int(conf['mag'])
-        if cur_mag > prev_peak:
+        if cur_mag > prev_peak and cur_mag <= 200:
             peaks[slot] = cur_mag
             ctx.bb.set('weapon_mag_peaks', peaks)
             prev_peak = cur_mag
-        if prev_peak >= 4 and cur_mag <= max(2, int(prev_peak * spec['tactical_frac'])):
+        if prev_peak >= 4:
             in_combat = signals.get('combat') is True
             snap = ctx.snap if isinstance(ctx.snap, dict) else {}
             at_cover = (snap.get('at_cover') is True) or (ctx.bb.get('at_cover') is True)
+            front_blk = (snap.get('front_blocked') is True) or (ctx.bb.get('front_blocked') is True)
             last_fire = ctx.bb.get('combat_fire_ns')
             idle_ok = (not _finite(last_fire)) or ((ctx.now_ns - float(last_fire)) / 1e6 >= spec['tactical_idle_ms'])
-            if (not in_combat and idle_ok) or (in_combat and at_cover and signals.get('reticle_state') != 'red' and idle_ok):
+            ret = signals.get('reticle_state')
+            fh = ctx.bb.get('fire_hold')
+            firing_now = isinstance(fh, Mapping) and fh.get('active') is True
+            oob_frac = max(spec['tactical_frac'], 0.60) if use_sg else spec['tactical_frac']
+            if not in_combat and idle_ok and cur_mag <= max(2, int(prev_peak * oob_frac)):
                 need_reload = True
+            elif in_combat and idle_ok and not firing_now and ret != 'red':
+                if at_cover and cur_mag <= max(2, int(prev_peak * spec['tactical_frac'])):
+                    need_reload = True
+                elif (use_sg and (front_blk or (ret == 'cyan' and signals.get('enemy_seen') is not True))
+                      and cur_mag <= max(2, int(prev_peak * 0.28))):
+                    need_reload = True
     if not need_reload:
         return False
     until = ctx.bb.get('ammo_reload_until_ns')

@@ -282,6 +282,14 @@ class CombatRelocate:
                 rl_side = select_strafe_side(ctx.bb.get('combat_tactics'), ctx.now_ns, min_margin=0.12)
                 if rl_side in ('left', 'right'):
                     self._names = (rl_side, 'left' if rl_side == 'right' else 'right')
+                elif use_sg and int(osc.get('osc', 0)) == 0:
+                    sigs_s = _signals(ctx)
+                    rb_s = sigs_s.get('route_bearing') if sigs_s.get('route_visible') is True else None
+                    if _finite(rb_s) and 20.0 <= abs(float(rb_s)) <= 115.0:
+                        cand_s = 'right' if float(rb_s) > 0.0 else 'left'
+                        open_s = side_r if cand_s == 'right' else side_l
+                        if not _finite(open_s) or float(open_s) >= 0.25:
+                            self._names = (cand_s, 'left' if cand_s == 'right' else 'right')
             key = _key(ctx, self._names[0])
             self._orig_key = key
             self._ms = relocate['strafe_ms']

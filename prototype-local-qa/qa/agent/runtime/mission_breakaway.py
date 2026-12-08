@@ -491,6 +491,65 @@ class CombatBreakaway:
         if self._active:
             self._finish(ctx, 'halted', FAILURE)
 
+    @staticmethod
+    def _steer_around_obstacle(ctx, bearing: float) -> float:
+        """v5.16 (subgoal mode): bend breakaway bearing into an open aisle/doorway within +-55 deg
+        whenever the forward center is blocked by a shelf, counter, or door jamb."""
+        svcs = getattr(ctx, 'services', None)
+        if not (isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None):
+            return bearing
+        if abs(bearing) > 55.0:
+            return bearing
+        now = ctx.now_ns
+        dc = depth_cues(ctx.snap, now)
+        aff = ctx.snap.get('affordance')
+        probs = getattr(aff, 'probs', None) if aff is not None else None
+        aff_t = getattr(aff, 't_ns', None) if aff is not None else None
+        use_aff = (probs is not None and getattr(probs, 'shape', None) == (16, 4)
+                   and _finite(aff_t) and 0.0 <= (now - float(aff_t)) / 1e6 <= 1000.0)
+        center_blocked = dc.get('front_blocked') is True
+        if use_aff and not center_blocked:
+            cw = [float(probs[c, 0]) for c in range(6, 10)]
+            ct = [float(probs[c, 2]) for c in range(6, 10)]
+            if (all(_finite(v) for v in cw) and sum(cw) / 4.0 < 0.45) or (all(_finite(v) for v in ct) and sum(ct) / 4.0 >= 0.55):
+                center_blocked = True
+        if not center_blocked:
+            return bearing
+        raw_fov = getattr(aff, 'hfov_deg', 80.0) if use_aff else 80.0
+        hfov = float(raw_fov) if (_finite(raw_fov) and 20.0 <= float(raw_fov) <= 140.0) else 80.0
+        best_score = -1e9
+        best_yaw: Optional[float] = None
+        if use_aff:
+            for c in range(16):
+                wv, tv, hv = float(probs[c, 0]), float(probs[c, 2]), float(probs[c, 3])
+                if not (_finite(wv) and _finite(tv) and _finite(hv)):
+                    continue
+                if wv < 0.55 or tv >= 0.45 or hv >= 0.65:
+                    continue
+                cyaw = ((c + 0.5) / 16.0 - 0.5) * hfov
+                delta = abs(((cyaw - bearing + 180.0) % 360.0) - 180.0)
+                if delta > 55.0:
+                    continue
+                sc = wv - 0.40 * tv - 0.30 * hv - 0.004 * delta
+                if sc > best_score:
+                    best_score, best_yaw = sc, cyaw
+        else:
+            view = ctx.snap.get('view')
+            strips = view.get('strips') if (isinstance(view, Mapping) and _finite(view.get('t_ns'))
+                                            and 0.0 <= (now - float(view['t_ns'])) / 1e6 <= 1000.0) else None
+            if isinstance(strips, (list, tuple)) and len(strips) == 16:
+                for c in range(16):
+                    if not _finite(strips[c]) or float(strips[c]) < 0.55:
+                        continue
+                    cyaw = ((c + 0.5) / 16.0 - 0.5) * hfov
+                    delta = abs(((cyaw - bearing + 180.0) % 360.0) - 180.0)
+                    if delta > 55.0:
+                        continue
+                    sc = float(strips[c]) - 0.004 * delta
+                    if sc > best_score:
+                        best_score, best_yaw = sc, cyaw
+        return best_yaw if best_yaw is not None else bearing
+
     def _follow(self, ctx) -> Optional[str]:
         """새 관측이면 경로 쪽으로 돌고 걷기를 정한다. 끝낼 까닭('route_lost'|'refused')이 있으면 돌려준다."""
         obs = ctx.snap.get('obs')
@@ -502,7 +561,8 @@ class CombatBreakaway:
         if bearing is None:                                # 돌지 않고 마지막 걷기를 이어간다
             return 'route_lost' if (ctx.now_ns - self._seen_ns) / 1e6 > self._cfg['lost_ms'] else None
         self._seen_ns = ctx.now_ns
-        steer = self._steer.step(bearing, obs.t_ns, _branches(signals.get('route_branches')))
+        aim_bearing = self._steer_around_obstacle(ctx, bearing)
+        steer = self._steer.step(aim_bearing, obs.t_ns, _branches(signals.get('route_branches')))
         if steer is None:                                  # 튀는 판독
             return None
         if steer.turn_deg and not _send_look(ctx, look_units(ctx.services.get('card'), steer.turn_deg)):

@@ -1444,6 +1444,101 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
             self.assertEqual(float(tr_data['states'][5, 7]), 0.0)
             self.assertEqual(float(tr_data['states'][6, 7]), 1.0)
 
+    def test_v516_tactical_reload_smart_kite_and_breakaway_avoid(self) -> None:
+        from agent.runtime.mission_breakaway import CombatBreakaway
+        from agent.runtime.mission_relocate import CombatRelocate
+        from agent.tests.test_mission_relocate import LCard
+
+        # 1) Magazine peak persists across combat_end (ep -> None) so post-combat reload fires at <=60% (e.g. 13/32!)
+        rc = FakeCard(tactical_reload={'frac': 0.40, 'idle_ms': 1200})
+        rc._mission['weapon'] = {'reload': {'key': 'r', 'gap_ms': 3000, 'tap_ms': 80, 'mag_max': 0}}
+        rr = Rig(rc)
+        rr.observe(100, combat=True, hp=180, ammo_mag=32, ammo_reserve=120)
+        ep = rr.make_ctx().now_ns
+        rr.bb.set('combat_since_ns', ep)
+        rr.bb.set('ammo_confirmed', {'mag': 32, 'reserve': 120, 't_ns': ep})
+        def _rctx():
+            b = rr.make_ctx()
+            return TickContext(b.bb, b.snap, b.now_ns, b.actuator, b.emit, {**b.services, 'subgoal_monitor': object()})
+        self.assertFalse(reload_ready(_rctx()))  # records peak=32
+        # Combat ends -> combat_since_ns cleared -> 13/32 (40.6% <= 60%) triggers post-combat reload!
+        rr.observe(2000, combat=False, hp=180, ammo_mag=13, ammo_reserve=48)
+        rr.bb.set('combat_since_ns', None)
+        rr.bb.set('ammo_confirmed', {'mag': 13, 'reserve': 48, 't_ns': rr.make_ctx().now_ns})
+        self.assertTrue(reload_ready(_rctx()))
+        # Live bb.belief death blocks 'r' even if snap is still gameplay (watchdog safety!)
+        rr.bb.set('belief', SimpleNamespace(state='death', state_class='dead', version=5))
+        self.assertFalse(reload_ready(_rctx()))
+        rr.bb.set('belief', SimpleNamespace(state='gameplay', state_class='gameplay', version=6))
+        # In-combat safe lull: 8/32 (25% <= 28%) behind cyan sightline (no enemy_seen) reloads; red reticle blocks it
+        rr.observe(2000, combat=True, hp=160, ammo_mag=8, ammo_reserve=80, reticle_state='cyan', enemy_seen=False)
+        rr.bb.set('combat_since_ns', ep)
+        rr.bb.set('ammo_confirmed', {'mag': 8, 'reserve': 80, 't_ns': rr.make_ctx().now_ns})
+        self.assertTrue(reload_ready(_rctx()))
+        rr.observe(100, combat=True, hp=160, ammo_mag=8, ammo_reserve=80, reticle_state='red', enemy_seen=True)
+        self.assertFalse(reload_ready(_rctx()))
+
+        # 2) combat_kite caps consecutive 's' backpedal at 900ms when a side is open, then transitions to lateral strafe;
+        #    between 3.0..16.0m with balanced openness, biases toward route_bearing!
+        kc = LCard()
+        kc._controls['back'] = {'key': 's'}
+        kr = Rig(kc)
+        kr.observe(100, combat=True, enemy_seen=True, enemy_yaw=0.5, enemy_pitch=0.0, hp=160, route_visible=True, route_bearing=45.0)
+        def _kctx():
+            b = kr.make_ctx()
+            return TickContext(b.bb, b.snap, b.now_ns, b.actuator, b.emit, {**b.services, 'subgoal_monitor': object()})
+        kr.bb.set('view', {'t_ns': kr.make_ctx().now_ns})
+        kr.bb.set('threat_dist_band', 'near')
+        kr.bb.set('threat_dist_m', 2.2)
+        kr.bb.set('side_open_left', 0.80)
+        kr.bb.set('side_open_right', 0.80)
+        eng = EngageEnemy()
+        eng.start(_kctx())
+        saw_s = False
+        switched_lateral = False
+        for _ in range(10):
+            kr.sent.clear()
+            kr.observe(150, combat=True, enemy_seen=True, enemy_yaw=0.5, enemy_pitch=0.0, hp=160, route_visible=True, route_bearing=45.0)
+            kr.bb.set('view', {'t_ns': kr.make_ctx().now_ns})
+            eng.tick(_kctx())
+            keys = [i.key for i in kr.sent if i.kind == 'hold' and i.tag == 'combat_kite']
+            if 's' in keys:
+                saw_s = True
+            if saw_s and 'd' in keys:  # biased right toward route_bearing=+45!
+                switched_lateral = True
+                break
+        self.assertTrue(saw_s)
+        self.assertTrue(switched_lateral)
+
+        # 3) CombatBreakaway._steer_around_obstacle reads real AffordanceMap.probs (16, 4) and bends into clear doorway
+        pr = np.zeros((16, 4), dtype=np.float32)
+        pr[5:11, 2] = 0.85   # center shelf/trap blocked
+        pr[12:15, 0] = 0.92  # open doorway on the right (+22..+32 deg)
+        aff = summarize_affordance(pr, t_ns=kr.make_ctx().now_ns, hfov_deg=80.0)
+        kr.bb.set('affordance', aff)
+        aim = CombatBreakaway._steer_around_obstacle(_kctx(), 5.0)
+        self.assertGreater(aim, 15.0)
+        self.assertLess(aim, 40.0)
+
+        # 4) CombatRelocate strafe tie-breaks toward route_bearing when openness is equal
+        rlc = LCard()
+        rlc._mission['retreat'] = {
+            'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000,
+            'relocate': {'stall_ms': 2500, 'strafe_ms': 900, 'advance_ms': 1800},
+        }
+        rlr = Rig(rlc)
+        rlr.observe(100, combat=True, hp=180, reticle_state='cyan', route_visible=True, route_bearing=55.0)
+        tr = rlr.make_ctx().now_ns
+        rlr.bb.set('combat_since_ns', tr)
+        rlr.bb.set('front_blocked', False)
+        rlr.bb.set('side_open_left', 0.85)
+        rlr.bb.set('side_open_right', 0.85)
+        rlr.bb.set('view', {'t_ns': tr, 'strips': [0.85] * 16})
+        rb = rlr.make_ctx()
+        rel = CombatRelocate()
+        rel.start(TickContext(rb.bb, rb.snap, tr, rb.actuator, rb.emit, {**rb.services, 'subgoal_monitor': object()}))
+        self.assertEqual(rel._key, 'd')
+
 
 if __name__ == '__main__':
     unittest.main()
