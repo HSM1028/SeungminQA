@@ -348,11 +348,15 @@ def _why(ctx, state: dict, cfg: dict) -> Optional[str]:
     flag = ctx.bb.get('breakaway')
     deaths = flag.get('objective_deaths') if isinstance(flag, dict) else None
     if _is_int(deaths) and deaths >= cfg['min_deaths']:
-        # v5.13/v5.15/v5.20: Don't sprint backwards (>=115 deg) or suicide-rush at t<10s while confirmed healthy
+        # v5.13/v5.15/v5.20/v5.22: Don't sprint backwards (>=115 deg) or suicide-rush at t<10s while confirmed healthy;
+        # wait up to 1.2s at combat start with 0 hits for auto-hidden full-HP HUD bar to fade in before treating hp=None as critical.
         backwards_turn = bearing is not None and abs(bearing) >= 115.0
         hp_ok_death = hp_ratio is not None and hp_ratio >= 0.475
-        early_combat = (ctx.now_ns - state['episode']) / 1e6 < 10_000.0
-        if not (use_sg and ((recent_fight and hp_healthy) or (backwards_turn and hp_ok_death) or (early_combat and hp_ok_death))):
+        elapsed_ep_ms = (ctx.now_ns - state['episode']) / 1e6
+        early_combat = 0.0 <= elapsed_ep_ms < 10_000.0
+        hud_fadein = hp_ratio is None and not state['hits'] and 0.0 <= elapsed_ep_ms < 1200.0
+        if not (use_sg and ((recent_fight and hp_healthy) or (backwards_turn and hp_ok_death)
+                            or (early_combat and hp_ok_death) or hud_fadein)):
             return 'death'
     start = state['chevron_ns']
     if start is not None and (ctx.now_ns - start) / 1e6 >= cfg['chevron_ms']:
