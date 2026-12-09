@@ -151,6 +151,13 @@ def classify_prompt(
         if vt in ('ride', 'get in', 'drive', 'steal', 'enter vehicle') and quest_wants_vehicle(quest_text):
             return PromptVerdict('mission_interact', True, vt, norm, f'quest_vehicle:{vt}')
         return PromptVerdict('vehicle_trap', False, vt, norm, f'vehicle_or_prop_trap:{vt}')
+    m_toggle = re.search(r'\bturn\s+(?:on|off)\b', norm)
+    if m_toggle is not None:
+        tail = norm[m_toggle.end():]
+        qnorm = normalize_prompt(quest_text)
+        if (re.search(r'^\s*[^a-z0-9]*r[^a-z0-9]+[a-z]{4,}', tail)
+                and not any(k in qnorm for k in ('turn on', 'turn off', 'distract'))):
+            return PromptVerdict('vehicle_trap', False, 'distract_prop', norm, 'ambient_distract_toggle')
 
     # 4. Dialogue progression prompts
     dl = _match_any(norm, DIALOGUE_TERMS)

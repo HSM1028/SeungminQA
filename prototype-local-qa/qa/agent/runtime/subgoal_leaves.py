@@ -3398,8 +3398,23 @@ class ExecuteSubgoal:
 
         return RUNNING
 
+    @staticmethod
+    def _prompt_press_recent(ctx, window_ms: float = 1_200.0) -> bool:
+        bb = getattr(ctx, 'bb', None)
+        if bb is None:
+            return False
+        ts_list = [bb.get('prompt_active_ns')]
+        cp = bb.get('_combat_prompt')
+        if isinstance(cp, Mapping):
+            ts_list.append(cp.get('last_ns'))
+        now_ns = getattr(ctx, 'now_ns', None)
+        if not _is_finite(now_ns):
+            return False
+        return any(_is_finite(ts) and 0.0 <= (float(now_ns) - float(ts)) / 1e6 <= window_ms for ts in ts_list)
+
     def halt(self, ctx) -> None:
-        self._restore_probe_pitch(ctx, ctx.services.get('card'))
+        if not self._prompt_press_recent(ctx):
+            self._restore_probe_pitch(ctx, ctx.services.get('card'))
         self._release_move(ctx)
         self._ensure_crouch(ctx, False)
         self._active_id = 0
@@ -3412,7 +3427,6 @@ class ExecuteSubgoal:
         self._sidestep_rem_ms = 0.0
         self._burst_step = 0
         self._stag_hist.clear()
-        self._restore_probe_pitch(ctx, ctx.services.get('card'))
         self._reset_probe_homing()
 
 

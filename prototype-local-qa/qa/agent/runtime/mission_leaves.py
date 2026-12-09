@@ -564,6 +564,7 @@ class PressPrompt:
         state = ctx.bb.get('mission_prompt')
         blocked = dict(state.get('blocked') or {}) if isinstance(state, dict) else {}
         ctx.bb.set('mission_prompt', {'text': norm, 'tries': self._tries, 'blocked': blocked})
+        ctx.bb.set('prompt_active_ns', ctx.now_ns)
         ctx.emit('bt', 'prompt_pressed', {'text': norm, 'tries': self._tries})
         return RUNNING
 
@@ -663,6 +664,7 @@ class PressPromptCue:
         state = ctx.bb.get('mission_prompt')
         blocked = dict(state.get('blocked') or {}) if isinstance(state, dict) else {}
         ctx.bb.set('mission_prompt', {'text': self._text, 'tries': self._tries, 'blocked': blocked})
+        ctx.bb.set('prompt_active_ns', ctx.now_ns)
         ctx.emit('bt', 'prompt_pressed', {'text': self._text, 'tries': self._tries})
         return RUNNING
 

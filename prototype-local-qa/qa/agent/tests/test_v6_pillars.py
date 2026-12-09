@@ -549,6 +549,27 @@ class CloseMarkerHomingTest(unittest.TestCase):
         self.assertEqual(f_ocr.prep_calls, 1)
         self.assertEqual(res['prompt']['text'], '[f] jack in')
 
+        # ExecuteSubgoal.halt() defers pitch restore when PressPrompt just tapped (370.99s regression).
+        leaf3 = ExecuteSubgoal()
+        leaf3._probe_pitch_units = 265
+        act3 = _Act(0)
+        bb3 = Blackboard()
+        bb3.set('obs', _obs(30, t0, combat=False))
+        bb3.set('prompt_active_ns', t0)
+        c3 = _ctx(card, bb3, act3, t0)
+        leaf3.halt(c3)
+        self.assertEqual([i for i in act3.sent if i.kind == 'move' and int(i.dy or 0) != 0], [])
+        self.assertEqual(leaf3._probe_pitch_units, 265)
+        leaf3.start(_ctx(card, bb3, act3, t0 + 1_500_000_000))
+        self.assertEqual(leaf3._probe_pitch_units, 0)
+        self.assertEqual(sum(int(i.dy or 0) for i in act3.sent if i.kind == 'move'), -265)
+
+        # Ambient turn on/off paired with secondary [R] <word> distract typo is rejected; plain switch allowed.
+        for noisy in ('f) turn on [r) distigee', '7 turn off [r) digtract', '3 turn off r vbtact'):
+            self.assertFalse(classify_prompt(noisy, quest_text='Connect to the van.').allow_press)
+        self.assertTrue(classify_prompt('[F] Turn on power', quest_text='Connect to the van.').allow_press)
+        self.assertTrue(classify_prompt('[F] Turn off reactor', quest_text='Connect to the van.').allow_press)
+
 
 if __name__ == '__main__':
     unittest.main()
