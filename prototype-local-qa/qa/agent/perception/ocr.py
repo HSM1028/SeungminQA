@@ -95,6 +95,9 @@ class _InProcTesseract:
             self._api = None
             raise RuntimeError(f'TessBaseAPIInit3 failed: {rc}')
         lib.TessBaseAPISetPageSegMode(self._api, int(psm))
+        has_debug = any(k == 'debug_file' for k, _ in vars_kv)
+        if not has_debug:
+            lib.TessBaseAPISetVariable(self._api, b'debug_file', os.devnull.encode('utf-8'))
         for k, v in vars_kv:
             lib.TessBaseAPISetVariable(self._api, k.encode('utf-8'), v.encode('utf-8'))
 

@@ -4741,6 +4741,87 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         self.assertFalse(weapon_draw_pending(_ctx(input_rest=False)))
         self.assertEqual(viols, [])
 
+    def test_v546_standoff_chevron_push_and_skip_drawn_tap(self) -> None:
+        """v5.46: skip redundant first draw fire_key tap when weapon HUD is already drawn, and push toward distant enemy_chevron during >=5s no-hit standoff."""
+        from agent.contracts import Status
+        from agent.runtime.mission_combat import _chevron_block, _chevron_hit_ok
+        from agent.runtime.mission_relocate import CombatRelocate, relocate_ready
+        from agent.runtime.mission_retreat import draw_weapon, weapon_draw_pending
+        from agent.tests.test_mission_gate import HoldRig, gate_card
+
+        card = gate_card(retreat=True)
+        m_dict = dict(card.mission())
+        m_dict['retreat'] = {
+            **m_dict['retreat'],
+            'hold_max_ms': 30000,
+            'relocate': {'stall_ms': 1500, 'strafe_ms': 900, 'advance_ms': 1200},
+        }
+        card.mission = lambda: m_dict
+        card.control = lambda name: {'forward': {'key': 'w'}, 'back': {'key': 's'}, 'left': {'key': 'a'},
+                                     'right': {'key': 'd'}, 'look': {'units_per_degree': 10.0}}.get(name)
+        rig = HoldRig(card)
+        look_dx = [0]
+        rig.see(0, 'cyan', enemy_seen=False, weapon_drawn=True, hp=200)
+        rig.see(100, 'cyan', enemy_seen=False, weapon_drawn=True, hp=200)
+        ep_ns = int(rig.t_ms * 1_000_000)
+        rig.bb.set('combat_since_ns', ep_ns)
+        rig.sent.clear()
+
+        def _ctx():
+            ctx = rig.make_ctx()
+            ctx.actuator.look_dx_total = look_dx[0]
+            ctx.services['subgoal_monitor'] = object()
+            return ctx
+
+        # 1) Already drawn at combat start -> no wasted mouse_left tap; later holstered still triggers draw immediately
+        self.assertFalse(weapon_draw_pending(_ctx()))
+        self.assertIs(draw_weapon(_ctx()), Status.FAILURE)
+        self.assertEqual(rig.sent, [])
+        rig.see(200, 'unknown', enemy_seen=False, weapon_drawn=False, hp=200)
+        rig.see(100, 'unknown', enemy_seen=False, weapon_drawn=False, hp=200)
+        self.assertTrue(weapon_draw_pending(_ctx()))
+        self.assertIs(draw_weapon(_ctx()), Status.SUCCESS)
+        self.assertEqual(rig.sent[-1].key, 'mouse_left')
+
+        # 2) Long standoff (>=5s since combat_start, no fire/aim_good): CombatRelocate advances toward enemy_chevron instead of opposite marker
+        rig.see(5200, 'cyan', enemy_seen=False, weapon_drawn=True, hp=200,
+                enemy_chevron=True, enemy_chevron_yaw=-18.0, marker_seen=True, marker_bearing=160.0)
+        rig.bb.set('combat_relocate', {'episode': ep_ns, 'n': 1, 'strafes': 1, 'running': False, 'last_end_ns': None})
+        c = _ctx()
+        self.assertTrue(relocate_ready(c))
+        rel = CombatRelocate()
+        rig.events.clear()
+        rel.start(c)
+        starts = [d for _, k, d in rig.events if k == 'relocate_start']
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(starts[0]['kind'], 'advance')
+        self.assertAlmostEqual(starts[0]['bearing'], -18.0, places=3)
+        rel.halt(c)
+
+        # 3) Memorized chevron world yaw persists after turning right by 50 deg (expected relative bearing -68 deg)
+        look_dx[0] = 500  # +50 deg
+        rig.see(400, 'cyan', enemy_seen=False, weapon_drawn=True, hp=200,
+                enemy_chevron=False, marker_seen=True, marker_bearing=155.0)
+        c2 = _ctx()
+        rig.events.clear()
+        rel.start(c2)
+        starts2 = [d for _, k, d in rig.events if k == 'relocate_start']
+        self.assertEqual(starts2[0]['kind'], 'advance')
+        self.assertAlmostEqual(starts2[0]['bearing'], -68.0, places=3)
+        rel.halt(c2)
+
+        # 4) _chevron_hit_ok opens during >=5s standoff in subgoal mode, while confirmed cyan inside fine align remains blocked (U5)
+        rig.bb.set('hit_ns', None)
+        rig.bb.set('combat_fire_ns', None)
+        rig.bb.set('combat_relocate', {'episode': ep_ns, 'n': 0, 'strafes': 0, 'running': False, 'last_end_ns': None})
+        rig.see(100, 'cyan', enemy_seen=False, weapon_drawn=True, hp=200,
+                enemy_chevron=True, enemy_chevron_yaw=0.2, enemy_chevron_pitch=0.1, enemy_chevron_x=0.5, enemy_chevron_y=0.5)
+        rig.see(100, 'cyan', enemy_seen=False, weapon_drawn=True, hp=200,
+                enemy_chevron=True, enemy_chevron_yaw=0.2, enemy_chevron_pitch=0.1, enemy_chevron_x=0.5, enemy_chevron_y=0.5)
+        c3 = _ctx()
+        self.assertTrue(_chevron_hit_ok(c3, None, False))
+        self.assertEqual(_chevron_block(c3), 'at_cover')
+
 
 if __name__ == '__main__':
     unittest.main()

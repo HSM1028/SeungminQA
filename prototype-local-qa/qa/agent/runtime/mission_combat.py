@@ -176,6 +176,7 @@ RECOIL_SAME_YAW_DEG = 10.0
 RECOIL_OBS_MAX_MS = 1500.0
 CHEVRON_HIT_MS = 3000                                 # 고립 갈매기표로 쏘려면 이 안에 피격(체력 감소)이 있어야 한다
 CHEVRON_STREAK = 2                                    # 고립 갈매기표가 같은 자리에서 이어져야 하는 관측 수
+CHEVRON_STANDOFF_MS = 5000.0                          # v5.46 (subgoal): 무피격 장기 교전 대치 시 추적된 갈매기표 조준 허용(U5 청록 발사 금지는 유지)
 CYAN_GRACE_MS = 2500                                  # cyan으로 끝난 뒤 이 안이면 조준선 밖 표적도 다시 겨누지 않는다(U5, _cyan_ended_recently)
 CYAN_HOLD_MS = 2000                                   # 마지막 청록 판독을 이 안에서는 모름 틱에도 청록으로 붙든다(57차 20261205-224529 243.3·243.6·244.3·150.1초 청록-모름 깜박임)
 FINE_ALIGN_DEG = 1.0                                  # 청록에서 표적이 이 안이면 엄폐물로 보고 끝낸다, 밖이면 미세 조준한다(57차 2~3도 비킨 작은 적)
@@ -1006,6 +1007,9 @@ def _chevron_hit_ok(ctx, cfg: Optional[dict], running: bool = False) -> bool:
         if _finite(fire_ns) and 0 <= (ctx.now_ns - fire_ns) / 1e6 <= CHEVRON_PROACTIVE_MS:
             return True
         if _finite(sigs.get('hit_direction_deg')) or _finite(sigs.get('threat_alert_dist')):
+            return True
+        since = bb.get('combat_since_ns') if bb is not None else None
+        if _finite(since) and (ctx.now_ns - float(since)) / 1e6 >= CHEVRON_STANDOFF_MS:
             return True
     return False
 

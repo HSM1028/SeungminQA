@@ -221,9 +221,16 @@ def weapon_draw_pending(ctx) -> bool:
     if episode is None or not _draw_combat_ok(ctx, use_sg):
         return False
     state = _state(ctx, episode)
-    if use_sg and not state.get('ever_drawn') and _has_drawn_hud(ctx):
-        state['ever_drawn'] = True
-        ctx.bb.set('combat_retreat', state)
+    if use_sg and _has_drawn_hud(ctx):
+        changed = False
+        if not state.get('ever_drawn'):
+            state['ever_drawn'] = True
+            changed = True
+        if not state.get('drawn') and trigger_block(ctx) != 'holstered':
+            state['drawn'] = True
+            changed = True
+        if changed:
+            ctx.bb.set('combat_retreat', state)
     return _draw_due(ctx, state, use_sg=use_sg)
 
 
@@ -267,6 +274,12 @@ def draw_weapon(ctx) -> Status:
     prior_draws = int(state.get('draws', 0))
     if use_sg and _has_drawn_hud(ctx):
         state['ever_drawn'] = True
+        if not state.get('drawn') and trigger_block(ctx) != 'holstered':
+            state['drawn'] = True
+            ctx.bb.set('combat_retreat', state)
+            return FAILURE
+    if use_sg and not _draw_due(ctx, state, use_sg=True):
+        return FAILURE
     state.update(drawn=True, draws=prior_draws + 1, draw_ns=ctx.now_ns)
     ctx.bb.set('combat_retreat', state)                # 보내기가 거절돼도 바로 되풀이하지 않는다
     cfg = _config(ctx)

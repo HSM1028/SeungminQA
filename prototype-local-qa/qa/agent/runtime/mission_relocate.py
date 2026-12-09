@@ -79,6 +79,11 @@ FRONT_ALERT_MAX_DEG = 45.0                            # v5.27 (subgoal): radar_t
 FRONT_ALERT_MAX_DIST = 68.0                           # v5.27 (subgoal): 정면 미니맵 경보 전진 거리 상한(px)
 THREAT_TURN_GUARD_MS = 3500.0                         # v5.29 (subgoal): hit_turn/radar_turn 직후 원거리 GPS 역회전 억제 창
 THREAT_TURN_MAX_DEV_DEG = 40.0                        # v5.29 (subgoal): 최근 위협 회전 뒤 이 각도 이상 벗어난 advance 회전은 strafe로 전환
+CHEVRON_PUSH_STALL_MS = 5000.0                        # v5.46 (subgoal): 사격·빨강 진척 없는 장기 대치 시 원거리 적 표지 전진 시작
+CHEVRON_PUSH_MAX_DEG = 55.0                           # v5.46 (subgoal): 실시간 적 표지 전진 허용 정면 각도 상한
+CHEVRON_MEM_MS = 12_000.0                             # v5.46 (subgoal): 옆걸음·회피 중 최근 적 표지 월드 방위 기억 시간
+CHEVRON_MEM_MAX_DEG = 120.0                           # v5.46 (subgoal): 기억된 적 표지 방위로 재정렬할 최대 상대 회전각
+CHEVRON_FLANK_OFFSET_DEG = 14.0                       # v5.46 (subgoal): 반복 직진 시 낮은 엄폐물을 비켜 가기 위한 소폭 측면 편차
 _OSC_BB_KEY = '_relocate_osc'
 
 
@@ -251,6 +256,81 @@ def _recent_threat_turn(ctx) -> Optional[float]:
     return best_deg
 
 
+def _last_attack_ns(ctx, episode: int) -> float:
+    """Latest fire or red/hit aim progress timestamp within the current combat episode."""
+    times = [float(episode)]
+    bb = getattr(ctx, 'bb', None)
+    if bb is not None:
+        for key in ('aim_good_ns', 'combat_fire_ns'):
+            ts = bb.get(key)
+            if _finite(ts) and float(ts) >= episode:
+                times.append(float(ts))
+    return max(times)
+
+
+def _live_cue_yaw(sigs: Mapping[str, Any]) -> Optional[float]:
+    if sigs.get('enemy_chevron') is True and _finite(sigs.get('enemy_chevron_yaw')):
+        return float(sigs['enemy_chevron_yaw'])
+    if sigs.get('enemy_cover') is True and _finite(sigs.get('enemy_cover_yaw')):
+        return float(sigs['enemy_cover_yaw'])
+    return None
+
+
+def _refresh_chevron_mem(ctx, episode: int, state: dict) -> bool:
+    """Record visible non-skull enemy cue world yaw inside combat_relocate state; drop stale entries after attack progress."""
+    changed = False
+    last_atk = _last_attack_ns(ctx, episode)
+    prev_t = state.get('chev_t_ns')
+    if _finite(prev_t) and last_atk > float(prev_t):
+        for k in ('chev_t_ns', 'chev_world_yaw', 'chev_pushes'):
+            if k in state:
+                state.pop(k, None)
+                changed = True
+        prev_t = None
+    cyaw = _live_cue_yaw(_signals(ctx))
+    if cyaw is not None:
+        byaw = _body_yaw_deg(ctx)
+        if byaw is not None:
+            wy = (float(byaw) + cyaw) % 360.0
+            if not _finite(prev_t) or (ctx.now_ns - float(prev_t)) / 1e6 >= 200.0:
+                state['chev_t_ns'] = ctx.now_ns
+                state['chev_world_yaw'] = wy
+                changed = True
+    return changed
+
+
+def _distant_chevron_push_bearing(ctx, episode: int, state: dict, side_l: Any, side_r: Any) -> Optional[float]:
+    """Return bearing to close range on a distant enemy cue during a prolonged no-hit standoff (subgoal mode)."""
+    if (ctx.now_ns - _last_attack_ns(ctx, episode)) / 1e6 < CHEVRON_PUSH_STALL_MS:
+        return None
+    if _ammo_empty(ctx) and not _melee_fallback_active(ctx):
+        return None
+    sigs = _signals(ctx)
+    if sigs.get('enemy_seen') is True or sigs.get('reticle_state') == 'red':
+        return None
+    bearing: Optional[float] = None
+    live_yaw = _live_cue_yaw(sigs)
+    if live_yaw is not None and abs(live_yaw) <= CHEVRON_PUSH_MAX_DEG:
+        bearing = live_yaw
+    else:
+        ct = state.get('chev_t_ns')
+        wy = state.get('chev_world_yaw')
+        byaw = _body_yaw_deg(ctx)
+        if (_finite(ct) and _finite(wy) and byaw is not None
+                and 0.0 <= (ctx.now_ns - float(ct)) / 1e6 <= CHEVRON_MEM_MS):
+            delta = ((float(wy) - float(byaw) + 180.0) % 360.0) - 180.0
+            if abs(delta) <= CHEVRON_MEM_MAX_DEG:
+                bearing = delta
+    if bearing is None:
+        return None
+    pushes = int(state.get('chev_pushes', 0))
+    if pushes >= 2:
+        side = _open_side(side_l, side_r)
+        sign = 1.0 if side == 'right' else (-1.0 if side == 'left' else (1.0 if pushes % 2 == 0 else -1.0))
+        bearing = max(-CHEVRON_MEM_MAX_DEG, min(CHEVRON_MEM_MAX_DEG, bearing + sign * CHEVRON_FLANK_OFFSET_DEG))
+    return float(bearing)
+
+
 def _open_side(left, right) -> Optional[str]:
     """트인 쪽 'left'|'right'. 오른쪽 - 왼쪽이 SIDE_MARGIN 이상이면 오른쪽, 반대면 왼쪽, 그 밖(신호 없음·차이 작음)은 None."""
     if left is None or right is None:
@@ -286,6 +366,8 @@ def relocate_ready(ctx) -> bool:
     if relocate is None or episode is None or not combat_on(ctx) or _hp_dead(ctx) or breaking_through(ctx):
         return False
     state = _state(ctx, episode)
+    if _subgoal_mode(ctx) and _refresh_chevron_mem(ctx, episode, state):
+        ctx.bb.set('combat_relocate', state)
     if state.get('running'):
         return True
     if scan_hold(ctx) or holds_move(ctx):                 # route 훑기 중 마지막 hit_turn 돌기 뒤 hold_ms 안(R9), 방금 웅크림(U8c)
@@ -311,6 +393,7 @@ class CombatRelocate:
         self._active = False
         self._result = FAILURE
         self._key: Optional[str] = None
+        self._chev_push = False
 
     def start(self, ctx) -> None:
         self._active = False
@@ -324,9 +407,12 @@ class CombatRelocate:
         blocked, side_l, side_r = _depth_signals(ctx)
         src = 'alt'
         use_sg = _subgoal_mode(ctx)
+        if use_sg:
+            _refresh_chevron_mem(ctx, episode, state)
         osc = _osc_state(ctx, episode)
         wall_escape_bearing: Optional[float] = None
         front_alert_deg: Optional[float] = None
+        chev_push_deg: Optional[float] = None
         wedged_3side = (
             blocked is True
             and _finite(side_l) and _finite(side_r)
@@ -372,9 +458,17 @@ class CombatRelocate:
             if fa is not None and _key(ctx, 'forward') is not None:
                 kind = 'advance'
                 front_alert_deg = fa
+        # v5.46: During prolonged no-fire/no-red standoffs against a distant non-skull cue, push toward the cue
+        # instead of turning back toward the objective marker or oscillating sideways in place.
+        if use_sg and blocked is not True and wall_escape_bearing is None and front_alert_deg is None:
+            cp = _distant_chevron_push_bearing(ctx, episode, state, side_l, side_r)
+            if cp is not None and _key(ctx, 'forward') is not None:
+                if kind == 'advance' or (kind == 'strafe' and abs(cp) <= FRONT_ALERT_MAX_DEG and int(osc.get('osc', 0)) >= 1):
+                    kind = 'advance'
+                    chev_push_deg = cp
         # v5.29: Stop hit_turn/radar_turn <-> relocate(advance) tug-of-war (12/31 in Round Q):
         # within 3.5s of snapping toward an attacker, never whip >=40 deg away toward a distant GPS route.
-        if use_sg and kind == 'advance' and wall_escape_bearing is None and front_alert_deg is None:
+        if use_sg and kind == 'advance' and wall_escape_bearing is None and front_alert_deg is None and chev_push_deg is None:
             if _recent_threat_turn(ctx) is not None:
                 sigs_t = _signals(ctx)
                 cand_t = sigs_t.get('route_bearing') if sigs_t.get('route_visible') is True else None
@@ -389,6 +483,7 @@ class CombatRelocate:
         self._last_tick_ns = ctx.now_ns
         self._started_blocked = (blocked is True)
         self._wall_escape = (wall_escape_bearing is not None)
+        self._chev_push = (chev_push_deg is not None)
         self._start_view_t = _view_t_ns(ctx)
         self._advance_ms = float(relocate['advance_ms'])
         self._budget_ms = float(relocate_ms(relocate)) - 250.0
@@ -431,7 +526,7 @@ class CombatRelocate:
             key = _key(ctx, 'forward')
             self._orig_key = key
             self._ms = relocate['advance_ms']
-            if self._wall_escape or front_alert_deg is not None:
+            if self._wall_escape or front_alert_deg is not None or chev_push_deg is not None:
                 self._in_chained_advance = True           # abort early on CHAIN_BLOCKED_STOP_MS if still blocked
         if key is None:
             return
@@ -442,6 +537,9 @@ class CombatRelocate:
             elif front_alert_deg is not None:
                 if abs(front_alert_deg) > MARKER_ALIGN_DEG:
                     self._bearing = front_alert_deg
+            elif chev_push_deg is not None:
+                if abs(chev_push_deg) > MARKER_ALIGN_DEG:
+                    self._bearing = chev_push_deg
             else:
                 signals = _signals(ctx)
                 if use_sg:
@@ -582,6 +680,10 @@ class CombatRelocate:
             state['last_end_ns'] = ctx.now_ns
             state['n'] += 1
             state['strafes'] += self._orig_kind == 'strafe'
+            if getattr(self, '_chev_push', False):
+                state['chev_pushes'] = int(state.get('chev_pushes', 0)) + 1
+            elif _last_attack_ns(ctx, self._episode) > float(state.get('chev_t_ns') or 0.0):
+                state['chev_pushes'] = 0
             osc = _osc_state(ctx, self._episode)
             if self._orig_kind == 'back':
                 osc['last_key'] = None
