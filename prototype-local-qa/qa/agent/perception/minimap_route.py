@@ -85,6 +85,9 @@ class RouteParams:
     branch_ring_px: int = 0
     """화살표 중심에서 이 반지름(ROI 픽셀)의 원과 만나는 경로 갈래를 낸다(RouteObs.branches, 겨눌 점이 같은 갈래는 하나).
     0이면 내지 않는다."""
+    route_max_radius_px: float = 0.0
+    """경로 선 두께보다 굵은 원형 퀘스트 아이콘 덩어리를 거리변환(dt > max_radius_px)으로 분리해 시드·끝점 끌림을 막는다.
+    0 이하이면 비활성."""
 
     @classmethod
     def from_spec(cls, spec: Mapping) -> "RouteParams":
@@ -103,6 +106,7 @@ class RouteParams:
             seed_slack_px=float(spec['seed_slack_px']),
             route_close_px=int(route.get('close_px') or 0),
             branch_ring_px=int(spec.get('branch_ring_px') or 0),
+            route_max_radius_px=float(route.get('max_radius_px') or 0.0),
         )
 
 
@@ -154,6 +158,18 @@ def _keep_route(mask: np.ndarray, min_extent: int, min_area: int) -> np.ndarray:
         if extent >= min_extent and stats[i, cv2.CC_STAT_AREA] >= min_area:
             keep |= lab == i
     return keep
+
+
+def _strip_thick_blobs(mask: np.ndarray, max_radius_px: float) -> np.ndarray:
+    """선로 반폭(max_radius_px)을 초과하는 둥근 아이콘 코어(dt > max_radius_px)와 그 반경을 마스크에서 덜어낸다."""
+    u8 = mask.astype(np.uint8)
+    dt = cv2.distanceTransform(u8, cv2.DIST_L2, 5)
+    core = (dt > float(max_radius_px)).astype(np.uint8)
+    if not core.any():
+        return u8
+    k = max(3, int(round(float(max_radius_px) * 2.0)) * 2 + 1)
+    dil = cv2.dilate(core, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    return np.where(dil > 0, 0, u8).astype(np.uint8)
 
 
 def _bfs(mask: np.ndarray, start: tuple[int, int]):
@@ -264,7 +280,14 @@ def detect_route(rgb: np.ndarray, roi: Sequence[float], *, params: RouteParams) 
 
     route_mask = _in_hsv(hsv, params.route_lo, params.route_hi).astype(np.uint8)
     route_mask[cut:] = 0
-    keep = _keep_route(route_mask, params.route_min_extent, params.route_min_area)
+    raw = _keep_route(route_mask, params.route_min_extent, params.route_min_area)
+    if params.route_max_radius_px > 0.0 and raw.any():
+        stripped = _strip_thick_blobs(raw, params.route_max_radius_px)
+        keep = _keep_route(stripped, max(8, params.route_min_extent // 2), max(12, params.route_min_area // 2))
+        if not keep.any():
+            keep = raw
+    else:
+        keep = raw
     if params.route_close_px > 1:
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (params.route_close_px, params.route_close_px))
         keep = cv2.morphologyEx(keep.astype(np.uint8), cv2.MORPH_CLOSE, kernel).astype(bool)

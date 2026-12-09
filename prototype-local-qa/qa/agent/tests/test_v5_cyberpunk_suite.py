@@ -5152,6 +5152,28 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
             mon.update({'belief': bel, 'obs': Observation(ti, 30 + i, 'gameplay', 0.95, sig_open), 'view': dict(view_open, t_ns=ti)}, ti, bb)
         self.assertIsNone(mon.plan)
 
+    def test_v554_minimap_max_radius_strips_thick_icon_blob(self) -> None:
+        """v5.54: route.max_radius_px strips circular quest-icon blobs attached to thin GPS ribbon without dropping thin-only masks."""
+        import cv2
+        from agent.perception.minimap_route import RouteParams, detect_route
+
+        img = np.zeros((120, 120, 3), dtype=np.uint8)
+        # Cyan-green arrow (HSV ~76, 200, 220 -> RGB approx (48, 220, 120))
+        cv2.circle(img, (60, 80), 4, (48, 220, 120), -1)
+        # Thin yellow ribbon straight up from arrow (HSV ~22, 220, 230 -> RGB approx (230, 175, 31))
+        cv2.line(img, (60, 72), (60, 42), (230, 175, 31), 3)
+        # Thick round yellow quest-icon blob attached to the right near arrow (radius 6 px > 3.1)
+        cv2.circle(img, (72, 74), 6, (230, 175, 31), -1)
+        cv2.line(img, (60, 68), (68, 72), (230, 175, 31), 2)
+        base = dict(
+            arrow_lo=(70, 130, 150), arrow_hi=(82, 255, 255), arrow_area=(10, 200),
+            route_lo=(10, 100, 150), route_hi=(30, 255, 255),
+            route_min_extent=10, route_min_area=15, bottom_band=0.0, look_px=22, seed_slack_px=12.0,
+        )
+        obs_strip = detect_route(img, (0.0, 0.0, 1.0, 1.0), params=RouteParams(**base, route_max_radius_px=3.1))
+        self.assertTrue(obs_strip.visible)
+        self.assertLess(abs(obs_strip.angle_deg), 10.0)
+
 
 if __name__ == '__main__':
     unittest.main()

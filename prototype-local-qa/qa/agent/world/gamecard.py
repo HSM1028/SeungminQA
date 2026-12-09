@@ -507,6 +507,9 @@ def _check_minimap_route(spec: Any, out: list[str], screen: Any = None, controls
     if isinstance(route, dict) and route.get('close_px') is not None:
         if not _int(route['close_px']) or not 0 <= route['close_px'] <= 31:
             out.append(f'{w}.route.close_px: 0..31 정수여야 함')
+    if isinstance(route, dict) and route.get('max_radius_px') is not None:
+        if not _num(route['max_radius_px']) or not 0 <= route['max_radius_px'] <= 30:
+            out.append(f'{w}.route.max_radius_px: 0..30 숫자여야 함')
     if spec.get('branch_ring_px') is not None:
         if not _int(spec['branch_ring_px']) or not 0 <= spec['branch_ring_px'] <= 200:
             out.append(f'{w}.branch_ring_px: 0..200 정수여야 함')

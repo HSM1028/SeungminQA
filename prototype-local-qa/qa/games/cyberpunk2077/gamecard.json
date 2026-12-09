@@ -524,7 +524,8 @@
               ],
               "min_extent_px": 14,
               "min_area_px": 20,
-              "close_px": 9
+              "close_px": 9,
+              "max_radius_px": 3.1
             },
             "bottom_band": 0.2,
             "look_px": 22,
