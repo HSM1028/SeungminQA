@@ -46,6 +46,8 @@ def plan_visual_subgoal(
     trap_reason: str = '',
     avoid_relative_deg: Sequence[int] = (),
     depth_sectors: Optional[Mapping[str, Any]] = None,
+    place_memory: Optional[Mapping[str, Any]] = None,
+    three_view_labels: Optional[Sequence[str]] = None,
 ) -> Request:
     """Build a closed-vocabulary VLM request for one concrete visual subgoal.
 
@@ -89,7 +91,18 @@ def plan_visual_subgoal(
         '"turn_search" if the current view is blocked, shows closed doors, or only shows already-failed directions. '
         'target_x is a float from 0.0 (far left) to 1.0 (far right) pointing at the chosen passage or climbable object '
         '(for turn_search, <0.5 turns left and >=0.5 turns right). '
-        f'commit_s is an integer in {COMMIT_MIN_S}..{COMMIT_MAX_S} (seconds to commit to this subgoal). '
+        + (
+            'THREE-VIEW STRIP: The image tiles 3 side-by-side snapshots of your current spot '
+            f'({", ".join(str(x) for x in list(three_view_labels)[:3])}). '
+            'target_x 0.00-0.33 aims into the LEFT panel, 0.33-0.67 into the CENTER panel, and 0.67-1.00 into the RIGHT panel — '
+            'pick the best open passage or climbable ledge across ALL 3 panels. '
+            if three_view_labels else ''
+        )
+        + (
+            'Use place_memory (visits, failed_here relative degrees/reasons, untried_deg) to avoid repeating blocked exits at revisited locations. '
+            if isinstance(place_memory, Mapping) and place_memory else ''
+        )
+        + f'commit_s is an integer in {COMMIT_MIN_S}..{COMMIT_MAX_S} (seconds to commit to this subgoal). '
         f'climb_taps is an integer in {CLIMB_TAPS_MIN}..{CLIMB_TAPS_MAX} (use 2 for parkour_climb, 0 for normal walking). '
         'crouch is true only for crouch_through, otherwise false. '
         f'reason is one short plain phrase (at most {REASON_MAX_LEN} chars). '
@@ -137,7 +150,7 @@ def plan_visual_subgoal(
             elif _is_finite_number(val):
                 sectors_summary[key] = round(float(val), 2)
 
-    ctx_payload = {
+    ctx_payload: dict[str, Any] = {
         'objective': str(objective or '')[:120],
         'dist_m': int(dist_m) if _is_plain_int(dist_m) else None,
         'overhead_goal': bool(overhead_goal),
@@ -147,5 +160,7 @@ def plan_visual_subgoal(
         'avoid_relative_deg': clean_avoid,
         'depth': sectors_summary,
     }
+    if isinstance(place_memory, Mapping) and place_memory:
+        ctx_payload['place_memory'] = dict(place_memory)
     user = 'Navigation context: ' + json.dumps(ctx_payload, ensure_ascii=False)[:CONTEXT_MAX]
     return system, user, schema, validate

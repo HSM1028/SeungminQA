@@ -40,7 +40,10 @@ from agent.world.subgoal_memory import (
     DEFAULT_HFOV_DEG,
     RESET_CLASSES,
     DepthSectors,
+    EgoCeilingRing,
     FailedHeadingMemory,
+    PanoramicPlaceMemory,
+    PanoramaViewBuffer,
     SubgoalConfig,
     SubgoalPlan,
     TrapDetector,
@@ -48,6 +51,8 @@ from agent.world.subgoal_memory import (
     depth_open_sectors,
     descriptor_distance,
     fast_scene_descriptor,
+    map_three_view_target_yaw,
+    stitch_three_view,
     thumb_diff,
     wrap_deg,
 )
@@ -378,6 +383,15 @@ class SubgoalMonitor:
             sector_deg=self.cfg.sector_deg,
             ttl_ms=self.cfg.blacklist_ttl_ms,
         )
+        # Track 2 (v5.40): 0-VRAM yaw-pooled episodic place memory, 3-view panorama buffer, and ceiling ring
+        self._topo_mem_on = os.environ.get('QA_SUBGOAL_TOPO_MEM', '1').strip() != '0'
+        self._pano3_on = os.environ.get('QA_SUBGOAL_PANO3', '1').strip() != '0'
+        self._ceil_ring_on = os.environ.get('QA_SUBGOAL_CEIL_RING', '1').strip() != '0'
+        self.place_mem = PanoramicPlaceMemory(sector_deg=self.cfg.sector_deg)
+        self.pano_buf = PanoramaViewBuffer()
+        self.ceil_ring = EgoCeilingRing(sector_deg=self.cfg.sector_deg)
+        self._pending_req_pano_yaws: Optional[tuple[float, float, float]] = None
+        self.vlm_three_view_requests = 0
         self.plan: Optional[SubgoalPlan] = None
         self._next_id = 1
         self._plan_start_desc = None
@@ -476,6 +490,7 @@ class SubgoalMonitor:
         self._pending_req_side = None
         self._pending_req_depth = None
         self._pending_req_hazard_front = False
+        self._pending_req_pano_yaws = None
         self._pending_req_had_plan = False
         self._pending_req_was_trapped = False
         self._turn_search_streak = 0
@@ -492,6 +507,9 @@ class SubgoalMonitor:
         self.elevation_up = False
         self.trap.reset()
         self.memory.clear()
+        self.place_mem.clear()
+        self.pano_buf.clear()
+        self.ceil_ring.clear()
 
     def note_vault(self, now_ns: int) -> None:
         """Record a vault/mantle jump so elevated climb pacing and lateral probing stay active."""
@@ -696,13 +714,40 @@ class SubgoalMonitor:
             self._elev_up_until_ns = 0
             self.elevation_up = False
             self.memory.clear()
+            self.place_mem.clear()
+            self.pano_buf.clear()
+            self.ceil_ring.clear()
             self.trap.clear_trap()
             self._turn_search_streak = 0
             self._recent_blocked_streak = 0
             self._last_progress_ns = now_ns
             self._emit(SRC, 'mission_phase', {'objective_id': obj_id, 'reason': 'objective_changed'})
 
-        # 0. Update multi-frame UI elevation up-chevron (^) detector
+        # 0. Update 0-VRAM spatial memory sidecars (yaw-pooled place graph, 3-view buffer, ceiling ring)
+        if self._topo_mem_on:
+            vis_snap = snap.get('vision')
+            vis_cls = getattr(vis_snap, 'cls_vec', None) if vis_snap is not None else None
+            if vis_cls is not None:
+                sm_val = signals.get('self_motion')
+                in_place = bool(
+                    (self.plan is not None and self.plan.goal_kind == 'turn_search')
+                    or (_is_finite(sm_val) and float(sm_val) < 0.015)
+                )
+                prev_nid = self.place_mem.current_id
+                cur_nid, reentered = self.place_mem.observe(vis_cls, current_yaw, now_ns, in_place=in_place)
+                if prev_nid is not None and cur_nid != prev_nid:
+                    self.ceil_ring.clear()
+                    if reentered:
+                        for fyaw in self.place_mem.failed_sector_yaws_here(now_ns):
+                            self.memory.mark_failed(fyaw, now_ns)
+        if self._pano3_on:
+            pano_img = _latest_image(snap, self._frame_source)
+            if pano_img is not None:
+                self.pano_buf.record(pano_img, current_yaw, now_ns, self.place_mem.current_id)
+        if self._ceil_ring_on and depth is not None:
+            self.ceil_ring.record(current_yaw, depth.ceiling_close, now_ns)
+
+        # 0b. Update multi-frame UI elevation up-chevron (^) detector
         elev_up = self._update_chevron(snap, now_ns, signals)
 
         # 1. Update deterministic trap detector BEFORE polling VLM so orphaned replies drop when untrapped (v5.31 N5)
@@ -831,6 +876,8 @@ class SubgoalMonitor:
         was_climb = self.plan.goal_kind == 'parkour_climb'
         was_yaw = self.plan.target_world_yaw
         self.memory.mark_failed(was_yaw, now_ns)
+        if self._topo_mem_on:
+            self.place_mem.record_failed_exit(was_yaw, 'blocked_climb' if was_climb else 'blocked', now_ns)
         self.plans_blocked += 1
         self._recent_blocked_streak += 1
         self._finish_plan('blocked', now_ns)
@@ -1082,6 +1129,8 @@ class SubgoalMonitor:
             )
             if obj_behind:
                 self.memory.mark_failed(plan.target_world_yaw, now_ns)
+                if self._topo_mem_on:
+                    self.place_mem.record_failed_exit(plan.target_world_yaw, 'overshot', now_ns)
                 self.plans_diverged += 1
                 self._finish_plan('overshot_away', now_ns)
                 self._last_vlm_req_ns = None
@@ -1103,6 +1152,8 @@ class SubgoalMonitor:
                 self.memory.mark_failed(plan.target_world_yaw, now_ns)
                 self.memory.mark_failed((plan.target_world_yaw - DIVERGE_BLOCK_SPREAD_DEG) % 360.0, now_ns)
                 self.memory.mark_failed((plan.target_world_yaw + DIVERGE_BLOCK_SPREAD_DEG) % 360.0, now_ns)
+                if self._topo_mem_on:
+                    self.place_mem.record_failed_exit(plan.target_world_yaw, 'diverged', now_ns)
                 self.plans_diverged += 1
                 self._finish_plan('diverged', now_ns)
                 return
@@ -1578,29 +1629,62 @@ class SubgoalMonitor:
         img = _latest_image(snap, self._frame_source)
         if img is None:
             return
-        # E1d: run enhance_low_light lazily on the real Advisor worker thread (off the BT tick thread)
-        vlm_img = (lambda im=img: enhance_low_light(im)) if type(self._advisor).__name__ == 'Advisor' else enhance_low_light(img)
+        # E1d + E2b: lazily build either 3-view stitched panorama (when side views exist while scanning/trapped/revisiting)
+        # or single low-light-enhanced frame on the real Advisor worker thread (off the BT tick thread).
+        want_pano3 = self._pano3_on and (
+            (self.plan is not None and self.plan.goal_kind == 'turn_search')
+            or bool(self._last_trapped)
+            or self.place_mem.current_visits() >= 2
+        )
+        sides = self.pano_buf.select_side_views(current_yaw, now_ns, self.place_mem.current_id) if want_pano3 else None
+        is_real_advisor = type(self._advisor).__name__ == 'Advisor'
+        pano_labels: Optional[tuple[str, str, str]] = None
+        pano_yaws: Optional[tuple[float, float, float]] = None
+        if sides is not None:
+            lt, lrel, lyaw, rt, rrel, ryaw = sides
+            pano_labels = (f'LEFT ({int(round(lrel)):+d}deg)', 'CENTER (0deg)', f'RIGHT ({int(round(rrel)):+d}deg)')
+            pano_yaws = (lyaw, current_yaw, ryaw)
+            if is_real_advisor:
+                vlm_img: Any = (
+                    lambda l_im=lt, c_im=img, r_im=rt, lbl=pano_labels: stitch_three_view(
+                        l_im, c_im, r_im, lbl, enhance_fn=enhance_low_light,
+                    )
+                )
+            else:
+                vlm_img = stitch_three_view(lt, img, rt, pano_labels, enhance_fn=enhance_low_light)
+            self.vlm_three_view_requests += 1
+        else:
+            vlm_img = (lambda im=img: enhance_low_light(im)) if is_real_advisor else enhance_low_light(img)
         obj = snap.get('objective')
         obj_text = str(obj.get('text') or '') if isinstance(obj, Mapping) else ''
         if not obj_text:
             text_map = snap.get('text')
             if isinstance(text_map, Mapping):
                 obj_text = str(text_map.get('quest') or '')
-        avoid_rel = self.memory.avoid_relative_degrees(current_yaw, now_ns)
+        avoid_rel = list(self.memory.avoid_relative_degrees(current_yaw, now_ns))
+        place_summary: Optional[dict[str, Any]] = None
+        if self._topo_mem_on:
+            for pdeg in self.place_mem.failed_relative_degrees(current_yaw, now_ns):
+                if all(abs(wrap_deg(float(pdeg) - float(a))) >= 22.0 for a in avoid_rel):
+                    avoid_rel.append(pdeg)
+            avoid_rel.sort()
+            place_summary = self.place_mem.context_summary(current_yaw, now_ns)
         aff_v = self._fresh_affordance(snap, now_ns)
         aff_v_hz = bool(aff_v is not None and getattr(aff_v, 'hazard_front', False) is True)
+        mem_ceil_v = self.ceil_ring.remembered(current_yaw, now_ns) if self._ceil_ring_on else 0.0
         depth_dict = None
         if depth is not None:
+            eff_ceil_v = max(depth.ceiling_close, 0.85 * mem_ceil_v)
             depth_dict = {
                 'left_open': depth.left_open,
                 'center_open': depth.center_open,
                 'right_open': depth.right_open,
                 'front_blocked': depth.front_blocked,
                 'upper_climbable': depth.upper_climbable,
-                'ceiling_close': depth.ceiling_close,
-                'low_headroom': bool(depth.ceiling_close >= LOW_HEADROOM_SEVERE_THRESH or aff_v_hz),
+                'ceiling_close': eff_ceil_v,
+                'low_headroom': bool(eff_ceil_v >= LOW_HEADROOM_SEVERE_THRESH or aff_v_hz),
             }
-        elif aff_v_hz:
+        elif aff_v_hz or 0.85 * mem_ceil_v >= LOW_HEADROOM_SEVERE_THRESH:
             depth_dict = {'low_headroom': True}
         obs = snap.get('obs') if isinstance(snap, Mapping) else None
         sigs = getattr(obs, 'signals', None) if obs is not None else None
@@ -1615,6 +1699,8 @@ class SubgoalMonitor:
             trap_reason=reason_tag,
             avoid_relative_deg=avoid_rel,
             depth_sectors=depth_dict,
+            place_memory=place_summary,
+            three_view_labels=pano_labels,
         )
         belief = snap.get('belief')
         b_ver = int(getattr(belief, 'version', 0) or 0)
@@ -1630,6 +1716,7 @@ class SubgoalMonitor:
         self._pending_req_side = obj_side
         self._pending_req_depth = depth
         self._pending_req_hazard_front = aff_v_hz
+        self._pending_req_pano_yaws = pano_yaws
         self._pending_req_had_plan = self.plan is not None
         self._pending_req_was_trapped = bool(self._last_trapped)
         self._last_vlm_req_ns = now_ns
@@ -1664,6 +1751,8 @@ class SubgoalMonitor:
                 continue
             if self._pending_ticket is not None and res.ticket != self._pending_ticket:
                 continue
+            req_pano_yaws = self._pending_req_pano_yaws
+            self._pending_req_pano_yaws = None
             if not res.ok or not isinstance(res.data, Mapping):
                 self.vlm_rejected += 1
                 continue
@@ -1826,8 +1915,13 @@ class SubgoalMonitor:
                     commit_s = min(commit_s, self.cfg.turn_search_commit_s)
                     source = 'vlm'
             else:
-                rel_deg = (target_x - 0.5) * self._pending_req_hfov
-                target_yaw = (self._pending_req_yaw + rel_deg) % 360.0
+                if req_pano_yaws is not None:
+                    target_yaw = map_three_view_target_yaw(target_x, req_pano_yaws, self._pending_req_hfov)
+                    in_center_panel = (1.0 / 3.0) <= float(target_x) <= (2.0 / 3.0)
+                else:
+                    rel_deg = (target_x - 0.5) * self._pending_req_hfov
+                    target_yaw = (self._pending_req_yaw + rel_deg) % 360.0
+                    in_center_panel = True
                 source = 'vlm'
                 same_as_failed = (
                     just_failed_yaw is not None and angle_diff_deg(target_yaw, just_failed_yaw) < 30.0
@@ -1862,7 +1956,8 @@ class SubgoalMonitor:
                             source = 'vlm_shifted'
                             break
                 if (
-                    goal_kind == 'walk_through_exit'
+                    in_center_panel
+                    and goal_kind == 'walk_through_exit'
                     and req_overhead
                     and (self._pending_req_dist_m is None or self._pending_req_dist_m <= 25)
                 ):
@@ -1936,7 +2031,11 @@ class SubgoalMonitor:
                             or self._pending_req_hazard_front
                         )
                     )
-                    if live_severe_lh or req_severe_lh:
+                    mem_severe_lh = bool(
+                        self._ceil_ring_on
+                        and 0.85 * self.ceil_ring.remembered(target_yaw, now_ns) >= LOW_HEADROOM_SEVERE_THRESH
+                    )
+                    if live_severe_lh or req_severe_lh or mem_severe_lh:
                         climb_taps = 0
                         crouch = False
                         commit_s = min(commit_s, self.cfg.turn_search_commit_s)
@@ -1947,6 +2046,8 @@ class SubgoalMonitor:
                             reason = 'low_headroom_no_climb'
                         else:
                             self.memory.mark_failed(target_yaw, now_ns)
+                            if self._topo_mem_on:
+                                self.place_mem.record_failed_exit(target_yaw, 'low_headroom', now_ns)
                             if self._turn_search_streak >= TURN_SEARCH_MAX_STREAK:
                                 re_yaw: Optional[float] = None
                                 if depth is not None and depth.best_open >= 0.45:

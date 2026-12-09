@@ -4446,6 +4446,129 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_v540_track2_spatial_memory_and_pano3(self) -> None:
+        """v5.40 (E2a/E2b/E2c-1): yaw-pooled panoramic place graph, 3-view stitched mapping, ceiling ring, topo cls_vec fallback."""
+        from types import SimpleNamespace
+        import numpy as np
+        from agent.contracts import Observation
+        from agent.runtime.subgoal_leaves import SubgoalMonitor
+        from agent.runtime.topo_leaves import _extract_embedding
+        from agent.tests.test_v4_subgoal import FakeAdvisor, FakeClock
+        from agent.world.subgoal_memory import (
+            EgoCeilingRing,
+            PanoramicPlaceMemory,
+            PanoramaViewBuffer,
+            map_three_view_target_yaw,
+            stitch_three_view,
+        )
+
+        # 1) PanoramicPlaceMemory: zero split during in-place 360 scan, distinct node after 3 confirmed moving obs,
+        #    re-entry after cooldown bumps visits and retains per-node failed exit across blacklist resets.
+        pm = PanoramicPlaceMemory(confirm_steps=3, min_step_ms=300.0, revisit_cooldown_ms=5_000.0)
+        rng = np.random.RandomState(7)
+        vecs_a = [rng.randn(16).astype(np.float32) for _ in range(8)]
+        vec_b = np.zeros(16, dtype=np.float32)
+        vec_b[0] = 1.0
+        for v in vecs_a:
+            v[0] = 0.0  # orthogonal to room B
+        t = 0
+        for i in range(8):
+            nid, re = pm.observe(vecs_a[i], i * 45.0, t, in_place=(i > 0))
+            self.assertEqual(nid, 0)
+            self.assertFalse(re)
+            t += 400_000_000
+        self.assertEqual(pm.node_count, 1)
+        pm.record_failed_exit(90.0, 'blocked', t)
+        self.assertEqual(pm.failed_sector_yaws_here(t), [90.0])
+
+        # Move to room B (needs 3 confirmed moving observations)
+        for step_i in range(2):
+            nid, _ = pm.observe(vec_b, 180.0, t, in_place=False)
+            self.assertEqual(nid, 0)
+            t += 400_000_000
+        nid, re = pm.observe(vec_b, 180.0, t, in_place=False)
+        self.assertEqual(nid, 1)
+        self.assertFalse(re)
+        self.assertEqual(pm.failed_sector_yaws_here(t), [])
+
+        # Return to room A after cooldown -> visits=2 and failed sector 90.0 preserved
+        t += 6_000_000_000
+        for _ in range(3):
+            nid, re = pm.observe(vecs_a[2], 90.0, t, in_place=False)
+            t += 400_000_000
+        self.assertEqual(nid, 0)
+        self.assertTrue(re)
+        self.assertEqual(pm.current_visits(), 2)
+        self.assertEqual(pm.failed_sector_yaws_here(t), [90.0])
+        summ = pm.context_summary(90.0, t)
+        self.assertEqual(summ['place_id'], 0)
+        self.assertEqual(summ['visits'], 2)
+        self.assertEqual(summ['failed_here'][0]['deg'], 0)
+
+        # 2) PanoramaViewBuffer + stitch_three_view + exact projective yaw wraparound
+        pb = PanoramaViewBuffer(panel_size=(80, 45), max_age_ms=10_000.0, min_record_ms=100.0)
+        f_l = np.full((90, 160, 3), 50, dtype=np.uint8)
+        f_c = np.full((90, 160, 3), 120, dtype=np.uint8)
+        f_r = np.full((90, 160, 3), 200, dtype=np.uint8)
+        pb.record(f_l, 300.0, 1_000_000_000, node_id=0)
+        self.assertIsNone(pb.select_side_views(0.0, 1_500_000_000, node_id=0))
+        pb.record(f_r, 60.0, 1_200_000_000, node_id=0)
+        sides = pb.select_side_views(0.0, 1_500_000_000, node_id=0)
+        self.assertIsNotNone(sides)
+        lt, lrel, lyaw, rt, rrel, ryaw = sides
+        self.assertAlmostEqual(lrel, -60.0, places=3)
+        self.assertAlmostEqual(rrel, 60.0, places=3)
+        strip = stitch_three_view(lt, f_c, rt, ('L', 'C', 'R'), panel_size=(320, 180), banner_h=24)
+        self.assertEqual(strip.shape, (204, 960, 3))
+        self.assertAlmostEqual(map_three_view_target_yaw(1.0 / 6.0, (lyaw, 0.0, ryaw), 80.0), 300.0, places=3)
+        self.assertAlmostEqual(map_three_view_target_yaw(0.5, (lyaw, 0.0, ryaw), 80.0), 0.0, places=3)
+        self.assertAlmostEqual(map_three_view_target_yaw(5.0 / 6.0, (lyaw, 0.0, ryaw), 80.0), 60.0, places=3)
+
+        # 3) EgoCeilingRing retains decayed peak and expires after max_age_ms
+        cr = EgoCeilingRing(max_age_ms=4_000.0, decay_tau_s=3.5)
+        cr.record(10.0, 2.0, 1_000_000_000)
+        cr.record(10.0, 0.4, 1_500_000_000)
+        self.assertGreater(cr.remembered(10.0, 2_000_000_000), 1.4)
+        self.assertEqual(cr.remembered(10.0, 6_000_000_000), 0.0)
+
+        # 4) topo_leaves._extract_embedding falls back to snap['vision'].cls_vec
+        v_emb = np.arange(8, dtype=np.float32) + 1.0
+        got_emb = _extract_embedding({'vision': SimpleNamespace(cls_vec=v_emb)})
+        self.assertIsNotNone(got_emb)
+        self.assertEqual(got_emb.shape, (8,))
+
+        # 5) SubgoalMonitor sends 3-view composite + place_memory and maps LEFT panel target_x accurately
+        class _Card:
+            raw = {'controls': {'look': {'units_per_degree': 10.0}}}
+            def control(self, name):
+                return self.raw['controls'].get(name)
+            def budget_ms(self, _):
+                return 60_000
+        adv = FakeAdvisor()
+        clk = FakeClock()
+        mon = SubgoalMonitor(_Card(), lambda s, k, d: None, advisor=adv, frame_source=SimpleNamespace(latest=lambda: f_c))
+        mon.place_mem.observe(vecs_a[0], 0.0, clk())
+        mon.place_mem.record_failed_exit(0.0, 'blocked', clk())
+        mon.pano_buf.record(f_l, 300.0, clk(), node_id=0)
+        mon.pano_buf.record(f_r, 60.0, clk(), node_id=0)
+        mon._last_trapped = True
+        bel = SimpleNamespace(state='gameplay', state_class='gameplay', confidence=0.99, version=1)
+        obs = Observation(clk(), 1, 'gameplay', 0.99, {'marker_edge': 'none'})
+        snap = {'belief': bel, 'obs': obs, 'frame': f_c}
+        mon._maybe_request_vlm(
+            snap=snap, now_ns=clk(), current_yaw=0.0, depth=None,
+            stable_m=20, marker_y=0.4, overhead_mode=False, trap_reason='blocked',
+        )
+        self.assertEqual(mon.vlm_three_view_requests, 1)
+        self.assertIn('place_memory', adv.requests[-1]['text'])
+        self.assertIn('THREE-VIEW STRIP', adv.requests[-1]['system'])
+        self.assertEqual(adv.requests[-1]['image'].shape, (204, 960, 3))
+        adv.push_result({'goal_kind': 'walk_through_exit', 'target_x': 1.0 / 6.0, 'commit_s': 8,
+                         'climb_taps': 0, 'crouch': False, 'reason': 'open left corridor'}, ticket=mon._pending_ticket)
+        mon._poll_vlm(snap, clk(), 0.0, None, is_trapped=True)
+        self.assertIsNotNone(mon.plan)
+        self.assertAlmostEqual(mon.plan.target_world_yaw, 300.0, delta=0.5)
+
 
 if __name__ == '__main__':
     unittest.main()

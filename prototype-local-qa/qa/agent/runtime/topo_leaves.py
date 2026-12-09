@@ -81,6 +81,13 @@ def _extract_embedding(
     elif isinstance(pv, np.ndarray) and pv.size > 0 and np.isfinite(pv).all():
         return pv.astype(np.float32, copy=False).reshape(-1)
 
+    vis = snap.get('vision')
+    vis_cls = getattr(vis, 'cls_vec', None) if vis is not None else None
+    if vis_cls is not None:
+        arr = np.asarray(vis_cls, dtype=np.float32).reshape(-1)
+        if arr.size > 0 and np.isfinite(arr).all():
+            return arr
+
     obs = snap.get('obs')
     signals = getattr(obs, 'signals', None)
     if isinstance(signals, Mapping):

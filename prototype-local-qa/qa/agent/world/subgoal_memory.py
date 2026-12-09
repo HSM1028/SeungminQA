@@ -721,3 +721,443 @@ class TrapDetector:
                 self._last_bumps = b_val
         while self._bump_times and (now_ns - self._bump_times[0]) / 1e6 > self.cfg.bump_window_ms:
             self._bump_times.popleft()
+
+
+# ---------------------------------------------------------------- E2a: Yaw-pooled panoramic place memory (0 VRAM)
+
+def _unit_vec(vec: Any) -> Optional[np.ndarray]:
+    arr = np.asarray(vec, dtype=np.float32).reshape(-1)
+    if arr.size == 0 or not np.isfinite(arr).all():
+        return None
+    norm = float(np.linalg.norm(arr))
+    if norm <= 1e-8:
+        return None
+    return (arr / norm).astype(np.float32, copy=False)
+
+
+class _PlaceNode:
+    __slots__ = ('node_id', 'sector_vecs', 'pano_vec', 'visits', 'last_seen_ns', 'exits', 'recent_failures')
+
+    def __init__(self, node_id: int, sector: int, vec: np.ndarray, now_ns: int) -> None:
+        self.node_id = node_id
+        self.sector_vecs: dict[int, np.ndarray] = {sector: vec.copy()}
+        self.pano_vec: np.ndarray = vec.copy()
+        self.visits: int = 1
+        self.last_seen_ns: int = now_ns
+        self.exits: dict[int, dict[str, Any]] = {}
+        self.recent_failures: deque[tuple[int, str]] = deque(maxlen=3)
+
+    def update_sector(self, sector: int, vec: np.ndarray, now_ns: int, alpha: float = 0.25) -> None:
+        prev = self.sector_vecs.get(sector)
+        if prev is None:
+            self.sector_vecs[sector] = vec.copy()
+        else:
+            blended = (1.0 - alpha) * prev + alpha * vec
+            u = _unit_vec(blended)
+            self.sector_vecs[sector] = u if u is not None else vec.copy()
+        mean_v = np.mean(np.stack(list(self.sector_vecs.values()), axis=0), axis=0)
+        u_p = _unit_vec(mean_v)
+        if u_p is not None:
+            self.pano_vec = u_p
+        self.last_seen_ns = now_ns
+
+    def similarity(self, sector: int, vec: np.ndarray) -> float:
+        sv = self.sector_vecs.get(sector)
+        sim_sec = float(np.dot(sv, vec)) if sv is not None else -1.0
+        sim_best = max(float(np.dot(v, vec)) for v in self.sector_vecs.values())
+        sim_pano = float(np.dot(self.pano_vec, vec))
+        return max(sim_sec, 0.92 * sim_best, 0.95 * sim_pano)
+
+
+class PanoramicPlaceMemory:
+    """Yaw-pooled episodic place graph built over existing unit-norm visual embeddings (CPU, 0 VRAM).
+
+    Groups multiple viewing headings at the same spot into one node so in-place 360-degree scanning
+    does not split a room into separate nodes, and retains per-(node, sector) failed exits across
+    temporary heading-blacklist resets.
+    """
+
+    def __init__(
+        self,
+        *,
+        sector_deg: float = 45.0,
+        max_nodes: int = 128,
+        stay_thresh: float = 0.72,
+        reenter_thresh: float = 0.80,
+        confirm_steps: int = 3,
+        min_step_ms: float = 350.0,
+        exit_ttl_ms: float = 600_000.0,
+        revisit_cooldown_ms: float = 8_000.0,
+    ) -> None:
+        self.sector_deg = max(15.0, min(90.0, float(sector_deg)))
+        self.num_sectors = max(4, int(round(360.0 / self.sector_deg)))
+        self.max_nodes = max(4, int(max_nodes))
+        self.stay_thresh = float(stay_thresh)
+        self.reenter_thresh = float(reenter_thresh)
+        self.confirm_steps = max(1, int(confirm_steps))
+        self.min_step_ns = int(max(0.0, float(min_step_ms)) * 1e6)
+        self.exit_ttl_ns = int(max(1_000.0, float(exit_ttl_ms)) * 1e6)
+        self.revisit_cooldown_ns = int(max(0.0, float(revisit_cooldown_ms)) * 1e6)
+        self._nodes: dict[int, _PlaceNode] = {}
+        self._dim: Optional[int] = None
+        self._next_id: int = 0
+        self._current_id: Optional[int] = None
+        self._last_obs_ns: Optional[int] = None
+        self._cand_target: Any = None  # int node_id or 'new'
+        self._cand_streak: int = 0
+        self.reentries: int = 0
+
+    @property
+    def current_id(self) -> Optional[int]:
+        return self._current_id
+
+    @property
+    def node_count(self) -> int:
+        return len(self._nodes)
+
+    def current_visits(self) -> int:
+        node = self._nodes.get(self._current_id) if self._current_id is not None else None
+        return node.visits if node is not None else 0
+
+    def sector_of(self, world_yaw_deg: float) -> int:
+        yaw = float(world_yaw_deg) % 360.0
+        return int(((yaw + self.sector_deg * 0.5) % 360.0) // self.sector_deg) % self.num_sectors
+
+    def sector_center(self, sector_idx: int) -> float:
+        return (float(sector_idx % self.num_sectors) * self.sector_deg) % 360.0
+
+    def clear(self) -> None:
+        self._nodes.clear()
+        self._dim = None
+        self._next_id = 0
+        self._current_id = None
+        self._last_obs_ns = None
+        self._cand_target = None
+        self._cand_streak = 0
+        self.reentries = 0
+
+    def _prune_exits(self, node: _PlaceNode, now_ns: int) -> None:
+        stale = [s for s, meta in node.exits.items() if now_ns - int(meta.get('t_ns', 0)) >= self.exit_ttl_ns]
+        for s in stale:
+            node.exits.pop(s, None)
+
+    def _evict_if_full(self) -> None:
+        while len(self._nodes) >= self.max_nodes:
+            cands = [n for nid, n in self._nodes.items() if nid != self._current_id]
+            if not cands:
+                break
+            oldest = min(cands, key=lambda n: n.last_seen_ns)
+            self._nodes.pop(oldest.node_id, None)
+
+    def observe(
+        self,
+        cls_vec: Any,
+        world_yaw_deg: float,
+        now_ns: int,
+        *,
+        in_place: bool = False,
+    ) -> tuple[Optional[int], bool]:
+        """Update current place estimate. Returns ``(current_node_id, reentered_existing)``."""
+        vec = _unit_vec(cls_vec)
+        if vec is None:
+            return self._current_id, False
+        if self._dim is not None and vec.size != self._dim:
+            return self._current_id, False
+        if (
+            self._current_id is not None
+            and self._last_obs_ns is not None
+            and 0 <= now_ns - self._last_obs_ns < self.min_step_ns
+        ):
+            return self._current_id, False
+        self._last_obs_ns = now_ns
+        sec = self.sector_of(world_yaw_deg)
+
+        if self._current_id is None:
+            self._dim = int(vec.size)
+            nid = self._next_id
+            self._next_id += 1
+            self._nodes[nid] = _PlaceNode(nid, sec, vec, now_ns)
+            self._current_id = nid
+            return nid, False
+
+        cur = self._nodes[self._current_id]
+        if in_place:
+            cur.update_sector(sec, vec, now_ns)
+            self._cand_target = None
+            self._cand_streak = 0
+            return cur.node_id, False
+
+        cur_sim = cur.similarity(sec, vec)
+        if cur_sim >= self.stay_thresh:
+            cur.update_sector(sec, vec, now_ns)
+            self._cand_target = None
+            self._cand_streak = 0
+            return cur.node_id, False
+
+        best_id: Optional[int] = None
+        best_sim = -1.0
+        for nid, node in self._nodes.items():
+            if nid == cur.node_id:
+                continue
+            s = node.similarity(sec, vec)
+            if s > best_sim:
+                best_sim = s
+                best_id = nid
+
+        cand: Any = best_id if (best_id is not None and best_sim >= self.reenter_thresh) else 'new'
+        if cand == self._cand_target:
+            self._cand_streak += 1
+        else:
+            self._cand_target = cand
+            self._cand_streak = 1
+
+        if self._cand_streak < self.confirm_steps:
+            return cur.node_id, False
+
+        self._cand_target = None
+        self._cand_streak = 0
+        if cand == 'new':
+            self._evict_if_full()
+            nid = self._next_id
+            self._next_id += 1
+            self._nodes[nid] = _PlaceNode(nid, sec, vec, now_ns)
+            cur.exits[sec] = {'status': 'led_to', 'target': nid, 'reason': 'moved', 'count': 1, 't_ns': now_ns}
+            self._current_id = nid
+            return nid, False
+
+        target = self._nodes[int(cand)]
+        cur.exits[sec] = {'status': 'led_to', 'target': target.node_id, 'reason': 'moved', 'count': 1, 't_ns': now_ns}
+        reentered = (now_ns - target.last_seen_ns) >= self.revisit_cooldown_ns
+        if reentered:
+            target.visits += 1
+            self.reentries += 1
+        target.update_sector(sec, vec, now_ns)
+        self._current_id = target.node_id
+        return target.node_id, True
+
+    def record_failed_exit(self, world_yaw_deg: float, reason: str, now_ns: int) -> None:
+        if self._current_id is None:
+            return
+        node = self._nodes.get(self._current_id)
+        if node is None:
+            return
+        self._prune_exits(node, now_ns)
+        sec = self.sector_of(world_yaw_deg)
+        prev = node.exits.get(sec)
+        cnt = int(prev.get('count', 0)) + 1 if (isinstance(prev, dict) and prev.get('status') == 'failed') else 1
+        short_reason = str(reason or 'blocked')[:24]
+        node.exits[sec] = {'status': 'failed', 'reason': short_reason, 'count': cnt, 't_ns': now_ns}
+        node.recent_failures.append((sec, short_reason))
+
+    def failed_sector_yaws_here(self, now_ns: int) -> list[float]:
+        """Return world-yaw centers of active failed exits at current node (newest first, capped < num_sectors)."""
+        if self._current_id is None:
+            return []
+        node = self._nodes.get(self._current_id)
+        if node is None:
+            return []
+        self._prune_exits(node, now_ns)
+        failed = [(s, int(m.get('t_ns', 0))) for s, m in node.exits.items() if m.get('status') == 'failed']
+        failed.sort(key=lambda kv: kv[1], reverse=True)
+        return [self.sector_center(s) for s, _ in failed[: max(1, self.num_sectors - 1)]]
+
+    def failed_relative_degrees(self, current_yaw_deg: float, now_ns: int) -> list[int]:
+        if self._current_id is None:
+            return []
+        node = self._nodes.get(self._current_id)
+        if node is None:
+            return []
+        self._prune_exits(node, now_ns)
+        return sorted(
+            int(round(wrap_deg(self.sector_center(s) - current_yaw_deg)))
+            for s, m in node.exits.items()
+            if m.get('status') == 'failed'
+        )
+
+    def context_summary(self, current_yaw_deg: float, now_ns: int) -> Optional[dict[str, Any]]:
+        if self._current_id is None:
+            return None
+        node = self._nodes.get(self._current_id)
+        if node is None:
+            return None
+        self._prune_exits(node, now_ns)
+        failed_here = []
+        for s, m in sorted(node.exits.items()):
+            if m.get('status') == 'failed':
+                failed_here.append({
+                    'deg': int(round(wrap_deg(self.sector_center(s) - current_yaw_deg))),
+                    'why': str(m.get('reason', 'blocked'))[:18],
+                    'n': int(m.get('count', 1)),
+                })
+        untried = sorted(
+            int(round(wrap_deg(self.sector_center(s) - current_yaw_deg)))
+            for s in range(self.num_sectors)
+            if s not in node.exits
+        )
+        return {
+            'place_id': node.node_id,
+            'visits': node.visits,
+            'places_seen': len(self._nodes),
+            'failed_here': failed_here[:6],
+            'untried_deg': untried[:6],
+        }
+
+
+# ---------------------------------------------------------------- E2b: 3-view stitched panorama buffer (0 VRAM)
+
+def map_three_view_target_yaw(
+    target_x: float,
+    panel_yaws: tuple[float, float, float],
+    hfov_deg: float,
+) -> float:
+    """Map normalized horizontal coordinate in ``[0, 1]`` across ``[LEFT | CENTER | RIGHT]`` panels to world yaw."""
+    tx = max(0.0, min(1.0, float(target_x)))
+    third = 1.0 / 3.0
+    if tx < third:
+        base = float(panel_yaws[0])
+        local_tx = tx * 3.0
+    elif tx <= 2.0 * third:
+        base = float(panel_yaws[1])
+        local_tx = (tx - third) * 3.0
+    else:
+        base = float(panel_yaws[2])
+        local_tx = (tx - 2.0 * third) * 3.0
+    return (base + (local_tx - 0.5) * float(hfov_deg)) % 360.0
+
+
+def stitch_three_view(
+    left_rgb: np.ndarray,
+    center_rgb: np.ndarray,
+    right_rgb: np.ndarray,
+    labels: tuple[str, str, str],
+    *,
+    panel_size: tuple[int, int] = (320, 180),
+    banner_h: int = 24,
+    enhance_fn: Any = None,
+) -> np.ndarray:
+    """Tile three RGB frames into one labeled horizontal strip (default 960x204)."""
+    import cv2
+
+    pw, ph = int(panel_size[0]), int(panel_size[1])
+    panels: list[np.ndarray] = []
+    for raw in (left_rgb, center_rgb, right_rgb):
+        arr = np.asarray(raw, dtype=np.uint8)
+        if arr.ndim == 3 and arr.shape[2] >= 3:
+            arr = arr[:, :, :3]
+        if arr.shape[1] != pw or arr.shape[0] != ph:
+            arr = cv2.resize(arr, (pw, ph), interpolation=cv2.INTER_AREA)
+        if callable(enhance_fn):
+            arr = np.asarray(enhance_fn(arr), dtype=np.uint8)
+        panels.append(arr)
+    canvas = np.full((ph + banner_h, pw * 3, 3), 24, dtype=np.uint8)
+    for idx, (panel, lbl) in enumerate(zip(panels, labels)):
+        x0 = idx * pw
+        canvas[banner_h:, x0:x0 + pw] = panel
+        cv2.putText(
+            canvas, str(lbl)[:28], (x0 + 6, max(14, banner_h - 6)),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.44, (240, 240, 240), 1, cv2.LINE_AA,
+        )
+        if idx > 0:
+            canvas[:, max(0, x0 - 1):min(pw * 3, x0 + 1)] = 235
+    return canvas
+
+
+class PanoramaViewBuffer:
+    """Lightweight rolling buffer of recent heading-keyed RGB thumbnails for 3-view VLM planning."""
+
+    def __init__(
+        self,
+        *,
+        panel_size: tuple[int, int] = (320, 180),
+        max_age_ms: float = 18_000.0,
+        min_record_ms: float = 250.0,
+    ) -> None:
+        self.panel_size = (int(panel_size[0]), int(panel_size[1]))
+        self.max_age_ns = int(max(1_000.0, float(max_age_ms)) * 1e6)
+        self.min_record_ns = int(max(0.0, float(min_record_ms)) * 1e6)
+        self._slots: dict[int, tuple[float, int, Optional[int], np.ndarray]] = {}
+
+    def clear(self) -> None:
+        self._slots.clear()
+
+    def record(self, image: Any, world_yaw_deg: float, now_ns: int, node_id: Optional[int] = None) -> None:
+        arr = np.asarray(image)
+        if arr.ndim != 3 or arr.shape[2] < 3 or arr.dtype != np.uint8:
+            return
+        yaw = float(world_yaw_deg) % 360.0
+        sec = int(((yaw + 22.5) % 360.0) // 45.0) % 8
+        prev = self._slots.get(sec)
+        if prev is not None and prev[2] == node_id and 0 <= now_ns - prev[1] < self.min_record_ns:
+            return
+        import cv2
+        pw, ph = self.panel_size
+        rgb = arr[:, :, :3]
+        thumb = cv2.resize(rgb, (pw, ph), interpolation=cv2.INTER_AREA) if (rgb.shape[1], rgb.shape[0]) != (pw, ph) else rgb.copy()
+        thumb.flags.writeable = False
+        self._slots[sec] = (yaw, now_ns, node_id, thumb)
+
+    def select_side_views(
+        self,
+        current_yaw_deg: float,
+        now_ns: int,
+        node_id: Optional[int] = None,
+    ) -> Optional[tuple[np.ndarray, float, float, np.ndarray, float, float]]:
+        """Return ``(left_thumb, left_rel, left_yaw, right_thumb, right_rel, right_yaw)`` if both fresh sides exist."""
+        best_l = None
+        best_r = None
+        stale: list[int] = []
+        for sec, (yaw, t_ns, nid, thumb) in self._slots.items():
+            if now_ns - t_ns > self.max_age_ns or (node_id is not None and nid is not None and nid != node_id):
+                stale.append(sec)
+                continue
+            rel = wrap_deg(yaw - current_yaw_deg)
+            if -115.0 <= rel <= -35.0:
+                err = abs(rel + 60.0)
+                if best_l is None or err < best_l[0]:
+                    best_l = (err, thumb, rel, yaw)
+            elif 35.0 <= rel <= 115.0:
+                err = abs(rel - 60.0)
+                if best_r is None or err < best_r[0]:
+                    best_r = (err, thumb, rel, yaw)
+        for sec in stale:
+            self._slots.pop(sec, None)
+        if best_l is None or best_r is None:
+            return None
+        return best_l[1], best_l[2], best_l[3], best_r[1], best_r[2], best_r[3]
+
+
+# ---------------------------------------------------------------- E2c-1: Short-horizon egocentric ceiling ring (0 VRAM)
+
+class EgoCeilingRing:
+    """Decaying 8-sector world-yaw memory of overhead closeness (retains overhangs briefly during jumps)."""
+
+    def __init__(self, *, sector_deg: float = 45.0, max_age_ms: float = 4_500.0, decay_tau_s: float = 3.5) -> None:
+        self.sector_deg = max(15.0, min(90.0, float(sector_deg)))
+        self.num_sectors = max(4, int(round(360.0 / self.sector_deg)))
+        self.max_age_ns = int(max(500.0, float(max_age_ms)) * 1e6)
+        self.decay_tau_s = max(0.5, float(decay_tau_s))
+        self._ring: dict[int, tuple[float, int]] = {}
+
+    def _sec(self, yaw_deg: float) -> int:
+        return int(((float(yaw_deg) % 360.0 + self.sector_deg * 0.5) % 360.0) // self.sector_deg) % self.num_sectors
+
+    def clear(self) -> None:
+        self._ring.clear()
+
+    def remembered(self, world_yaw_deg: float, now_ns: int) -> float:
+        sec = self._sec(world_yaw_deg)
+        entry = self._ring.get(sec)
+        if entry is None:
+            return 0.0
+        val, t_ns = entry
+        age_ns = now_ns - t_ns
+        if age_ns < 0 or age_ns > self.max_age_ns:
+            self._ring.pop(sec, None)
+            return 0.0
+        return float(val) * math.exp(-(age_ns / 1e9) / self.decay_tau_s)
+
+    def record(self, world_yaw_deg: float, ceiling_close: float, now_ns: int) -> None:
+        if not _is_finite(ceiling_close) or ceiling_close <= 0.0:
+            return
+        cur = self.remembered(world_yaw_deg, now_ns)
+        self._ring[self._sec(world_yaw_deg)] = (max(cur, float(ceiling_close)), now_ns)
