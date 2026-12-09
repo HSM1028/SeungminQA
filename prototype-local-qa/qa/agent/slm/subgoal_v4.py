@@ -105,8 +105,8 @@ def plan_visual_subgoal(
         + f'commit_s is an integer in {COMMIT_MIN_S}..{COMMIT_MAX_S} (seconds to commit to this subgoal). '
         f'climb_taps is an integer in {CLIMB_TAPS_MIN}..{CLIMB_TAPS_MAX} (use 2 for parkour_climb, 0 for normal walking). '
         'crouch is true only for crouch_through, otherwise false. '
-        f'reason is one short plain phrase (at most {REASON_MAX_LEN} chars). '
-        'Answer with JSON only. /no_think'
+        f'reason is 2 to 4 plain words only (under 36 chars, at most {REASON_MAX_LEN} chars, e.g. "open left door" or "wall blocked"). '
+        'Output compact single-line JSON with no newlines or extra spaces. /no_think'
     )
 
     schema = _schema({
