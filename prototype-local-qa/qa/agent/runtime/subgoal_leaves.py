@@ -1136,6 +1136,7 @@ class SubgoalMonitor:
                         ):
                             self._plan_room_shifted = True
                             self.room_shifts += 1
+                            self._turn_search_streak = 0
                             # v5.33: Never erase failed-heading memory while walking farther from the objective.
                             if not (stable_m is not None and plan.start_dist_m is not None and stable_m > plan.start_dist_m):
                                 self.memory.clear()
@@ -1191,7 +1192,9 @@ class SubgoalMonitor:
         self.plan = plan
         if goal_kind == 'turn_search':
             self._turn_search_streak += 1
-        else:
+        elif source in ('vlm', 'vlm_shifted'):
+            # v5.36: Do not wipe turn_search_streak on fleeting depth_fallback/affordance placeholders;
+            # those clear the streak only once room_shifted or progressed actually occurs.
             self._turn_search_streak = 0
         if goal_kind == 'parkour_climb':
             self._last_climb_ns = now_ns
@@ -1238,9 +1241,11 @@ class SubgoalMonitor:
         if progressed:
             self.plans_progressed += 1
             self._recent_blocked_streak = 0
+            self._turn_search_streak = 0
             self._last_progress_ns = now_ns
         elif self._plan_room_shifted:
             self._recent_blocked_streak = 0
+            self._turn_search_streak = 0
             self._last_progress_ns = now_ns
         ms = max(0.0, (now_ns - plan.created_ns) / 1e6)
         self._emit(SRC, 'subgoal_end', {

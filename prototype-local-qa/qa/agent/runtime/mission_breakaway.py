@@ -383,9 +383,9 @@ def _why(ctx, state: dict, cfg: dict) -> Optional[str]:
     flag = ctx.bb.get('breakaway')
     deaths = flag.get('objective_deaths') if isinstance(flag, dict) else None
     if _is_int(deaths) and deaths >= cfg['min_deaths']:
-        # v5.13/v5.15/v5.20/v5.22: Don't sprint backwards (>=115 deg) or suicide-rush at t<10s while confirmed healthy;
+        # v5.13/v5.15/v5.20/v5.22/v5.36: Don't sprint backwards/wide-flank (>=95 deg) or suicide-rush at t<10s while confirmed healthy;
         # wait up to 1.2s at combat start with 0 hits for auto-hidden full-HP HUD bar to fade in before treating hp=None as critical.
-        backwards_turn = bearing is not None and abs(bearing) >= 115.0
+        backwards_turn = bearing is not None and abs(bearing) >= 95.0
         hp_ok_death = hp_ratio is not None and hp_ratio >= 0.475
         elapsed_ep_ms = (ctx.now_ns - state['episode']) / 1e6
         early_combat = 0.0 <= elapsed_ep_ms < 10_000.0

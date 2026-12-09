@@ -3972,6 +3972,135 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         self.assertEqual(looks, [750, 1800])
         self.assertEqual(_math.gcd(sum(looks) // 10, 360), 15)
 
+    def test_v536_round_u_fixes(self) -> None:
+        """v5.36: head_peek pitch hold up to 5.0 deg (no premature clear), streak preserved across placeholder exits, healthy death backwards_turn >= 95 deg."""
+        from types import SimpleNamespace
+        from agent.bt import TickContext
+        from agent.contracts import Observation
+        from agent.runtime.mission_breakaway import _config_values as _ba_cfg, _state as _ba_state, _why as _ba_why
+        from agent.runtime.mission_combat import EngageEnemy, HEAD_PEEK_HOLD_MAX_DEG
+        from agent.runtime.subgoal_leaves import SubgoalMonitor
+        from agent.tests.test_mission_combat import FakeCard, Rig
+        from agent.tests.test_v4_subgoal import FakeAdvisor, FakeClock
+
+        # 1) head_peek stays active and holds dy=0 when lifted pitch reads +3.4 deg (<= 5.0),
+        #    clears when pitch jumps past HEAD_PEEK_HOLD_MAX_DEG (5.6 > 5.0)
+        ec = FakeCard(align_deg=5.0)
+        er = Rig(ec)
+        er.observe(10, combat=True, hp=180, enemy_seen=True, enemy_yaw=2.4, enemy_pitch=3.4, reticle_state='cyan')
+        eb = er.make_ctx()
+        ectx = TickContext(eb.bb, eb.snap, eb.now_ns, eb.actuator, eb.emit, {**eb.services, 'subgoal_monitor': object()})
+        eng = EngageEnemy()
+        eng.start(ectx)
+        eng._head_peek_tried = True
+        eng._head_peek_active = True
+        eb.actuator.sent.clear()
+        self.assertTrue(eng._judge(ectx, eb.snap['obs'].signals))
+        self.assertTrue(eng._head_peek_active)
+        moves = [i for i in eb.actuator.sent if i.kind == 'move']
+        self.assertTrue(moves and all(m.dy == 0 for m in moves), f'expected dy=0 at pitch=3.4, got {moves}')
+
+        # Tight align_deg (2.0 < 3.4 <= 5.0) stays aligned on cyan (anti-livelock) and does NOT fire unlocked on unknown
+        ec_t = FakeCard(align_deg=2.0)
+        er_t = Rig(ec_t)
+        er_t.observe(11, combat=True, hp=180, enemy_seen=True, enemy_yaw=0.5, enemy_pitch=3.4, reticle_state='cyan')
+        eb_t = er_t.make_ctx()
+        ectx_t = TickContext(eb_t.bb, eb_t.snap, eb_t.now_ns, eb_t.actuator, eb_t.emit, {**eb_t.services, 'subgoal_monitor': object()})
+        eng_t = EngageEnemy()
+        eng_t.start(ectx_t)
+        eng_t._head_peek_tried = True
+        eng_t._head_peek_active = True
+        eng_t._judge(ectx_t, eb_t.snap['obs'].signals)
+        self.assertTrue(eng_t._last_aligned)
+        self.assertGreaterEqual(eng_t._cyan_n, 1)
+
+        er_u = Rig(ec_t)
+        er_u.observe(12, combat=True, hp=180, enemy_seen=True, enemy_yaw=0.5, enemy_pitch=3.4, reticle_state='unknown')
+        eb_u = er_u.make_ctx()
+        ectx_u = TickContext(eb_u.bb, eb_u.snap, eb_u.now_ns, eb_u.actuator, eb_u.emit, {**eb_u.services, 'subgoal_monitor': object()})
+        eng_u = EngageEnemy()
+        eng_u.start(ectx_u)
+        eng_u._head_peek_tried = True
+        eng_u._head_peek_active = True
+        eng_u._judge(ectx_u, eb_u.snap['obs'].signals)
+        self.assertEqual(eng_u._shots, 0)
+
+        # Freshly latched _cyan_held on unknown frame still blocks firing (re-reads self._cyan_lock after L1581)
+        er_h = Rig(ec)
+        er_h.observe(13, combat=True, hp=180, enemy_seen=True, enemy_yaw=0.5, enemy_pitch=1.0, reticle_state='unknown')
+        eb_h = er_h.make_ctx()
+        eb_h.bb.set('reticle_last', {'state': 'cyan', 't_ns': eb_h.now_ns})
+        eb_h.actuator.last_look_ns = eb_h.now_ns - 50_000_000
+        ectx_h = TickContext(eb_h.bb, eb_h.snap, eb_h.now_ns, eb_h.actuator, eb_h.emit, {**eb_h.services, 'subgoal_monitor': object()})
+        eng_h = EngageEnemy()
+        eng_h.start(ectx_h)
+        eng_h._judge(ectx_h, eb_h.snap['obs'].signals)
+        self.assertTrue(eng_h._cyan_lock)
+        self.assertEqual(eng_h._shots, 0)
+
+        # Large vertical jump (> HEAD_PEEK_HOLD_MAX_DEG) clears _head_peek_active and pitches toward new target
+        er.advance(120)
+        er.observe(14, combat=True, hp=180, enemy_seen=True, enemy_yaw=1.0, enemy_pitch=HEAD_PEEK_HOLD_MAX_DEG + 0.6, reticle_state='cyan')
+        eb2 = er.make_ctx()
+        ectx2 = TickContext(eb2.bb, eb2.snap, eb2.now_ns, eb2.actuator, eb2.emit, {**eb2.services, 'subgoal_monitor': object()})
+        eb2.actuator.sent.clear()
+        eng._judge(ectx2, eb2.snap['obs'].signals)
+        self.assertFalse(eng._head_peek_active)
+        self.assertTrue(any(m.dy > 0 for m in eb2.actuator.sent if m.kind == 'move'))
+
+        # 2) SubgoalMonitor keeps _turn_search_streak across fleeting depth_fallback/affordance walk_through_exit
+        #    and resets it once room_shifted/progressed or a VLM non-turn plan activates
+        clk = FakeClock()
+        adv = FakeAdvisor()
+        mon = SubgoalMonitor(SimpleNamespace(raw={'controls': {}}), emit=lambda *a: None, advisor=adv)
+        mon._turn_search_streak = 3
+        mon._activate_plan(
+            goal_kind='walk_through_exit', target_world_yaw=76.0, commit_s=8,
+            climb_taps=0, crouch=False, source='depth_fallback', reason='bump_loop:depth_open_1.00',
+            now_ns=clk(), snap={}, stable_m=100, marker_y=0.5, overhead_mode=False,
+        )
+        self.assertEqual(mon._turn_search_streak, 3)
+        mon._activate_plan(
+            goal_kind='walk_through_exit', target_world_yaw=104.0, commit_s=8,
+            climb_taps=0, crouch=False, source='affordance', reason='bump_loop:affordance_open_0.67',
+            now_ns=clk(), snap={}, stable_m=100, marker_y=0.5, overhead_mode=False,
+        )
+        self.assertEqual(mon._turn_search_streak, 3)
+        # room_shifted on finish clears streak
+        mon._plan_room_shifted = True
+        mon._finish_plan('superseded', clk())
+        self.assertEqual(mon._turn_search_streak, 0)
+        # VLM non-turn plan activation also clears streak
+        mon._turn_search_streak = 3
+        mon._activate_plan(
+            goal_kind='walk_through_exit', target_world_yaw=25.0, commit_s=8,
+            climb_taps=0, crouch=False, source='vlm_shifted', reason='turn_search_streak_reposition',
+            now_ns=clk(), snap={}, stable_m=100, marker_y=0.5, overhead_mode=False,
+        )
+        self.assertEqual(mon._turn_search_streak, 0)
+
+        # 3) breakaway(why='death') suppressed when healthy (>=47.5%) and bearing is -112 deg (>= 95 deg),
+        #    still allowed when hurt (<47.5%) or facing toward objective (40 deg)
+        bc = FakeCard()
+        bc._mission['retreat'] = {
+            'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000,
+            'breakaway': {'near_m': 80, 'run_ms': 8000, 'max_per_combat': 2, 'min_deaths': 1,
+                          'close_m': 15, 'close_deg': 60, 'close_max': 3, 'close_gap_ms': 3000},
+        }
+        def _eval_ba(hp_val, brg_val):
+            rig_b = Rig(bc)
+            rig_b.observe(20, combat=True, hp=hp_val, reticle_state='cyan', route_visible=True, route_bearing=brg_val)
+            ctx_b = rig_b.make_ctx()
+            ctx_b.bb.set('combat_since_ns', ctx_b.now_ns - 20_000_000_000)
+            ctx_b.bb.set('breakaway', {'active': False, 'deaths': 1, 'objective': 'Find', 'objective_deaths': 1})
+            sctx = TickContext(ctx_b.bb, ctx_b.snap, ctx_b.now_ns, ctx_b.actuator, ctx_b.emit,
+                               {**ctx_b.services, 'subgoal_monitor': object()})
+            return _ba_why(sctx, _ba_state(sctx, ctx_b.bb.get('combat_since_ns')), _ba_cfg(sctx))
+
+        self.assertIsNone(_eval_ba(160, -112.0))       # healthy + wide backward turn suppressed
+        self.assertEqual(_eval_ba(160, 40.0), 'death') # healthy + forward toward objective allowed
+        self.assertEqual(_eval_ba(70, -112.0), 'death')# hurt (<47.5%) + backward escape allowed
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -455,6 +455,7 @@ MELEE_CYAN_APPROACH_MIN_MS = 2400.0
 MELEE_CYAN_SWING_MAX = 4
 CYAN_ALIGN_BAIL_N = 4
 CYAN_PEEK_MIN_MS = 550.0
+HEAD_PEEK_HOLD_MAX_DEG = 5.0
 CYAN_BAIL_MIN_MS = 700.0
 COVER_PROBE_PITCH_DEG = -5.0
 COVER_PROBE_COOLDOWN_MS = 2500.0
@@ -1562,19 +1563,25 @@ class EngageEnemy:
         self._credit_recoil(ctx, yaw, pitch)
         self._last_seen = ctx.now_ns
         self._publish(ctx, '')
-        self._last_aligned = abs(yaw) <= cfg['align_deg'] and abs(pitch) <= cfg['align_deg']
+        svcs_j = getattr(ctx, 'services', None)
+        use_sg_j = isinstance(svcs_j, Mapping) and svcs_j.get('subgoal_monitor') is not None
+        if self._head_peek_active and (
+            abs(yaw) > cfg['align_deg'] + 3.0 or pitch < -0.5 or pitch > HEAD_PEEK_HOLD_MAX_DEG
+        ):
+            self._head_peek_active = False
+        peek_pitch_ok = use_sg_j and self._head_peek_active and 0.0 <= pitch <= HEAD_PEEK_HOLD_MAX_DEG
+        cyan_locked_j = not unlocks and (self._cyan_lock or _cyan_locked(ctx, cfg))
+        peek_align_pitch = peek_pitch_ok and (state == 'cyan' or (cyan_locked_j and state in ('unknown', 'red')))
+        self._last_aligned = abs(yaw) <= cfg['align_deg'] and (abs(pitch) <= cfg['align_deg'] or peek_align_pitch)
         self._last_fine = abs(yaw) <= _fine_deg(cfg) and abs(pitch) <= _fine_deg(cfg)
         # v5.5: Opt-in ADS (mouse_right) engage for steady mid/far ranged locks (auto-released by ads_guard)
         from agent.runtime.mission_ads import ads_engage
         ads_engage(ctx, yaw_deg=yaw, aligned_ok=(abs(yaw) <= max(cfg['align_deg'] * 3.0, 16.0)))
-        svcs_j = getattr(ctx, 'services', None)
-        use_sg_j = isinstance(svcs_j, Mapping) and svcs_j.get('subgoal_monitor') is not None
-        if self._head_peek_active and (abs(yaw) > cfg['align_deg'] + 3.0 or pitch < -0.5 or pitch > 2.8):
-            self._head_peek_active = False
         if not self._last_aligned:
             peek_hold_outer = (
-                use_sg_j and self._head_peek_active and state in ('cyan', 'unknown')
-                and 0.0 <= pitch <= min(2.8, cfg['align_deg']) and abs(yaw) <= cfg['align_deg'] + 3.0
+                peek_pitch_ok
+                and (state == 'cyan' or (cyan_locked_j and state == 'unknown'))
+                and abs(yaw) <= cfg['align_deg'] + 3.0
             )
             return self._turn(ctx, yaw, 0.0 if peek_hold_outer else pitch)
         if state == 'cyan' or (state != 'red' and _cyan_held(ctx)):   # 표적이 조준선 근처일 때 본 청록만 잠근다(먼 표적으로 돌기 전 배경 청록은 표적과 무관): 잎이 낸 회전으로는 안 풀린다
@@ -1603,8 +1610,7 @@ class EngageEnemy:
                     self._cyan = True
                     return True
                 return True if self._last_fine else self._turn(ctx, yaw, pitch)
-            head_peek_cover = (use_sg_j and self._head_peek_active
-                               and abs(yaw) <= _fine_deg(cfg) and 0.0 <= pitch <= 2.8)
+            head_peek_cover = peek_pitch_ok and abs(yaw) <= _fine_deg(cfg)
             if self._last_fine or head_peek_cover:        # 겨눈 곳이 엄폐물: 쏘지 않고 끝낸다(U5). 붙들기면 연속을 채워서(U8c)
                 # v5.21 (subgoal mode): waist-high cover (planters/counters) hides chest at aim_dy_px=33
                 # while enemy head peeks ~15 px higher. Try ONE upward micro-nudge (-2.2 deg) before ending cyan;
@@ -1632,20 +1638,18 @@ class EngageEnemy:
                 if self._cyan_align_n >= CYAN_ALIGN_BAIL_N and cyan_elapsed_ms >= CYAN_BAIL_MIN_MS:
                     self._cyan = True
                     return True
-            # v5.33/v5.34: Preserve upward head-peek elevation while refining horizontal yaw on the same target.
-            peek_hold_pitch = use_sg_j and self._head_peek_active and 0.0 <= pitch <= 2.8
-            if not self._turn(ctx, yaw, 0.0 if peek_hold_pitch else pitch):  # 조준선에서 2~3도 비킨 표적: 쏘지 않고 미세 조준한다(U5d)
+            # v5.33/v5.34/v5.36: Preserve upward head-peek elevation while refining horizontal yaw on the same target.
+            if not self._turn(ctx, yaw, 0.0 if peek_pitch_ok else pitch):  # 조준선에서 2~3도 비킨 표적: 쏘지 않고 미세 조준한다(U5d)
                 return False
             if not self._turn_sent and not _input_rest(ctx):  # 보낼 move가 없다(세로 상한 등): 더 맞출 수 없으니 cyan으로 끝낸다
                 self._cyan = True
             return True
         if not unlocks and (self._cyan_lock or _cyan_locked(ctx, cfg)):   # 모름·없음·아직 안 이어진 빨강: 잠긴 청록이면 쏘지 않는다. FINE 밖이면 미세 조준, 안이면 기다린다(끝내지 않는다)
-            peek_hold_pitch = use_sg_j and self._head_peek_active and 0.0 <= pitch <= 2.8
-            if peek_hold_pitch and state == 'red' and abs(yaw) <= cfg['align_deg']:
+            if peek_pitch_ok and state == 'red' and abs(yaw) <= cfg['align_deg']:
                 return True                               # Hold steady on the peeking red head while streak reaches 2!
-            if self._last_fine or (peek_hold_pitch and abs(yaw) <= _fine_deg(cfg)):
+            if self._last_fine or (peek_pitch_ok and abs(yaw) <= _fine_deg(cfg)):
                 return True
-            return self._turn(ctx, yaw, 0.0 if peek_hold_pitch else pitch)
+            return self._turn(ctx, yaw, 0.0 if peek_pitch_ok else pitch)
         return self._fire(ctx, signals)
 
     def _fire(self, ctx, signals) -> bool:
