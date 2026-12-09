@@ -74,12 +74,13 @@ OSC_HALF_STEP_FRAC = 0.42                             # a<->d 핑퐁 시 문 중
 CHAIN_BLOCKED_STOP_MS = 600.0                         # 연쇄 전진 중 막힘이 이만큼 이어지면 조기 종료
 NO_TARGET_STALL_MS = 1300.0                           # v5.27 (subgoal): 표적 미검출 시 자리 옮기기 대기 단축(3000→1300ms)
 CYAN_STALL_MS = 1800.0                                # v5.27 (subgoal): 엄폐물(cyan) 대치 시 자리 옮기기 대기 단축(3000→1800ms)
+CYAN_RECENT_END_STALL_MS = 900.0                      # v5.58 (subgoal): 교전이 cyan으로 방금 끝난 직후 추가 공백 대기 단축(1800→900ms)
 WEDGE_BACK_MS = 700                                   # v5.27 (subgoal): 3면 끼임(front+L+R) 1회 후진 탈출 시간
 FRONT_ALERT_MAX_DEG = 45.0                            # v5.27 (subgoal): radar_turn 미만 정면 미니맵 경보 전진 각도 상한
 FRONT_ALERT_MAX_DIST = 68.0                           # v5.27 (subgoal): 정면 미니맵 경보 전진 거리 상한(px)
 THREAT_TURN_GUARD_MS = 3500.0                         # v5.29 (subgoal): hit_turn/radar_turn 직후 원거리 GPS 역회전 억제 창
 THREAT_TURN_MAX_DEV_DEG = 40.0                        # v5.29 (subgoal): 최근 위협 회전 뒤 이 각도 이상 벗어난 advance 회전은 strafe로 전환
-CHEVRON_PUSH_STALL_MS = 5000.0                        # v5.46 (subgoal): 사격·빨강 진척 없는 장기 대치 시 원거리 적 표지 전진 시작
+CHEVRON_PUSH_STALL_MS = 2800.0                        # v5.46/v5.58 (subgoal): 사격·빨강 진척 없는 대치 시 적 표지 전진 시작(5000→2800ms)
 CHEVRON_PUSH_MAX_DEG = 55.0                           # v5.46 (subgoal): 실시간 적 표지 전진 허용 정면 각도 상한
 CHEVRON_MEM_MS = 12_000.0                             # v5.46 (subgoal): 옆걸음·회피 중 최근 적 표지 월드 방위 기억 시간
 CHEVRON_MEM_MAX_DEG = 120.0                           # v5.46 (subgoal): 기억된 적 표지 방위로 재정렬할 최대 상대 회전각
@@ -215,6 +216,9 @@ def _effective_stall_ms(ctx, relocate: dict) -> float:
         or sigs.get('reticle_state') == 'red'
     )
     if _cyan_cover_active(ctx, sigs, has_target):
+        cfg = _config(ctx)
+        if has_target and cfg is not None and _cyan_ended_recently(ctx, cfg):
+            return min(base, CYAN_RECENT_END_STALL_MS)
         return min(base, CYAN_STALL_MS)
     if not has_target:
         return min(base, NO_TARGET_STALL_MS)
@@ -463,7 +467,14 @@ class CombatRelocate:
         if use_sg and blocked is not True and wall_escape_bearing is None and front_alert_deg is None:
             cp = _distant_chevron_push_bearing(ctx, episode, state, side_l, side_r)
             if cp is not None and _key(ctx, 'forward') is not None:
-                if kind == 'advance' or (kind == 'strafe' and abs(cp) <= FRONT_ALERT_MAX_DEG and int(osc.get('osc', 0)) >= 1):
+                sigs_cp = _signals(ctx)
+                has_cue_cp = sigs_cp.get('enemy_chevron') is True or sigs_cp.get('enemy_cover') is True
+                cyan_promote = _cyan_cover_active(ctx, sigs_cp, has_target=has_cue_cp)
+                if kind == 'advance' or (kind == 'strafe' and abs(cp) <= FRONT_ALERT_MAX_DEG and (int(osc.get('osc', 0)) >= 1 or cyan_promote)):
+                    if kind == 'strafe' and cyan_promote and int(state.get('chev_pushes', 0)) < 2:
+                        oside = _open_side(side_l, side_r)
+                        fsign = 1.0 if oside == 'right' else (-1.0 if oside == 'left' else (1.0 if state['n'] % 2 == 0 else -1.0))
+                        cp = max(-CHEVRON_MEM_MAX_DEG, min(CHEVRON_MEM_MAX_DEG, cp + fsign * CHEVRON_FLANK_OFFSET_DEG))
                     kind = 'advance'
                     chev_push_deg = cp
         # v5.29: Stop hit_turn/radar_turn <-> relocate(advance) tug-of-war (12/31 in Round Q):

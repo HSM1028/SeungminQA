@@ -100,6 +100,8 @@ HEAL_RECHARGE_RETRY_MS = 12_000.0                          # v5.33 (subgoal): �
 HEAL_RECHARGE_HP_FRAC = 0.45                               # v5.33 (subgoal): 이 비율 이하 저체력이 오래 이어지면 자연 회복 소폭 상승에도 재시도
 MISREAD_RATIO = 5                                          # 앞 읽기의 1/5 아래이면서 자릿수가 적으면 자리 빠짐 오독
 RETREAT_SEEN_MS = 4000
+SUBGOAL_HOLD_MAX_MS = 22_000.0                             # v5.58 (subgoal): 적 표시·최근 피격 없는 빈 골목 전투 대기 상한(45s→22s)
+SUBGOAL_HOLD_HIT_GRACE_MS = 10_000.0                       # v5.58 (subgoal): 최근 10초 내 피격 시 카드 hold_max_ms 유지
 
 
 def _spec(ctx) -> Optional[dict]:
@@ -249,7 +251,13 @@ def combat_on(ctx) -> bool:
     if spec is None or not _can_fire(ctx):
         return False
     seen = ctx.bb.get('combat_seen_ns') if getattr(ctx, 'bb', None) is not None else None
-    return not _finite(seen) or (ctx.now_ns - seen) / 1e6 < spec['hold_max_ms']
+    hold_ms = float(spec['hold_max_ms'])
+    if _is_subgoal_mode(ctx):
+        hit_ns = ctx.bb.get('hit_ns') if getattr(ctx, 'bb', None) is not None else None
+        recent_hit = _finite(hit_ns) and 0.0 <= (ctx.now_ns - float(hit_ns)) / 1e6 < SUBGOAL_HOLD_HIT_GRACE_MS
+        if not recent_hit:
+            hold_ms = min(hold_ms, SUBGOAL_HOLD_MAX_MS)
+    return not _finite(seen) or (ctx.now_ns - seen) / 1e6 < hold_ms
 
 
 def combat_hold_ready(ctx) -> bool:

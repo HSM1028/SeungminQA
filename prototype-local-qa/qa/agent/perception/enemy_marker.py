@@ -211,14 +211,18 @@ def _mask(image_rgb: np.ndarray, params: EnemyParams) -> np.ndarray:
 
 
 def _components(image_rgb: np.ndarray, params: EnemyParams) -> list[tuple]:
-    """마스크의 8-연결 성분마다 (x, y, w, h, area, cx, cy)."""
+    """마스크의 8-연결 성분마다 (x, y, w, h, area, cx, cy). 비어 있지 않은 외접 영역만 라벨링한다(결과 동일)."""
     mask = _mask(image_rgb, params)
-    n, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    bx, by, bw, bh = cv2.boundingRect(mask)
+    if bw == 0 or bh == 0:
+        return []
+    n, _, stats, _ = cv2.connectedComponentsWithStats(mask[by:by + bh, bx:bx + bw], connectivity=8)
 
     # 성분마다 (x, y, w, h, area, cx, cy)
     comps = []
     for i in range(1, n):
-        x, y = int(stats[i, cv2.CC_STAT_LEFT]), int(stats[i, cv2.CC_STAT_TOP])
+        x = bx + int(stats[i, cv2.CC_STAT_LEFT])
+        y = by + int(stats[i, cv2.CC_STAT_TOP])
         w, h = int(stats[i, cv2.CC_STAT_WIDTH]), int(stats[i, cv2.CC_STAT_HEIGHT])
         area = int(stats[i, cv2.CC_STAT_AREA])
         comps.append((x, y, w, h, area, x + w / 2.0, y + h / 2.0))

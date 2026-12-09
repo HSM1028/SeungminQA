@@ -144,10 +144,17 @@ def _find_ring(rgb: np.ndarray, hsv: np.ndarray, params: MarkerParams) -> Option
     th, tw = tmpl.shape
     pad = max(1, round(RING_PAD * scale))
     mask = _mask(hsv, ring.hsv_lo, ring.hsv_hi, params)
-    n, _, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(mask, np.ones((3, 3), np.uint8)), connectivity=8)
+    bx, by, bw, bh = cv2.boundingRect(mask)
+    if bw == 0 or bh == 0:
+        return None
+    rx0, ry0 = max(0, bx - 1), max(0, by - 1)
+    rx1, ry1 = min(mask.shape[1], bx + bw + 1), min(mask.shape[0], by + bh + 1)
+    sub = cv2.dilate(mask[ry0:ry1, rx0:rx1], np.ones((3, 3), np.uint8))
+    n, _, stats, _ = cv2.connectedComponentsWithStats(sub, connectivity=8)
     best: Optional[tuple[float, float, float]] = None   # (score, cx, cy)
     for i in range(1, n):
-        x, y = int(stats[i, cv2.CC_STAT_LEFT]), int(stats[i, cv2.CC_STAT_TOP])
+        x = rx0 + int(stats[i, cv2.CC_STAT_LEFT])
+        y = ry0 + int(stats[i, cv2.CC_STAT_TOP])
         w, h = int(stats[i, cv2.CC_STAT_WIDTH]), int(stats[i, cv2.CC_STAT_HEIGHT])
         if not (0.3 * tw <= w <= 1.8 * tw and 0.4 * th <= h <= 1.8 * th):
             continue
@@ -179,10 +186,15 @@ def detect_marker(image_rgb: np.ndarray, params: MarkerParams) -> MarkerObs:
 
     scale = w_img / params.ref_width
     size_lo, size_hi = params.size_px[0] * scale, params.size_px[1] * scale
-    n, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    bx, by, bw, bh = cv2.boundingRect(mask)
+    if bw == 0 or bh == 0:
+        n, stats = 1, None
+    else:
+        n, _, stats, _ = cv2.connectedComponentsWithStats(mask[by:by + bh, bx:bx + bw], connectivity=8)
     best: Optional[tuple[float, int, float, float]] = None   # (hole, area, cx, cy)
     for i in range(1, n):
-        x, y = int(stats[i, cv2.CC_STAT_LEFT]), int(stats[i, cv2.CC_STAT_TOP])
+        x = bx + int(stats[i, cv2.CC_STAT_LEFT])
+        y = by + int(stats[i, cv2.CC_STAT_TOP])
         w, h = int(stats[i, cv2.CC_STAT_WIDTH]), int(stats[i, cv2.CC_STAT_HEIGHT])
         area = int(stats[i, cv2.CC_STAT_AREA])
         if not (size_lo <= w <= size_hi and size_lo <= h <= size_hi):

@@ -179,15 +179,40 @@ def _weapon(card: Any, shared: dict) -> Optional[Callable]:
     return None if spec is None else _mod('weapon_hud').make_signals(spec, card.base_dir, shared.get('ammo_present'))
 
 
+def _combat_throttle(fn: Callable, stride: int) -> Callable:
+    """Inside FastPerception hsv_frame_scope during active combat, reuse output for (stride - 1) frames."""
+    from agent.perception.fast import _HSV_TLS, frame_combat_active
+    cache: list = [None, None, 0]
+
+    def signals(image: Any) -> dict:
+        if getattr(_HSV_TLS, 'entry', None) is None:
+            cache[1] = None
+            return dict(fn(image))
+        shape = getattr(image, 'shape', None)
+        if frame_combat_active() and cache[1] is not None and cache[0] == shape and cache[2] + 1 < stride:
+            cache[2] += 1
+            return dict(cache[1])
+        out = fn(image)
+        cache[0], cache[1], cache[2] = shape, out, 0
+        return dict(out)
+
+    return signals
+
+
 def _minimap_route(card: Any, shared: dict) -> Optional[Callable]:
     spec = _spec(card, 'minimap_route')
-    return None if spec is None else _mod('minimap_route').make_signals(spec, include_reach=True)
+    return None if spec is None else _combat_throttle(_mod('minimap_route').make_signals(spec, include_reach=True), 2)
+
+
+def _quest_marker(card: Any, shared: dict) -> Optional[Callable]:
+    spec = _spec(card, 'quest_marker')
+    return None if spec is None else _combat_throttle(_mod('quest_marker').make_signals(spec), 3)
 
 
 FAST: tuple = (
     # (평평한 자리, 만드는 함수). 이 순서로 만들고, 신호는 거꾸로 적용한다(뒤에 만든 것이 먼저 돈다).
     ('minimap_route', _minimap_route),
-    ('quest_marker', _plain('quest_marker', 'quest_marker')),
+    ('quest_marker', _quest_marker),
     ('combat', _combat),
     ('enemy_marker', _plain('enemy_marker', 'enemy_marker')),
     ('prompt_cue', _plain('prompt_cue', 'prompt_cue', with_dir=True)),
@@ -199,7 +224,10 @@ FAST: tuple = (
     ('stance', _plain('stance', 'stance')),
     ('hit_direction', _plain('hit_direction', 'hit_direction')),
     ('ammo', _ammo),
-    ('prompts', _plain('prompt_hud', 'prompt_hud', with_dir=True)),
+    ('prompts', lambda card, shared: (
+        None if _spec(card, 'prompt_hud') is None
+        else _combat_throttle(_mod('prompt_hud').make_signals(_spec(card, 'prompt_hud'), card.base_dir), 2)
+    )),
     ('skill', _plain('skill_hud', 'skill_hud')),
     ('weapon', _weapon),
 )

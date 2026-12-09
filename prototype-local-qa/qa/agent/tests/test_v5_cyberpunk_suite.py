@@ -5302,6 +5302,55 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         self.assertEqual(ms, 'depth')
         self.assertGreaterEqual(abs(((md - (-180.0) + 180.0) % 360.0) - 180.0), 45.0)
 
+    def test_v558_combat_throttle_cyan_stall_and_hold_cap(self) -> None:
+        """v5.58: _combat_throttle skips frames only inside combat hsv_frame_scope, recent cyan end trims relocate stall to 900ms, and subgoal combat_on caps idle hold to 22s without recent hits."""
+        from agent.perception import fast, registry
+        from agent.runtime.mission_relocate import CYAN_RECENT_END_STALL_MS, _effective_stall_ms
+        from agent.runtime.mission_retreat import SUBGOAL_HOLD_MAX_MS, combat_on
+
+        calls = 0
+        def fake_det(img):
+            nonlocal calls
+            calls += 1
+            return {'k': calls}
+
+        th = registry._combat_throttle(fake_det, 3)
+        img = np.zeros((16, 16, 3), dtype=np.uint8)
+        # Outside scope -> unthrottled
+        self.assertEqual((th(img)['k'], th(img)['k']), (1, 2))
+        # Inside scope with combat=True -> stride 3 (computes on 1st, reuses on 2nd and 3rd, recomputes on 4th)
+        with fast.hsv_frame_scope(img):
+            fast._HSV_TLS.entry[2]['combat_active'] = True
+            seq = [th(img)['k'] for _ in range(4)]
+        self.assertEqual(seq, [3, 3, 3, 4])
+        # Inside scope with combat=False -> full rate
+        with fast.hsv_frame_scope(img):
+            fast._HSV_TLS.entry[2]['combat_active'] = False
+            self.assertEqual(th(img)['k'], 5)
+
+        # Recent cyan engage end drops subgoal effective stall to CYAN_RECENT_END_STALL_MS
+        now = 50_000_000_000
+        bb = Blackboard()
+        bb.set('combat_since_ns', now - 10_000_000_000)
+        bb.set('combat_cyan_end_ns', now - 400_000_000)
+        card = SimpleNamespace(
+            mission=lambda: {'combat': {'align_deg': 5.0, 'fire_key': 'mouse_left', 'fire_ms': 50, 'cyan_grace_ms': 2500},
+                             'retreat': {'hold_max_ms': 45000, 'max_retreats': 3, 'run_ms': 1000, 'settle_ms': 500}},
+            enemy_marker=lambda: {'ranges': []},
+            combat_hud=lambda: {'roi': [0, 0, 1, 1]},
+        )
+        svcs = {'card': card, 'subgoal_monitor': object()}
+        sig = {'combat': True, 'enemy_chevron': True, 'reticle_state': 'cyan'}
+        ctx = TickContext(bb, {'belief': SimpleNamespace(state_class='gameplay', state='gameplay'),
+                               'obs': Observation(now, 1, 'gameplay', 0.95, sig)}, now, SimpleNamespace(), lambda *_: None, svcs)
+        self.assertEqual(_effective_stall_ms(ctx, {'stall_ms': 3000}), CYAN_RECENT_END_STALL_MS)
+
+        # Subgoal combat_on releases empty-alley hold at SUBGOAL_HOLD_MAX_MS unless hit within 10s
+        bb.set('combat_seen_ns', now - int((SUBGOAL_HOLD_MAX_MS + 1000.0) * 1e6))
+        self.assertFalse(combat_on(ctx))
+        bb.set('hit_ns', now - 3_000_000_000)
+        self.assertTrue(combat_on(ctx))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -89,15 +89,15 @@ class SessionOptions:
 _THREADS_CAPPED = False
 
 
-def _cap_worker_threads(default_threads: int = 2) -> None:
-    """v5.31 L1: Prevent OpenCV/PyTorch thread pools (default 16-32 threads) from thrashing CPUs during live capture."""
+def _cap_worker_threads(default_threads: Optional[int] = None) -> None:
+    """v5.31 L1 / v5.58: Cap OpenCV/PyTorch thread pools (4 on >=24-thread CPUs, else 2) without thrashing live capture."""
     global _THREADS_CAPPED
     if _THREADS_CAPPED:
         return
     _THREADS_CAPPED = True
     import sys
     raw = os.environ.get('QA_NUM_THREADS', '').strip()
-    n = default_threads
+    n = default_threads if default_threads is not None else (4 if (os.cpu_count() or 0) >= 24 else 2)
     if raw:
         try:
             v = int(raw)
