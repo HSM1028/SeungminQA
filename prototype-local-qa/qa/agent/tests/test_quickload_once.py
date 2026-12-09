@@ -124,6 +124,41 @@ class QuickLoadOnceTest(unittest.TestCase):
             rc = Q.main(['load', 'Cyberpunk 2077', '--lock-path', str(lock)])
             self.assertEqual(rc, 2)
 
+    def test_live_hub_mcp_wiring_lists_and_dispatches_quick_tools(self) -> None:
+        from agent.service import live_hub as H
+
+        self.assertIn('quicksave_game', H.WHITELISTED_TOOLS)
+        self.assertIn('quickload_game', H.WHITELISTED_TOOLS)
+        names = {t['name'] for t in H._mcp_tool_definitions()}
+        self.assertTrue({'quicksave_game', 'quickload_game'}.issubset(names))
+
+        calls = []
+
+        class StubController:
+            def quicksave_game(self, **kw):
+                calls.append(('save', kw))
+                return {'ok': True, 'action': 'save'}
+
+            def quickload_game(self, **kw):
+                calls.append(('load', kw))
+                return {'ok': True, 'action': 'load'}
+
+        st1, body1 = H.dispatch_mcp(StubController(), {
+            'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+            'params': {'name': 'quicksave_game', 'arguments': {'game': 'cyberpunk2077', 'note': 'ManualSave-28'}},
+        })
+        st2, body2 = H.dispatch_mcp(StubController(), {
+            'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
+            'params': {'name': 'quickload_game', 'arguments': {'game': 'cyberpunk2077', 'pause_after': True}},
+        })
+        self.assertEqual((st1, st2), (200, 200))
+        self.assertFalse(body1['result']['isError'])
+        self.assertFalse(body2['result']['isError'])
+        self.assertEqual(calls[0][0], 'save')
+        self.assertEqual(calls[1][0], 'load')
+        self.assertTrue(calls[1][1]['require_pinned'])
+        self.assertTrue(calls[1][1]['pause_after'])
+
 
 if __name__ == '__main__':
     unittest.main()

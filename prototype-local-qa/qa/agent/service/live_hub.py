@@ -115,6 +115,8 @@ WHITELISTED_TOOLS: tuple[str, ...] = (
     'job_status',
     'stop_session',
     'pause_game',
+    'quicksave_game',
+    'quickload_game',
     'render_video',
 )
 
@@ -792,6 +794,110 @@ class LiveHubController:
             'stderr': cp.stderr.strip(),
         }
 
+    def _run_quickload_spike(self, game: str, action: str, extra_args: list[str], timeout_s: float) -> dict[str, Any]:
+        with self._lock:
+            if self._job is not None and self._job.get('state') == 'running':
+                return {
+                    'ok': False,
+                    'error': 'Another live QA session is already active; refusing quick save/load.',
+                    'active_job': self._job_snapshot_locked(),
+                }
+        lock = self.check_heavy_lock()
+        if lock.get('exists'):
+            return {'ok': False, 'error': 'active_session_lock_present', 'lock': lock}
+        info, _card_data = self._get_game_card(game)
+        if info['game'] != 'cyberpunk2077':
+            return {'ok': False, 'game': info['game'], 'error': 'quickload_once currently supports cyberpunk2077 only'}
+        card_title = str(info.get('window_title') or '').strip()
+        resolved_title = card_title
+        if os.name == 'nt' and card_title:
+            try:
+                from agent.harness.winapi import Win32, find_window_by_title
+                hwnd = find_window_by_title(card_title)
+                if hwnd:
+                    exact = Win32().window_title(hwnd)
+                    if exact:
+                        resolved_title = exact
+            except Exception:
+                pass
+        if not resolved_title:
+            return {'ok': False, 'game': info['game'], 'error': 'gamecard build.window_title is empty'}
+        artifacts_dir = self.sessions_root.parent
+        lock_arg = lock.get('path') or str(artifacts_dir / 'heavy.lock')
+        pin_arg = str(artifacts_dir / 'pinned_quicksave.json')
+        env = os.environ.copy()
+        env['PYTHONPATH'] = str(self.qa_dir)
+        cmd = [
+            self.python_exe, '-m', 'agent.spikes.quickload_once', action, resolved_title,
+            '--lock-path', lock_arg,
+            '--pin-path', pin_arg,
+            *extra_args,
+        ]
+        try:
+            cp = subprocess.run(
+                cmd,
+                cwd=str(self.qa_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding='utf-8',
+                errors='replace',
+                timeout=timeout_s,
+                check=False,
+            )
+        except Exception as exc:
+            return {'ok': False, 'game': info['game'], 'action': action, 'error': str(exc)}
+        parsed: Optional[dict[str, Any]] = None
+        out_txt = cp.stdout.strip()
+        if out_txt:
+            try:
+                cand = json.loads(out_txt.splitlines()[-1])
+                if isinstance(cand, dict):
+                    parsed = cand
+            except Exception:
+                parsed = None
+        return {
+            'ok': cp.returncode == 0 and (parsed is None or bool(parsed.get('ok'))),
+            'game': info['game'],
+            'action': action,
+            'window_title': resolved_title,
+            'returncode': cp.returncode,
+            'result': parsed,
+            'stderr': cp.stderr.strip(),
+        }
+
+    def quicksave_game(
+        self,
+        game: str,
+        allow_resume: bool = True,
+        note: str = 'ManualSave-28',
+        pause_after: bool = False,
+        timeout_s: float = 10.0,
+    ) -> dict[str, Any]:
+        extra = ['--note', str(note or ''), '--timeout', str(max(2.0, min(30.0, float(timeout_s))))]
+        if allow_resume:
+            extra.append('--allow-resume')
+        if pause_after:
+            extra.append('--pause-after')
+        return self._run_quickload_spike(game, 'save', extra, timeout_s=max(20.0, float(timeout_s) + 15.0))
+
+    def quickload_game(
+        self,
+        game: str,
+        require_pinned: bool = True,
+        pause_after: bool = False,
+        timeout_s: float = 35.0,
+        settle_s: float = 1.5,
+    ) -> dict[str, Any]:
+        t_val = max(5.0, min(120.0, float(timeout_s)))
+        s_val = max(0.2, min(10.0, float(settle_s)))
+        extra = ['--timeout', str(t_val), '--settle', str(s_val)]
+        if require_pinned:
+            extra.append('--require-pinned')
+        if pause_after:
+            extra.append('--pause-after')
+        return self._run_quickload_spike(game, 'load', extra, timeout_s=t_val + s_val + 15.0)
+
     def render_video(
         self,
         session_dir: str,
@@ -952,6 +1058,38 @@ def _mcp_tool_definitions() -> list[dict[str, Any]]:
             },
         },
         {
+            'name': 'quicksave_game',
+            'description': 'Pre-session calm-gameplay QuickSave (F5) via agent.spikes.quickload_once, pinning the written QuickSave slot on disk. Refuses while a session is running.',
+            'inputSchema': {
+                'type': 'object',
+                'properties': {
+                    'game': {'type': 'string', 'description': 'Game ID from game_status'},
+                    'allow_resume': {'type': 'boolean', 'default': True},
+                    'note': {'type': 'string', 'default': 'ManualSave-28'},
+                    'pause_after': {'type': 'boolean', 'default': False},
+                    'timeout_s': {'type': 'number', 'default': 10.0, 'minimum': 2.0, 'maximum': 30.0},
+                },
+                'required': ['game'],
+                'additionalProperties': False,
+            },
+        },
+        {
+            'name': 'quickload_game',
+            'description': 'Pre-session QuickLoad (F9) via agent.spikes.quickload_once, waiting for stable gameplay. Refuses while a session is running or in forbidden states.',
+            'inputSchema': {
+                'type': 'object',
+                'properties': {
+                    'game': {'type': 'string', 'description': 'Game ID from game_status'},
+                    'require_pinned': {'type': 'boolean', 'default': True},
+                    'pause_after': {'type': 'boolean', 'default': False},
+                    'timeout_s': {'type': 'number', 'default': 35.0, 'minimum': 5.0, 'maximum': 120.0},
+                    'settle_s': {'type': 'number', 'default': 1.5, 'minimum': 0.2, 'maximum': 10.0},
+                },
+                'required': ['game'],
+                'additionalProperties': False,
+            },
+        },
+        {
             'name': 'render_video',
             'description': 'Render a session overlay MP4 (or XVID AVI fallback) from frames/*.jpg and timeline.jsonl.',
             'inputSchema': {
@@ -1052,6 +1190,22 @@ def dispatch_mcp(controller: LiveHubController, payload: Any) -> tuple[int, Opti
                 res = controller.stop_session(pause_after=bool(args.get('pause_after', False)))
             elif name == 'pause_game':
                 res = controller.pause_game(game=str(args.get('game', '')))
+            elif name == 'quicksave_game':
+                res = controller.quicksave_game(
+                    game=str(args.get('game', '')),
+                    allow_resume=bool(args.get('allow_resume', True)),
+                    note=str(args.get('note', 'ManualSave-28')),
+                    pause_after=bool(args.get('pause_after', False)),
+                    timeout_s=float(args.get('timeout_s', 10.0)),
+                )
+            elif name == 'quickload_game':
+                res = controller.quickload_game(
+                    game=str(args.get('game', '')),
+                    require_pinned=bool(args.get('require_pinned', True)),
+                    pause_after=bool(args.get('pause_after', False)),
+                    timeout_s=float(args.get('timeout_s', 35.0)),
+                    settle_s=float(args.get('settle_s', 1.5)),
+                )
             elif name == 'render_video':
                 res = controller.render_video(
                     session_dir=str(args.get('session_dir', '')),
