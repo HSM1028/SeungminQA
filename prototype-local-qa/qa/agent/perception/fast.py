@@ -251,11 +251,15 @@ class FastPerception:
             elapsed = self._clock() - began
             if self._errors == errs_before and callable(wait_next):
                 if obs is not None:
-                    min_rem = (int(self._period_ns * 0.75) - elapsed) / 1e9
+                    min_rem = (int(self._period_ns * 0.95) - elapsed) / 1e9
                     if min_rem > 0.0:
                         self._stop.wait(min_rem)
+                    wait_rem = (self._period_ns - (self._clock() - began)) / 1e9
+                    timeout_s = min(0.05, max(0.005, wait_rem))
+                else:
+                    timeout_s = min(0.05, max(0.005, self._period_ns / 1e9))
                 if not self._stop.is_set():
-                    nxt = wait_next(self._last_frame_id, min(0.05, max(0.005, self._period_ns / 1e9)))
+                    nxt = wait_next(self._last_frame_id, timeout_s)
                     rem_s = (self._period_ns - (self._clock() - began)) / 1e9
                     if (nxt is None or nxt.frame_id == self._last_frame_id) and rem_s > 0.0:
                         self._stop.wait(rem_s)

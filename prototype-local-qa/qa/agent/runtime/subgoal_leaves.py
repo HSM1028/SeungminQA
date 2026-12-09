@@ -603,12 +603,13 @@ class SubgoalMonitor:
         snap: Optional[Mapping[str, Any]],
         now_ns: int,
     ) -> Optional[float]:
-        view = snap.get('view') if isinstance(snap, Mapping) else None
-        if not isinstance(view, Mapping):
+        if not isinstance(snap, Mapping):
             return None
-        r_open = view.get('retreat_open')
-        r_deg = view.get('retreat_open_deg')
-        if not (_is_finite(r_open) and _is_finite(r_deg) and float(r_open) >= RETREAT_ESCAPE_OPEN_MIN):
+        from agent.perception.depth import cover_cues
+        cues = cover_cues(snap, now_ns, current_yaw)
+        r_open = cues.get('retreat_open')
+        r_deg = cues.get('retreat_open_deg')
+        if not (_is_finite(r_open) and _is_finite(r_deg) and float(r_open) >= RETREAT_ESCAPE_OPEN_MIN and abs(float(r_deg)) >= 90.0):
             return None
         ryaw = (float(current_yaw) + float(r_deg)) % 360.0
         if self.memory.is_blocked(ryaw, now_ns):
@@ -824,14 +825,17 @@ class SubgoalMonitor:
         # Freeze cleanly when operator is intervening or window is not foreground (with short resume debounce)
         if input_rest:
             self._last_input_rest_ns = now_ns
+            self._folded_overhead_since_ns = None
             if self.plan is not None:
                 self._finish_plan('operator_pause', now_ns)
+                self._plan_root_trap = ''
             self._drain_advisor()
             self._last_trapped = False
             return self._publish(bb, now_ns, False, 'input_rest')
         if self._last_input_rest_ns is not None:
             rest_gap_ms = (now_ns - self._last_input_rest_ns) / 1e6
             if 0.0 <= rest_gap_ms < OPERATOR_RESUME_COOLDOWN_MS:
+                self._folded_overhead_since_ns = None
                 self._last_trapped = False
                 return self._publish(bb, now_ns, False, 'input_rest')
             self._last_input_rest_ns = None
@@ -844,6 +848,7 @@ class SubgoalMonitor:
         if state_cls != 'gameplay':
             self._gameplay_since_ns = None
         if state_cls != 'gameplay' or not isinstance(signals, Mapping) or in_combat or talk_active or stuck_active:
+            self._folded_overhead_since_ns = None
             if not stuck_active:
                 self._drain_advisor()
             self.trap.update(snap, now_ns, bumps=bumps, subgoal_running=(self.plan is not None))
@@ -858,6 +863,9 @@ class SubgoalMonitor:
         if obj_id is not None:
             self._last_obj_id = obj_id
         if obj_changed:
+            self._folded_overhead_since_ns = None
+            self._unfolded_route_streak = 0
+            self._plan_root_trap = ''
             if self.plan is not None:
                 self._finish_plan('objective_changed', now_ns, progressed=True)
             self._chev_hits.clear()
@@ -952,6 +960,7 @@ class SubgoalMonitor:
             is_trapped = True
             trap_reason = 'route_detour_loop'
         overhead_mode = (trap_state.overhead_mode or elev_up) if trap_reason != 'route_detour_loop' else False
+        eye_level_direct = False
         if elev_up and not is_trapped:
             # v5.49/v5.50 Navigation-First: defer to follow_route while route_visible is present or only briefly
             # flickering (< ROUTE_HIDDEN_DEBOUNCE_MS), preventing transient post-load or 2-frame drops from locking climb/scan.
@@ -980,20 +989,19 @@ class SubgoalMonitor:
             elif eye_level_direct or not close_m:
                 overhead_mode = trap_state.overhead_mode
 
-        # v5.53: Break out of short folded minimap stubs directly underneath an overhead target when cramped or stalled
+        # v5.53/v5.57: Break out of short folded minimap stubs directly underneath an overhead target when cramped or stalled
         # so the game's GPS can reroute onto an alternate flat/staircase path instead of circling beneath the ceiling.
         overhead_close = bool(
-            (overhead_mode or elev_up or trap_state.overhead_mode)
+            (overhead_mode or trap_state.overhead_mode or (elev_up and not eye_level_direct))
             and not self.is_elevated_climb(now_ns)
             and (trap_state.stable_m is None or trap_state.stable_m <= self.cfg.overhead_max_m)
         )
         cramped_or_stalled = bool(
             (depth is not None and (depth.ceiling_close >= LOW_HEADROOM_CLIMB_VETO_THRESH or depth.front_blocked))
             or self._recent_blocked_streak >= 1
-            or (bb is not None and bb.get('stuck') is True)
         )
         conf_ok_rv = not (_is_finite(obs_conf_rv) and float(obs_conf_rv) < 0.70)
-        if folded_route_now and overhead_close and cramped_or_stalled and conf_ok_rv:
+        if self.plan is None and folded_route_now and overhead_close and cramped_or_stalled and conf_ok_rv:
             if self._folded_overhead_since_ns is None:
                 self._folded_overhead_since_ns = now_ns
             folded_hold_ms = max(0.0, (now_ns - self._folded_overhead_since_ns) / 1e6)
@@ -1102,10 +1110,11 @@ class SubgoalMonitor:
             self.place_mem.record_failed_exit(was_yaw, 'blocked_climb' if was_climb else 'blocked', now_ns)
         self.plans_blocked += 1
         self._recent_blocked_streak += 1
+        root_trap = self._plan_root_trap
         self._finish_plan('blocked', now_ns)
         self._pending_ticket = -1  # drop any in-flight VLM verdict captured on the old blocked heading
         self._last_vlm_req_ns = None
-        if current_yaw is not None and self._last_trapped:
+        if current_yaw is not None and (self._last_trapped or root_trap == 'folded_overhead_route'):
             # When an elevated parkour_climb hits a vertical wall, probe laterally in place
             # (-68/+78 deg) instead of immediately reversing 180 deg and jumping back down!
             if was_climb and (overhead_mode or self.elevation_up) and self._climb_probe_idx < CLIMB_PROBE_MAX:
@@ -1160,8 +1169,11 @@ class SubgoalMonitor:
                 stable_m=self._last_stable_m,
                 marker_y=self._last_marker_y,
                 overhead_mode=overhead_mode,
-                trap_reason=self._last_trap_reason or 'blocked_retry',
+                trap_reason=self._last_trap_reason or root_trap or 'blocked_retry',
             )
+            self._plan_root_trap = root_trap
+        else:
+            self._plan_root_trap = ''
 
     def report_scanned(
         self,
@@ -1178,10 +1190,12 @@ class SubgoalMonitor:
         overhead_mode = self.plan.overhead_mode or self._last_overhead_mode
         if current_yaw is not None:
             self.memory.mark_scanned(current_yaw, now_ns)
+        root_trap = self._plan_root_trap
         self._finish_plan('scanned', now_ns)
         self._pending_ticket = -1  # drop any in-flight VLM verdict captured before advancing scan
         self._last_vlm_req_ns = None
-        if current_yaw is not None and self._last_trapped:
+        if current_yaw is not None and (self._last_trapped or root_trap == 'folded_overhead_route'):
+            chain_reason = self._last_trap_reason or root_trap or 'post_scan'
             self._start_fallback_plan(
                 snap=snap or {},
                 now_ns=now_ns,
@@ -1190,8 +1204,9 @@ class SubgoalMonitor:
                 stable_m=self._last_stable_m,
                 marker_y=self._last_marker_y,
                 overhead_mode=overhead_mode,
-                trap_reason=self._last_trap_reason or 'post_scan',
+                trap_reason=chain_reason,
             )
+            self._plan_root_trap = root_trap
             if snap is not None and (self.plan is None or self.plan.goal_kind != 'turn_search'):
                 self._maybe_request_vlm(
                     snap=snap,
@@ -1201,8 +1216,10 @@ class SubgoalMonitor:
                     stable_m=self._last_stable_m,
                     marker_y=self._last_marker_y,
                     overhead_mode=overhead_mode,
-                    trap_reason=self._last_trap_reason or 'post_scan',
+                    trap_reason=chain_reason,
                 )
+        else:
+            self._plan_root_trap = ''
 
     def _check_active_plan(
         self,
@@ -1241,7 +1258,11 @@ class SubgoalMonitor:
         # v5.50 / v5.53: Hand promptly back to follow_route when a non-physical-trap subgoal regains a sustained
         # visible minimap route (and, for folded_overhead_route, after the route unfolds past FOLDED_OVERHEAD_REACH_PX).
         raw_reach_chk = signals.get('route_reach_px')
-        folded_chk = bool(_is_finite(raw_reach_chk) and 0.0 < float(raw_reach_chk) <= FOLDED_OVERHEAD_REACH_PX)
+        folded_chk = bool(
+            (plan.overhead_mode or self.elevation_up)
+            and _is_finite(raw_reach_chk)
+            and 0.0 < float(raw_reach_chk) <= FOLDED_OVERHEAD_REACH_PX
+        )
         route_handback_ok = (
             (self._plan_root_trap in ('route_missing', 'elevation_chevron_up')
              and self._route_visible_streak >= ROUTE_RETURN_STREAK

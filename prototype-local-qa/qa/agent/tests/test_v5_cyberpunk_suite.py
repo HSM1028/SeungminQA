@@ -5064,16 +5064,16 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         mon = SubgoalMonitor(FakeCard(), advisor=FakeAdvisor(), frame_source=FakeFrameSource(clk, _img(40)))
         now = clk()
         d_corner = DepthSectors(0.1, 0.2, 0.1, 5.0, 0.80, True, False, 80.0, ceiling_close=1.40)
-        snap_ret = {'view': {'retreat_open': 0.85, 'retreat_open_deg': 160.0}}
+        snap_ret = {'view': {'t_ns': now}, 'retreat_open': 0.85, 'retreat_open_deg': 160.0}
         ry = mon._open_reposition_yaw(20.0, d_corner, now, snap=snap_ret)
         self.assertAlmostEqual(ry, 180.0, delta=0.5)
 
-        # 3) Under low-ceiling overhang during spin_loop, fallback escapes via retreat_open_deg instead of back toward overhead
+        # 3) Under low-ceiling overhang during spin_loop, fallback escapes via top-level cover_cues retreat_open_deg
         bb = Blackboard()
         bel = SimpleNamespace(state_class='gameplay', version=1)
         obs_ov = Observation(now, 1, 'gameplay', 0.95, {'combat': False, 'marker_seen': True, 'marker_edge': 'right', 'route_visible': False})
         mon._start_fallback_plan(
-            snap={'belief': bel, 'obs': obs_ov, 'view': {'retreat_open': 0.82, 'retreat_open_deg': 150.0}},
+            snap={'belief': bel, 'obs': obs_ov, 'view': {'t_ns': now}, 'retreat_open': 0.82, 'retreat_open_deg': 150.0},
             now_ns=now, current_yaw=10.0, depth=d_corner, stable_m=10, marker_y=0.25,
             overhead_mode=True, trap_reason='spin_loop',
         )
@@ -5130,13 +5130,13 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         grid_lh = [[0.2] * 16 for _ in range(9)]
         grid_lh[0] = [1.35] * 16
         grid_lh[1] = [1.35] * 16
-        view_lh = {'t_ns': t0, 'strips': [0.5] * 16, 'grid': grid_lh, 'retreat_open': 0.85, 'retreat_open_deg': 155.0}
+        view_lh = {'t_ns': t0, 'strips': [0.5] * 16, 'grid': grid_lh}
         sig_folded = {'combat': False, 'route_visible': True, 'route_bearing': 40.0, 'route_reach_px': 24.0, 'marker_dist_m': 10}
-        mon.update({'belief': bel, 'obs': Observation(t0, 1, 'gameplay', 0.95, sig_folded), 'view': view_lh}, t0, bb)
+        mon.update({'belief': bel, 'obs': Observation(t0, 1, 'gameplay', 0.95, sig_folded), 'view': view_lh, 'retreat_open': 0.85, 'retreat_open_deg': 155.0}, t0, bb)
         self.assertIsNone(mon.plan)
         t_trig = t0 + int((FOLDED_OVERHEAD_HOLD_MS + 100.0) * 1e6)
         view_t = dict(view_lh, t_ns=t_trig)
-        mon.update({'belief': bel, 'obs': Observation(t_trig, 2, 'gameplay', 0.95, sig_folded), 'view': view_t}, t_trig, bb)
+        mon.update({'belief': bel, 'obs': Observation(t_trig, 2, 'gameplay', 0.95, sig_folded), 'view': view_t, 'retreat_open': 0.85, 'retreat_open_deg': 155.0}, t_trig, bb)
         self.assertIsNotNone(mon.plan)
         self.assertEqual(mon._plan_root_trap, 'folded_overhead_route')
         self.assertNotEqual(mon.plan.goal_kind, 'parkour_climb')
@@ -5251,6 +5251,56 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         rdeg2, rsrc2 = _retreat_deg(ctx_ret2)
         self.assertEqual(rsrc2, 'fixed')
         self.assertAlmostEqual(rdeg2, -125.0, delta=0.5)
+
+    def test_v557_reviewer_p1_p2_fixes(self) -> None:
+        """v5.57: cover_cues yaw shift in _retreat_escape_yaw, folded_overhead_route chains across report_scanned, yaw-compensated hit arc invalidates on hit_turn, enemy_seen gate on radar flanker, rear-flank mirror angle guard."""
+        from agent.runtime.mission_combat import EngageEnemy, recent_hit_arc_deg
+        from agent.runtime.mission_retreat import _retreat_deg
+        from agent.runtime.subgoal_leaves import SubgoalMonitor
+
+        now = 20_000_000_000
+        # 1) _retreat_escape_yaw uses top-level cover_cues with depth_yaw_deg drift compensation & rejects stale view
+        clk = FakeClock()
+        mon = SubgoalMonitor(FakeCard(), advisor=FakeAdvisor(), frame_source=FakeFrameSource(clk, _img(30)))
+        snap_ok = {'view': {'t_ns': now}, 'retreat_open': 0.80, 'retreat_open_deg': 150.0, 'depth_yaw_deg': 10.0}
+        # current_yaw=20 -> shift = 10-20 = -10 -> rel = 140 -> world = 160
+        self.assertAlmostEqual(mon._retreat_escape_yaw(20.0, snap_ok, now), 160.0, delta=0.5)
+        self.assertIsNone(mon._retreat_escape_yaw(20.0, {'view': {'t_ns': now, 'retreat_open': 0.9, 'retreat_open_deg': 150.0}}, now))
+
+        # 2) folded_overhead_route chains fallback after report_scanned even when _last_trapped cleared mid-plan
+        mon._plan_root_trap = 'folded_overhead_route'
+        mon._last_trapped = False
+        mon._last_trap_reason = ''
+        mon._activate_plan(goal_kind='turn_search', target_world_yaw=180.0, commit_s=3, climb_taps=0, crouch=False,
+                           source='depth_fallback', reason='scan', now_ns=now, snap=snap_ok, stable_m=10, marker_y=0.2, overhead_mode=True)
+        mon.report_scanned(mon.plan.subgoal_id, now + 500_000_000, snap=snap_ok, current_yaw=180.0)
+        self.assertIsNotNone(mon.plan)
+        self.assertEqual(mon._plan_root_trap, 'folded_overhead_route')
+
+        # 3) recent_hit_arc_deg persists across None frames with yaw rotation and invalidates on combat_hit_turn
+        bb = Blackboard()
+        act = SimpleNamespace(look_dx_total=0)
+        card = SimpleNamespace(control=lambda n: {'units_per_degree': 10.0} if n == 'look' else None)
+        svcs = {'card': card, 'subgoal_monitor': object()}
+        c1 = TickContext(bb, {'obs': Observation(now, 1, 'gameplay', 0.95, {'hit_direction_deg': 90.0})}, now, act, lambda *_: None, svcs)
+        self.assertAlmostEqual(recent_hit_arc_deg(c1), 90.0, delta=0.1)
+        act.look_dx_total = 300  # turned +30 deg right -> attacker now at +60 deg
+        c2 = TickContext(bb, {'obs': Observation(now + 400_000_000, 2, 'gameplay', 0.95, {'hit_direction_deg': None})}, now + 400_000_000, act, lambda *_: None, svcs)
+        self.assertAlmostEqual(recent_hit_arc_deg(c2), 60.0, delta=0.1)
+        bb.set('combat_hit_turn', {'t_ns': now + 500_000_000})
+        self.assertIsNone(recent_hit_arc_deg(c2))
+
+        # 4) Radar flanker ignored for single target when enemy_seen is False (default enemy_yaw=0.0)
+        sig_unseen = {'enemy_seen': False, 'enemy_yaw': 0.0, 'threat_alert_bearing_deg': 90.0, 'threat_alert_dist': 20.0}
+        self.assertIsNone(EngageEnemy._flank_threat_deg(c2, sig_unseen, multi_enemy=False))
+
+        # 5) _retreat_deg avoids mirroring 155 -> -155 when rear_hit is -180 (only 25 deg apart)
+        ctx_m = TickContext(Blackboard(), {'view': {'t_ns': now}, 'retreat_open': 0.85, 'retreat_open_deg': 155.0,
+                                           'obs': Observation(now, 3, 'gameplay', 0.95, {'combat': True, 'hit_direction_deg': -180.0})},
+                            now, SimpleNamespace(look_dx_total=0), lambda *_: None, svcs)
+        md, ms = _retreat_deg(ctx_m)
+        self.assertEqual(ms, 'depth')
+        self.assertGreaterEqual(abs(((md - (-180.0) + 180.0) % 360.0) - 180.0), 45.0)
 
 
 if __name__ == '__main__':

@@ -505,7 +505,7 @@ class CaptureThread:
                 if wait > 0:
                     if not had_err and callable(wait_backend):
                         if got_new:
-                            min_wait = (deadline - int(self._period_ns * 0.25) - now) / 1e9
+                            min_wait = (deadline - int(self._period_ns * 0.05) - now) / 1e9
                             if min_wait > 0:
                                 self._stop.wait(min(wait, min_wait))
                         rem = (deadline - self._clock()) / 1e9

@@ -1014,6 +1014,44 @@ def _chevron_hit_ok(ctx, cfg: Optional[dict], running: bool = False) -> bool:
     return False
 
 
+def recent_hit_arc_deg(ctx, signals: Optional[Mapping[str, Any]] = None, max_age_ms: float = 1_500.0) -> Optional[float]:
+    """Return signed hit direction (deg, +right) using live hit_direction_deg or a yaw-compensated subgoal bb cache.
+
+    Invalidates cached arcs once combat_hit_turn rotates past the recorded timestamp so stale pre-turn arcs are not reused.
+    """
+    def _wrap(v: float) -> float:
+        return ((v + 180.0) % 360.0) - 180.0
+
+    sigs = _signals(ctx) if signals is None else signals
+    bb = getattr(ctx, 'bb', None)
+    act = getattr(ctx, 'actuator', None)
+    total = getattr(act, 'look_dx_total', None)
+    svcs = getattr(ctx, 'services', None)
+    card = svcs.get('card') if isinstance(svcs, Mapping) else None
+    upd = ((card.control('look') if card is not None and callable(getattr(card, 'control', None)) else None) or {}).get('units_per_degree')
+    cur_yaw = (total / float(upd)) if (isinstance(total, int) and not isinstance(total, bool) and _finite(upd) and float(upd) > 0.0) else None
+    raw = sigs.get('hit_direction_deg') if isinstance(sigs, Mapping) else None
+    if _finite(raw):
+        d = _wrap(float(raw))
+        if bb is not None:
+            bb.set('_last_hit_arc', {'t_ns': int(ctx.now_ns), 'deg': d, 'yaw': cur_yaw})
+        return d
+    arc = bb.get('_last_hit_arc') if bb is not None else None
+    if not isinstance(arc, Mapping):
+        return None
+    at, ad, ay = arc.get('t_ns'), arc.get('deg'), arc.get('yaw')
+    if not (_finite(at) and _finite(ad)) or not (0.0 <= (ctx.now_ns - float(at)) / 1e6 <= max_age_ms):
+        return None
+    ht = bb.get('combat_hit_turn')
+    ht_ns = ht.get('t_ns') if isinstance(ht, Mapping) else None
+    if _finite(ht_ns) and float(ht_ns) >= float(at):
+        return None
+    d = float(ad)
+    if _finite(ay) and cur_yaw is not None:
+        d = _wrap(d + (float(ay) - cur_yaw))
+    return _wrap(d)
+
+
 def _chevron_armed(ctx, cfg: Optional[dict] = None, running: bool = False) -> bool:
     """갈매기표 발사의 몸 쪽 문: 확정 체력 hp가 유한하고 체력으로 죽지 않았고(_hp_dead: hp 0 이하·bb.hp_dead), 해골이 보이지 않음,
     chevron_hit_ms 안에 피격(또는 도는 survive 교전 중 최근 사격)."""
@@ -1245,7 +1283,7 @@ class EngageEnemy:
         ec = signals.get('enemy_count')
         multi_enemy = isinstance(ec, int) and not isinstance(ec, bool) and ec >= 2
         flank_deg = self._flank_threat_deg(ctx, signals, multi_enemy)
-        if multi_enemy or (flank_deg is not None and abs(flank_deg) >= 60.0):
+        if multi_enemy or (flank_deg is not None and 60.0 <= abs(flank_deg) <= 115.0):
             back_range_m = 7.5 if (reloading_now or low_hp_now) else 5.5
         else:
             back_range_m = 5.5 if (reloading_now or low_hp_now) else 3.0
@@ -1331,29 +1369,15 @@ class EngageEnemy:
     @staticmethod
     def _flank_threat_deg(ctx, signals: Mapping[str, Any], multi_enemy: bool) -> Optional[float]:
         """Return signed relative angle (30..150 deg, +right) of a live/recent lateral threat during subgoal combat."""
-        def _wrap(v: float) -> float:
-            return ((v + 180.0) % 360.0) - 180.0
-
-        raw_hit = signals.get('hit_direction_deg')
-        if _finite(raw_hit):
-            d = _wrap(float(raw_hit))
-            if 30.0 <= abs(d) <= 150.0:
-                return d
-        bb = getattr(ctx, 'bb', None)
-        hds = bb.get('hit_dir_streak') if bb is not None else None
-        if isinstance(hds, Mapping):
-            ht = hds.get('t_ns')
-            hd = hds.get('deg')
-            if _finite(ht) and _finite(hd) and 0.0 <= (ctx.now_ns - float(ht)) / 1e6 <= 1_500.0:
-                d = _wrap(float(hd))
-                if 30.0 <= abs(d) <= 150.0:
-                    return d
+        d_hit = recent_hit_arc_deg(ctx, signals, max_age_ms=1_500.0)
+        if d_hit is not None and 30.0 <= abs(d_hit) <= 150.0:
+            return d_hit
         ey = signals.get('enemy_yaw')
-        if multi_enemy or (_finite(ey) and abs(float(ey)) <= 22.0):
+        if multi_enemy or (signals.get('enemy_seen') is True and _finite(ey) and abs(float(ey)) <= 22.0):
             rdeg = signals.get('threat_alert_bearing_deg')
             rdist = signals.get('threat_alert_dist')
             if _finite(rdeg) and (not _finite(rdist) or float(rdist) <= 48.0):
-                d = _wrap(float(rdeg))
+                d = ((float(rdeg) + 180.0) % 360.0) - 180.0
                 if 45.0 <= abs(d) <= 145.0:
                     return d
         return None

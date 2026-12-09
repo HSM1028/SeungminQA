@@ -161,7 +161,7 @@ def _keep_route(mask: np.ndarray, min_extent: int, min_area: int) -> np.ndarray:
 
 
 def _strip_thick_blobs(mask: np.ndarray, max_radius_px: float) -> np.ndarray:
-    """선로 반폭(max_radius_px)을 초과하는 둥근 아이콘 코어(dt > max_radius_px)와 그 반경을 마스크에서 덜어낸다."""
+    """선로 반폭(max_radius_px)을 초과하는 둥근 아이콘 코어(dt > max_radius_px)에서 반경 round(2 * max_radius_px)(테두리·후광 포함)을 덜어낸다."""
     u8 = mask.astype(np.uint8)
     dt = cv2.distanceTransform(u8, cv2.DIST_L2, 5)
     core = (dt > float(max_radius_px)).astype(np.uint8)
@@ -248,7 +248,8 @@ def _aim(path: Sequence[tuple[int, int]], dstart: float, look_px: int,
             v1y, v1x = float(path[apex_i][0]) - y0, float(path[apex_i][1]) - x0
             v2y, v2x = ey - float(path[apex_i][0]), ex - float(path[apex_i][1])
             n1, n2 = float(np.hypot(v1y, v1x)), float(np.hypot(v2y, v2x))
-            if n1 < 4.0 or n2 < 4.0 or (v1y * v2y + v1x * v2x) / (n1 * n2) > ARROW_ANCHOR_BEND_COS:
+            void_cut = bool(mask is not None and apex_i >= CORNER_MIN_STEP_PX and _chord_leaves_mask(mask, path[0], path[end], CORNER_CHORD_GAP_PX))
+            if not void_cut and (n1 < 4.0 or n2 < 4.0 or (v1y * v2y + v1x * v2x) / (n1 * n2) > ARROW_ANCHOR_BEND_COS):
                 break
         elif mask is not None:
             if not _chord_leaves_mask(mask, path[0], path[end], CORNER_CHORD_GAP_PX):

@@ -79,7 +79,7 @@ from agent.contracts import Intent, Status
 from agent.perception.depth import cover_cues
 from agent.runtime.leaves import _key, _send_look, look_units
 from agent.runtime.mission_combat import (_can_fire, _config, _finite, _frame_fresh, _hp_dead, _signals,
-                                          breaking_through, enemy_engageable)
+                                          breaking_through, enemy_engageable, recent_hit_arc_deg)
 from agent.runtime.mission_crouch import stand_before_move
 from agent.runtime.mission_firehold import fire_hold_enabled, note_tap, pressing
 from agent.runtime.mission_gate import fire_block, trigger_block
@@ -214,30 +214,15 @@ def _body_yaw_deg(ctx) -> Optional[float]:
 
 
 def _recent_rear_hit_deg(ctx) -> Optional[float]:
-    """Return signed rear hit angle (|deg| >= 100, +right) from live signal or recent 1.5s hit_dir_streak."""
-    def _wrap(v: float) -> float:
-        return ((v + 180.0) % 360.0) - 180.0
-
-    raw = _signals(ctx).get('hit_direction_deg')
-    if _finite(raw):
-        d = _wrap(float(raw))
-        if abs(d) >= 100.0:
-            return d
-    bb = getattr(ctx, 'bb', None)
-    hds = bb.get('hit_dir_streak') if bb is not None else None
-    if isinstance(hds, Mapping):
-        ht, hd = hds.get('t_ns'), hds.get('deg')
-        if _finite(ht) and _finite(hd) and 0.0 <= (ctx.now_ns - float(ht)) / 1e6 <= 1_500.0:
-            d = _wrap(float(hd))
-            if abs(d) >= 100.0:
-                return d
-    return None
+    """Return signed rear hit angle (|deg| >= 100, +right) from live signal or yaw-compensated 1.5s cache."""
+    d = recent_hit_arc_deg(ctx, max_age_ms=1_500.0)
+    return d if (d is not None and abs(d) >= 100.0) else None
 
 
 def _retreat_deg(ctx) -> tuple[float, str]:
     """(처음 돌 각, src). 깊이가 뒤쪽 트인 방향을 주고 트임이 RETREAT_OPEN_MIN보다 크면 (그 방위, 'depth'), 아니면 (TURN_DEG, 'fixed').
     yaw 보정 뒤 방위가 |각| < 90(앞쪽 반원, 적 쪽)이 되면 믿지 않고 고정 각을 쓴다(리뷰 P2-1: 프레임 뒤 몸이 돈 만큼 옮기면 뒤쪽 칸이 앞으로 넘어올 수 있다).
-    subgoal 모드에서 고른 후퇴 각이 최근 후방 피격 방향(|deg| >= 100)과 45도 이내면 반대 후측방으로 비켜 후퇴한다(v5.56)."""
+    subgoal 모드에서 고른 후퇴 각이 최근 후방 피격 방향(|deg| >= 100)과 45도 이내면 반대 후측방으로 비켜 후퇴한다(v5.56/v5.57)."""
     cues = cover_cues(ctx.snap, ctx.now_ns, _body_yaw_deg(ctx))
     deg, open_ = cues['retreat_open_deg'], cues['retreat_open']
     if deg is not None and open_ is not None and open_ > RETREAT_OPEN_MIN and abs(deg) >= 90.0:
@@ -249,7 +234,12 @@ def _retreat_deg(ctx) -> tuple[float, str]:
         if rear_hit is not None:
             cdiff = abs(((out_deg - rear_hit + 180.0) % 360.0) - 180.0)
             if cdiff < 45.0:
-                out_deg = -out_deg if (src == 'depth' and abs(out_deg) <= 155.0) else (-125.0 if rear_hit > 0.0 else 125.0)
+                mirrored = -out_deg
+                mirror_diff = abs(((mirrored - rear_hit + 180.0) % 360.0) - 180.0)
+                if src == 'depth' and abs(out_deg) <= 155.0 and mirror_diff >= 45.0:
+                    out_deg = mirrored
+                else:
+                    out_deg = -125.0 if rear_hit > 0.0 else 125.0
     return out_deg, src
 
 
