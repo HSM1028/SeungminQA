@@ -4599,6 +4599,68 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         adv_real.stop()
         self.assertEqual(closed, ['client'])
 
+    def test_v544_block_blind_subgoal_vault(self) -> None:
+        """v5.44: never fire unsolicited subgoal_vault on depth_fallback walks, low headroom (<0.72), trap_front, or climb <0.25."""
+        from types import SimpleNamespace
+        import numpy as np
+        from agent.bt import TickContext
+        from agent.contracts import Blackboard, Observation
+        from agent.runtime.subgoal_leaves import ExecuteSubgoal, SubgoalMonitor
+        from agent.tests.test_v4_subgoal import FakeClock
+
+        class _Card:
+            raw = {'controls': {'forward': {'key': 'w'}, 'back': {'key': 's'}, 'left': {'key': 'a'},
+                                'right': {'key': 'd'}, 'jump': {'key': 'space'}, 'sprint': {'key': 'shift'},
+                                'crouch': {'key': 'c'}, 'look': {'units_per_degree': 10.0}}}
+            def control(self, name):
+                return self.raw['controls'].get(name)
+            def budget_ms(self, _):
+                return 60_000
+
+        class _Act:
+            def __init__(self):
+                self.sent = []
+            def send(self, intent):
+                self.sent.append(intent)
+                return True
+
+        def _make_grid(ceil_val: float):
+            g = np.full((9, 16), 0.30, dtype=np.float32)
+            g[:2, :] = ceil_val
+            g[5, 6:10] = 0.72   # lower close
+            g[2:4, 6:10] = 0.25  # upper open -> upper_climbable=True
+            return g.tolist()
+
+        clk = FakeClock()
+        bel = SimpleNamespace(state='gameplay', state_class='gameplay', confidence=0.99, since_ns=clk(), version=1)
+        obs = Observation(clk(), 1, 'gameplay', 0.99, {'marker_edge': 'none'})
+        for label, src, ceil_v, climb_s, trap_f, want_vault in (
+            ('depth_fallback_blocked', 'depth_fallback', 0.30, 0.60, False, False),
+            ('low_ceil_blocked', 'vlm', 0.80, 0.60, False, False),
+            ('low_climb_aff_blocked', 'vlm', 0.30, 0.04, False, False),
+            ('trap_front_blocked', 'vlm', 0.30, 0.60, True, False),
+            ('vlm_clear_allowed', 'vlm', 0.30, 0.50, False, True),
+        ):
+            with self.subTest(label):
+                mon = SubgoalMonitor(_Card(), lambda s, k, d: None)
+                mon._activate_plan(
+                    goal_kind='walk_through_exit', target_world_yaw=0.0, commit_s=8,
+                    climb_taps=0, crouch=False, source=src, reason='test',
+                    now_ns=clk(), snap={}, stable_m=10, marker_y=0.45, overhead_mode=True,
+                )
+                aff = SimpleNamespace(
+                    t_ns=clk(), confidence=0.5, best_climb_score=climb_s,
+                    best_walk_score=0.7, best_walk_deg=0.0, trap_front=trap_f, hazard_front=False,
+                )
+                snap = {'belief': bel, 'obs': obs, 'view': {'grid': _make_grid(ceil_v), 't_ns': clk()}, 'affordance': aff}
+                act = _Act()
+                ex = ExecuteSubgoal()
+                ctx = TickContext(Blackboard(), snap, clk(), act, lambda s, k, d: None, {'card': _Card(), 'subgoal_monitor': mon})
+                ex.start(ctx)
+                ex.tick(ctx)
+                vaulted = any(i.tag == 'subgoal_vault' for i in act.sent)
+                self.assertEqual(vaulted, want_vault)
+
 
 if __name__ == '__main__':
     unittest.main()

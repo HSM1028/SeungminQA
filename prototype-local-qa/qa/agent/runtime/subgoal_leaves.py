@@ -2636,6 +2636,15 @@ class ExecuteSubgoal:
             elif (
                 depth is not None
                 and depth.upper_climbable
+                and depth.ceiling_close < 0.72
+                and plan.source.startswith('vlm')
+                and not (
+                    aff_fresh
+                    and (
+                        getattr(aff_snap, 'trap_front', False) is True
+                        or float(getattr(aff_snap, 'best_climb_score', 0.0) or 0.0) < 0.25
+                    )
+                )
                 and not self._crouched
                 and since_jump >= VAULT_JUMP_GAP_MS
             ):
