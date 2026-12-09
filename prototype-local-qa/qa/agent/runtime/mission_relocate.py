@@ -54,9 +54,10 @@ from agent.contracts import Intent, Status
 from agent.perception.combat_policy_v5 import select_strafe_side
 from agent.perception.depth import cover_cues, depth_cues
 from agent.runtime.leaves import _key, _send_look, look_units
-from agent.runtime.mission_combat import (_ammo_empty, _can_fire, _config, _cyan_ended_recently, _finite,
-                                          _frame_fresh, _hp_dead, _in_gameplay, _melee_fallback_active, _signals,
-                                          breaking_through)
+from agent.runtime.mission_combat import (CYAN_ALT_MIN_SEP_DEG, LOOK_SETTLE_MS, _ammo_empty, _can_fire, _config,
+                                          _current_body_yaw, _cyan_ended_recently, _finite, _frame_fresh, _hp_dead,
+                                          _in_gameplay, _in_recorded_cyan_yaws, _melee_fallback_active, _rb_diff_deg,
+                                          _signals, breaking_through, recent_hit_arc_deg)
 from agent.runtime.mission_crouch import holds_move, stand_before_move
 from agent.runtime.mission_goal import turn_allowed
 from agent.runtime.mission_hitturn import _send_turn, _spec as _hit_spec, scan_hold
@@ -85,6 +86,17 @@ CHEVRON_PUSH_MAX_DEG = 55.0                           # v5.46 (subgoal): 실시�
 CHEVRON_MEM_MS = 12_000.0                             # v5.46 (subgoal): 옆걸음·회피 중 최근 적 표지 월드 방위 기억 시간
 CHEVRON_MEM_MAX_DEG = 120.0                           # v5.46 (subgoal): 기억된 적 표지 방위로 재정렬할 최대 상대 회전각
 CHEVRON_FLANK_OFFSET_DEG = 14.0                       # v5.46 (subgoal): 반복 직진 시 낮은 엄폐물을 비켜 가기 위한 소폭 측면 편차
+RELOCATE_LOOK_INTERVAL_MS = 260.0                     # v5.60 (subgoal): 이동 중 시선 분리 주기(LOOK_SETTLE_MS 100ms + hit_turn streak 창 보존)
+RELOCATE_LOOK_DEADZONE_DEG = 7.0
+RELOCATE_LOOK_GAIN = 0.65
+RELOCATE_LOOK_MAX_STEP_DEG = 26.0
+RELOCATE_ADVANCE_MAX_YAW_DEG = 28.0
+RELOCATE_ADVANCE_MAX_STEP_DEG = 14.0
+RELOCATE_ALERT_LOOK_MAX_DIST = 36.0
+RELOCATE_BLOCKED_ALERT_DIST = 24.0
+RELOCATE_VISUAL_AIM_MAX_AGE_MS = 500.0
+RELOCATE_VISUAL_AIM_MIN_PROB = 0.55
+RELOCATE_HIT_ARC_MAX_AGE_MS = 1500.0
 _OSC_BB_KEY = '_relocate_osc'
 
 
@@ -280,6 +292,89 @@ def _live_cue_yaw(sigs: Mapping[str, Any]) -> Optional[float]:
     return None
 
 
+def _servo_yaw_cyan_blocked(ctx, rel_yaw: float, byaw: Optional[float], local_cyan_yaws: list[float]) -> bool:
+    if _in_recorded_cyan_yaws(ctx, rel_yaw):
+        return True
+    if byaw is not None and local_cyan_yaws:
+        wy = byaw + float(rel_yaw)
+        return any(_rb_diff_deg(wy, cy) < CYAN_ALT_MIN_SEP_DEG for cy in local_cyan_yaws)
+    return False
+
+
+def _pick_servo_alt(ctx, sigs: Mapping[str, Any], primary_yaw: float, byaw: Optional[float],
+                    local_cyan_yaws: list[float]) -> Optional[float]:
+    alts = sigs.get('enemy_chevron_alts')
+    if not isinstance(alts, (list, tuple)):
+        return None
+    for item in alts:
+        if isinstance(item, (list, tuple)) and len(item) >= 2 and _finite(item[0]):
+            ay = float(item[0])
+            if abs(ay - primary_yaw) >= 10.0 and not _servo_yaw_cyan_blocked(ctx, ay, byaw, local_cyan_yaws):
+                return ay
+    return None
+
+
+def _relocate_look_yaw(
+    ctx,
+    kind: str,
+    started_blocked: bool,
+    last_act: Any = None,
+    last_va_fid: Any = None,
+    local_cyan_yaws: Optional[list[float]] = None,
+) -> tuple[Optional[float], Any, Optional[float]]:
+    """Return ``(yaw_deg, va_frame_id, pivot_cyan_world_yaw)`` for passive look tracking during CombatRelocate (aim-only)."""
+    sigs = _signals(ctx)
+    if sigs.get('reticle_state') == 'red':
+        return None, None, None
+    cyaws = local_cyan_yaws or []
+    byaw = _current_body_yaw(ctx)
+    if sigs.get('enemy_seen') is True and _finite(sigs.get('enemy_yaw')):
+        eyaw = float(sigs['enemy_yaw'])
+        if sigs.get('reticle_state') == 'cyan' and abs(eyaw) <= 10.0:
+            alt = _pick_servo_alt(ctx, sigs, eyaw, byaw, cyaws)
+            if alt is not None:
+                return alt, None, (byaw + eyaw) if byaw is not None else None
+        return eyaw, None, None
+    if sigs.get('enemy_chevron') is True and _finite(sigs.get('enemy_chevron_yaw')):
+        pyaw = float(sigs['enemy_chevron_yaw'])
+        live_center_cyan = sigs.get('reticle_state') == 'cyan' and abs(pyaw) <= 10.0
+        blocked_primary = _servo_yaw_cyan_blocked(ctx, pyaw, byaw, cyaws)
+        if live_center_cyan or blocked_primary:
+            alt = _pick_servo_alt(ctx, sigs, pyaw, byaw, cyaws)
+            if alt is not None:
+                pivot_wy = (byaw + pyaw) if (live_center_cyan and byaw is not None) else None
+                return alt, None, pivot_wy
+            if blocked_primary:
+                return None, None, None
+        return pyaw, None, None
+    if sigs.get('enemy_cover') is True and _finite(sigs.get('enemy_cover_yaw')):
+        return float(sigs['enemy_cover_yaw']), None, None
+    if sigs.get('enemy_hpbar') is True and _finite(sigs.get('enemy_hpbar_yaw')):
+        return float(sigs['enemy_hpbar_yaw']), None, None
+    if kind == 'advance':
+        return None, None, None
+    bb = getattr(ctx, 'bb', None)
+    va = ctx.snap.get('visual_aim') if isinstance(ctx.snap, Mapping) else None
+    if not isinstance(va, Mapping) and bb is not None:
+        va = bb.get('visual_aim')
+    if isinstance(va, Mapping):
+        vt, prob, vyaw = va.get('t_ns'), va.get('prob'), va.get('yaw_deg')
+        vfid = va.get('frame_id')
+        settled = not (_finite(last_act) and _finite(vt) and float(vt) <= float(last_act) + LOOK_SETTLE_MS * 1_000_000)
+        fresh_fid = vfid is None or vfid != last_va_fid
+        if (settled and fresh_fid and _finite(vt) and _finite(prob) and _finite(vyaw)
+                and 0.0 <= (ctx.now_ns - float(vt)) / 1e6 <= RELOCATE_VISUAL_AIM_MAX_AGE_MS
+                and float(prob) >= RELOCATE_VISUAL_AIM_MIN_PROB):
+            return float(vyaw), vfid, None
+    ab, ad = sigs.get('threat_alert_bearing_deg'), sigs.get('threat_alert_dist')
+    max_d = RELOCATE_BLOCKED_ALERT_DIST if started_blocked else RELOCATE_ALERT_LOOK_MAX_DIST
+    if _finite(ab) and _finite(ad) and 0.0 <= float(ad) <= max_d:
+        return ((float(ab) + 180.0) % 360.0) - 180.0, None, None
+    if not started_blocked:
+        return recent_hit_arc_deg(ctx, sigs, max_age_ms=RELOCATE_HIT_ARC_MAX_AGE_MS), None, None
+    return None, None, None
+
+
 def _refresh_chevron_mem(ctx, episode: int, state: dict) -> bool:
     """Record visible non-skull enemy cue world yaw inside combat_relocate state; drop stale entries after attack progress."""
     changed = False
@@ -398,6 +493,10 @@ class CombatRelocate:
         self._result = FAILURE
         self._key: Optional[str] = None
         self._chev_push = False
+        self._servo_look_ns: Optional[int] = None
+        self._servo_look_fid: Any = None
+        self._servo_va_fid: Any = None
+        self._servo_cyan_yaws: list[float] = []
 
     def start(self, ctx) -> None:
         self._active = False
@@ -565,6 +664,7 @@ class CombatRelocate:
                 if _finite(bearing) and abs(bearing) > MARKER_ALIGN_DEG:
                     self._bearing = float(bearing)
         state['running'] = True
+        state['wall_escape'] = self._wall_escape
         ctx.bb.set('combat_relocate', state)
         self._episode = episode
         self._kind = kind
@@ -574,6 +674,10 @@ class CombatRelocate:
         self._t0 = ctx.now_ns
         self._phase = 'turn' if self._bearing else 'move'
         self._move_t0 = ctx.now_ns
+        self._servo_look_ns = None
+        self._servo_look_fid = None
+        self._servo_va_fid = None
+        self._servo_cyan_yaws = []
         self._active = True
         ctx.emit('bt', 'relocate_start', {'n': self._n, 'kind': kind, 'key': key, 'bearing': self._bearing, 'src': src,
                                           'side_l': side_l, 'side_r': side_r, 'front_blocked': blocked})
@@ -616,6 +720,48 @@ class CombatRelocate:
             if units != 0:
                 _send_look(ctx, units)
         return True
+
+    def _tick_look_servo(self, ctx) -> None:
+        """Decouple horizontal head aim from WASD body travel in subgoal mode so exposed/flanking threats stay centered."""
+        if (not _subgoal_mode(ctx) or self._wall_escape or self._kind == 'back'
+                or (self._orig_kind == 'strafe' and self._in_chained_advance) or not _frame_fresh(ctx)):
+            return
+        obs = ctx.snap.get('obs')
+        fid = getattr(obs, 'frame_id', None)
+        obs_t = getattr(obs, 't_ns', None)
+        if fid is not None and fid == self._servo_look_fid:
+            return
+        if self._servo_look_ns is not None and 0.0 <= (ctx.now_ns - self._servo_look_ns) / 1e6 < RELOCATE_LOOK_INTERVAL_MS:
+            return
+        last_act = getattr(ctx.actuator, 'last_look_ns', None)
+        if _finite(last_act) and _finite(obs_t) and float(obs_t) <= float(last_act) + LOOK_SETTLE_MS * 1_000_000:
+            return
+        if self._kind == 'advance' and _depth_signals(ctx)[0] is True:
+            return
+        target_yaw, va_fid, pivot_wy = _relocate_look_yaw(
+            ctx, self._kind, self._started_blocked, last_act, self._servo_va_fid, self._servo_cyan_yaws,
+        )
+        if target_yaw is None:
+            return
+        target_yaw = ((target_yaw + 180.0) % 360.0) - 180.0
+        if abs(target_yaw) < RELOCATE_LOOK_DEADZONE_DEG:
+            return
+        if self._kind == 'advance' and abs(target_yaw) > RELOCATE_ADVANCE_MAX_YAW_DEG:
+            return
+        max_step = RELOCATE_ADVANCE_MAX_STEP_DEG if self._kind == 'advance' else RELOCATE_LOOK_MAX_STEP_DEG
+        step_deg = max(-max_step, min(max_step, target_yaw * RELOCATE_LOOK_GAIN))
+        if not turn_allowed(ctx, step_deg):
+            return
+        units = look_units(ctx.services.get('card'), step_deg)
+        if units != 0 and _send_look(ctx, units):
+            self._servo_look_ns = ctx.now_ns
+            self._servo_look_fid = fid
+            if va_fid is not None:
+                self._servo_va_fid = va_fid
+            if pivot_wy is not None:
+                kept = [cy for cy in self._servo_cyan_yaws if _rb_diff_deg(pivot_wy, cy) >= CYAN_ALT_MIN_SEP_DEG * 0.6]
+                kept.append(pivot_wy)
+                self._servo_cyan_yaws = kept[-3:]
 
     def tick(self, ctx) -> Status:
         if not self._active:
@@ -674,6 +820,7 @@ class CombatRelocate:
         lease = max(1, min(LEASE_MS, int(self._ms - elapsed)))
         if not ctx.actuator.send(Intent('hold', key=self._key, ms=lease, tag='relocate')):
             return self._finish(ctx, 'refused', FAILURE)
+        self._tick_look_servo(ctx)
         return RUNNING
 
     def halt(self, ctx) -> None:
@@ -687,6 +834,7 @@ class CombatRelocate:
             ctx.actuator.send(Intent('release', key=self._key, tag='relocate'))
         state = _state(ctx, self._episode)
         state['running'] = False
+        state['wall_escape'] = False
         if reason != 'halted':                        # 다른 가지가 끊은 옮기기는 진척이 아니고, 수도 올리지 않는다(다시 같은 것을 한다)
             state['last_end_ns'] = ctx.now_ns
             state['n'] += 1

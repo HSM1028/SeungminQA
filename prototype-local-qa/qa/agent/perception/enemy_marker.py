@@ -552,7 +552,7 @@ def _obs(found: list[EnemyCandidate], w_img: int, h_img: int, params: EnemyParam
     return EnemyObs(True, len(found), c.cx / w_img, c.cy / h_img, yaw, pitch)
 
 
-def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
+def make_signals(spec: Mapping, *, include_alt_chevron: bool = False) -> Callable[[np.ndarray], dict]:
     """카드 perception.enemy_marker spec(GameCard.enemy_marker())로 프레임 -> 신호 dict 함수를 만든다.
 
     반환 키: enemy_seen(bool), enemy_count(int), enemy_x, enemy_y(float 0..1, 없으면 -1.0),
@@ -611,15 +611,15 @@ def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
             out['enemy_hpbar_yaw'] = float(hpbar[0]) if hpbar else 0.0
             out['enemy_hpbar_pitch'] = float(hpbar[1]) if hpbar else 0.0
         if params.lone_chevron is not None:
-            best = None
+            scored: list[tuple[float, LoneChevron, float, float]] = []
             dy = params.lone_chevron.aim_dy_px * (w_img / params.ref_width)
             f = (w_img / 2.0) / math.tan(math.radians(params.hfov_deg) / 2.0)
             for c in lone:                              # 겨눌 점은 갈매기표 aim_dy_px 아래(해골의 aim_dy는 쓰지 않는다)
                 yaw = math.degrees(math.atan((c.cx - w_img / 2.0) / f))
                 pitch = math.degrees(math.atan((c.cy + dy - h_img / 2.0) / f))
-                key = yaw * yaw + pitch * pitch
-                if best is None or key < best[0]:
-                    best = (key, c, yaw, pitch)
+                scored.append((yaw * yaw + pitch * pitch, c, yaw, pitch))
+            scored.sort(key=lambda item: item[0])
+            best = scored[0] if scored else None
             out['enemy_chevron'] = best is not None
             c = best[1] if best else None
             out['enemy_chevron_x'] = float(c.cx / w_img) if c else -1.0
@@ -629,6 +629,19 @@ def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
             out['enemy_chevron_ring'] = float(round(c.ring, 3)) if c else 0.0
             out['enemy_chevron_yaw'] = float(best[2]) if best else 0.0
             out['enemy_chevron_pitch'] = float(best[3]) if best else 0.0
+            if include_alt_chevron:
+                alts: list[tuple[float, float]] = []
+                if best is not None:
+                    best_yaw = best[2]
+                    for _, _, yaw, pitch in scored[1:]:
+                        if abs(yaw - best_yaw) < 10.0:
+                            continue
+                        if any(abs(yaw - ky) < 8.0 for ky, _ in alts):
+                            continue
+                        alts.append((round(float(yaw), 2), round(float(pitch), 2)))
+                        if len(alts) >= 4:
+                            break
+                out['enemy_chevron_alts'] = tuple(alts)
         if params.crosshair is not None:
             xh = find_crosshair(np.asarray(image), params)
             out['reticle_state'] = xh[0] if xh else 'unknown'

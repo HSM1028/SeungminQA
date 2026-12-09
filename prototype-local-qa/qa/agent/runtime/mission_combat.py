@@ -546,13 +546,19 @@ def _at_cover(ctx, cfg: dict, target: Optional[tuple[float, float]], running: bo
     if _melee_fallback_active(ctx):
         return _relocating(ctx) or (not running and _cyan_ended_recently(ctx, cfg))
     use_sg = _is_subgoal_mode(ctx)
+    distinct_alt = False
     if use_sg:
         # v5.31 C3: While relocating, never preempt on cyan/unknown flicker — require verified red unlock.
         if _relocating(ctx):
             return not _red_unlocks(ctx, cfg)
-        # Prevent cyan<->unknown start-halt churn right after a cyan end until grace expires or red unlocks.
+        # Prevent cyan<->unknown start-halt churn right after a cyan end until grace expires or red unlocks,
+        # except when acquiring a distinct alternate target lane far from every recently cyan-blocked world yaw
+        # (still flows through the U5d fine-aligned live-cyan check below).
         if not running and _cyan_ended_recently(ctx, cfg) and not _red_unlocks(ctx, cfg):
-            return True
+            if target is not None and _distinct_from_cyan_yaws(ctx, target[0]):
+                distinct_alt = True
+            else:
+                return True
     if not _cyan_blocked(ctx, cfg):
         return False
     fine = _fine_deg(cfg)
@@ -561,7 +567,7 @@ def _at_cover(ctx, cfg: dict, target: Optional[tuple[float, float]], running: bo
         return True
     if use_sg and running:
         return False  # v5.31 C3: never abort an already-running engage via stale combat_cyan_end_ns
-    return _cyan_ended_recently(ctx, cfg) or _relocating(ctx)
+    return (not distinct_alt and _cyan_ended_recently(ctx, cfg)) or _relocating(ctx)
 
 
 def _relocating(ctx) -> bool:
@@ -959,18 +965,156 @@ def turn_to_cover(ctx) -> Status:
     return SUCCESS
 
 
+CYAN_WORLD_YAW_MS = 2500.0
+CYAN_ALT_MIN_SEP_DEG = 14.0
+ALT_CHEV_MATCH_DEG = 6.0
+ALT_CHEV_STREAK = 2
+
+
+def _current_body_yaw(ctx) -> Optional[float]:
+    act = getattr(ctx, 'actuator', None)
+    total = getattr(act, 'look_dx_total', None)
+    svcs = getattr(ctx, 'services', None)
+    card = svcs.get('card') if isinstance(svcs, Mapping) else None
+    upd = ((card.control('look') if card is not None and callable(getattr(card, 'control', None)) else None) or {}).get('units_per_degree')
+    if isinstance(total, int) and not isinstance(total, bool) and _finite(upd) and float(upd) > 0.0:
+        return total / float(upd)
+    return None
+
+
+def _fresh_cyan_world_yaws(ctx) -> list[dict]:
+    bb = getattr(ctx, 'bb', None)
+    raw = bb.get('combat_cyan_world_yaw') if bb is not None else None
+    if not isinstance(raw, list):
+        return []
+    since = bb.get('combat_since_ns')
+    min_t = float(since) if _finite(since) else 0.0
+    out: list[dict] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        ts, yw = item.get('t_ns'), item.get('yaw')
+        if _finite(ts) and _finite(yw) and float(ts) >= min_t and 0.0 <= (ctx.now_ns - float(ts)) / 1e6 <= CYAN_WORLD_YAW_MS:
+            out.append({'t_ns': int(ts), 'yaw': float(yw)})
+    return out[-3:]
+
+
+def _record_cyan_world_yaw(ctx) -> None:
+    bb = getattr(ctx, 'bb', None)
+    byaw = _current_body_yaw(ctx)
+    if bb is None or byaw is None:
+        return
+    entries = [e for e in _fresh_cyan_world_yaws(ctx) if _rb_diff_deg(byaw, e['yaw']) >= CYAN_ALT_MIN_SEP_DEG * 0.6]
+    entries.append({'t_ns': int(ctx.now_ns), 'yaw': float(byaw)})
+    bb.set('combat_cyan_world_yaw', entries[-3:])
+
+
+def _yaw_recently_cyan(ctx, rel_yaw: float) -> bool:
+    entries = _fresh_cyan_world_yaws(ctx)
+    byaw = _current_body_yaw(ctx)
+    if entries and byaw is not None:
+        wy = byaw + float(rel_yaw)
+        return any(_rb_diff_deg(wy, e['yaw']) < CYAN_ALT_MIN_SEP_DEG for e in entries)
+    return _cyan_now(ctx) and abs(float(rel_yaw)) <= 10.0
+
+
+def _distinct_from_cyan_yaws(ctx, rel_yaw: float) -> bool:
+    entries = _fresh_cyan_world_yaws(ctx)
+    byaw = _current_body_yaw(ctx)
+    if not entries or byaw is None:
+        return False
+    wy = byaw + float(rel_yaw)
+    return all(_rb_diff_deg(wy, e['yaw']) >= CYAN_ALT_MIN_SEP_DEG for e in entries)
+
+
+def _alt_chevron_target(ctx, signals: Mapping[str, Any], primary_yaw: float) -> Optional[tuple[float, float]]:
+    """Pick a consecutive-frame alternate lone chevron distinct from the occluded primary lane (subgoal, aim-only)."""
+    bb = getattr(ctx, 'bb', None)
+    obs = ctx.snap.get('obs')
+    alts = signals.get('enemy_chevron_alts')
+    if bb is None or obs is None or not isinstance(alts, (list, tuple)) or not alts:
+        if bb is not None and bb.get('_alt_chev_track') is not None:
+            bb.set('_alt_chev_track', None)
+        return None
+    cands: list[tuple[float, float]] = []
+    for item in alts:
+        if isinstance(item, (list, tuple)) and len(item) >= 2 and _finite(item[0]) and _finite(item[1]):
+            ay, ap = float(item[0]), float(item[1])
+            if abs(ay - primary_yaw) >= 10.0 and not _yaw_recently_cyan(ctx, ay):
+                cands.append((ay, ap))
+    if not cands:
+        bb.set('_alt_chev_track', None)
+        return None
+    hit_arc = recent_hit_arc_deg(ctx, signals)
+    byaw = _current_body_yaw(ctx)
+    since = bb.get('combat_since_ns')
+    episode = int(since) if _finite(since) else None
+    raw_prev = bb.get('_alt_chev_track')
+    prev: Optional[Mapping[str, Any]] = None
+    if (isinstance(raw_prev, Mapping) and raw_prev.get('episode') == episode
+            and _finite(raw_prev.get('t_ns'))
+            and 0.0 <= (ctx.now_ns - float(raw_prev['t_ns'])) / 1e6 <= 500.0):
+        prev = raw_prev
+    prev_exp_y: Optional[float] = None
+    if prev is not None and _finite(prev.get('yaw')):
+        pdy = (byaw - float(prev['body_yaw'])) if (byaw is not None and _finite(prev.get('body_yaw'))) else 0.0
+        prev_exp_y = float(prev['yaw']) - pdy
+
+    def _rank(pt: tuple[float, float]) -> tuple[int, float]:
+        ay, ap = pt
+        on_hit = 0 if (hit_arc is not None and _rb_diff_deg(ay, hit_arc) <= 35.0) else 1
+        hyst = -25.0 if (prev_exp_y is not None and abs(ay - prev_exp_y) <= ALT_CHEV_MATCH_DEG) else 0.0
+        return on_hit, ay * ay + ap * ap + hyst
+
+    best_ay, best_ap = min(cands, key=_rank)
+    fid = obs.frame_id
+    matched = (prev is not None and prev_exp_y is not None and _finite(prev.get('pitch'))
+               and abs(best_ay - prev_exp_y) <= ALT_CHEV_MATCH_DEG
+               and abs(best_ap - float(prev['pitch'])) <= ALT_CHEV_MATCH_DEG)
+    if prev is not None and prev.get('frame_id') == fid and matched:
+        n = int(prev.get('n', 0))
+    else:
+        n = (int(prev.get('n', 0)) + 1) if (matched and prev is not None and prev.get('frame_id') != fid) else 1
+        bb.set('_alt_chev_track', {'frame_id': fid, 't_ns': int(ctx.now_ns), 'episode': episode,
+                                   'n': n, 'yaw': best_ay, 'pitch': best_ap, 'body_yaw': byaw})
+    return (best_ay, best_ap) if n >= ALT_CHEV_STREAK else None
+
+
+def _in_recorded_cyan_yaws(ctx, rel_yaw: float) -> bool:
+    entries = _fresh_cyan_world_yaws(ctx)
+    byaw = _current_body_yaw(ctx)
+    if not entries or byaw is None:
+        return False
+    wy = byaw + float(rel_yaw)
+    return any(_rb_diff_deg(wy, e['yaw']) < CYAN_ALT_MIN_SEP_DEG for e in entries)
+
+
 def _chevron_target(ctx) -> Optional[tuple[float, float]]:
     """지금 관측의 고립 갈매기표 조준 (yaw, pitch). 같은 자리에서 CHEVRON_STREAK 관측 이어졌을 때만, 아니면 None."""
     signals = _signals(ctx)
+    bb = getattr(ctx, 'bb', None)
     yaw, pitch = signals.get('enemy_chevron_yaw'), signals.get('enemy_chevron_pitch')
     if signals.get('enemy_chevron') is not True or not _finite(yaw) or not _finite(pitch):
+        if bb is not None and bb.get('_alt_chev_track') is not None:
+            bb.set('_alt_chev_track', None)
         return None
-    track = ctx.bb.get('chevron_track') if getattr(ctx, 'bb', None) is not None else None
+    pyaw = float(yaw)
+    if _is_subgoal_mode(ctx):
+        recorded_cyan = _in_recorded_cyan_yaws(ctx, pyaw)
+        if (_cyan_now(ctx) and abs(pyaw) <= 10.0) or recorded_cyan:
+            alt = _alt_chevron_target(ctx, signals, pyaw)
+            if alt is not None:
+                return alt
+            if recorded_cyan:
+                return None
+        elif bb is not None and bb.get('_alt_chev_track') is not None:
+            bb.set('_alt_chev_track', None)
+    track = bb.get('chevron_track') if bb is not None else None
     obs = ctx.snap.get('obs')
     if (not isinstance(track, dict) or obs is None or track.get('frame_id') != obs.frame_id
             or not _finite(track.get('n')) or track['n'] < CHEVRON_STREAK):
         return None
-    return float(yaw), float(pitch)
+    return pyaw, float(pitch)
 
 
 def _hp_dead(ctx) -> bool:
@@ -1140,6 +1284,7 @@ def fire_reticle_red(ctx) -> Status:
             note_tap(ctx, cfg['fire_ms'])
     ctx.bb.set('combat_fire_ns', ctx.now_ns)
     ctx.bb.set('combat_cyan_end_ns', None)
+    ctx.bb.set('combat_cyan_world_yaw', None)
     ctx.emit('bt', 'fire_reticle_red', {'streak': n})
     return SUCCESS
 
@@ -1614,6 +1759,7 @@ class EngageEnemy:
             _set_cyan_lock(ctx, False)
             if getattr(ctx, 'bb', None) is not None:
                 ctx.bb.set('combat_cyan_end_ns', None)
+                ctx.bb.set('combat_cyan_world_yaw', None)
         if unlocks:                                       # 튄 빨강 한 관측은 청록 수를 지우지 않는다
             self._cyan_n = 0
             self._cyan_align_n = 0
@@ -1771,6 +1917,7 @@ class EngageEnemy:
         if getattr(ctx, 'bb', None) is not None and not cyan_whiff:
             ctx.bb.set('combat_fire_ns', ctx.now_ns)
             ctx.bb.set('combat_cyan_end_ns', None)
+            ctx.bb.set('combat_cyan_world_yaw', None)
         self._on_fire(ctx, signals)
 
     def _turn(self, ctx, yaw: float, pitch: float) -> bool:
@@ -1900,6 +2047,7 @@ class EngageEnemy:
                 )
         if (reason == 'cyan' or cyan_halt) and getattr(ctx, 'bb', None) is not None:
             ctx.bb.set('combat_cyan_end_ns', ctx.now_ns)  # _cyan_ended_recently(U5)
+            _record_cyan_world_yaw(ctx)
         if cyan_halt and cfg['cyan_unlock_streak'] > 1:
             _set_cyan_lock(ctx, True)                     # 가드가 먼저 닫힌 cyan 끝 뒤의 빨강 한 관측도 쏘지 않는다(U5e)
         data = {'ms': int((ctx.now_ns - self._t0) / 1e6), 'shots': self._shots, 'reason': reason}

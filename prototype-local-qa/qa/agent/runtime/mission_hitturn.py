@@ -92,6 +92,49 @@ RADAR_FLIP_WINDOW_MS = 5000.0                        # v5.23: block +-110 deg al
 RADAR_FLIP_MIN_DEG = 60.0
 SUBGOAL_FLANK_DEG = 115.0                            # v5.29: 115..145 deg rear-flank hit arc snaps ~0.75x in 1 turn
 SUBGOAL_FLANK_GAIN = 0.75
+CLOSE_RADAR_DIST_PX = 24.0                           # v5.59 (subgoal): alerted close flanker overrides relocate/stalled chevron
+POINT_BLANK_RADAR_DIST_PX = 16.0                     # v5.59 (subgoal): immediate threat touching player bypasses quiet grace
+CLOSE_RADAR_MIN_DEG = 30.0
+CLOSE_RADAR_GAP_MS = 900.0
+CLOSE_RADAR_ACTIVE_MS = 850.0                        # protect live fire / red reticle lock from close radar preemption
+CLOSE_RADAR_CUE_STALL_MS = 1500.0                    # let an unblocked on-screen chevron fire before close radar pulls away
+CLOSE_RADAR_AFTER_HIT_MS = 700.0
+CLOSE_RADAR_REPEAT_WINDOW_MS = 2000.0
+CLOSE_RADAR_FLIP_WINDOW_MS = 2200.0
+SUBGOAL_FLANK_OVERRIDE_DEG = 65.0                    # v5.59 (subgoal): fresh flank/rear hit overrides unshootable target_ns
+SUBGOAL_FLANK_OVERRIDE_HIT_MS = 1200.0
+SUBGOAL_FLANK_OVERRIDE_FIRE_MS = 800.0
+
+
+def _subgoal_mode(ctx) -> bool:
+    svcs = getattr(ctx, 'services', None)
+    return isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
+
+
+def _within_ms(now_ns: int, ts: Any, window_ms: float) -> bool:
+    return _finite(ts) and 0.0 <= (now_ns - float(ts)) / 1e6 <= window_ms
+
+
+def _close_alert(sigs: Mapping[str, Any], max_dist: float) -> Optional[tuple[float, float]]:
+    """Return ``(bearing_deg, dist_px)`` for a live alerted red minimap enemy inside the close off-axis zone."""
+    b_raw, d_raw = sigs.get('threat_alert_bearing_deg'), sigs.get('threat_alert_dist')
+    if not (_finite(b_raw) and _finite(d_raw)):
+        return None
+    df = float(d_raw)
+    bf = ((float(b_raw) + 180.0) % 360.0) - 180.0
+    if 0.0 <= df <= min(CLOSE_RADAR_DIST_PX, max_dist) and abs(bf) >= CLOSE_RADAR_MIN_DEG:
+        return bf, df
+    return None
+
+
+def _actively_engaging_live(ctx, sigs: Mapping[str, Any], window_ms: float) -> bool:
+    """True when actively locked on a confirmed skull/red reticle or shooting/hitting within ``window_ms``."""
+    if sigs.get('enemy_seen') is True or sigs.get('reticle_state') == 'red':
+        return True
+    bb = getattr(ctx, 'bb', None)
+    if bb is None:
+        return False
+    return _within_ms(ctx.now_ns, bb.get('combat_fire_ns'), window_ms) or _within_ms(ctx.now_ns, bb.get('aim_good_ns'), window_ms)
 
 
 def _send_turn(ctx, units: int) -> bool:
@@ -206,24 +249,30 @@ CYAN_HIT_FRESH_MS = 2500.0
 
 
 def _front_cover_blocked(ctx) -> bool:
-    """True when the front view is cover-blocked (cyan reticle), no recent shot landed,
-    and the player took fresh HP damage (lets hit_turn snap to a flanker/rear attacker)."""
-    if _signals(ctx).get('reticle_state') != 'cyan':
-        return False
+    """True when the front view is cover-blocked (cyan reticle) or an unshootable subgoal flank hit lands,
+    no recent shot landed, and the player took fresh HP damage (lets hit_turn snap to a flanker/rear attacker)."""
+    sigs = _signals(ctx)
     hit_ns = ctx.bb.get('hit_ns')
-    if not (_finite(hit_ns) and 0 <= (ctx.now_ns - hit_ns) / 1e6 <= CYAN_HIT_FRESH_MS):
+    if not _within_ms(ctx.now_ns, hit_ns, CYAN_HIT_FRESH_MS):
         return False
     fire_ns = ctx.bb.get('combat_fire_ns')
-    cyan_end = ctx.bb.get('combat_cyan_end_ns')
-    if _finite(cyan_end) and 0 <= (ctx.now_ns - cyan_end) / 1e6 <= CYAN_COVER_BYPASS_MS:
-        if not (_finite(fire_ns) and fire_ns >= cyan_end):
-            return True
-    # v5.9: Strong rear/flank hit (|deg| >= 100) while reticle is stuck cyan and no shot in 1s
     streak = ctx.bb.get('hit_dir_streak')
     deg = streak.get('deg') if isinstance(streak, dict) else None
-    if (_finite(deg) and abs(float(deg)) >= 100.0
-            and (ctx.now_ns - hit_ns) / 1e6 <= 1200.0
-            and not (_finite(fire_ns) and (ctx.now_ns - fire_ns) / 1e6 <= 1000.0)):
+    if sigs.get('reticle_state') == 'cyan':
+        cyan_end = ctx.bb.get('combat_cyan_end_ns')
+        if _within_ms(ctx.now_ns, cyan_end, CYAN_COVER_BYPASS_MS):
+            if not (_finite(fire_ns) and float(fire_ns) >= float(cyan_end)):
+                return True
+        # v5.9: Strong rear/flank hit (|deg| >= 100) while reticle is stuck cyan and no shot in 1s
+        if (_finite(deg) and abs(float(deg)) >= 100.0
+                and _within_ms(ctx.now_ns, hit_ns, 1200.0)
+                and not _within_ms(ctx.now_ns, fire_ns, 1000.0)):
+            return True
+    # v5.59 (subgoal): Fresh strong flank/rear hit overrides an unshootable non-skull/non-red target window
+    # even when reticle_state flickers 'unknown' between cover cyan samples.
+    if (_subgoal_mode(ctx) and not _actively_engaging_live(ctx, sigs, SUBGOAL_FLANK_OVERRIDE_FIRE_MS)
+            and _finite(deg) and abs(float(deg)) >= SUBGOAL_FLANK_OVERRIDE_DEG
+            and _within_ms(ctx.now_ns, hit_ns, SUBGOAL_FLANK_OVERRIDE_HIT_MS)):
         return True
     return False
 
@@ -289,33 +338,54 @@ def turn_to_hit(ctx) -> Status:
 
 
 def _radar_target(ctx, spec: Optional[dict]) -> Optional[tuple[float, float]]:
-    """Return ``(bearing_deg, dist_px)`` for a close flank/rear minimap threat icon when no front target exists."""
+    """Return ``(bearing_deg, dist_px)`` for a close flank/rear minimap threat icon when no front target exists.
+
+    In subgoal mode, a close alerted red minimap enemy (``dist <= CLOSE_RADAR_DIST_PX``, ``|bearing| >= CLOSE_RADAR_MIN_DEG``)
+    may also interrupt ``combat_relocate`` or a stalled/cover-blocked non-skull cue whenever the player is not actively
+    locked onto a skull/red reticle or landing shots.
+    """
     if spec is None or not _alive_in_combat(ctx) or not _frame_fresh(ctx):
         return None
-    if (_running(ctx, 'combat_retreat') or _running(ctx, 'combat_breakaway')
-            or _running(ctx, 'combat_relocate')):
+    if _running(ctx, 'combat_retreat') or _running(ctx, 'combat_breakaway'):
+        return None
+    rel_state = ctx.bb.get('combat_relocate')
+    relocating = isinstance(rel_state, dict) and rel_state.get('running') is True
+    if relocating and rel_state.get('wall_escape') is True:
         return None
     sigs = _signals(ctx)
-    if (sigs.get('enemy_seen') is True or sigs.get('enemy_chevron') is True
-            or sigs.get('enemy_cover') is True or sigs.get('reticle_state') == 'red'):
-        return None
-    target_ns = ctx.bb.get('combat_target_ns')
-    if _finite(target_ns) and (ctx.now_ns - float(target_ns)) < spec['target_ms'] * 1_000_000:
-        return None
-    fire_ns = ctx.bb.get('combat_fire_ns')
-    if _finite(fire_ns) and (ctx.now_ns - float(fire_ns)) < RADAR_FIRE_QUIET_MS * 1_000_000:
-        return None
+    has_weak_cue = sigs.get('enemy_chevron') is True or sigs.get('enemy_cover') is True
+    close_alert = _close_alert(sigs, spec['max_dist']) if _subgoal_mode(ctx) else None
+    close_override = False
+    if close_alert is not None and not _actively_engaging_live(ctx, sigs, CLOSE_RADAR_ACTIVE_MS):
+        point_blank = close_alert[1] <= POINT_BLANK_RADAR_DIST_PX
+        cue_blocked = (not has_weak_cue) or point_blank or relocating or sigs.get('reticle_state') == 'cyan' or not _actively_engaging_live(ctx, sigs, CLOSE_RADAR_CUE_STALL_MS)
+        if cue_blocked:
+            close_override = True
+    if not close_override:
+        if relocating:
+            return None
+        if sigs.get('enemy_seen') is True or has_weak_cue or sigs.get('reticle_state') == 'red':
+            return None
+        target_ns = ctx.bb.get('combat_target_ns')
+        if _finite(target_ns) and (ctx.now_ns - float(target_ns)) < spec['target_ms'] * 1_000_000:
+            return None
+        fire_ns = ctx.bb.get('combat_fire_ns')
+        if _finite(fire_ns) and (ctx.now_ns - float(fire_ns)) < RADAR_FIRE_QUIET_MS * 1_000_000:
+            return None
     # v5.11: Check BOTH live red alerted hostiles (threat_alert) and beige icons (threat_icon).
     # In active combat most hostiles render as red threat_alert markers; prefer alert within 8 px tie.
     cands: list[tuple[float, int, float, float]] = []
-    for prio, (bk, dk) in enumerate((('threat_alert_bearing_deg', 'threat_alert_dist'),
-                                     ('threat_icon_bearing_deg', 'threat_icon_dist'))):
-        b_raw, d_raw = sigs.get(bk), sigs.get(dk)
-        if _finite(b_raw) and _finite(d_raw):
-            df = float(d_raw)
-            bf = ((float(b_raw) + 180.0) % 360.0) - 180.0
-            if 0.0 <= df <= spec['max_dist'] and abs(bf) >= spec['min_deg']:
-                cands.append((df - (8.0 if prio == 0 else 0.0), prio, bf, df))
+    if close_override and close_alert is not None:
+        cands.append((close_alert[1] - 8.0, 0, close_alert[0], close_alert[1]))
+    else:
+        for prio, (bk, dk) in enumerate((('threat_alert_bearing_deg', 'threat_alert_dist'),
+                                         ('threat_icon_bearing_deg', 'threat_icon_dist'))):
+            b_raw, d_raw = sigs.get(bk), sigs.get(dk)
+            if _finite(b_raw) and _finite(d_raw):
+                df = float(d_raw)
+                bf = ((float(b_raw) + 180.0) % 360.0) - 180.0
+                if 0.0 <= df <= spec['max_dist'] and abs(bf) >= spec['min_deg']:
+                    cands.append((df - (8.0 if prio == 0 else 0.0), prio, bf, df))
     if not cands:
         return None
     cands.sort(key=lambda item: (item[0], item[1]))
@@ -331,21 +401,26 @@ def _radar_target(ctx, spec: Optional[dict]) -> Optional[tuple[float, float]]:
     if edges and _finite(obs_t) and float(obs_t) <= max(edges) + LOOK_SETTLE_MS * 1_000_000:
         return None
     # v5.23: Yield to a recent hit_turn so radar_turn never immediately whips away from the attacker
-    if last_h_ns is not None and 0.0 <= (ctx.now_ns - float(last_h_ns)) / 1e6 < RADAR_AFTER_HIT_TURN_MS:
+    after_hit_ms = CLOSE_RADAR_AFTER_HIT_MS if close_override else RADAR_AFTER_HIT_TURN_MS
+    if last_h_ns is not None and 0.0 <= (ctx.now_ns - float(last_h_ns)) / 1e6 < after_hit_ms:
         return None
     if last_r_ns is not None:
         since_r_ms = (ctx.now_ns - float(last_r_ns)) / 1e6
-        gap = spec['scan_gap_ms'] if _route_scanning(ctx) else spec['gap_ms']
+        base_gap = min(spec['gap_ms'], CLOSE_RADAR_GAP_MS) if close_override else spec['gap_ms']
+        gap = spec['scan_gap_ms'] if _route_scanning(ctx) else base_gap
         if since_r_ms < gap:
             return None
         # Anti-spin: avoid repeatedly turning toward the exact same wall-occluded minimap bearing
         # or ping-ponging opposite +-90..140 deg bearings between flanking markers without a fresh hit.
         hit = ctx.bb.get('hit_ns')
         fresh_hit = _finite(hit) and float(hit) > float(last_r_ns) + LOOK_SETTLE_MS * 1_000_000
+        point_blank = close_override and dist_f <= POINT_BLANK_RADAR_DIST_PX
+        rep_win = CLOSE_RADAR_REPEAT_WINDOW_MS if point_blank else RADAR_REPEAT_WINDOW_MS
+        flip_win = CLOSE_RADAR_FLIP_WINDOW_MS if point_blank else RADAR_FLIP_WINDOW_MS
         prev_deg = last_r.get('deg')
-        if not fresh_hit and since_r_ms < RADAR_REPEAT_WINDOW_MS and _angle_diff(deg_f, prev_deg) < RADAR_REPEAT_DEG:
+        if not fresh_hit and since_r_ms < rep_win and _angle_diff(deg_f, prev_deg) < RADAR_REPEAT_DEG:
             return None
-        if (not fresh_hit and since_r_ms < RADAR_FLIP_WINDOW_MS and _finite(prev_deg)
+        if (not fresh_hit and since_r_ms < flip_win and _finite(prev_deg)
                 and abs(deg_f) >= RADAR_FLIP_MIN_DEG and abs(float(prev_deg)) >= RADAR_FLIP_MIN_DEG
                 and deg_f * float(prev_deg) < 0.0):
             return None

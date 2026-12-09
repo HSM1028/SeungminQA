@@ -199,6 +199,11 @@ def _combat_throttle(fn: Callable, stride: int) -> Callable:
     return signals
 
 
+def _enemy_marker(card: Any, shared: dict) -> Optional[Callable]:
+    spec = _spec(card, 'enemy_marker')
+    return None if spec is None else _mod('enemy_marker').make_signals(spec, include_alt_chevron=True)
+
+
 def _minimap_route(card: Any, shared: dict) -> Optional[Callable]:
     spec = _spec(card, 'minimap_route')
     return None if spec is None else _combat_throttle(_mod('minimap_route').make_signals(spec, include_reach=True), 2)
@@ -214,7 +219,7 @@ FAST: tuple = (
     ('minimap_route', _minimap_route),
     ('quest_marker', _quest_marker),
     ('combat', _combat),
-    ('enemy_marker', _plain('enemy_marker', 'enemy_marker')),
+    ('enemy_marker', _enemy_marker),
     ('prompt_cue', _plain('prompt_cue', 'prompt_cue', with_dir=True)),
     ('talk_sub', _plain('talk_sub', 'combat_hud', name='talk_sub')),
     ('talk_cue', _plain('talk_cue', 'prompt_cue', with_dir=True, name='talk_cue')),

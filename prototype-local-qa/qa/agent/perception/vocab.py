@@ -56,6 +56,7 @@ SIGNALS: dict[str, Signal] = {
     'target_weak_ring': _s('enemy', '약한 대상 둘레 색 비율', 'enemy_chevron_ring'),
     'target_weak_yaw': _s('enemy', '약한 대상 좌우 각', 'enemy_chevron_yaw'),
     'target_weak_pitch': _s('enemy', '약한 대상 위아래 각', 'enemy_chevron_pitch'),
+    'target_weak_alts': _s('enemy', '주 갈매기표와 가로 10도 이상 떨어진 보조 고립 갈매기표 (yaw, pitch) 목록(최대 4개)', 'enemy_chevron_alts'),
     # hostile_signal: 게임이 적대라고 알려 주는 표시
     'reticle_state': _s('hostile_signal', '조준선 상태 red|cyan|unknown. 지금 BT는 청록 관문(쏘지 않음)에만 쓰고 발사 근거로 쓰지 않는다'),
     'hit_confirm': _s('hostile_signal', '맞힘 표시'),
