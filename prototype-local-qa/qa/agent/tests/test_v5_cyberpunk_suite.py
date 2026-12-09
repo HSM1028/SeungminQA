@@ -3901,7 +3901,7 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         mon._poll_vlm({'belief': bel, 'obs': obs}, clk(), 45.0, d_mod, is_trapped=True)
         self.assertEqual(mon.plan.goal_kind, 'parkour_climb')
 
-        # 3) ExecuteSubgoal: proactive backstep + abort on parkour_climb with severe ceiling_close (no pre_blocked)
+        # 3) ExecuteSubgoal: proactive backstep + abort on parkour_climb with sustained severe ceiling_close (v5.38 hysteresis)
         act = _Act()
         ex = ExecuteSubgoal()
         mon.memory.clear()
@@ -3919,7 +3919,19 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         evs.clear()
         ctx0 = TickContext(Blackboard(), snap_sev, clk(), act, lambda s, k, d: evs.append((s, k, d)), svcs)
         ex.start(ctx0)
+        # Early ticks (< 1400 ms plan age) must NOT abort a fresh parkour_climb on moderate-severe transient ceiling
         ex.tick(ctx0)
+        self.assertEqual([d for _, k, d in evs if k == 'headroom_backstep'], [])
+        act.sent.clear()
+        for _ in range(3):
+            clk.advance(350)
+            view_sev['t_ns'] = clk()
+            ex.tick(TickContext(Blackboard(), snap_sev, clk(), act, lambda s, k, d: evs.append((s, k, d)), svcs))
+        self.assertEqual([d for _, k, d in evs if k == 'headroom_backstep'], [])
+        act.sent.clear()
+        clk.advance(400)  # plan_age = 1450 ms >= 1400 ms, sustained severe_lh_ms = 1450 ms >= 700 ms
+        view_sev['t_ns'] = clk()
+        ex.tick(TickContext(Blackboard(), snap_sev, clk(), act, lambda s, k, d: evs.append((s, k, d)), svcs))
         hb_evs = [d for _, k, d in evs if k == 'headroom_backstep']
         self.assertEqual(len(hb_evs), 1)
         self.assertEqual(set(hb_evs[0].keys()), {'ceil'})  # matches contracts.py:257
@@ -3951,7 +3963,11 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         view_sev['t_ns'] = clk()
         c_g = TickContext(Blackboard(), snap_sev, clk(), act2, lambda s, k, d: None, svcs)
         ex2.start(c_g)
-        ex2.tick(c_g)
+        for _ in range(4):
+            clk.advance(400)
+            view_sev['t_ns'] = clk()
+            ex2.tick(TickContext(Blackboard(), snap_sev, clk(), act2, lambda s, k, d: None, svcs))
+        self.assertTrue(ex2._backstep_abort_after)
         act2.sent.clear()
         clk.advance(600)
         bel_pause = SimpleNamespace(state='pause_menu', state_class='pause_menu', confidence=0.99, since_ns=clk(), version=2)
@@ -4173,6 +4189,88 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
             stable_m=10, marker_y=0.25, overhead_mode=True, trap_reason='elevation_chevron_up',
         )
         self.assertNotEqual(p_blind.goal_kind, 'parkour_climb')
+
+    def test_v538_climb_proactive_lh_hysteresis(self) -> None:
+        """v5.38 (E0): reset sustain counter on ceiling clear, and abort immediately on extreme ceil >= 2.20 when pre_blocked."""
+        from types import SimpleNamespace
+        import numpy as np
+        from agent.bt import TickContext
+        from agent.contracts import Blackboard, Observation
+        from agent.runtime.subgoal_leaves import ExecuteSubgoal, SubgoalMonitor
+        from agent.tests.test_v4_subgoal import FakeClock
+
+        class _Card:
+            raw = {'controls': {'forward': {'key': 'w'}, 'back': {'key': 's'}, 'left': {'key': 'a'},
+                                'right': {'key': 'd'}, 'jump': {'key': 'space'}, 'sprint': {'key': 'shift'},
+                                'crouch': {'key': 'c'}, 'look': {'units_per_degree': 10.0}}}
+            def control(self, name):
+                return self.raw['controls'].get(name)
+            def budget_ms(self, _):
+                return 60_000
+
+        card = _Card()
+        clk = FakeClock()
+        bel = SimpleNamespace(state='gameplay', state_class='gameplay', confidence=0.99, since_ns=clk(), version=1)
+        obs = Observation(clk(), 1, 'gameplay', 0.99, {'marker_edge': 'none'})
+
+        class _Act:
+            def __init__(self):
+                self.sent = []
+            def send(self, intent):
+                self.sent.append(intent)
+                return True
+
+        mon = SubgoalMonitor(card, lambda s, k, d: None, advisor=None)
+        svcs = {'card': card, 'subgoal_monitor': mon}
+
+        # 1) Clear frame resets sustain timer even past plan_age >= 1400 ms
+        mon._activate_plan(
+            goal_kind='parkour_climb', target_world_yaw=0.0, commit_s=8,
+            climb_taps=2, crouch=False, source='vlm', reason='garage ledge',
+            now_ns=clk(), snap={}, stable_m=12, marker_y=0.35, overhead_mode=True,
+        )
+        grid_sev = np.full((9, 16), 0.25, dtype=np.float32)
+        grid_sev[:2, :] = 1.60
+        grid_clr = np.full((9, 16), 0.25, dtype=np.float32)
+        ex = ExecuteSubgoal()
+        act = _Act()
+        ex.start(TickContext(Blackboard(), {'belief': bel, 'obs': obs}, clk(), act, lambda s, k, d: None, svcs))
+        for _ in range(3):
+            clk.advance(400)
+            snap = {'belief': bel, 'obs': obs, 'view': {'grid': grid_sev.tolist(), 't_ns': clk()}, 'blocked': False}
+            ex.tick(TickContext(Blackboard(), snap, clk(), act, lambda s, k, d: None, svcs))
+        self.assertFalse(ex._backstep_abort_after)
+        clk.advance(300)  # plan_age = 1500 ms, but ceiling clears -> resets sustain
+        snap_clr = {'belief': bel, 'obs': obs, 'view': {'grid': grid_clr.tolist(), 't_ns': clk()}, 'blocked': False}
+        ex.tick(TickContext(Blackboard(), snap_clr, clk(), act, lambda s, k, d: None, svcs))
+        self.assertEqual(ex._severe_lh_ms, 0.0)
+        clk.advance(400)  # only 400 ms sustained (< 700 ms) -> still no abort
+        snap_s2 = {'belief': bel, 'obs': obs, 'view': {'grid': grid_sev.tolist(), 't_ns': clk()}, 'blocked': False}
+        ex.tick(TickContext(Blackboard(), snap_s2, clk(), act, lambda s, k, d: None, svcs))
+        self.assertFalse(ex._backstep_abort_after)
+        clk.advance(350)  # 750 ms sustained (>= 700 ms) + plan_age = 2250 ms -> abort arms
+        snap_s3 = {'belief': bel, 'obs': obs, 'view': {'grid': grid_sev.tolist(), 't_ns': clk()}, 'blocked': False}
+        ex.tick(TickContext(Blackboard(), snap_s3, clk(), act, lambda s, k, d: None, svcs))
+        self.assertTrue(ex._backstep_abort_after)
+
+        # 2) Extreme ceiling (>= 2.20) + pre_blocked aborts immediately even at plan_age = 0
+        mon.memory.clear()
+        mon._activate_plan(
+            goal_kind='parkour_climb', target_world_yaw=0.0, commit_s=8,
+            climb_taps=2, crouch=False, source='vlm', reason='rack trap',
+            now_ns=clk(), snap={}, stable_m=12, marker_y=0.35, overhead_mode=True,
+        )
+        grid_ext = np.full((9, 16), 0.25, dtype=np.float32)
+        grid_ext[:2, :] = 2.50
+        ex2 = ExecuteSubgoal()
+        ctx_ext = TickContext(
+            Blackboard(),
+            {'belief': bel, 'obs': obs, 'view': {'grid': grid_ext.tolist(), 't_ns': clk()}, 'blocked': True},
+            clk(), _Act(), lambda s, k, d: None, svcs,
+        )
+        ex2.start(ctx_ext)
+        ex2.tick(ctx_ext)
+        self.assertTrue(ex2._backstep_abort_after)
 
 
 if __name__ == '__main__':

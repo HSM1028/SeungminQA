@@ -86,6 +86,9 @@ EYE_LEVEL_CHEVRON_Y = 0.41
 CLOSE_FALLBACK_COMMIT_S = 7
 LOW_HEADROOM_CEIL_THRESH = 0.92
 LOW_HEADROOM_SEVERE_THRESH = 1.25
+CLIMB_PROACTIVE_LH_MIN_AGE_MS = 1_400.0
+CLIMB_PROACTIVE_LH_SUSTAIN_MS = 700.0
+CLIMB_PROACTIVE_LH_EXTREME_CEIL = 2.20
 AFFORDANCE_MAX_AGE_MS = 600.0
 AFFORDANCE_WALK_MIN = 0.62
 AFFORDANCE_CLIMB_MIN = 0.72
@@ -2101,6 +2104,7 @@ class ExecuteSubgoal:
         self._backstep_rem_ms: float = 0.0
         self._backstep_used: bool = False
         self._backstep_abort_after: bool = False
+        self._severe_lh_ms: float = 0.0
         self._look_state = SmoothLookState()
         self._walking_aligned: bool = False
         self._burst_step: int = 0
@@ -2121,6 +2125,7 @@ class ExecuteSubgoal:
         self._backstep_rem_ms = 0.0
         self._backstep_used = False
         self._backstep_abort_after = False
+        self._severe_lh_ms = 0.0
         self._look_state.reset()
         self._walking_aligned = False
         self._burst_step = 0
@@ -2244,6 +2249,7 @@ class ExecuteSubgoal:
             self._backstep_used = False
             self._backstep_rem_ms = 0.0
             self._backstep_abort_after = False
+            self._severe_lh_ms = 0.0
             self._look_state.reset()
             self._walking_aligned = False
             self._burst_step = 0
@@ -2376,6 +2382,7 @@ class ExecuteSubgoal:
                     )
                     self._blocked_ms = 0.0
                     self._stagnant_ms = 0.0
+                    self._severe_lh_ms = 0.0
                     self._burst_step = 0
                     self._stag_hist.clear()
                     return RUNNING if monitor.plan is not None else FAILURE
@@ -2397,7 +2404,27 @@ class ExecuteSubgoal:
             or (isinstance(view_pre, Mapping) and view_pre.get('motion_stalled') is True)
             or stuck_v5_now
         )
-        climb_proactive_lh = plan.goal_kind == 'parkour_climb' and severe_headroom_now
+        if severe_headroom_now:
+            self._severe_lh_ms += dt_ms
+        else:
+            self._severe_lh_ms = 0.0
+        plan_age_ms = max(0.0, (now_ns - plan.created_ns) / 1e6)
+        extreme_ceil_blocked = bool(
+            depth is not None
+            and depth.ceiling_close >= CLIMB_PROACTIVE_LH_EXTREME_CEIL
+            and pre_blocked
+        )
+        climb_proactive_lh = (
+            plan.goal_kind == 'parkour_climb'
+            and severe_headroom_now
+            and (
+                extreme_ceil_blocked
+                or (
+                    plan_age_ms >= CLIMB_PROACTIVE_LH_MIN_AGE_MS
+                    and self._severe_lh_ms >= CLIMB_PROACTIVE_LH_SUSTAIN_MS
+                )
+            )
+        )
         if (
             (
                 climb_proactive_lh
