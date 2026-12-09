@@ -274,6 +274,39 @@ class SpatialAffordanceHead:
             probs = torch.sigmoid(logits)[0].float().cpu().numpy()
         return summarize_affordance(probs, t_ns=t_ns, hfov_deg=hfov_deg)
 
+    def predict_tensor(
+        self,
+        patch_t: Any,
+        depth_grid: Any = None,
+        *,
+        t_ns: int = 0,
+        hfov_deg: float = 80.0,
+    ) -> AffordanceMap:
+        """GPU-resident inference avoiding D2H+H2D bounce of ``(H, W, D)`` DINOv2 patch tokens."""
+        import torch
+
+        t = patch_t
+        if t.ndim == 2 and t.shape[0] == NUM_COLS * NUM_COLS:
+            t = t.reshape(NUM_COLS, NUM_COLS, t.shape[1])
+        if t.ndim != 3:
+            raise ValueError(f'Expected 3D patch tensor, got shape {tuple(t.shape)}')
+        dev = torch.device(self.device)
+        with torch.inference_mode():
+            if t.device != dev or t.dtype != torch.float32:
+                t = t.to(device=dev, dtype=torch.float32, non_blocking=(dev.type == 'cuda'))
+            h, w, _ = t.shape
+            if w != NUM_COLS:
+                idx = torch.linspace(0, w - 1, NUM_COLS, device=t.device).round().long()
+                t = t.index_select(1, idx)
+            r1 = max(1, (h * 5) // 16)
+            r2 = max(r1 + 1, (h * 11) // 16)
+            xb = torch.stack([t[:r1].mean(dim=0), t[r1:r2].mean(dim=0), t[r2:].mean(dim=0)], dim=1).unsqueeze(0)
+            dc = extract_depth_col_features(depth_grid)[None, :, :]
+            xd = torch.from_numpy(dc).to(dev, non_blocking=(dev.type == 'cuda'))
+            logits = self.net(xb, xd)
+            probs = torch.sigmoid(logits)[0].float().cpu().numpy()
+        return summarize_affordance(probs, t_ns=t_ns, hfov_deg=hfov_deg)
+
     def predict_batch(self, dino_bands: np.ndarray, depth_cols: np.ndarray) -> np.ndarray:
         import torch
 

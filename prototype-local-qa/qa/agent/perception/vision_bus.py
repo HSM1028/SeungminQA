@@ -145,7 +145,8 @@ def load_spatial_backbone(
     adapter_path: Optional[Path] = None,
     device: str = 'auto',
     fp16: bool = True,
-) -> tuple[Callable[[np.ndarray], dict[str, np.ndarray]], dict[str, Any]]:
+    return_numpy_patches: bool = True,
+) -> tuple[Callable[[np.ndarray], dict[str, Any]], dict[str, Any]]:
     """Load DINOv2 (optionally with merged LoRA weights) returning a batch encoder.
 
     ``encode(batch_uint8)`` accepts ``(N, 224, 224, 3)`` uint8 RGB (or single ``(224, 224, 3)``)
@@ -197,8 +198,10 @@ def load_spatial_backbone(
             g = int(round(math.sqrt(n_tok)))
             if g * g != n_tok:
                 raise ValueError(f'Expected square patch grid, got {n_tok} tokens')
-            patches_np = tok.reshape(arr.shape[0], g, g, tok.shape[2]).to(torch.float16).cpu().numpy()
-            return {'cls': cls_np, 'patches': patches_np}
+            tok_grid = tok.reshape(arr.shape[0], g, g, tok.shape[2]).to(torch.float16).detach()
+            if return_numpy_patches:
+                return {'cls': cls_np, 'patches': tok_grid.cpu().numpy(), 'patches_t': tok_grid}
+            return {'cls': cls_np, 'patches_t': tok_grid}
 
     info = {
         'model_name': model_name,
@@ -301,7 +304,9 @@ class VisionBus:
         adapter, model_name, aff_p, aim_p = self._discover_paths()
         if self._encoder_fn is None:
             try:
-                enc, info = load_spatial_backbone(model_name, adapter_path=adapter, device='auto', fp16=True)
+                enc, info = load_spatial_backbone(
+                    model_name, adapter_path=adapter, device='auto', fp16=True, return_numpy_patches=False,
+                )
                 self._encoder_fn = enc
                 self._adapter_tag = str(info.get('adapter_tag') or model_name)
             except Exception as ex:
@@ -319,7 +324,7 @@ class VisionBus:
         if aim_p is not None and aim_p.is_file():
             try:
                 from agent.perception.visual_enemy_aim import SpatialEnemyAimHead
-                self._aim_head = SpatialEnemyAimHead.load(aim_p, device='auto')
+                self._aim_head = SpatialEnemyAimHead.load(aim_p, device='auto', hfov_deg=self._hfov_deg)
                 self._loaded_heads.append(aim_p.name)
             except Exception as ex:
                 self.last_error = f'visual_aim: {type(ex).__name__}: {ex}'
@@ -348,7 +353,14 @@ class VisionBus:
         crop = encoder_input(img)
         out = self._encoder_fn(crop)
         cls_vec = np.asarray(out['cls'][0], dtype=np.float32)
-        patch_grid = np.asarray(out['patches'][0], dtype=np.float16)
+        patches_t = out.get('patches_t')
+        patch_t0 = patches_t[0] if patches_t is not None else None
+        raw_patches = out.get('patches')
+        patch_grid = (
+            np.asarray(raw_patches[0], dtype=np.float16)
+            if raw_patches is not None
+            else np.empty((0, 0, 0), dtype=np.float16)
+        )
         now_ns = int(getattr(frame, 't_ns', None) or self._clock())
         dt_ms = (time.perf_counter() - t0) * 1000.0
         self._last_frame_id = fid
@@ -375,16 +387,26 @@ class VisionBus:
                 if fresh:
                     grid = view.get('grid')
                 hfov = float(view.get('hfov_deg', self._hfov_deg))
-            amap = self._aff_head.predict(patch_grid, grid, t_ns=now_ns, hfov_deg=hfov)
+            if patch_t0 is not None and callable(getattr(self._aff_head, 'predict_tensor', None)):
+                amap = self._aff_head.predict_tensor(patch_t0, grid, t_ns=now_ns, hfov_deg=hfov)
+            else:
+                amap = self._aff_head.predict(patch_grid, grid, t_ns=now_ns, hfov_deg=hfov)
             self._bb.set('affordance', amap)
 
         if self._aim_head is not None:
-            pred = self._aim_head.predict(patch_grid)
-            self._bb.set('visual_aim', {
-                't_ns': now_ns,
-                'frame_id': int(fid or 0),
-                **pred,
-            })
+            obs_now = self._bb.get('obs')
+            sigs_now = getattr(obs_now, 'signals', None) if obs_now is not None else None
+            # visual_aim_ready strictly requires combat=True; run unconditionally only when no obs is present (e.g. standalone tests)
+            if obs_now is None or (isinstance(sigs_now, Mapping) and sigs_now.get('combat') is True):
+                if patch_t0 is not None and callable(getattr(self._aim_head, 'predict_tensor', None)):
+                    pred = self._aim_head.predict_tensor(patch_t0)
+                else:
+                    pred = self._aim_head.predict(patch_grid)
+                self._bb.set('visual_aim', {
+                    't_ns': now_ns,
+                    'frame_id': int(fid or 0),
+                    **pred,
+                })
         return True
 
     def _loop(self) -> None:

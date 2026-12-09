@@ -3235,14 +3235,16 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         self.assertIs(p_leaf.tick(h_p.ctx(1100)), Status.RUNNING)
         self.assertEqual(h_p.act.kinds(), [('tap', 'f')])
 
-        # L2: Agent decouples FastPerception to 12 Hz in subgoal mode when hz=18.0, and throttles _stuck_v5 to 100ms
+        # E1a (v5.39): FastPerception tracks hz up to 24 Hz in subgoal mode (caps hz > 24.0), and throttles _stuck_v5 to 100ms
         from agent.runtime.agent import Agent
         from agent.world.gamecard import GameCard
         ag_clk = FakeClock()
         ag_src = FakeFrameSource(ag_clk, _img(40))
         arena_card = GameCard.load(Path(__file__).resolve().parents[2] / 'games' / 'arena' / 'gamecard.json')
         ag = Agent(arena_card, ag_src, SimGame(ag_clk), clock=ag_clk, hz=18.0, world_model=False, subgoal=True, depth=False, vision_bus=False)
-        self.assertEqual(ag.perception._period_ns, int(1e9 / 12.0))
+        self.assertEqual(ag.perception._period_ns, int(1e9 / 18.0))
+        ag_hi = Agent(arena_card, ag_src, SimGame(ag_clk), clock=ag_clk, hz=30.0, world_model=False, subgoal=True, depth=False, vision_bus=False)
+        self.assertEqual(ag_hi.perception._period_ns, int(1e9 / 24.0))
         pushed: list[int] = []
         ag._stuck_v5 = SimpleNamespace(
             stuck_thresh=0.65, stuck_streak_ms=0.0,
@@ -4271,6 +4273,178 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         ex2.start(ctx_ext)
         ex2.tick(ctx_ext)
         self.assertTrue(ex2._backstep_abort_after)
+
+    def test_v539_track1_latency_pipeline(self) -> None:
+        """v5.39 (E1a-E1d): stamped capture timestamp, combat gate on VisionBus & FastPerception, marker reuse, lazy advisor image, keep-alive client."""
+        import http.server
+        import json as _json
+        import threading
+        import numpy as np
+        import torch
+        from agent.contracts import Blackboard, Observation
+        from agent.harness.capture import CaptureThread, _bgra_to_rgb
+        from agent.perception.affordance_head import SpatialAffordanceHead, make_affordance_module
+        from agent.perception.fast import FastPerception, frame_combat_active
+        from agent.perception.marker_dist import DistParams, MarkerDistReader
+        from agent.perception.quest_marker import MarkerParams
+        from agent.perception.vision_bus import VisionBus
+        from agent.perception.visual_enemy_aim import SpatialEnemyAimHead, _make_spatial_aim_module
+        from agent.slm.advisor import Advisor
+        from agent.slm.client import LmStudioClient
+        from agent.tests.test_v4_subgoal import FakeClock
+
+        # E1a: _bgra_to_rgb converts BGRA -> RGB and CaptureThread honors monotonic grab_stamped t_ns
+        bgra = np.zeros((4, 4, 4), dtype=np.uint8)
+        bgra[:, :, 0] = 10   # B
+        bgra[:, :, 1] = 20   # G
+        bgra[:, :, 2] = 30   # R
+        rgb = _bgra_to_rgb(bgra)
+        self.assertEqual(rgb.shape, (4, 4, 3))
+        self.assertEqual(tuple(int(x) for x in rgb[0, 0]), (30, 20, 10))
+
+        now_box = [1_000_000_000]
+        stamps = [980_000_000, 975_000_000]  # second slightly older -> clamped monotonic
+        class _StampedBackend:
+            name = 'fake_wgc'
+            def __init__(self):
+                self.i = 0
+            def grab_stamped(self):
+                t = stamps[self.i]
+                self.i += 1
+                return rgb.copy(), t
+            def grab(self):
+                return self.grab_stamped()[0]
+        cap = CaptureThread(_StampedBackend(), clock=lambda: now_box[0], fps=30)
+        f1 = cap.step()
+        self.assertEqual(f1.t_ns, 980_000_000)
+        now_box[0] = 1_033_000_000
+        f2 = cap.step()
+        self.assertEqual(f2.t_ns, 980_000_000)
+        self.assertEqual(cap.wait_next(f1.frame_id, 0.05).frame_id, f2.frame_id)
+
+        class _StaticFrameSource:
+            def __init__(self, img):
+                self.fid = 1
+                self.img = img
+            def latest(self):
+                from agent.contracts import Frame
+                return Frame(self.fid, self.fid * 1_000_000, self.img)
+
+        # E1b: FastPerception frame_combat_active reflects combat signal cleanly
+        seen_flags: list[bool] = []
+        combat_flag = [False]
+        class _Cls:
+            def predict(self, img, sig):
+                return 'gameplay', 0.99
+        fp_src = _StaticFrameSource(_img(40))
+        fp = FastPerception(
+            fp_src, _Cls(), lambda obs: None, clock=FakeClock(),
+            extra_signals=[
+                lambda im: {'combat': combat_flag[0]},
+                lambda im: {'probe': seen_flags.append(frame_combat_active()) is None},
+            ],
+        )
+        fp.step()
+        fp_src.fid = 2
+        fp.step()
+        combat_flag[0] = True
+        fp_src.fid = 3
+        fp.step()
+        self.assertEqual(seen_flags, [False, False, True])
+
+        # E1b: VisionBus tensor-only path + combat gating on SpatialEnemyAimHead
+        clk = FakeClock()
+        vsrc = _StaticFrameSource(_img(40))
+        vbb = Blackboard({
+            'obs': Observation(clk(), 1, 'gameplay', 0.99, {'combat': False}),
+            'view': {'t_ns': clk(), 'grid': [[0.4] * 16 for _ in range(9)], 'hfov_deg': 80.0},
+        })
+        pt = torch.zeros((1, 16, 16, 384), dtype=torch.float16)
+        vbus = VisionBus(
+            vsrc, vbb, clock=clk, adapter_tag='t_only', hfov_deg=80.0,
+            encoder_fn=lambda crop: {'cls': np.ones((1, 384), dtype=np.float32), 'patches_t': pt},
+        )
+        vbus._aff_head = SpatialAffordanceHead(net=make_affordance_module(), device='cpu')
+        vbus._aim_head = SpatialEnemyAimHead(net=_make_spatial_aim_module(), device='cpu', hfov_deg=80.0)
+        self.assertTrue(vbus.step_once())
+        self.assertIsNotNone(vbb.get('affordance'))
+        self.assertIsNone(vbb.get('visual_aim'))  # skipped while combat=False
+        vsrc.fid = 2
+        vbb.set('obs', Observation(clk(), 2, 'gameplay', 0.99, {'combat': True}))
+        self.assertTrue(vbus.step_once())
+        self.assertIn('prob', vbb.get('visual_aim'))
+
+        # E1c: MarkerDistReader reuses matching frame_id marker coordinates from bb['obs']
+        msrc = _StaticFrameSource(_img(40))
+        mbb = Blackboard({'obs': Observation(clk(), 1, 'gameplay', 0.99, {'marker_seen': False})})
+        mp = MarkerParams(hsv_lo=(20, 100, 100), hsv_hi=(35, 255, 255), size_px=(6, 40), hfov_deg=80.0)
+        dp = DistParams(box_px=(-20, 10, 20, 30), ref_width=1280, chars='0123456789M')
+        class _DummyOcr:
+            def read(self, im):
+                raise AssertionError('OCR must not be called when cached marker_seen is False')
+        reader = MarkerDistReader(msrc, mp, dp, _DummyOcr(), mbb, clock=clk)
+        from unittest import mock as _mock
+        with _mock.patch('agent.perception.marker_dist.detect_marker', side_effect=AssertionError('should reuse obs')):
+            res_m = reader.step()
+            self.assertIsNotNone(res_m)
+            self.assertFalse(res_m['valid'])
+            self.assertEqual(res_m['reads'], 0)
+
+        # E1d: Advisor evaluates callable image on worker thread
+        caller_tid = threading.get_ident()
+        seen_tid = [None]
+        class _EchoClient:
+            def ask(self, sys_p, txt, schema, image=None, max_tokens=256):
+                return {'ok': image is not None}
+        adv = Advisor(_EchoClient(), deadline_ms=2000)
+        try:
+            def _lazy_img():
+                seen_tid[0] = threading.get_ident()
+                return _img(16)
+            adv.request('k', 's', 't', {}, 1, image=_lazy_img)
+            deadline = threading.Event()
+            res = None
+            for _ in range(50):
+                res = adv.poll()
+                if res is not None:
+                    break
+                deadline.wait(0.02)
+            self.assertIsNotNone(res)
+            self.assertTrue(res.ok)
+            self.assertNotEqual(seen_tid[0], caller_tid)
+        finally:
+            adv.stop()
+
+        # E1d: LmStudioClient reuses persistent HTTP/1.1 keep-alive connection on loopback
+        conn_ids: list[int] = []
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+            def do_POST(self):
+                n = int(self.headers.get('Content-Length', '0'))
+                _ = self.rfile.read(n)
+                conn_ids.append(self.connection.fileno())
+                body = _json.dumps({'choices': [{'message': {'content': '{"ok": true}'}}]}).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.send_header('Connection', 'keep-alive')
+                self.end_headers()
+                self.wfile.write(body)
+            def log_message(self, *args):
+                pass
+        srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _Handler)
+        st = threading.Thread(target=srv.serve_forever, daemon=True)
+        st.start()
+        cli = LmStudioClient(base_url=f'http://127.0.0.1:{srv.server_address[1]}', timeout_s=2.0)
+        try:
+            self.assertEqual(cli.ask('s', 't', {}), {'ok': True})
+            self.assertEqual(cli.ask('s', 't', {}), {'ok': True})
+            self.assertEqual(len(conn_ids), 2)
+            self.assertEqual(conn_ids[0], conn_ids[1])
+        finally:
+            cli.close()
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == '__main__':

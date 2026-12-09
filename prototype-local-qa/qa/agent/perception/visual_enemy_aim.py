@@ -124,6 +124,33 @@ class SpatialEnemyAimHead:
             'pitch_deg': round(pitch_deg, 2),
         }
 
+    def predict_tensor(self, patch_t: Any) -> dict[str, Any]:
+        """GPU-resident prediction from a ``(H, W, D)`` or ``(1, H, W, D)`` patch token tensor."""
+        import torch
+
+        t = patch_t
+        if t.ndim == 2 and t.shape[0] == self.grid_size * self.grid_size:
+            t = t.reshape(1, self.grid_size, self.grid_size, t.shape[1])
+        elif t.ndim == 3:
+            t = t.unsqueeze(0)
+        dev = torch.device(self.device)
+        with torch.inference_mode():
+            if t.device != dev or t.dtype != torch.float32:
+                t = t.to(device=dev, dtype=torch.float32, non_blocking=(dev.type == 'cuda'))
+            pres_logit, xy, _ = self.net(t)
+            vals = torch.stack([torch.sigmoid(pres_logit[0]), xy[0, 0], xy[0, 1]]).float().cpu().tolist()
+        prob, cx, cy_crop = float(vals[0]), float(vals[1]), float(vals[2])
+        cy = self.hud_top_frac + cy_crop * (1.0 - self.hud_top_frac)
+        yaw_deg = (cx - 0.5) * self.hfov_deg
+        pitch_deg = (cy - 0.5) * self.vfov_deg
+        return {
+            'prob': round(prob, 4),
+            'cx': round(cx, 4),
+            'cy': round(cy, 4),
+            'yaw_deg': round(yaw_deg, 2),
+            'pitch_deg': round(pitch_deg, 2),
+        }
+
     def save(self, path: Path) -> Path:
         import torch
 
@@ -143,7 +170,7 @@ class SpatialEnemyAimHead:
         return out
 
     @classmethod
-    def load(cls, path: Path, *, device: str = 'auto') -> 'SpatialEnemyAimHead':
+    def load(cls, path: Path, *, device: str = 'auto', hfov_deg: Optional[float] = None) -> 'SpatialEnemyAimHead':
         import torch
 
         payload = torch.load(Path(path), map_location='cpu', weights_only=False)
@@ -155,12 +182,13 @@ class SpatialEnemyAimHead:
             grid_size=int(payload['grid_size']),
         )
         net.load_state_dict(payload['state_dict'], strict=True)
+        eff_hfov = float(hfov_deg) if hfov_deg is not None else float(payload.get('hfov_deg', 103.0))
         return cls(
             net=net,
             patch_dim=int(payload['patch_dim']),
             hidden_ch=int(payload['hidden_ch']),
             grid_size=int(payload['grid_size']),
-            hfov_deg=float(payload.get('hfov_deg', 103.0)),
+            hfov_deg=eff_hfov,
             vfov_deg=float(payload.get('vfov_deg', 58.0)),
             hud_top_frac=float(payload.get('hud_top_frac', 0.14)),
             device=device,

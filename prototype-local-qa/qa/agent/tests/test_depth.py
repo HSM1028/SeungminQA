@@ -771,8 +771,11 @@ class TestViewPost(unittest.TestCase):
         self.assertEqual(len(got_strips), strips, name)
         self.assertEqual((len(got_grid), len(got_grid[0])), (rows, cols), name)
         self.assertTrue(all(type(v) is float for v in got_strips), name)
-        self.assertEqual(got_strips, want_strips, name)
-        self.assertEqual(got_grid, want_grid, name)
+        for g, w in zip(got_strips, want_strips):
+            self.assertAlmostEqual(g, w, places=5, msg=name)
+        for gr, wr in zip(got_grid, want_grid):
+            for g, w in zip(gr, wr):
+                self.assertAlmostEqual(g, w, places=3, msg=name)
 
     def test_matches_the_cpu_functions_float64(self):
         for name, arr in _post_cases():

@@ -8,6 +8,7 @@ import base64
 import http.client
 import io
 import json
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -18,6 +19,9 @@ MAX_RESPONSE_BYTES = 128 * 1024
 
 MAX_IMAGE_SIZE = (1280, 720)
 """이미지는 이 크기 안으로 줄여 보낸다."""
+
+JPEG_QUALITY = 80
+"""JPEG 인코딩 품질(E1d: 90 -> 80)."""
 
 LOOPBACK_HOSTS = ('127.0.0.1', 'localhost')
 
@@ -31,7 +35,8 @@ class SlmClient(Protocol):
         """닫힌 스키마로 묻고 JSON 객체(dict)를 받는다. 실패는 SlmError."""
 
 
-def encode_image(image: Any, max_size: tuple[int, int] = MAX_IMAGE_SIZE) -> str:
+def encode_image(image: Any, max_size: tuple[int, int] = MAX_IMAGE_SIZE,
+                 quality: int = JPEG_QUALITY) -> str:
     """numpy(H,W,3 uint8 RGB) 또는 PIL Image를 max_size 이하 JPEG data URL로 바꾼다."""
     from PIL import Image
     try:
@@ -45,7 +50,7 @@ def encode_image(image: Any, max_size: tuple[int, int] = MAX_IMAGE_SIZE) -> str:
             im = Image.fromarray(arr, 'RGB')
         im.thumbnail(max_size)
         buf = io.BytesIO()
-        im.convert('RGB').save(buf, format='JPEG', quality=90)
+        im.convert('RGB').save(buf, format='JPEG', quality=int(quality))
     except SlmError:
         raise
     except Exception as ex:
@@ -100,6 +105,9 @@ def _opener() -> urllib.request.OpenerDirector:
         def redirect_request(self, *args, **kwargs):
             return None
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+
+_DEFAULT_OPENER = _opener
 
 
 def check_loopback(base_url: str) -> str:
@@ -172,24 +180,87 @@ def resolve_loaded_model(base_url: str = 'http://127.0.0.1:1234', default: str =
 
 
 class LmStudioClient:
-    """LM Studio의 OpenAI 호환 서버에 strict json_schema로 묻는다."""
+    """LM Studio의 OpenAI 호환 서버에 strict json_schema로 묻는다(loopback HTTP/1.1 keep-alive)."""
 
     def __init__(self, base_url: str = 'http://127.0.0.1:1234', model: str = 'qwen3.5-4b',
                  timeout_s: float = 5.0, max_image_size: Optional[tuple[int, int]] = None) -> None:
         self.base_url = check_loopback(base_url)
+        parts = urllib.parse.urlsplit(self.base_url)
+        self._host = parts.hostname or '127.0.0.1'
+        self._port = parts.port or 80
+        self._path = (parts.path.rstrip('/') if parts.path else '') + '/v1/chat/completions'
         self.model = model
         self.timeout_s = timeout_s
         self.max_image_size = max_image_size
+        self._conn: Optional[http.client.HTTPConnection] = None
+        self._conn_lock = threading.Lock()
+
+    def close(self) -> None:
+        with self._conn_lock:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
+
+    def _post_keepalive(self, payload: bytes) -> bytes:
+        headers = {
+            'Content-Type': 'application/json',
+            'Content-Length': str(len(payload)),
+            'Connection': 'keep-alive',
+        }
+        with self._conn_lock:
+            for attempt in range(2):
+                reused = self._conn is not None
+                conn = self._conn
+                if conn is None:
+                    conn = http.client.HTTPConnection(self._host, self._port, timeout=self.timeout_s)
+                    self._conn = conn
+                else:
+                    conn.timeout = self.timeout_s
+                try:
+                    conn.request('POST', self._path, body=payload, headers=headers)
+                    resp = conn.getresponse()
+                    raw = resp.read(MAX_RESPONSE_BYTES + 1)
+                    if resp.status != 200 or resp.will_close or len(raw) > MAX_RESPONSE_BYTES:
+                        conn.close()
+                        self._conn = None
+                    if resp.status != 200:
+                        raise SlmError(f'request failed: HTTP {resp.status}')
+                    return raw
+                except SlmError:
+                    raise
+                except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError) as ex:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    self._conn = None
+                    if reused and attempt == 0:
+                        continue
+                    raise SlmError(f'request failed: {type(ex).__name__}: {ex}') from ex
+                except (http.client.HTTPException, OSError, ValueError) as ex:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    self._conn = None
+                    raise SlmError(f'request failed: {type(ex).__name__}: {ex}') from ex
+        raise SlmError('request failed: exhausted retries')
 
     def ask(self, system: str, text: str, schema: dict, image: Any = None, max_tokens: int = 256) -> dict:
         body = build_body(self.model, system, text, schema, image, max_tokens,
                           max_image_size=self.max_image_size)
-        request = urllib.request.Request(
-            self.base_url + '/v1/chat/completions', data=json.dumps(body).encode('utf-8'),
-            headers={'Content-Type': 'application/json'})
-        try:
-            with _opener().open(request, timeout=self.timeout_s) as response:
-                raw = response.read(MAX_RESPONSE_BYTES + 1)
-        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as ex:
-            raise SlmError(f'request failed: {type(ex).__name__}: {ex}') from ex
-        return parse_response(raw)
+        payload = json.dumps(body).encode('utf-8')
+        if _opener is not _DEFAULT_OPENER:
+            request = urllib.request.Request(
+                self.base_url + '/v1/chat/completions', data=payload,
+                headers={'Content-Type': 'application/json'})
+            try:
+                with _opener().open(request, timeout=self.timeout_s) as response:
+                    raw = response.read(MAX_RESPONSE_BYTES + 1)
+            except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as ex:
+                raise SlmError(f'request failed: {type(ex).__name__}: {ex}') from ex
+            return parse_response(raw)
+        return parse_response(self._post_keepalive(payload))

@@ -597,9 +597,10 @@ def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
             out['enemy_cover_pitch'] = float(best_cov[3]) if best_cov else 0.0
             out['enemy_cover_x'] = float(best_cov[1].cx / w_img) if best_cov and w_img > 0 else -1.0
             out['enemy_cover_y'] = float(best_cov[1].cy / h_img) if best_cov and h_img > 0 else -1.0
+            from agent.perception.fast import frame_combat_active
             hpbar = (
                 _find_hpbar(np.asarray(image), params)
-                if (h_img > 0 and w_img > 0 and not obs.seen and not cover and not lone)
+                if (h_img > 0 and w_img > 0 and not obs.seen and not cover and not lone and frame_combat_active())
                 else None
             )
             out['enemy_hpbar'] = hpbar is not None

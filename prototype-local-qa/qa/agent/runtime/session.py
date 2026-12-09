@@ -657,7 +657,7 @@ def run_session(opt: SessionOptions) -> dict:
             eff_hz = opt.hz
             if opt.hz == 10.0 and os.environ.get('QA_SUBGOAL') == '1':
                 import math
-                raw_hz = os.environ.get('QA_TICK_HZ', '18.0').strip()
+                raw_hz = os.environ.get('QA_TICK_HZ', '24.0').strip()
                 try:
                     val_hz = float(raw_hz)
                     if math.isfinite(val_hz) and 5.0 <= val_hz <= 30.0:

@@ -258,11 +258,24 @@ class Agent:
                 from agent.slm.client import LmStudioClient
                 raw_client = getattr(advisor, '_client', None)
                 if isinstance(raw_client, LmStudioClient):
+                    sg_max_img = raw_client.max_image_size
+                    if sg_max_img is None:
+                        raw_sz = os.environ.get('QA_VLM_MAX_SIZE', '768x432').strip().lower()
+                        if 'x' in raw_sz:
+                            parts = raw_sz.split('x', 1)
+                            try:
+                                sw, sh = int(parts[0]), int(parts[1])
+                                if 160 <= sw <= 1920 and 90 <= sh <= 1080:
+                                    sg_max_img = (sw, sh)
+                            except ValueError:
+                                sg_max_img = (768, 432)
+                        elif raw_sz not in ('full', 'none', '0'):
+                            sg_max_img = (768, 432)
                     sg_client: Any = LmStudioClient(
                         base_url=raw_client.base_url,
                         model=raw_client.model,
                         timeout_s=max(float(raw_client.timeout_s), 12.0),
-                        max_image_size=raw_client.max_image_size,
+                        max_image_size=sg_max_img,
                     )
                 else:
                     sg_client = raw_client
@@ -402,7 +415,7 @@ class Agent:
         # 스레드나 모델을 가진 탐지기는 함수에 close()를 둔다. shutdown이 부른다
         self._signal_closers = [fn.close for fn in (*built, *plugin_signals) if callable(getattr(fn, 'close', None))]
         extra_signals = [*built, *plugin_signals, *(extra_signals or [])]
-        # v5.31 L2: Decouple FastPerception rate (default 12 Hz in subgoal mode) from 18 Hz BT loop to cut CPU/RAM contention
+        # E1a (v5.39): Raise subgoal FastPerception cap 12 -> 24 Hz (QA_PERC_HZ still overrides)
         perc_hz = float(hz)
         raw_phz = os.environ.get('QA_PERC_HZ', '').strip()
         if raw_phz:
@@ -412,8 +425,8 @@ class Agent:
                     perc_hz = v_phz
             except ValueError:
                 pass
-        elif self._subgoal_on and perc_hz > 12.0:
-            perc_hz = 12.0
+        elif self._subgoal_on and perc_hz > 24.0:
+            perc_hz = 24.0
         self.perception = FastPerception(
             source, classifier or build_classifier(card), self._on_observation,
             clock=clock, emit=emit, hz=perc_hz, extra_signals=extra_signals,
@@ -458,6 +471,8 @@ class Agent:
         self.ticks = 0
         self._last_tick_ns: Optional[int] = None
         self._last_status = Status.FAILURE
+        self._obs_cond = threading.Condition()
+        self._obs_seq = 0
 
     # ------------------------------------------------------------ 지각 → 믿음
 
@@ -468,6 +483,9 @@ class Agent:
             obs = Observation(obs.t_ns, obs.frame_id, hint['state'], 0.9, obs.signals)
         belief = self.beliefs.update(obs)
         self.bb.update({'obs': obs, 'belief': belief})
+        with self._obs_cond:
+            self._obs_seq += 1
+            self._obs_cond.notify_all()
 
     # ------------------------------------------------------------ 한 틱
 
@@ -795,22 +813,41 @@ class Agent:
                         self._combat_rl_loading = False
                 threading.Thread(target=_load_rl_bg, name='combat-rl-load', daemon=True).start()
         try:
+            event_driven = (not self.inline_perception) and isinstance(stop, threading.Event)
+            min_gap_ns = period_ns // 2
             next_ns = self.clock()
             while not stop.is_set():
                 now = self.clock()
                 if t_end is not None and now >= t_end:
                     break
+                obs_seq = self._obs_seq
                 self.tick()
                 next_ns += period_ns
-                wait = (next_ns - self.clock()) / 1e9
-                if wait > 0:
-                    stop.wait(wait)
+                after = self.clock()
+                wait = (next_ns - after) / 1e9
+                if wait <= 0:
+                    next_ns = after               # 밀렸으면 따라잡으려 하지 않는다
+                elif event_driven:
+                    earliest_ns = now + min_gap_ns
+                    if after < earliest_ns:
+                        stop.wait(min(wait, (earliest_ns - after) / 1e9))
+                    while not stop.is_set():
+                        rem_s = (next_ns - self.clock()) / 1e9
+                        if rem_s <= 0.0:
+                            break
+                        with self._obs_cond:
+                            if self._obs_seq != obs_seq:
+                                next_ns = self.clock()
+                                break
+                            self._obs_cond.wait(min(rem_s, 0.05))
                 else:
-                    next_ns = self.clock()        # 밀렸으면 따라잡으려 하지 않는다
+                    stop.wait(wait)
         finally:
             self.shutdown()
 
     def shutdown(self) -> None:
+        with self._obs_cond:
+            self._obs_cond.notify_all()
         ctx = TickContext(self.bb, self.bb.snapshot(), self.clock(), self.actuator, self.emit, self.services)
         self.tree.halt(ctx)
         self.actuator.release_all()

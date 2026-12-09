@@ -257,7 +257,23 @@ class MarkerDistReader:
             self._last_frame_id = frame.frame_id
             try:
                 image = np.asarray(frame.image)
-                obs = detect_marker(image, self._marker)
+                bb_obs = self._bb.get('obs')
+                bb_sigs = getattr(bb_obs, 'signals', None) if bb_obs is not None else None
+                if (
+                    bb_obs is not None
+                    and getattr(bb_obs, 'frame_id', None) == frame.frame_id
+                    and isinstance(bb_sigs, dict)
+                    and 'marker_seen' in bb_sigs
+                ):
+                    obs = MarkerObs(
+                        seen=bool(bb_sigs['marker_seen']),
+                        x=float(bb_sigs.get('marker_x', -1.0)),
+                        y=float(bb_sigs.get('marker_y', -1.0)),
+                        bearing_deg=float(bb_sigs.get('marker_bearing', 0.0)),
+                        edge=str(bb_sigs.get('marker_edge', 'none')),
+                    )
+                else:
+                    obs = detect_marker(image, self._marker)
                 crop = label_crop(image, obs, self._params)
                 binary = binarize(crop, self._params) if crop is not None else None
             except Exception as ex:

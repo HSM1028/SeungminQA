@@ -4,10 +4,14 @@
 """
 from __future__ import annotations
 
+import ctypes
+import glob
+import hashlib
 import io
 import os
 import shutil
 import subprocess
+import threading
 from typing import Any, Callable, Optional, Sequence, Union
 
 import numpy as np
@@ -15,6 +19,119 @@ from PIL import Image
 
 DEFAULT_EXE = r'C:\Program Files\Tesseract-OCR\tesseract.exe'
 _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+_DLL_DIRS: dict[str, Any] = {}
+_LIB_CACHE: dict[str, Any] = {}
+_LIB_LOCK = threading.Lock()
+
+
+def _parse_tess_vars(config: Sequence[str]) -> Optional[list[tuple[str, str]]]:
+    """Parse ['-c', 'k=v', ...] into pairs; return None if unsupported flags are present."""
+    pairs: list[tuple[str, str]] = []
+    i = 0
+    items = list(config)
+    while i < len(items):
+        if items[i] == '-c' and i + 1 < len(items) and '=' in items[i + 1]:
+            k, v = items[i + 1].split('=', 1)
+            pairs.append((k, v))
+            i += 2
+        else:
+            return None
+    return pairs
+
+
+def _load_libtesseract(exe: str):
+    """Load libtesseract-5.dll (sibling of tesseract.exe) once via ctypes, or return None."""
+    tess_dir = os.path.dirname(os.path.abspath(exe))
+    if not os.path.isdir(tess_dir):
+        return None
+    tessdata = os.path.join(tess_dir, 'tessdata')
+    if not os.path.isdir(tessdata):
+        return None
+    with _LIB_LOCK:
+        if tess_dir in _LIB_CACHE:
+            return _LIB_CACHE[tess_dir]
+        cands = [os.path.join(tess_dir, 'libtesseract-5.dll')]
+        cands.extend(sorted(glob.glob(os.path.join(tess_dir, 'libtesseract-*.dll'))))
+        dll_path = next((p for p in cands if os.path.isfile(p)), None)
+        if dll_path is None:
+            _LIB_CACHE[tess_dir] = None
+            return None
+        try:
+            if hasattr(os, 'add_dll_directory') and tess_dir not in _DLL_DIRS:
+                _DLL_DIRS[tess_dir] = os.add_dll_directory(tess_dir)
+            lib = ctypes.CDLL(dll_path)
+            lib.TessBaseAPICreate.restype = ctypes.c_void_p
+            lib.TessBaseAPIInit3.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+            lib.TessBaseAPIInit3.restype = ctypes.c_int
+            lib.TessBaseAPISetPageSegMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib.TessBaseAPISetVariable.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+            lib.TessBaseAPISetImage.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ]
+            lib.TessBaseAPISetSourceResolution.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib.TessBaseAPIGetUTF8Text.argtypes = [ctypes.c_void_p]
+            lib.TessBaseAPIGetUTF8Text.restype = ctypes.c_void_p
+            lib.TessDeleteText.argtypes = [ctypes.c_void_p]
+            lib.TessBaseAPIDelete.argtypes = [ctypes.c_void_p]
+            result = (lib, tessdata)
+        except Exception:
+            result = None
+        _LIB_CACHE[tess_dir] = result
+        return result
+
+
+class _InProcTesseract:
+    """Persistent in-process TessBaseAPI instance (~2 ms/call vs ~103 ms subprocess spawn)."""
+
+    def __init__(self, lib: Any, tessdata: str, lang: str, psm: int, vars_kv: list[tuple[str, str]]) -> None:
+        self._lib = lib
+        self._api = lib.TessBaseAPICreate()
+        if not self._api:
+            raise RuntimeError('TessBaseAPICreate returned null')
+        rc = int(lib.TessBaseAPIInit3(self._api, tessdata.encode('utf-8'), lang.encode('utf-8')))
+        if rc != 0:
+            lib.TessBaseAPIDelete(self._api)
+            self._api = None
+            raise RuntimeError(f'TessBaseAPIInit3 failed: {rc}')
+        lib.TessBaseAPISetPageSegMode(self._api, int(psm))
+        for k, v in vars_kv:
+            lib.TessBaseAPISetVariable(self._api, k.encode('utf-8'), v.encode('utf-8'))
+
+    def read(self, img: np.ndarray) -> str:
+        arr = np.ascontiguousarray(img, dtype=np.uint8)
+        if arr.ndim == 2:
+            h, w = arr.shape
+            bpp = 1
+        elif arr.ndim == 3 and arr.shape[2] in (1, 3, 4):
+            h, w, bpp = arr.shape
+            if bpp == 4:
+                arr = np.ascontiguousarray(arr[..., :3], dtype=np.uint8)
+                bpp = 3
+        else:
+            raise ValueError(f'unsupported image shape: {arr.shape}')
+        if h <= 0 or w <= 0:
+            return ''
+        self._lib.TessBaseAPISetImage(self._api, arr.ctypes.data, int(w), int(h), int(bpp), int(arr.strides[0]))
+        self._lib.TessBaseAPISetSourceResolution(self._api, 70)
+        ptr = self._lib.TessBaseAPIGetUTF8Text(self._api)
+        if not ptr:
+            return ''
+        try:
+            return ctypes.string_at(ptr).decode('utf-8', errors='replace').strip()
+        finally:
+            self._lib.TessDeleteText(ptr)
+
+    def close(self) -> None:
+        api = self._api
+        if api:
+            self._api = None
+            try:
+                self._lib.TessBaseAPIDelete(api)
+            except Exception:
+                pass
+
+    def __del__(self) -> None:
+        self.close()
 
 
 class OcrUnavailable(Exception):
@@ -57,8 +174,38 @@ class TesseractOcr:
         self.preprocess = preprocess
         self.config = [str(c) for c in config]
         self._run = run
+        self._use_inproc = (run is subprocess.run) and (os.environ.get('QA_OCR_INPROC', '1').strip() != '0')
+        self._inproc_init_done = False
+        self._inproc: Optional[_InProcTesseract] = None
+        self._inproc_lock = threading.Lock()
+        self._last_key: Optional[tuple[tuple[int, ...], bytes]] = None
+        self._last_text: str = ''
         self.errors = 0
         self.last_error: Optional[str] = None
+
+    def _get_inproc(self) -> Optional[_InProcTesseract]:
+        if not self._use_inproc:
+            return None
+        if self._inproc_init_done:
+            return self._inproc
+        self._inproc_init_done = True
+        vars_kv = _parse_tess_vars(self.config)
+        if vars_kv is None:
+            return None
+        loaded = _load_libtesseract(self.exe)
+        if loaded is None:
+            return None
+        try:
+            self._inproc = _InProcTesseract(loaded[0], loaded[1], self.lang, self.psm, vars_kv)
+        except Exception:
+            self._inproc = None
+        return self._inproc
+
+    def close(self) -> None:
+        with self._inproc_lock:
+            if self._inproc is not None:
+                self._inproc.close()
+                self._inproc = None
 
     def _command(self) -> list[str]:
         return [self.exe, 'stdin', 'stdout', '--psm', str(self.psm), '-l', self.lang, *self.config]
@@ -70,7 +217,26 @@ class TesseractOcr:
 
     def read(self, image: np.ndarray) -> str:
         try:
-            png = _encode_png(prepare(image) if self.preprocess else image)
+            proc_img = prepare(image) if self.preprocess else np.asarray(image, dtype=np.uint8)
+        except Exception as ex:
+            return self._fail(f'{type(ex).__name__}: {ex}')
+        if self._use_inproc:
+            with self._inproc_lock:
+                key = (tuple(proc_img.shape), hashlib.blake2b(np.ascontiguousarray(proc_img).tobytes(), digest_size=16).digest())
+                if key == self._last_key:
+                    return self._last_text
+                eng = self._get_inproc()
+                if eng is not None:
+                    try:
+                        text = eng.read(proc_img)
+                        self._last_key = key
+                        self._last_text = text
+                        return text
+                    except Exception:
+                        eng.close()
+                        self._inproc = None
+        try:
+            png = _encode_png(proc_img)
             done = self._run(self._command(), input=png, capture_output=True,
                              timeout=self.timeout_s, creationflags=_NO_WINDOW)
         except subprocess.TimeoutExpired:
@@ -82,7 +248,12 @@ class TesseractOcr:
         out = done.stdout
         if isinstance(out, (bytes, bytearray)):
             out = bytes(out).decode('utf-8', errors='replace')
-        return str(out or '').strip()
+        text = str(out or '').strip()
+        if self._use_inproc:
+            with self._inproc_lock:
+                self._last_key = key
+                self._last_text = text
+        return text
 
 
 def prepare(image: np.ndarray, scale: int = 2, invert: Union[bool, str] = 'auto') -> np.ndarray:

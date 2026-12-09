@@ -39,6 +39,15 @@ def rgb_to_hsv_cached(image_rgb: np.ndarray) -> np.ndarray:
         return cached
     return cv2.cvtColor(np.ascontiguousarray(image_rgb[..., :3]), cv2.COLOR_RGB2HSV)
 
+def frame_combat_active() -> bool:
+    """Return False inside FastPerception when the game card tracks 'combat' and combat is inactive."""
+    entry = getattr(_HSV_TLS, 'entry', None)
+    if entry is None:
+        return True
+    val = entry[2].get('combat_active')
+    return True if val is None else bool(val)
+
+
 _STAGES = ('grab', 'signals', 'classify', 'publish', 'total')
 _WINDOW = 600  # 단계별로 최근 이만큼의 시간을 남긴다
 
@@ -96,6 +105,8 @@ class FastPerception:
             self._self_mask = sg.cell_mask(shape, motion_roi.get('include', [0.0, 0.0, 1.0, 1.0]),
                                            motion_roi.get('exclude', []))
         self._prev_self_thumb: Optional[np.ndarray] = None
+        self._has_combat_signal: bool = False
+        self._last_combat: bool = False
         self._last_event_ns: Optional[int] = None
         self._processed = 0
         self._errors = 0
@@ -140,11 +151,21 @@ class FastPerception:
             if value is not None:
                 out[SELF_MOTION] = value
         with hsv_frame_scope(image):
+            memo = _HSV_TLS.entry[2]
+            if self._has_combat_signal:
+                memo['combat_active'] = self._last_combat
             for fn in self._extra:
                 try:
-                    out.update(fn(image))
+                    sig_part = fn(image)
+                    out.update(sig_part)
+                    if 'combat' in sig_part:
+                        self._has_combat_signal = True
+                        cur_c = bool(sig_part['combat'])
+                        memo['combat_active'] = cur_c or self._last_combat
                 except Exception as ex:
                     self._fail(ex)
+            if self._has_combat_signal and 'combat' in out:
+                self._last_combat = bool(out['combat'])
         return {k: _plain(v) for k, v in out.items()}
 
     def step(self) -> Optional[Observation]:
@@ -218,14 +239,21 @@ class FastPerception:
             t.join(timeout)
 
     def _run(self) -> None:
+        wait_next = getattr(self._source, 'wait_next', None)
         while not self._stop.is_set():
             began = self._clock()
+            errs_before = self._errors
+            obs = None
             try:
-                self.step()
+                obs = self.step()
             except Exception as ex:  # step이 스스로 못 잡은 예외에도 스레드는 산다
                 self._fail(ex)
             elapsed = self._clock() - began
-            self._stop.wait(max(0.0, (self._period_ns - elapsed) / 1e9))
+            rem_s = max(0.0, (self._period_ns - elapsed) / 1e9)
+            if obs is None and self._errors == errs_before and callable(wait_next):
+                wait_next(self._last_frame_id, min(0.05, max(0.005, self._period_ns / 1e9)))
+            elif rem_s > 0.0:
+                self._stop.wait(rem_s)
 
     # ------------------------------------------------------------ 통계
 

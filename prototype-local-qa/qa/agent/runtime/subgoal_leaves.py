@@ -1578,7 +1578,8 @@ class SubgoalMonitor:
         img = _latest_image(snap, self._frame_source)
         if img is None:
             return
-        vlm_img = enhance_low_light(img)
+        # E1d: run enhance_low_light lazily on the real Advisor worker thread (off the BT tick thread)
+        vlm_img = (lambda im=img: enhance_low_light(im)) if type(self._advisor).__name__ == 'Advisor' else enhance_low_light(img)
         obj = snap.get('objective')
         obj_text = str(obj.get('text') or '') if isinstance(obj, Mapping) else ''
         if not obj_text:
