@@ -155,8 +155,11 @@ FLOOR_DROP_MIN_AGE_MS = 1_200.0
 FLOOR_DROP_MIN_MS = 350.0
 COLD_START_CHEVRON_GRACE_MS = 2_500.0
 EDGE_LOWER_CHEVRON_Y = 0.50
-DIRECT_PUSH_PROBE_COMMIT_S = 4
-DIRECT_PUSH_PROBE_PROTECT_MS = 3_500.0
+DIRECT_PUSH_PROBE_COMMIT_S = 6
+DIRECT_PUSH_PROBE_PROTECT_MS = 5_000.0
+DIRECT_PROBE_SETTLE_MS = 120.0
+DIRECT_PROBE_DWELL_MS = 1_300.0
+DIRECT_PROBE_REFACE_MAX_MS = 2_400.0
 BEHIND_GUARD_DIST_M = 35
 ALT_GAIN_MARKER_DY = 0.06
 LOW_LIGHT_LUMA_THRESH = 65.0
@@ -1281,8 +1284,15 @@ class SubgoalMonitor:
                 and self._unfolded_route_streak >= ROUTE_RETURN_STREAK)
             or overhead_escaped
         )
+        direct_probe_homing = bool(
+            ':direct_push_probe' in plan.reason
+            and plan_age_ms < DIRECT_PUSH_PROBE_PROTECT_MS
+            and signals.get('marker_seen') is True
+            and signals.get('marker_edge') == 'none'
+        )
         if (
             route_handback_ok
+            and not direct_probe_homing
             and signals.get('route_visible') is True
             and not (depth is not None and depth.front_blocked)
             and not self.is_elevated_climb(now_ns)
@@ -1654,11 +1664,22 @@ class SubgoalMonitor:
     ) -> SubgoalPlan:
         obs_fb = snap.get('obs') if isinstance(snap, Mapping) else None
         sigs_fb = getattr(obs_fb, 'signals', None) if obs_fb is not None else None
+        in_frame_unlabeled_close = (
+            stable_m is None
+            and isinstance(sigs_fb, Mapping)
+            and sigs_fb.get('marker_seen') is True
+            and sigs_fb.get('marker_edge') == 'none'
+            and sigs_fb.get('route_visible') is not True
+            and sigs_fb.get('marker_dist_m') is None
+            and _is_finite(sigs_fb.get('marker_y'))
+            and EYE_LEVEL_CHEVRON_Y <= float(sigs_fb['marker_y']) <= 0.82
+        )
+        eff_close_m = stable_m if stable_m is not None else (0 if in_frame_unlabeled_close else None)
         close_non_overhead = (
             not overhead_mode
             and not self.elevation_up
-            and stable_m is not None
-            and stable_m <= CLOSE_NAV_DIST_M
+            and eff_close_m is not None
+            and eff_close_m <= CLOSE_NAV_DIST_M
         )
         obj_rel_deg: Optional[float] = None
         if close_non_overhead and isinstance(sigs_fb, Mapping):
@@ -1680,7 +1701,7 @@ class SubgoalMonitor:
         # committing a 14s runaway exit into an opposite corridor.
         if (
             close_non_overhead
-            and stable_m <= PERIMETER_ARC_DIST_M
+            and eff_close_m <= PERIMETER_ARC_DIST_M
             and trap_reason in ('bump_loop', 'dist_stall', 'route_missing')
             and obj_rel_deg is not None
         ):
@@ -2557,6 +2578,22 @@ class ExecuteSubgoal:
         self._last_jump_ns: Optional[int] = None
         self._last_stag_sample_ns: Optional[int] = None
         self._stag_hist: deque[tuple[int, float, Optional[str], Any]] = deque(maxlen=24)
+        self._probe_saw_front: bool = False
+        self._probe_last_sign: float = 0.0
+        self._probe_reface_side: float = 0.0
+        self._probe_reface_ms: float = 0.0
+        self._probe_dwelling: bool = False
+        self._probe_dwell_ms: float = 0.0
+        self._probe_dwell_done: bool = False
+
+    def _reset_probe_homing(self) -> None:
+        self._probe_saw_front = False
+        self._probe_last_sign = 0.0
+        self._probe_reface_side = 0.0
+        self._probe_reface_ms = 0.0
+        self._probe_dwelling = False
+        self._probe_dwell_ms = 0.0
+        self._probe_dwell_done = False
 
     def start(self, ctx) -> None:
         self._last_ns = ctx.now_ns
@@ -2577,6 +2614,7 @@ class ExecuteSubgoal:
         self._burst_step = 0
         self._last_stag_sample_ns = None
         self._stag_hist.clear()
+        self._reset_probe_homing()
 
     def _release_move(self, ctx) -> None:
         if self._holding_sprint:
@@ -2702,6 +2740,7 @@ class ExecuteSubgoal:
             self._last_jump_ns = None
             self._last_stag_sample_ns = None
             self._stag_hist.clear()
+            self._reset_probe_homing()
             if not plan.crouch and self._crouched:
                 self._ensure_crouch(ctx, False)
 
@@ -2715,6 +2754,104 @@ class ExecuteSubgoal:
         cur_yaw = _yaw_from_look_total(card, look_total)
         err_deg = wrap_deg(plan.target_world_yaw - cur_yaw)
         depth = depth_open_sectors(ctx.snap.get('view'), now_ns=now_ns, default_hfov=_card_hfov(card))
+
+        # Generic close-range direct_push_probe homing: continuously refine heading toward the
+        # live in-frame objective marker, stop and turn back if we walk past it onto a screen edge,
+        # and hold steady briefly while aligned so low-rate interact prompt OCR can acquire it.
+        is_direct_probe = plan.goal_kind == 'walk_through_exit' and ':direct_push_probe' in plan.reason
+        probe_homing = False
+        probe_m_edge: Any = None
+        probe_m_brg: Optional[float] = None
+        probe_settled = False
+        if is_direct_probe:
+            obs_p = ctx.snap.get('obs')
+            sigs_p = getattr(obs_p, 'signals', None) if obs_p is not None else None
+            last_lk = getattr(ctx.actuator, 'last_look_ns', None)
+            obs_t_p = getattr(obs_p, 't_ns', None) if obs_p is not None else None
+            probe_settled = not (
+                _is_finite(last_lk) and _is_finite(obs_t_p)
+                and float(obs_t_p) <= float(last_lk) + DIRECT_PROBE_SETTLE_MS * 1e6
+            )
+            if isinstance(sigs_p, Mapping) and sigs_p.get('marker_seen') is True:
+                probe_m_edge = sigs_p.get('marker_edge')
+                raw_mb = sigs_p.get('marker_bearing')
+                if probe_m_edge == 'none' and _is_finite(raw_mb):
+                    probe_m_brg = wrap_deg(float(raw_mb))
+            if probe_settled and probe_m_edge == 'none' and probe_m_brg is not None and abs(probe_m_brg) <= 55.0:
+                self._probe_saw_front = True
+                if abs(probe_m_brg) >= 2.0:
+                    self._probe_last_sign = -1.0 if probe_m_brg < 0.0 else 1.0
+                    live_yaw = (cur_yaw + probe_m_brg) % 360.0
+                    monitor.plan = SubgoalPlan(
+                        subgoal_id=plan.subgoal_id,
+                        goal_kind=plan.goal_kind,
+                        target_world_yaw=live_yaw,
+                        created_ns=plan.created_ns,
+                        commit_until_ns=plan.commit_until_ns,
+                        climb_taps=plan.climb_taps,
+                        crouch=plan.crouch,
+                        source=plan.source,
+                        reason=plan.reason,
+                        start_dist_m=plan.start_dist_m,
+                        start_marker_y=plan.start_marker_y,
+                        overhead_mode=plan.overhead_mode,
+                    )
+                    plan = monitor.plan
+                err_deg = probe_m_brg
+                probe_homing = True
+                if self._probe_reface_side != 0.0 and abs(probe_m_brg) <= 10.0:
+                    self._probe_reface_side = 0.0
+                    self._probe_reface_ms = 0.0
+                    self._probe_dwelling = True
+            elif (
+                probe_settled
+                and self._probe_saw_front
+                and not self._probe_dwelling
+                and not self._probe_dwell_done
+                and self._probe_reface_side == 0.0
+                and probe_m_edge in ('left', 'right', 'behind')
+                and (self._holding_fwd or (now_ns - plan.created_ns) / 1e6 >= 450.0)
+            ):
+                if probe_m_edge == 'left':
+                    self._probe_reface_side = -1.0
+                elif probe_m_edge == 'right':
+                    self._probe_reface_side = 1.0
+                else:
+                    self._probe_reface_side = self._probe_last_sign or 1.0
+                self._probe_reface_ms = 0.0
+
+            if self._probe_reface_side != 0.0 and not self._probe_dwell_done:
+                self._release_move(ctx)
+                self._probe_reface_ms += dt_ms
+                if self._probe_reface_ms >= DIRECT_PROBE_REFACE_MAX_MS:
+                    self._reset_probe_homing()
+                    monitor.report_blocked(plan.subgoal_id, now_ns, snap=ctx.snap, current_yaw=cur_yaw, depth=depth)
+                    return RUNNING if monitor.plan is not None else FAILURE
+                if probe_settled:
+                    if probe_m_edge == 'none' and probe_m_brg is not None:
+                        rstep = max(-20.0, min(20.0, probe_m_brg * 0.65))
+                    else:
+                        rstep = self._probe_reface_side * 18.0
+                    if abs(rstep) >= 1.5:
+                        units = look_units(card, rstep)
+                        if units != 0:
+                            _send_look(ctx, units)
+                return RUNNING
+
+            if self._probe_dwelling and not self._probe_dwell_done:
+                self._release_move(ctx)
+                if probe_settled and probe_m_edge == 'none' and probe_m_brg is not None and abs(probe_m_brg) > 3.0:
+                    dstep = max(-12.0, min(12.0, probe_m_brg * 0.55))
+                    units = look_units(card, dstep)
+                    if units != 0:
+                        _send_look(ctx, units)
+                self._probe_dwell_ms += dt_ms
+                if self._probe_dwell_ms >= DIRECT_PROBE_DWELL_MS:
+                    self._probe_dwelling = False
+                    self._probe_dwell_done = True
+                    monitor.report_blocked(plan.subgoal_id, now_ns, snap=ctx.snap, current_yaw=cur_yaw, depth=depth)
+                    return RUNNING if monitor.plan is not None else FAILURE
+                return RUNNING
 
         # Mode A: turn_search — step back once if nose-to-wall, then rotate smoothly and settle
         if plan.goal_kind == 'turn_search':
@@ -2899,9 +3036,8 @@ class ExecuteSubgoal:
                     return RUNNING
 
         # Aligned: gentle smooth heading-hold + bounded doorway centering + trap_front avoidance
-        is_direct_probe = ':direct_push_probe' in plan.reason
         is_perimeter_arc = ':perimeter_arc_' in plan.reason
-        steer_deg = err_deg * (0.45 if open_curve else 0.40)
+        steer_deg = err_deg * (0.55 if probe_homing else (0.45 if open_curve else 0.40))
         if not is_direct_probe and depth is not None and plan.goal_kind in ('walk_through_exit', 'climb_stairs'):
             asym = depth.right_open - depth.left_open
             if abs(asym) >= 0.12:
@@ -2916,7 +3052,7 @@ class ExecuteSubgoal:
             wscore = float(getattr(aff_snap, 'best_walk_score', 0.0) or 0.0)
             if _is_finite(wdeg) and wscore >= AFFORDANCE_WALK_MIN and 6.0 <= abs(float(wdeg)) <= 38.0:
                 steer_deg += max(-8.0, min(8.0, float(wdeg) * 0.35))
-        if abs(steer_deg) >= 2.5:
+        if abs(steer_deg) >= (1.5 if probe_homing else 2.5):
             step = max(-18.0, min(18.0, steer_deg))
             units = look_units(card, step)
             if units != 0:
@@ -3008,6 +3144,21 @@ class ExecuteSubgoal:
         else:
             self._blocked_ms = max(0.0, self._blocked_ms - dt_ms * 1.5)
 
+        if (
+            is_direct_probe
+            and physically_blocked
+            and self._blocked_ms >= 250.0
+            and self._probe_saw_front
+            and not self._probe_dwell_done
+            and probe_m_edge == 'none'
+            and probe_m_brg is not None
+            and abs(probe_m_brg) <= 16.0
+        ):
+            self._release_move(ctx)
+            self._probe_dwelling = True
+            self._probe_dwell_ms = 0.0
+            return RUNNING
+
         # Brief one-shot sidestep / fast doorway corner slide before aborting the subgoal
         if self._sidestep_rem_ms > 0.0 and self._sidestep_key:
             self._sidestep_rem_ms = max(0.0, self._sidestep_rem_ms - dt_ms)
@@ -3094,6 +3245,7 @@ class ExecuteSubgoal:
         self._sidestep_rem_ms = 0.0
         self._burst_step = 0
         self._stag_hist.clear()
+        self._reset_probe_homing()
 
 
 def subgoal_subtree(card: Any = None) -> dict:

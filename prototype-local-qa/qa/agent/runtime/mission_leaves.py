@@ -235,7 +235,21 @@ def _near_objective_for_prompt(ctx, max_m: int = COMBAT_PROMPT_MAX_DIST_M) -> bo
     dead_ns = ctx.snap.get('death_seen_ns') if isinstance(ctx.snap, dict) else None
     if isinstance(dead_ns, (int, float)) and not isinstance(dead_ns, bool) and float(t_ns) <= float(dead_ns):
         return False
-    return 0.0 <= (ctx.now_ns - float(t_ns)) / 1e6 <= 30_000.0
+    age_ms = (ctx.now_ns - float(t_ns)) / 1e6
+    if 0.0 <= age_ms <= 30_000.0:
+        return True
+    sigs = getattr(ctx.snap.get('obs'), 'signals', None) or {}
+    obj = ctx.snap.get('objective') if isinstance(ctx.snap, dict) else None
+    obj_ns = obj.get('t_ns') if isinstance(obj, dict) else None
+    same_obj = not (isinstance(obj_ns, (int, float)) and not isinstance(obj_ns, bool) and float(t_ns) < float(obj_ns))
+    unlabeled_close = (
+        m <= 12
+        and same_obj
+        and sigs.get('marker_seen') is True
+        and sigs.get('marker_dist_m') is None
+        and sigs.get('route_visible') is not True
+    )
+    return unlabeled_close and 0.0 <= age_ms <= 180_000.0
 
 
 def _prompt_blocked_effective(ctx, cfg: dict, signals: dict) -> bool:

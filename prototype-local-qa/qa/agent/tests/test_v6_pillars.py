@@ -408,5 +408,76 @@ class ChannelControllerTest(unittest.TestCase):
         self.assertEqual(chan.combat_move.held_keys(), ())
 
 
+class CloseMarkerHomingTest(unittest.TestCase):
+    def test_unlabeled_close_marker_starts_direct_probe_and_refaces_on_passby(self):
+        from agent.runtime.mission_leaves import _near_objective_for_prompt
+        from agent.runtime.subgoal_leaves import ExecuteSubgoal, SubgoalMonitor
+
+        card = LCard()
+        t0 = 20_000_000_000
+        mon = SubgoalMonitor(card)
+        obs1 = _obs(1, t0, combat=False, route_visible=False, marker_seen=True, marker_edge='none',
+                    marker_bearing=-8.0, marker_y=0.58, marker_dist_m=None)
+        plan = mon._start_fallback_plan(
+            snap={'obs': obs1}, now_ns=t0, current_yaw=100.0, depth=None,
+            stable_m=None, marker_y=0.58, overhead_mode=False, trap_reason='route_missing',
+        )
+        self.assertEqual(plan.reason, 'route_missing:direct_push_probe')
+
+        # Live homing updates heading toward shifted -10 deg marker while advancing.
+        leaf = ExecuteSubgoal()
+        act = _Act(dx=1000)  # 100.0 deg at units_per_degree=10
+        bb = Blackboard()
+        bb.set('obs', _obs(2, t0 + 200_000_000, combat=False, route_visible=False, marker_seen=True,
+                           marker_edge='none', marker_bearing=-10.0, marker_y=0.58))
+        ctx = _ctx(card, bb, act, t0 + 200_000_000)
+        ctx.services['subgoal_monitor'] = mon
+        leaf.start(ctx)
+        self.assertEqual(leaf.tick(ctx), Status.RUNNING)
+        self.assertTrue(leaf._probe_saw_front)
+        self.assertAlmostEqual(mon.plan.target_world_yaw, 90.0, delta=1.5)
+        self.assertTrue(any(i.kind == 'hold' and i.key == 'w' for i in act.sent))
+
+        # Walking past the marker (edge flips to 'left') releases 'w' and turns left.
+        act.sent.clear()
+        t_pass = t0 + 800_000_000
+        bb.set('obs', _obs(3, t_pass, combat=False, route_visible=False, marker_seen=True,
+                           marker_edge='left', marker_bearing=-90.0, marker_y=0.72))
+        ctx2 = _ctx(card, bb, act, t_pass)
+        ctx2.services['subgoal_monitor'] = mon
+        self.assertEqual(leaf.tick(ctx2), Status.RUNNING)
+        self.assertEqual(leaf._probe_reface_side, -1.0)
+        self.assertTrue(any(i.kind == 'release' and i.key == 'w' for i in act.sent))
+        moves = [i.dx for i in act.sent if i.kind == 'move']
+        self.assertTrue(moves and moves[-1] < 0)
+
+        # Re-acquiring marker near center enters dwell, and after 1.3s escalates to report_blocked.
+        t_center = t_pass + 300_000_000
+        bb.set('obs', _obs(4, t_center, combat=False, route_visible=False, marker_seen=True,
+                           marker_edge='none', marker_bearing=-3.0, marker_y=0.58))
+        ctx3 = _ctx(card, bb, act, t_center)
+        ctx3.services['subgoal_monitor'] = mon
+        leaf.tick(ctx3)
+        self.assertTrue(leaf._probe_dwelling)
+        orig_id = mon.plan.subgoal_id
+        for step in range(4):
+            ts = t_center + (step + 1) * 400_000_000
+            bb.set('obs', _obs(5 + step, ts, combat=False, route_visible=False, marker_seen=True,
+                               marker_edge='none', marker_bearing=-1.0, marker_y=0.58))
+            ctxs = _ctx(card, bb, act, ts)
+            ctxs.services['subgoal_monitor'] = mon
+            leaf.tick(ctxs)
+        self.assertTrue(mon.plan is None or mon.plan.subgoal_id != orig_id)
+
+        # _near_objective_for_prompt extends to 180s for same-objective unlabeled close marker.
+        bb_p = Blackboard()
+        bb_p.set('objective', {'id': 'q1', 't_ns': t0})
+        bb_p.set('objective_dist', {'stable_m': 10, 'stable_t_ns': t0 + 1_000_000_000})
+        bb_p.set('obs', _obs(10, t0 + 91_000_000_000, marker_seen=True, marker_dist_m=None, route_visible=False))
+        self.assertTrue(_near_objective_for_prompt(_ctx(card, bb_p, act, t0 + 91_000_000_000)))
+        bb_p.set('objective', {'id': 'q2', 't_ns': t0 + 50_000_000_000})
+        self.assertFalse(_near_objective_for_prompt(_ctx(card, bb_p, act, t0 + 91_000_000_000)))
+
+
 if __name__ == '__main__':
     unittest.main()
