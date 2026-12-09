@@ -451,7 +451,9 @@ class CloseMarkerHomingTest(unittest.TestCase):
         moves = [i.dx for i in act.sent if i.kind == 'move']
         self.assertTrue(moves and moves[-1] < 0)
 
-        # Re-acquiring marker near center enters dwell, and after 1.3s escalates to report_blocked.
+        # Re-acquiring marker near center enters dwell, tilts down (<=4 deg/step), glances laterally,
+        # restores net pitch dy back to 0, and escalates to report_blocked after dwell completes.
+        act.sent.clear()
         t_center = t_pass + 300_000_000
         bb.set('obs', _obs(4, t_center, combat=False, route_visible=False, marker_seen=True,
                            marker_edge='none', marker_bearing=-3.0, marker_y=0.58))
@@ -460,14 +462,41 @@ class CloseMarkerHomingTest(unittest.TestCase):
         leaf.tick(ctx3)
         self.assertTrue(leaf._probe_dwelling)
         orig_id = mon.plan.subgoal_id
-        for step in range(4):
-            ts = t_center + (step + 1) * 400_000_000
+        for step in range(12):
+            ts = t_center + (step + 1) * 350_000_000
             bb.set('obs', _obs(5 + step, ts, combat=False, route_visible=False, marker_seen=True,
                                marker_edge='none', marker_bearing=-1.0, marker_y=0.58))
             ctxs = _ctx(card, bb, act, ts)
             ctxs.services['subgoal_monitor'] = mon
             leaf.tick(ctxs)
+            if mon.plan is None or mon.plan.subgoal_id != orig_id:
+                break
         self.assertTrue(mon.plan is None or mon.plan.subgoal_id != orig_id)
+        dys = [int(i.dy or 0) for i in act.sent if i.kind == 'move' and int(i.dy or 0) != 0]
+        self.assertTrue(any(d > 0 for d in dys))
+        self.assertTrue(all(abs(d) <= 40 for d in dys))
+        self.assertEqual(sum(dys), 0)
+
+        # Edge-clamped launch uses +-48 deg and opposite-edge overshoot ('left' -> 'right') snaps back right.
+        mon2 = SubgoalMonitor(card)
+        obs_l = _obs(20, t0, combat=False, route_visible=False, marker_seen=True, marker_edge='left', marker_bearing=-90.0, marker_y=0.55)
+        p2 = mon2._start_fallback_plan(snap={'obs': obs_l}, now_ns=t0, current_yaw=100.0, depth=None, stable_m=8, marker_y=0.55, overhead_mode=False, trap_reason='route_missing')
+        self.assertEqual(p2.reason, 'route_missing:direct_push_probe')
+        self.assertAlmostEqual(p2.target_world_yaw, 52.0, delta=0.5)
+        leaf2 = ExecuteSubgoal()
+        bb2 = Blackboard()
+        act2 = _Act(dx=1000)
+        bb2.set('obs', obs_l)
+        c2a = _ctx(card, bb2, act2, t0 + 100_000_000)
+        c2a.services['subgoal_monitor'] = mon2
+        leaf2.start(c2a)
+        leaf2.tick(c2a)
+        self.assertEqual(leaf2._probe_init_edge, 'left')
+        bb2.set('obs', _obs(21, t0 + 400_000_000, combat=False, route_visible=False, marker_seen=True, marker_edge='right', marker_bearing=90.0, marker_y=0.55))
+        c2b = _ctx(card, bb2, act2, t0 + 400_000_000)
+        c2b.services['subgoal_monitor'] = mon2
+        leaf2.tick(c2b)
+        self.assertEqual(leaf2._probe_reface_side, 1.0)
 
         # _near_objective_for_prompt extends to 180s for same-objective unlabeled close marker.
         bb_p = Blackboard()
