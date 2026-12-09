@@ -46,9 +46,10 @@ import numpy as np
 
 THUMB_N = 16              # route_thumb 축소 그림의 한 변(칸)
 INNER_BEHIND_DEG = 90.0   # 바깥 원의 유일한 갈래가 이보다 더 뒤(|각도|)를 향할 때만 안쪽 원 갈래를 더한다
-CORNER_MIN_STEP_PX = 6    # 급커브·헤어핀 코너 정점 탐색 시작 보폭(ROI 픽셀)
-CORNER_MAX_DEV_PX = 3.5   # 시작점→조준점 현(chord)에서 허용할 최대 수직 편차(벽 가로지르기 방지)
-CORNER_MIN_BEND_COS = 0.25  # 약 75도 이상 직각·헤어핀 꺾임에서만 정지(8-이웃 BFS 45도 대각 편향 무시)
+CORNER_MIN_STEP_PX = 4    # 급커브·헤어핀 코너 정점 최소 인덱스(ROI 픽셀)
+CORNER_MAX_DEV_PX = 3.0   # 시작점→조준점 현(chord)에서 허용할 최대 수직 편차(벽 가로지르기 방지)
+CORNER_CHORD_GAP_PX = 3   # 현이 경로 마스크 밖 빈 공간으로 이 반경(픽셀) 초과 이탈할 때 벽 가로지르기로 판정
+CORNER_MIN_BEND_COS = 0.25  # 마스크가 없을 때 폴백 꺾임 문턱(약 75도)
 HAIRPIN_REACH_MULT = 1.5  # 유클리드 도달 거리가 look_px * 이 배수 미만이고 경로가 접혀 있으면 BFS 측지 끝점 사용
 HAIRPIN_EXTRA_PX = 4.0
 
@@ -170,39 +171,54 @@ def _bfs(mask: np.ndarray, start: tuple[int, int]):
     return dist, prev
 
 
-def _aim(path: Sequence[tuple[int, int]], dstart: float, look_px: int) -> tuple[int, int]:
-    """시작점 -> 끝 순서의 길에서 겨눌 픽셀(y, x). 직선·완만한 길은 look_px 앞, 급커브·헤어핀은 첫 코너 정점에서 멈춘다."""
+def _chord_leaves_mask(mask: np.ndarray, p0: tuple[int, int], p1: tuple[int, int], gap: int) -> bool:
+    """두 점을 잇는 직선 현이 경로 마스크에서 체비쇼프 반경 gap 픽셀을 초과해 벗어나는지 검사한다."""
+    y0, x0 = float(p0[0]), float(p0[1])
+    y1, x1 = float(p1[0]), float(p1[1])
+    steps = max(int(np.hypot(y1 - y0, x1 - x0)), 1)
+    h, w = mask.shape
+    for s in range(1, steps):
+        t = s / steps
+        cy = int(round(y0 + (y1 - y0) * t))
+        cx = int(round(x0 + (x1 - x0) * t))
+        if not mask[max(0, cy - gap):min(h, cy + gap + 1), max(0, cx - gap):min(w, cx + gap + 1)].any():
+            return True
+    return False
+
+
+def _aim(path: Sequence[tuple[int, int]], dstart: float, look_px: int,
+         mask: Optional[np.ndarray] = None) -> tuple[int, int]:
+    """시작점 -> 끝 순서의 길에서 겨눌 픽셀(y, x). 직선·완만한 길은 look_px 앞, 현이 경로 밖을 가로지르는 급커브는 코너 정점에서 멈춘다."""
     if dstart > look_px or len(path) <= 1:
         return path[0]
     end = min(look_px, len(path) - 1)
-    if end <= CORNER_MIN_STEP_PX:
-        return path[end]
     y0, x0 = float(path[0][0]), float(path[0][1])
-    best_i = CORNER_MIN_STEP_PX
-    for i in range(CORNER_MIN_STEP_PX, end + 1):
-        yi, xi = float(path[i][0]), float(path[i][1])
-        dy, dx = yi - y0, xi - x0
+    for _ in range(2):
+        if end <= CORNER_MIN_STEP_PX:
+            break
+        ey, ex = float(path[end][0]), float(path[end][1])
+        dy, dx = ey - y0, ex - x0
         seg = float(np.hypot(dy, dx))
-        if seg < 1e-3:
-            continue
+        apex_i = 0
         max_dev = 0.0
-        for py, px in path[1:i]:
-            dev = abs((py - y0) * dx - (px - x0) * dy) / seg
+        for i in range(1, end):
+            py, px = float(path[i][0]), float(path[i][1])
+            dev = float(np.hypot(py - y0, px - x0)) if seg < 1e-3 else abs((py - y0) * dx - (px - x0) * dy) / seg
             if dev > max_dev:
                 max_dev = dev
-                if max_dev > CORNER_MAX_DEV_PX:
-                    break
-        if max_dev <= CORNER_MAX_DEV_PX:
-            best_i = i
-        else:
+                apex_i = i
+        if apex_i < CORNER_MIN_STEP_PX or max_dev <= CORNER_MAX_DEV_PX:
             break
-    if best_i >= end - 2:
-        return path[end]
-    v1y, v1x = float(path[best_i][0]) - y0, float(path[best_i][1]) - x0
-    v2y, v2x = float(path[end][0]) - float(path[best_i][0]), float(path[end][1]) - float(path[best_i][1])
-    n1, n2 = float(np.hypot(v1y, v1x)), float(np.hypot(v2y, v2x))
-    if n1 >= 4.0 and n2 >= 4.0 and (v1y * v2y + v1x * v2x) / (n1 * n2) <= CORNER_MIN_BEND_COS:
-        return path[best_i]
+        if mask is not None:
+            if not _chord_leaves_mask(mask, path[0], path[end], CORNER_CHORD_GAP_PX):
+                break
+        else:
+            v1y, v1x = float(path[apex_i][0]) - y0, float(path[apex_i][1]) - x0
+            v2y, v2x = ey - float(path[apex_i][0]), ex - float(path[apex_i][1])
+            n1, n2 = float(np.hypot(v1y, v1x)), float(np.hypot(v2y, v2x))
+            if n1 < 4.0 or n2 < 4.0 or (v1y * v2y + v1x * v2x) / (n1 * n2) > CORNER_MIN_BEND_COS:
+                break
+        end = apex_i
     return path[end]
 
 
@@ -254,7 +270,8 @@ def detect_route(rgb: np.ndarray, roi: Sequence[float], *, params: RouteParams) 
         cy, cx, cd = ys[sel], xs[sel], d[sel]
         j = int(np.argmin(cd))
         cstart = (int(cy[j]), int(cx[j]))
-        cdist, cprev = _bfs(labels == c, cstart)
+        comp = labels == c
+        cdist, cprev = _bfs(comp, cstart)
         ry, rx = np.nonzero(cdist >= 0)
         k = int(np.argmax(np.hypot(rx - ax, ry - ay)))
         reach = float(np.hypot(rx[k] - ax, ry[k] - ay))
@@ -262,9 +279,9 @@ def detect_route(rgb: np.ndarray, roi: Sequence[float], *, params: RouteParams) 
         geo_len = float(cdist[ry[kg], rx[kg]])
         end_k = kg if (reach < params.look_px * HAIRPIN_REACH_MULT and geo_len > reach + HAIRPIN_EXTRA_PX) else k
         if best is None or reach > best[0]:
-            best = (reach, cstart, (int(ry[end_k]), int(rx[end_k])), cprev, float(cd[j]), c)
+            best = (reach, cstart, (int(ry[end_k]), int(rx[end_k])), cprev, float(cd[j]), c, comp)
         if ring_px > 0:
-            pieces.append((c, cstart, cdist, cprev, float(cd[j])))
+            pieces.append((c, cstart, cdist, cprev, float(cd[j]), comp))
             # 원과 만나는 픽셀을 8-연결 호로 나누고, 호마다 시작점에 가장 가까운(BFS 거리) 픽셀까지 길을 되짚는다.
             na, arcs = cv2.connectedComponents(((cdist >= 0) & ring_mask).astype(np.uint8), connectivity=8)
             for a in range(1, na):
@@ -274,13 +291,13 @@ def detect_route(rgb: np.ndarray, roi: Sequence[float], *, params: RouteParams) 
                 while arc_path[-1] != cstart:
                     arc_path.append(cprev[arc_path[-1]])
                 arc_path.reverse()                       # 시작점 -> 호의 픽셀
-                aims.append((_aim(arc_path, float(cd[j]), params.look_px), c, set(zip(py.tolist(), px.tolist()))))
-    _, start, far, prev, dstart, best_c = best
+                aims.append((_aim(arc_path, float(cd[j]), params.look_px, comp), c, set(zip(py.tolist(), px.tolist()))))
+    _, start, far, prev, dstart, best_c, best_comp = best
     path = [far]
     while path[-1] != start:
         path.append(prev[path[-1]])
     path.reverse()                                   # 시작점 -> 가장 먼 픽셀
-    main = _aim(path, dstart, params.look_px)         # 경로가 멀면 가장 가까운 점부터 간다
+    main = _aim(path, dstart, params.look_px, best_comp)  # 경로가 멀면 가장 가까운 점부터 간다
 
     def bearing(t: tuple[int, int]) -> float:
         return float(np.degrees(np.arctan2(t[1] - ax, -(t[0] - ay))))
@@ -305,7 +322,7 @@ def detect_route(rgb: np.ndarray, roi: Sequence[float], *, params: RouteParams) 
             # 고리는 주 덩어리와 따로 떨어진 덩어리가 된다(실제 프레임). 그래서 따로 떨어진 덩어리도 보며, 이때 화살표 옆
             # 구역 테두리도 갈래로 낄 수 있다(받아들인 대가. 첫 원소는 그대로 주 판독이다).
             inner_mask = np.abs(ring_r - params.look_px) <= 1.0
-            for c, cstart, cdist, cprev, cd0 in pieces:
+            for c, cstart, cdist, cprev, cd0, comp in pieces:
                 ni, inner = cv2.connectedComponents(((cdist >= 0) & inner_mask).astype(np.uint8), connectivity=8)
                 for a in range(1, ni):
                     py, px = np.nonzero(inner == a)
@@ -316,7 +333,7 @@ def detect_route(rgb: np.ndarray, roi: Sequence[float], *, params: RouteParams) 
                     while arc_path[-1] != cstart:
                         arc_path.append(cprev[arc_path[-1]])
                     arc_path.reverse()                   # 시작점 -> 호의 픽셀
-                    t = _aim(arc_path, cd0, params.look_px)
+                    t = _aim(arc_path, cd0, params.look_px, comp)
                     if t not in seen:
                         seen.add(t)
                         out.append(bearing(t))

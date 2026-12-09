@@ -5042,11 +5042,17 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         from agent.perception.minimap_route import _aim
         from agent.runtime.subgoal_leaves import DepthSectors, SubgoalMonitor
 
-        # 1) Sharp L-shaped path: 12px straight up (-y), then 16px right (+x); old look_px=22 cut diagonally to (-12, +10)
+        # 1) Sharp L-shaped path: 12px up (-y), then 16px right (+x); old look_px=22 cut diagonally to (-12, +10)
         l_path = [(50 - i, 50) for i in range(13)] + [(38, 50 + j) for j in range(1, 17)]
         ay, ax = _aim(l_path, dstart=2.0, look_px=22)
         self.assertLessEqual(abs(ax - 50), 4)
         self.assertLessEqual(ay, 40)
+        # Mask-aware RDP apex stops at exact corner even on slanted Z6_f24-like L-turn whose chord crosses void (>3 px)
+        l_mask = np.zeros((80, 80), dtype=bool)
+        slant_path = [(50 - i, 50 - i // 6) for i in range(13)] + [(38, 48 + j) for j in range(1, 15)]
+        for py, px in slant_path:
+            l_mask[py - 1:py + 2, px - 1:px + 2] = True
+        self.assertEqual(_aim(slant_path, dstart=2.0, look_px=22, mask=l_mask), (38, 48))
         # Straight path still advances full look_px=22
         s_path = [(50 - i, 50) for i in range(30)]
         self.assertEqual(_aim(s_path, dstart=2.0, look_px=22), (28, 50))
