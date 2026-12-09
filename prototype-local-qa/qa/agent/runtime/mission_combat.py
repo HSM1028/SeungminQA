@@ -1242,7 +1242,13 @@ class EngageEnemy:
             hp_f = (float(hp_raw) / float(mhp)) if (_finite(hp_raw) and _finite(mhp) and float(mhp) > 0) else None
         reloading_now = _ammo_reloading(ctx) or (isinstance(signals.get('ammo_mag'), int) and not isinstance(signals.get('ammo_mag'), bool) and signals.get('ammo_mag') == 0)
         low_hp_now = _finite(hp_f) and float(hp_f) <= 0.35
-        back_range_m = 5.5 if (reloading_now or low_hp_now) else 3.0
+        ec = signals.get('enemy_count')
+        multi_enemy = isinstance(ec, int) and not isinstance(ec, bool) and ec >= 2
+        flank_deg = self._flank_threat_deg(ctx, signals, multi_enemy)
+        if multi_enemy or (flank_deg is not None and abs(flank_deg) >= 60.0):
+            back_range_m = 7.5 if (reloading_now or low_hp_now) else 5.5
+        else:
+            back_range_m = 5.5 if (reloading_now or low_hp_now) else 3.0
         back_cap_ms = 1300.0 if (reloading_now or low_hp_now) else 900.0
         point_blank = (float(dist_m) <= back_range_m) if has_dist else (band == 'near')
         side_escape_ok = (_finite(sl) and float(sl) >= 0.55) or (_finite(sr) and float(sr) >= 0.55)
@@ -1270,7 +1276,15 @@ class EngageEnemy:
             desired_name = 'back'
         elif desired_name is None and not ads_active(ctx) and ((has_dist and float(dist_m) <= 16.0) or band == 'near'):
             side: Optional[str] = None
-            if _finite(sl) and _finite(sr):
+            if flank_deg is not None:
+                away = 'left' if flank_deg > 0.0 else 'right'
+                away_open = sl if away == 'left' else sr
+                flank_open = sr if away == 'left' else sl
+                away_clear = (not _finite(away_open)) or float(away_open) >= 0.32
+                flank_far_wider = _finite(away_open) and _finite(flank_open) and (float(flank_open) - float(away_open) >= 0.40)
+                if away_clear and not flank_far_wider:
+                    side = away
+            if side is None and _finite(sl) and _finite(sr):
                 diff = round(float(sr) - float(sl), 3)
                 if diff >= 0.22:
                     side = 'right'
@@ -1313,6 +1327,36 @@ class EngageEnemy:
             self._kite_key = dkey
             bb.set('_combat_kite_owner', id(self))
             bb.set('_combat_kite_key', dkey)
+
+    @staticmethod
+    def _flank_threat_deg(ctx, signals: Mapping[str, Any], multi_enemy: bool) -> Optional[float]:
+        """Return signed relative angle (30..150 deg, +right) of a live/recent lateral threat during subgoal combat."""
+        def _wrap(v: float) -> float:
+            return ((v + 180.0) % 360.0) - 180.0
+
+        raw_hit = signals.get('hit_direction_deg')
+        if _finite(raw_hit):
+            d = _wrap(float(raw_hit))
+            if 30.0 <= abs(d) <= 150.0:
+                return d
+        bb = getattr(ctx, 'bb', None)
+        hds = bb.get('hit_dir_streak') if bb is not None else None
+        if isinstance(hds, Mapping):
+            ht = hds.get('t_ns')
+            hd = hds.get('deg')
+            if _finite(ht) and _finite(hd) and 0.0 <= (ctx.now_ns - float(ht)) / 1e6 <= 1_500.0:
+                d = _wrap(float(hd))
+                if 30.0 <= abs(d) <= 150.0:
+                    return d
+        ey = signals.get('enemy_yaw')
+        if multi_enemy or (_finite(ey) and abs(float(ey)) <= 22.0):
+            rdeg = signals.get('threat_alert_bearing_deg')
+            rdist = signals.get('threat_alert_dist')
+            if _finite(rdeg) and (not _finite(rdist) or float(rdist) <= 48.0):
+                d = _wrap(float(rdeg))
+                if 45.0 <= abs(d) <= 145.0:
+                    return d
+        return None
 
     def _sync_live_pitch(self, ctx) -> None:
         bb = getattr(ctx, 'bb', None)

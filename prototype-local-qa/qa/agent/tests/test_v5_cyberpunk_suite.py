@@ -5202,6 +5202,56 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         self.assertGreaterEqual(len(calls), 1)
         self.assertIsNotNone(calls[0])
 
+    def test_v556_multi_enemy_flank_strafe_spacing_and_rear_hit_retreat(self) -> None:
+        """v5.56: subgoal combat strafes away from lateral hits/radar flankers, widens close-range backpedal vs 2+ enemies, and deflects retreat away from rear gunfire."""
+        from agent.runtime.mission_combat import EngageEnemy
+        from agent.runtime.mission_retreat import _retreat_deg
+
+        sent: list = []
+        act = SimpleNamespace(send=lambda it: sent.append(it) or True, look_dx_total=0)
+        bb = Blackboard()
+        now = 10_000_000_000
+        bb.set('belief', SimpleNamespace(state_class='gameplay'))
+        ctrl = {'left': {'key': 'a'}, 'right': {'key': 'd'}, 'back': {'key': 's'}, 'forward': {'key': 'w'}}
+        card = SimpleNamespace(
+            control=lambda n: ctrl.get(n),
+            hp_number=lambda: {'max_hp': 200},
+            mission=lambda: {'combat': {}},
+        )
+        svcs = {'card': card, 'subgoal_monitor': object()}
+        snap_base = {'view': {'t_ns': now}, 'belief': SimpleNamespace(state_class='gameplay', state='gameplay'),
+                     'side_open_left': 0.65, 'side_open_right': 0.72, 'threat_dist_m': 8.0, 'threat_dist_band': 'mid'}
+        eng = EngageEnemy()
+        eng._cfg = {}
+        # Right flank hit (+85 deg) with balanced side clearance -> strafe left ('a') even though right is slightly wider (+0.07)
+        sig_flank = {'combat': True, 'enemy_seen': True, 'enemy_yaw': 2.0, 'hit_direction_deg': 85.0, 'hp': 150}
+        ctx_flank = TickContext(bb, {**snap_base, 'obs': Observation(now, 1, 'gameplay', 0.95, sig_flank)}, now, act, lambda *_: None, svcs)
+        eng._step_kite(ctx_flank, sig_flank)
+        self.assertTrue(any(it.key == 'a' for it in sent))
+        # Away side blocked (left=0.15, right=0.80) -> falls back to open side ('d')
+        sent.clear()
+        ctx_wall = TickContext(bb, {**snap_base, 'side_open_left': 0.15, 'side_open_right': 0.80, 'obs': Observation(now, 2, 'gameplay', 0.95, sig_flank)}, now, act, lambda *_: None, svcs)
+        eng._step_kite(ctx_wall, sig_flank)
+        self.assertTrue(any(it.key == 'd' for it in sent))
+        # Multi-enemy (count=2) at 4.8 m (> 3.0 m 1v1 threshold, <= 5.5 m multi-enemy threshold) -> backpedal ('s')
+        sent.clear()
+        sig_multi = {'combat': True, 'enemy_seen': True, 'enemy_count': 2, 'enemy_yaw': 0.0, 'hp': 180}
+        ctx_multi = TickContext(bb, {**snap_base, 'threat_dist_m': 4.8, 'obs': Observation(now, 3, 'gameplay', 0.95, sig_multi)}, now, act, lambda *_: None, svcs)
+        eng._step_kite(ctx_multi, sig_multi)
+        self.assertTrue(any(it.key == 's' for it in sent))
+        # Rear retreat pointing into rear attacker (+145 deg) mirrors to -140 deg (keeping src='depth')
+        sig_rear = {'combat': True, 'hit_direction_deg': 145.0}
+        ctx_ret = TickContext(bb, {'view': {'t_ns': now}, 'retreat_open': 0.85, 'retreat_open_deg': 140.0, 'obs': Observation(now, 4, 'gameplay', 0.95, sig_rear)}, now, act, lambda *_: None, svcs)
+        rdeg, rsrc = _retreat_deg(ctx_ret)
+        self.assertEqual(rsrc, 'depth')
+        self.assertAlmostEqual(rdeg, -140.0, delta=0.5)
+        # Fixed 180 retreat with hit at +170 deflects to -125 deg while preserving contract src='fixed'
+        sig_rear2 = {'combat': True, 'hit_direction_deg': 170.0}
+        ctx_ret2 = TickContext(bb, {'view': {'t_ns': now}, 'obs': Observation(now, 5, 'gameplay', 0.95, sig_rear2)}, now, act, lambda *_: None, svcs)
+        rdeg2, rsrc2 = _retreat_deg(ctx_ret2)
+        self.assertEqual(rsrc2, 'fixed')
+        self.assertAlmostEqual(rdeg2, -125.0, delta=0.5)
+
 
 if __name__ == '__main__':
     unittest.main()

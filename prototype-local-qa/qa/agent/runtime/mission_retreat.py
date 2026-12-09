@@ -213,14 +213,44 @@ def _body_yaw_deg(ctx) -> Optional[float]:
     return total / upd
 
 
+def _recent_rear_hit_deg(ctx) -> Optional[float]:
+    """Return signed rear hit angle (|deg| >= 100, +right) from live signal or recent 1.5s hit_dir_streak."""
+    def _wrap(v: float) -> float:
+        return ((v + 180.0) % 360.0) - 180.0
+
+    raw = _signals(ctx).get('hit_direction_deg')
+    if _finite(raw):
+        d = _wrap(float(raw))
+        if abs(d) >= 100.0:
+            return d
+    bb = getattr(ctx, 'bb', None)
+    hds = bb.get('hit_dir_streak') if bb is not None else None
+    if isinstance(hds, Mapping):
+        ht, hd = hds.get('t_ns'), hds.get('deg')
+        if _finite(ht) and _finite(hd) and 0.0 <= (ctx.now_ns - float(ht)) / 1e6 <= 1_500.0:
+            d = _wrap(float(hd))
+            if abs(d) >= 100.0:
+                return d
+    return None
+
+
 def _retreat_deg(ctx) -> tuple[float, str]:
     """(처음 돌 각, src). 깊이가 뒤쪽 트인 방향을 주고 트임이 RETREAT_OPEN_MIN보다 크면 (그 방위, 'depth'), 아니면 (TURN_DEG, 'fixed').
-    yaw 보정 뒤 방위가 |각| < 90(앞쪽 반원, 적 쪽)이 되면 믿지 않고 고정 각을 쓴다(리뷰 P2-1: 프레임 뒤 몸이 돈 만큼 옮기면 뒤쪽 칸이 앞으로 넘어올 수 있다)."""
+    yaw 보정 뒤 방위가 |각| < 90(앞쪽 반원, 적 쪽)이 되면 믿지 않고 고정 각을 쓴다(리뷰 P2-1: 프레임 뒤 몸이 돈 만큼 옮기면 뒤쪽 칸이 앞으로 넘어올 수 있다).
+    subgoal 모드에서 고른 후퇴 각이 최근 후방 피격 방향(|deg| >= 100)과 45도 이내면 반대 후측방으로 비켜 후퇴한다(v5.56)."""
     cues = cover_cues(ctx.snap, ctx.now_ns, _body_yaw_deg(ctx))
     deg, open_ = cues['retreat_open_deg'], cues['retreat_open']
     if deg is not None and open_ is not None and open_ > RETREAT_OPEN_MIN and abs(deg) >= 90.0:
-        return float(deg), 'depth'
-    return TURN_DEG, 'fixed'
+        out_deg, src = float(deg), 'depth'
+    else:
+        out_deg, src = TURN_DEG, 'fixed'
+    if _is_subgoal_mode(ctx):
+        rear_hit = _recent_rear_hit_deg(ctx)
+        if rear_hit is not None:
+            cdiff = abs(((out_deg - rear_hit + 180.0) % 360.0) - 180.0)
+            if cdiff < 45.0:
+                out_deg = -out_deg if (src == 'depth' and abs(out_deg) <= 155.0) else (-125.0 if rear_hit > 0.0 else 125.0)
+    return out_deg, src
 
 
 def combat_on(ctx) -> bool:
@@ -592,7 +622,7 @@ class CombatRetreat:
         self._spec = spec
         self._keys = [k for k in keys if k]
         self._deg, src = _retreat_deg(ctx)
-        self._back_deg = TURN_DEG if src == 'fixed' else -self._deg      # 돌아와 적 쪽을 볼 때: 깊이 각이면 그 반대로(제자리 방향)
+        self._back_deg = TURN_DEG if abs(self._deg) == TURN_DEG else -self._deg  # 돌아와 적 쪽을 볼 때 비스듬한 후퇴각은 정확히 역회전
         self._t0 = ctx.now_ns
         self._phase = 'turn'
         self._phase_t0 = ctx.now_ns
