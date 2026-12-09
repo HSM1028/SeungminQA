@@ -249,13 +249,20 @@ class FastPerception:
             except Exception as ex:  # step이 스스로 못 잡은 예외에도 스레드는 산다
                 self._fail(ex)
             elapsed = self._clock() - began
-            rem_s = max(0.0, (self._period_ns - elapsed) / 1e9)
-            if obs is None and self._errors == errs_before and callable(wait_next):
-                nxt = wait_next(self._last_frame_id, min(0.05, max(0.005, self._period_ns / 1e9)))
-                if (nxt is None or nxt.frame_id == self._last_frame_id) and rem_s > 0.0:
+            if self._errors == errs_before and callable(wait_next):
+                if obs is not None:
+                    min_rem = (int(self._period_ns * 0.75) - elapsed) / 1e9
+                    if min_rem > 0.0:
+                        self._stop.wait(min_rem)
+                if not self._stop.is_set():
+                    nxt = wait_next(self._last_frame_id, min(0.05, max(0.005, self._period_ns / 1e9)))
+                    rem_s = (self._period_ns - (self._clock() - began)) / 1e9
+                    if (nxt is None or nxt.frame_id == self._last_frame_id) and rem_s > 0.0:
+                        self._stop.wait(rem_s)
+            else:
+                rem_s = (self._period_ns - elapsed) / 1e9
+                if rem_s > 0.0:
                     self._stop.wait(rem_s)
-            elif rem_s > 0.0:
-                self._stop.wait(rem_s)
 
     # ------------------------------------------------------------ 통계
 

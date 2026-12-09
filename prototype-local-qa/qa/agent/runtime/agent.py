@@ -415,7 +415,7 @@ class Agent:
         # 스레드나 모델을 가진 탐지기는 함수에 close()를 둔다. shutdown이 부른다
         self._signal_closers = [fn.close for fn in (*built, *plugin_signals) if callable(getattr(fn, 'close', None))]
         extra_signals = [*built, *plugin_signals, *(extra_signals or [])]
-        # E1a (v5.39): Raise subgoal FastPerception cap 12 -> 24 Hz (QA_PERC_HZ still overrides)
+        # E1a (v5.39/v5.55): Align subgoal FastPerception cap to 30 Hz capture cadence (QA_PERC_HZ still overrides)
         perc_hz = float(hz)
         raw_phz = os.environ.get('QA_PERC_HZ', '').strip()
         if raw_phz:
@@ -425,8 +425,8 @@ class Agent:
                     perc_hz = v_phz
             except ValueError:
                 pass
-        elif self._subgoal_on and perc_hz > 24.0:
-            perc_hz = 24.0
+        elif self._subgoal_on and perc_hz > 30.0:
+            perc_hz = 30.0
         self.perception = FastPerception(
             source, classifier or build_classifier(card), self._on_observation,
             clock=clock, emit=emit, hz=perc_hz, extra_signals=extra_signals,
@@ -814,7 +814,7 @@ class Agent:
                 threading.Thread(target=_load_rl_bg, name='combat-rl-load', daemon=True).start()
         try:
             event_driven = (not self.inline_perception) and isinstance(stop, threading.Event)
-            min_gap_ns = period_ns // 2
+            min_gap_ns = period_ns // 4
             next_ns = self.clock()
             while not stop.is_set():
                 now = self.clock()
@@ -829,7 +829,9 @@ class Agent:
                     next_ns = after               # 밀렸으면 따라잡으려 하지 않는다
                 elif event_driven:
                     earliest_ns = now + min_gap_ns
-                    if after < earliest_ns:
+                    with self._obs_cond:
+                        has_new_obs = self._obs_seq != obs_seq
+                    if not has_new_obs and after < earliest_ns:
                         stop.wait(min(wait, (earliest_ns - after) / 1e9))
                     while not stop.is_set():
                         rem_s = (next_ns - self.clock()) / 1e9

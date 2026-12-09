@@ -3259,7 +3259,9 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         ag = Agent(arena_card, ag_src, SimGame(ag_clk), clock=ag_clk, hz=18.0, world_model=False, subgoal=True, depth=False, vision_bus=False)
         self.assertEqual(ag.perception._period_ns, int(1e9 / 18.0))
         ag_hi = Agent(arena_card, ag_src, SimGame(ag_clk), clock=ag_clk, hz=30.0, world_model=False, subgoal=True, depth=False, vision_bus=False)
-        self.assertEqual(ag_hi.perception._period_ns, int(1e9 / 24.0))
+        self.assertEqual(ag_hi.perception._period_ns, int(1e9 / 30.0))
+        ag_cap = Agent(arena_card, ag_src, SimGame(ag_clk), clock=ag_clk, hz=45.0, world_model=False, subgoal=True, depth=False, vision_bus=False)
+        self.assertEqual(ag_cap.perception._period_ns, int(1e9 / 30.0))
         pushed: list[int] = []
         ag._stuck_v5 = SimpleNamespace(
             stuck_thresh=0.65, stuck_streak_ms=0.0,
@@ -5173,6 +5175,32 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         obs_strip = detect_route(img, (0.0, 0.0, 1.0, 1.0), params=RouteParams(**base, route_max_radius_px=3.1))
         self.assertTrue(obs_strip.visible)
         self.assertLess(abs(obs_strip.angle_deg), 10.0)
+
+    def test_v555_fast_perception_wakes_on_wait_next_after_obs(self) -> None:
+        """v5.55: FastPerception._run invokes wait_next after emitting an observation without double-sleeping after timeout."""
+        import threading
+        from agent.perception.fast import FastPerception
+
+        clk = FakeClock()
+        src = FakeFrameSource(clk, _img(20))
+        called = threading.Event()
+        calls: list[Optional[int]] = []
+
+        def wait_next(after_fid, timeout_s):
+            calls.append(after_fid)
+            clk.advance(0.040)
+            called.set()
+            fp._stop.set()
+            return None
+
+        src.wait_next = wait_next  # type: ignore[attr-defined]
+        clf = SimpleNamespace(predict=lambda img, sig: ('gameplay', 0.9))
+        fp = FastPerception(src, clf, lambda obs: None, clock=clk, hz=30.0)
+        fp.start()
+        self.assertTrue(called.wait(1.0))
+        fp.stop(1.0)
+        self.assertGreaterEqual(len(calls), 1)
+        self.assertIsNotNone(calls[0])
 
 
 if __name__ == '__main__':

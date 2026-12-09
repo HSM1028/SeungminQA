@@ -503,8 +503,13 @@ class CaptureThread:
                     deadline = now
                 wait = (deadline - now) / 1e9
                 if wait > 0:
-                    if not got_new and not had_err and callable(wait_backend):
-                        if wait_backend(min(wait, 0.05)):
+                    if not had_err and callable(wait_backend):
+                        if got_new:
+                            min_wait = (deadline - int(self._period_ns * 0.25) - now) / 1e9
+                            if min_wait > 0:
+                                self._stop.wait(min(wait, min_wait))
+                        rem = (deadline - self._clock()) / 1e9
+                        if not self._stop.is_set() and rem > 0 and wait_backend(min(rem, 0.05)):
                             deadline = self._clock()
                     else:
                         self._stop.wait(wait)
