@@ -526,6 +526,29 @@ class CloseMarkerHomingTest(unittest.TestCase):
         dxs = [int(i.dx or 0) for i in act2.sent if i.kind == 'move']
         self.assertTrue(dxs and dxs[-1] > 0)
 
+        # SlowPerception bright-stroke top-hat fallback recovers text when global invert returns <3-char noise.
+        import numpy as np
+        from agent.perception.slow import SlowPerception
+
+        class _FakeOcr:
+            preprocess = True
+            errors = 0
+            def __init__(self):
+                self.prep_calls = 0
+            def read(self, img):
+                return ''
+            def read_prepared(self, img):
+                self.prep_calls += 1
+                return '[F] Jack In'
+
+        f_ocr = _FakeOcr()
+        bb_s = Blackboard()
+        frame = SimpleNamespace(frame_id=1, t_ns=t0, image=np.zeros((72, 128, 3), dtype=np.uint8))
+        sp = SlowPerception(SimpleNamespace(latest=lambda: frame), {'prompt': [0.0, 0.0, 1.0, 1.0]}, f_ocr, bb_s)
+        res = sp.step()
+        self.assertEqual(f_ocr.prep_calls, 1)
+        self.assertEqual(res['prompt']['text'], '[f] jack in')
+
 
 if __name__ == '__main__':
     unittest.main()

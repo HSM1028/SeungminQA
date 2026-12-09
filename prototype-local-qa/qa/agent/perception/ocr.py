@@ -226,6 +226,10 @@ class TesseractOcr:
             proc_img = prepare(image) if self.preprocess else np.asarray(image, dtype=np.uint8)
         except Exception as ex:
             return self._fail(f'{type(ex).__name__}: {ex}')
+        return self.read_prepared(proc_img)
+
+    def read_prepared(self, proc_img: np.ndarray) -> str:
+        proc_img = np.asarray(proc_img, dtype=np.uint8)
         if self._use_inproc:
             with self._inproc_lock:
                 key = (tuple(proc_img.shape), hashlib.blake2b(np.ascontiguousarray(proc_img).tobytes(), digest_size=16).digest())
@@ -286,6 +290,31 @@ def prepare(image: np.ndarray, scale: int = 2, invert: Union[bool, str] = 'auto'
     if scale > 1:
         img = img.resize((img.width * scale, img.height * scale), Image.Resampling.LANCZOS)
     return np.asarray(img, dtype=np.uint8)
+
+
+def prepare_bright_strokes(image: np.ndarray, *, ksize: int = 9, scale: int = 2) -> Optional[np.ndarray]:
+    """Isolate thin bright HUD strokes via morphological white top-hat so large bright occluders
+    (e.g. arms, lamps, sky inside the ROI) do not turn into black blotches under inversion."""
+    try:
+        import cv2
+    except Exception:
+        return None
+    a = np.asarray(image)
+    if a.ndim < 2 or a.shape[0] < 8 or a.shape[1] < 16:
+        return None
+    if a.ndim == 3 and a.shape[2] >= 3:
+        gray = cv2.cvtColor(np.ascontiguousarray(a[..., :3], dtype=np.uint8), cv2.COLOR_RGB2GRAY)
+    else:
+        gray = np.ascontiguousarray(a[..., 0] if a.ndim == 3 else a, dtype=np.uint8)
+    k = max(3, int(ksize) | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
+    norm = np.clip((tophat.astype(np.float32) - 25.0) * (255.0 / 160.0), 0.0, 255.0).astype(np.uint8)
+    inv = 255 - norm
+    s = max(1, int(scale))
+    if s > 1:
+        inv = cv2.resize(inv, (inv.shape[1] * s, inv.shape[0] * s), interpolation=cv2.INTER_CUBIC)
+    return np.ascontiguousarray(inv, dtype=np.uint8)
 
 
 # ---------------------------------------------------------------- 글자 비교

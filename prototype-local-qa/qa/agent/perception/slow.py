@@ -5,6 +5,7 @@ bb['text'] = {영역: {'text': 정규화한 글자, 'raw': 원문, 't_ns': 프�
 """
 from __future__ import annotations
 
+import re
 import threading
 from collections import deque
 from typing import Any, Mapping, Optional, Sequence
@@ -13,7 +14,9 @@ import numpy as np
 
 from agent.contracts import Blackboard, Clock, Emit, FrameSource, default_clock, null_emit
 from agent.perception import signals as sg
-from agent.perception.ocr import OcrUnavailable, normalize
+from agent.perception.ocr import OcrUnavailable, normalize, prepare_bright_strokes
+
+_WORD_RE = re.compile(r'[a-zA-Z0-9]+')
 
 _WINDOW = 200  # OCR 시간은 최근 이만큼만 남긴다
 
@@ -80,6 +83,23 @@ class SlowPerception:
                 try:
                     crop = sg.roi(np.asarray(frame.image), rect)
                     raw = str(self._ocr.read(crop))
+                    if (
+                        getattr(self._ocr, 'errors', 0) == errors_before
+                        and getattr(self._ocr, 'preprocess', False) is True
+                        and callable(getattr(self._ocr, 'read_prepared', None))
+                        and crop.ndim >= 2 and crop.shape[0] >= 10 and crop.shape[1] >= 20
+                    ):
+                        words = _WORD_RE.findall(raw)
+                        longest = max((len(w) for w in words), default=0)
+                        if longest < 3:
+                            alt_img = prepare_bright_strokes(crop)
+                            if alt_img is not None:
+                                alt_raw = str(self._ocr.read_prepared(alt_img))
+                                if getattr(self._ocr, 'errors', 0) == errors_before:
+                                    alt_words = _WORD_RE.findall(alt_raw)
+                                    alt_longest = max((len(w) for w in alt_words), default=0)
+                                    if (alt_longest, sum(len(w) for w in alt_words)) > (longest, sum(len(w) for w in words)):
+                                        raw = alt_raw
                 except OcrUnavailable:
                     self._available = False
                     break
