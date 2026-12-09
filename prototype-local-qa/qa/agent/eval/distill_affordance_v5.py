@@ -53,6 +53,7 @@ def mine_verified_session_samples(session_dir: Path) -> list[dict[str, Any]]:
     ft_arr = np.asarray(ftimes, dtype=np.int64)
 
     dist_hist: list[tuple[int, int]] = []
+    fwd_holds_ns: list[int] = []
     starts: dict[int, dict[str, Any]] = {}
     ends: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
     for line in tl.read_text(encoding='utf-8').splitlines():
@@ -69,6 +70,8 @@ def mine_verified_session_samples(session_dir: Path) -> list[dict[str, Any]]:
             continue
         if k == 'objective_dist' and isinstance(d.get('m'), int):
             dist_hist.append((t, int(d['m'])))
+        elif k == 'intent' and d.get('tag') == 'subgoal' and d.get('kind') == 'hold' and d.get('key') == 'w':
+            fwd_holds_ns.append(t)
         elif k == 'subgoal_start':
             sid = d.get('id')
             if isinstance(sid, int) and d.get('kind') in ('parkour_climb', 'walk_through_exit', 'climb_stairs'):
@@ -88,6 +91,8 @@ def mine_verified_session_samples(session_dir: Path) -> list[dict[str, Any]]:
                 best_m = m
         return best_m
 
+    import bisect
+    fwd_holds_ns.sort()
     out: list[dict[str, Any]] = []
     for t_end, st, d in ends:
         res = str(d.get('result') or '')
@@ -102,8 +107,15 @@ def mine_verified_session_samples(session_dir: Path) -> list[dict[str, Any]]:
             outcome = f"fail_{st['kind']}"
         if outcome is None:
             continue
-        idx = int(np.argmin(np.abs(ft_arr - st['t_ns'])))
-        if abs(int(ft_arr[idx]) - st['t_ns']) > 1_200_000_000:
+        # E3a fix: align to the first post-turn forward locomotion hold ('w', tag='subgoal') so the camera
+        # actually faces the target_cols (6..9) instead of capturing the unaligned pre-turn subgoal_start view.
+        hi_ns = min(t_end, st['t_ns'] + 3_500_000_000)
+        pos = bisect.bisect_left(fwd_holds_ns, st['t_ns'])
+        if pos >= len(fwd_holds_ns) or fwd_holds_ns[pos] > hi_ns:
+            continue
+        aligned_ns = fwd_holds_ns[pos]
+        idx = int(np.argmin(np.abs(ft_arr - aligned_ns)))
+        if abs(int(ft_arr[idx]) - aligned_ns) > 800_000_000:
             continue
         out.append({
             'path': str(frames[idx]),
@@ -114,6 +126,8 @@ def mine_verified_session_samples(session_dir: Path) -> list[dict[str, Any]]:
             'jump_soon': False,
             'turn_away': False,
             'steer_deg': 0.0,
+            'target_cols': [6, 7, 8, 9],
+            'aligned_delay_ms': round((aligned_ns - st['t_ns']) / 1e6, 1),
             'outcome': outcome,
         })
     return out

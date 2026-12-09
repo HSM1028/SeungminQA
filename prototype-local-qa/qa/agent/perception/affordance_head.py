@@ -138,6 +138,8 @@ def summarize_affordance(
     hfov_deg: float = 80.0,
     min_walk: float = 0.35,
     min_climb: float = 0.35,
+    min_trap: float = 0.65,
+    min_hazard: float = 0.65,
 ) -> AffordanceMap:
     """Turn ``(16, 4)`` column probabilities into an actionable ``AffordanceMap``."""
     p = np.clip(np.asarray(probs, dtype=np.float32), 0.0, 1.0)
@@ -164,8 +166,8 @@ def summarize_affordance(
 
     best_walk_deg = col_to_rel_deg(wi, hfov_deg) if ws >= min_walk else None
     best_climb_deg = col_to_rel_deg(ci, hfov_deg) if cs >= min_climb else None
-    hazard_front = bool(float(head_p[6:10].mean()) >= 0.65)
-    trap_front = bool(float(trap_p[6:10].mean()) >= 0.65)
+    hazard_front = bool(float(head_p[6:10].mean()) >= min_hazard)
+    trap_front = bool(float(trap_p[6:10].mean()) >= min_trap)
     conf = float(max(ws, cs))
 
     return AffordanceMap(
@@ -272,7 +274,27 @@ class SpatialAffordanceHead:
             xd = torch.from_numpy(dc).to(self.device)
             logits = self.net(xb, xd)
             probs = torch.sigmoid(logits)[0].float().cpu().numpy()
-        return summarize_affordance(probs, t_ns=t_ns, hfov_deg=hfov_deg)
+        return summarize_affordance(probs, t_ns=t_ns, hfov_deg=hfov_deg, **self._summary_thresholds())
+
+    def _summary_thresholds(self) -> dict[str, float]:
+        # Opt-in via metadata['apply_thresholds']=True so legacy v5 checkpoints keep their validated runtime defaults
+        if not self.metadata.get('apply_thresholds'):
+            return {}
+        raw = self.metadata.get('thresholds')
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, float] = {}
+        mapping = (
+            ('open_passage', 'min_walk', 0.15, 0.85),
+            ('climb_step', 'min_climb', 0.15, 0.85),
+            ('closed_trap', 'min_trap', 0.35, 0.90),
+            ('low_headroom', 'min_hazard', 0.35, 0.90),
+        )
+        for src_k, dst_k, lo, hi in mapping:
+            v = raw.get(src_k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+                out[dst_k] = float(np.clip(float(v), lo, hi))
+        return out
 
     def predict_tensor(
         self,
@@ -305,7 +327,7 @@ class SpatialAffordanceHead:
             xd = torch.from_numpy(dc).to(dev, non_blocking=(dev.type == 'cuda'))
             logits = self.net(xb, xd)
             probs = torch.sigmoid(logits)[0].float().cpu().numpy()
-        return summarize_affordance(probs, t_ns=t_ns, hfov_deg=hfov_deg)
+        return summarize_affordance(probs, t_ns=t_ns, hfov_deg=hfov_deg, **self._summary_thresholds())
 
     def predict_batch(self, dino_bands: np.ndarray, depth_cols: np.ndarray) -> np.ndarray:
         import torch

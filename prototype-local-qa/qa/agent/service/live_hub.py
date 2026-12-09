@@ -56,11 +56,7 @@ MODE_PRESETS: dict[str, dict[str, Any]] = {
         'label': 'Dry Smoke (No Input)',
         'description': 'Capture + perception + BT smoke check without sending inputs.',
         'env': {
-            'QA_TOPO_DEFAULT': '0',
-            'QA_SEMANTIC': '0',
             'QA_SERVO': '0',
-            'QA_DINO_TOPO': '0',
-            'QA_LATENT_WM': '0',
         },
         'extra_cli': ['--dry-input', '--no-slm', '--no-probe', '--no-perf'],
     },
@@ -68,11 +64,8 @@ MODE_PRESETS: dict[str, dict[str, Any]] = {
         'label': 'Topo Pure (Frontier Nav)',
         'description': 'Pure topological frontier exploration without task trees or SLM.',
         'env': {
-            'QA_TOPO_DEFAULT': '1',
-            'QA_SEMANTIC': '0',
+            'QA_SUBGOAL': '0',
             'QA_SERVO': '0',
-            'QA_DINO_TOPO': '0',
-            'QA_LATENT_WM': '0',
         },
         'extra_cli': ['--no-probe', '--no-task', '--no-slm'],
     },
@@ -83,7 +76,6 @@ MODE_PRESETS: dict[str, dict[str, Any]] = {
             'QA_SUBGOAL': '1',
             'QA_SERVO': '1',
             'QA_FLOOR_EXPLORE': '0',
-            'QA_TOPO_DEFAULT': '0',
         },
         'extra_cli': ['--no-probe'],
     },
@@ -94,7 +86,6 @@ MODE_PRESETS: dict[str, dict[str, Any]] = {
             'QA_SUBGOAL': '1',
             'QA_SERVO': '1',
             'QA_FLOOR_EXPLORE': '0',
-            'QA_TOPO_DEFAULT': '0',
         },
         'extra_cli': ['--no-probe'],
     },
@@ -537,10 +528,10 @@ class LiveHubController:
         out_dir.mkdir(parents=True, exist_ok=True)
 
         env_flags = dict(preset['env'])
+        # Legacy dino_topo/latent_wm parameters kept for API compatibility; E2a panoramic memory lives under QA_SUBGOAL_TOPO_MEM.
         if dino_topo is not None:
-            env_flags['QA_DINO_TOPO'] = '1' if dino_topo else '0'
-        if latent_wm is not None:
-            env_flags['QA_LATENT_WM'] = '1' if latent_wm else '0'
+            env_flags['QA_SUBGOAL_TOPO_MEM'] = '1' if dino_topo else '0'
+        _ = latent_wm
 
         env = os.environ.copy()
         env['PYTHONPATH'] = str(self.qa_dir)

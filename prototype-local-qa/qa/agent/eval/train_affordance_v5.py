@@ -512,6 +512,7 @@ def query_vlm_teacher(
     image_size: tuple[int, int] = (960, 540),
     timeout_s: float = 20.0,
     use_grid_ruler: bool = True,
+    model_override: Optional[str] = None,
     seed: int = 42,
 ) -> dict[str, dict[str, list[int]]]:
     """Query local LM Studio VLM (e.g. qwen3.5-9b) with resumable JSONL cache and optional 16-col ruler."""
@@ -532,7 +533,11 @@ def query_vlm_teacher(
     from agent.runtime.subgoal_leaves import enhance_low_light
     from agent.slm.client import LmStudioClient, SlmError, resolve_loaded_model
 
-    model_id = resolve_loaded_model(base_url=base_url, default='qwen3.5-4b', timeout_s=1.5)
+    model_id = (
+        str(model_override).strip()
+        if isinstance(model_override, str) and model_override.strip()
+        else resolve_loaded_model(base_url=base_url, default='qwen3.5-4b', timeout_s=1.5)
+    )
     client = LmStudioClient(base_url=base_url, model=model_id, timeout_s=timeout_s, max_image_size=image_size)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1217,6 +1222,7 @@ def main() -> None:
     ap.add_argument('--max-yt', type=int, default=900)
     ap.add_argument('--max-ai', type=int, default=420)
     ap.add_argument('--teacher-budget', type=int, default=160)
+    ap.add_argument('--teacher-model', default='', help='Explicit LM Studio model id (e.g. gemma-4-12b-it-qat); empty auto-detects.')
     ap.add_argument('--teacher-file', default='affordance_teacher_v5_grid.jsonl')
     ap.add_argument('--cache-file', default='affordance_cache_v5.npz')
     ap.add_argument('--no-grid-ruler', action='store_true')
@@ -1254,7 +1260,9 @@ def main() -> None:
         print(f'[collect] total={len(items)} (train={n_tr}, holdout={n_ho})', flush=True)
         t_lbl = query_vlm_teacher(
             items, teacher_jsonl, budget=args.teacher_budget,
-            use_grid_ruler=(not args.no_grid_ruler), seed=args.seed,
+            use_grid_ruler=(not args.no_grid_ruler),
+            model_override=(args.teacher_model or None),
+            seed=args.seed,
         )
         print(f'[teacher] total cached labels={len(t_lbl)} ({teacher_jsonl.name})', flush=True)
         data = build_feature_and_label_tensors(items, models_dir=mdir, teacher_labels=t_lbl)
