@@ -3699,7 +3699,6 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         self.assertFalse(eng._head_peek_active)
         self.assertTrue(any(m.dy > 0 for m in eb3.actuator.sent if m.kind == 'move'))
         # 9c) actively_hitting returns None early without falling through to 'death' breakaway
-        bb_ctx.bb.set('breakaway', {'active': False, 'deaths': 1, 'objective': 'Find', 'objective_deaths': 1})
         br.observe(302, combat=True, hp=50, reticle_state='red', route_visible=True, route_bearing=5.0)
         bb_low = br.make_ctx()
         bb_low.snap['objective_dist'] = {'stable_m': 10, 'stable_t_ns': int(bb_low.now_ns)}
@@ -3724,6 +3723,254 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         pl_f.start(TickContext(h_pf.bb, snap_f, 10_003_000, h_pf.act, cf0.emit, h_pf.services))
         pl_f.tick(TickContext(h_pf.bb, snap_f, 10_004_000, h_pf.act, cf0.emit, h_pf.services))
         self.assertEqual(len([k for k in h_pf.act.kinds() if k == ('tap', 'f')]), 1)
+
+    def test_v535_low_headroom_and_unstuck(self) -> None:
+        """v5.35: VLM headroom telemetry, severe low-headroom parkour rejection & proactive abort, unstuck 24-angle step."""
+        import json as _json
+        import math as _math
+        from types import SimpleNamespace
+        import numpy as np
+        from agent.bt import TickContext
+        from agent.contracts import Blackboard, Observation
+        from agent.runtime.subgoal_leaves import (
+            BACKSTEP_HOLD_MS,
+            ExecuteSubgoal,
+            LOW_HEADROOM_SEVERE_THRESH,
+            SEVERE_BACKSTEP_HOLD_MS,
+            SubgoalMonitor,
+            TURN_SEARCH_MIN_STEP_DEG,
+        )
+        from agent.runtime.trees import _unstuck
+        from agent.slm.subgoal_v4 import plan_visual_subgoal
+        from agent.world.subgoal_memory import DepthSectors, angle_diff_deg
+        from agent.tests.test_v4_subgoal import FakeAdvisor, FakeClock
+
+        class _Act:
+            def __init__(self):
+                self.sent = []
+                self.look_dx_total = 0
+            def send(self, intent):
+                self.sent.append(intent)
+                return True
+
+        class _Card:
+            raw = {'controls': {'forward': {'key': 'w'}, 'back': {'key': 's'}, 'left': {'key': 'a'},
+                                'right': {'key': 'd'}, 'jump': {'key': 'space'}, 'sprint': {'key': 'shift'},
+                                'crouch': {'key': 'c'}, 'look': {'units_per_degree': 10.0}}}
+            def control(self, name):
+                return self.raw['controls'].get(name)
+            def budget_ms(self, _):
+                return 60_000
+            def state_class(self, st):
+                return 'gameplay' if st in ('gameplay', 'holocall') else st
+
+        # 1) plan_visual_subgoal forwards ceiling_close + low_headroom and guides VLM
+        sys_p, usr_p, _, _ = plan_visual_subgoal(
+            objective='Find the van',
+            depth_sectors={'left_open': 0.5, 'center_open': 0.6, 'right_open': 0.4,
+                           'front_blocked': False, 'upper_climbable': True,
+                           'ceiling_close': 1.44, 'low_headroom': True},
+        )
+        self.assertIn('depth.low_headroom', sys_p)
+        payload = _json.loads(usr_p.split('Navigation context: ', 1)[1])
+        self.assertEqual(payload['depth']['ceiling_close'], 1.44)
+        self.assertTrue(payload['depth']['low_headroom'])
+
+        # 2) SubgoalMonitor._poll_vlm converts parkour_climb under severe low headroom into turn_search
+        #    and avoids blocked 195 deg without letting in-FOV best_rel_deg (-30) pollute _last_chosen_sector
+        clk = FakeClock()
+        adv = FakeAdvisor()
+        card = _Card()
+        evs: list[tuple[str, str, dict]] = []
+        mon = SubgoalMonitor(card, emit=lambda s, k, d: evs.append((s, k, d)), advisor=adv)
+        bel = SimpleNamespace(state='gameplay', state_class='gameplay', confidence=0.95, since_ns=clk(), version=1)
+        obs = Observation(clk(), 1, 'gameplay', 0.9, {'combat': False})
+        d_sev = DepthSectors(
+            left_open=0.6, center_open=0.4, right_open=0.5,
+            best_rel_deg=-30.0, best_open=0.6, front_blocked=False,
+            upper_climbable=True, hfov_deg=80.0, ceiling_close=1.45,
+        )
+        mon.memory.mark_failed(195.0, clk())
+        mon._pending_ticket = 101
+        mon._pending_req_yaw = 90.0
+        mon._pending_req_hfov = 80.0
+        mon._pending_req_side = 'ahead'
+        mon._pending_req_overhead = True
+        mon._pending_req_dist_m = 10
+        mon._pending_req_depth = d_sev
+        mon._pending_req_hazard_front = False
+        mon._pending_req_had_plan = False
+        mon._pending_req_was_trapped = False
+        adv.push_result({'goal_kind': 'parkour_climb', 'target_x': 0.5, 'commit_s': 8,
+                         'climb_taps': 2, 'crouch': False, 'reason': 'climb crates'}, ticket=101)
+        mon._poll_vlm({'belief': bel, 'obs': obs}, clk(), 90.0, d_sev, is_trapped=True)
+        self.assertEqual(mon.plan.goal_kind, 'turn_search')
+        self.assertEqual(mon.plan.reason, 'low_headroom_no_climb')
+        self.assertEqual(mon.plan.source, 'vlm_shifted')
+        self.assertGreaterEqual(angle_diff_deg(mon.plan.target_world_yaw, 90.0), TURN_SEARCH_MIN_STEP_DEG)
+        self.assertFalse(mon.memory.is_blocked(mon.plan.target_world_yaw, clk()))
+        self.assertTrue(mon.memory.is_blocked(90.0, clk()))
+
+        # 2b) TURN_SEARCH_MAX_STREAK converts low_headroom_no_climb into walk_through_exit reposition
+        mon.memory.clear()
+        mon.plan = None
+        mon._turn_search_streak = 3
+        mon._pending_ticket = 103
+        mon._pending_req_yaw = 90.0
+        mon._pending_req_depth = d_sev
+        adv.push_result({'goal_kind': 'parkour_climb', 'target_x': 0.5, 'commit_s': 8,
+                         'climb_taps': 2, 'crouch': False, 'reason': 'climb crates'}, ticket=103)
+        mon._poll_vlm({'belief': bel, 'obs': obs}, clk(), 90.0, d_sev, is_trapped=True)
+        self.assertEqual(mon.plan.goal_kind, 'walk_through_exit')
+        self.assertEqual(mon.plan.reason, 'turn_search_streak_reposition')
+        self.assertEqual(mon.plan.climb_taps, 0)
+        self.assertFalse(mon.plan.crouch)
+
+        # 2c) should_apply == False leaves memory._expiry (all 8 blocked) and _last_chosen_sector untouched
+        mon.memory.clear()
+        mon._turn_search_streak = 0
+        for s_i in range(8):
+            mon.memory.mark_failed(s_i * 45.0, clk())
+        mon.memory._last_chosen_sector = 7
+        mon._activate_plan(
+            goal_kind='walk_through_exit', target_world_yaw=0.0, commit_s=12,
+            climb_taps=0, crouch=False, source='vlm', reason='active_vlm_exit',
+            now_ns=clk(), snap={}, stable_m=20, marker_y=0.5, overhead_mode=False,
+        )
+        keep_id = mon.plan.subgoal_id
+        mon._pending_ticket = 104
+        mon._pending_req_yaw = 0.0
+        mon._pending_req_depth = d_sev
+        adv.push_result({'goal_kind': 'parkour_climb', 'target_x': 0.5, 'commit_s': 8,
+                         'climb_taps': 2, 'crouch': False, 'reason': 'climb'}, ticket=104)
+        mon._poll_vlm({'belief': bel, 'obs': obs}, clk(), 0.0, d_sev, is_trapped=True)
+        self.assertEqual(mon.plan.subgoal_id, keep_id)
+        self.assertEqual(len(mon.memory._expiry), 8)
+        self.assertEqual(mon.memory._last_chosen_sector, 7)
+
+        # 2d) upgraded_close_right_ledge does NOT upgrade under severe ceiling_close or blacklist exit yaw
+        mon.memory.clear()
+        mon.plan = None
+        d_sev_r = DepthSectors(
+            left_open=0.5, center_open=0.4, right_open=0.2,
+            best_rel_deg=-20.0, best_open=0.5, front_blocked=False,
+            upper_climbable=True, climb_rel_deg=15.0, hfov_deg=80.0, ceiling_close=1.45,
+        )
+        mon._pending_ticket = 105
+        mon._pending_req_yaw = 0.0
+        mon._pending_req_side = 'left'
+        mon._pending_req_overhead = True
+        mon._pending_req_dist_m = 10
+        mon._pending_req_depth = d_sev_r
+        mon._pending_req_hazard_front = False
+        adv.push_result({'goal_kind': 'walk_through_exit', 'target_x': 0.8, 'commit_s': 8,
+                         'climb_taps': 0, 'crouch': False, 'reason': 'open right'}, ticket=105)
+        mon._poll_vlm({'belief': bel, 'obs': obs}, clk(), 0.0, d_sev_r, is_trapped=True)
+        self.assertEqual(mon.plan.reason, 'scan_toward_overhead_left')
+        self.assertFalse(mon.memory.is_blocked(15.0, clk()))
+
+        # 2e) _pending_req_hazard_front blocks parkour_climb even after live affordance expired
+        mon.memory.clear()
+        mon.plan = None
+        mon._pending_ticket = 106
+        mon._pending_req_yaw = 45.0
+        mon._pending_req_side = 'ahead'
+        mon._pending_req_depth = None
+        mon._pending_req_hazard_front = True
+        adv.push_result({'goal_kind': 'parkour_climb', 'target_x': 0.5, 'commit_s': 8,
+                         'climb_taps': 2, 'crouch': False, 'reason': 'climb'}, ticket=106)
+        mon._poll_vlm({'belief': bel, 'obs': obs}, clk(), 45.0, None, is_trapped=True)
+        self.assertEqual(mon.plan.goal_kind, 'turn_search')
+        self.assertEqual(mon.plan.reason, 'low_headroom_no_climb')
+        mon._pending_req_hazard_front = False
+
+        # Moderate ceiling_close (1.05 < 1.25) still permits parkour_climb
+        mon.memory.clear()
+        mon.plan = None
+        d_mod = DepthSectors(
+            left_open=0.4, center_open=0.4, right_open=0.4,
+            best_rel_deg=0.0, best_open=0.4, front_blocked=False,
+            upper_climbable=True, hfov_deg=80.0, ceiling_close=1.05,
+        )
+        self.assertLess(1.05, LOW_HEADROOM_SEVERE_THRESH)
+        mon._pending_ticket = 102
+        mon._pending_req_yaw = 45.0
+        mon._pending_req_depth = d_mod
+        adv.push_result({'goal_kind': 'parkour_climb', 'target_x': 0.5, 'commit_s': 8,
+                         'climb_taps': 2, 'crouch': False, 'reason': 'climb crate'}, ticket=102)
+        mon._poll_vlm({'belief': bel, 'obs': obs}, clk(), 45.0, d_mod, is_trapped=True)
+        self.assertEqual(mon.plan.goal_kind, 'parkour_climb')
+
+        # 3) ExecuteSubgoal: proactive backstep + abort on parkour_climb with severe ceiling_close (no pre_blocked)
+        act = _Act()
+        ex = ExecuteSubgoal()
+        mon.memory.clear()
+        mon._activate_plan(
+            goal_kind='parkour_climb', target_world_yaw=0.0, commit_s=8,
+            climb_taps=2, crouch=False, source='vlm', reason='climb shelf',
+            now_ns=clk(), snap={}, stable_m=10, marker_y=0.45, overhead_mode=True,
+        )
+        orig_id = mon.plan.subgoal_id
+        grid_sev = np.full((9, 16), 0.25, dtype=np.float32)
+        grid_sev[:2, :] = 1.60
+        view_sev = {'grid': grid_sev.tolist(), 't_ns': clk(), 'motion_stalled': False}
+        snap_sev = {'belief': bel, 'obs': obs, 'view': view_sev, 'blocked': False}
+        svcs = {'card': card, 'subgoal_monitor': mon}
+        evs.clear()
+        ctx0 = TickContext(Blackboard(), snap_sev, clk(), act, lambda s, k, d: evs.append((s, k, d)), svcs)
+        ex.start(ctx0)
+        ex.tick(ctx0)
+        hb_evs = [d for _, k, d in evs if k == 'headroom_backstep']
+        self.assertEqual(len(hb_evs), 1)
+        self.assertEqual(set(hb_evs[0].keys()), {'ceil'})  # matches contracts.py:257
+        self.assertTrue(ex._backstep_abort_after)
+        self.assertAlmostEqual(ex._backstep_rem_ms, SEVERE_BACKSTEP_HOLD_MS, delta=1.0)
+        clk.advance(260)
+        view_sev['t_ns'] = clk()
+        ex.tick(TickContext(Blackboard(), snap_sev, clk(), act, lambda s, k, d: evs.append((s, k, d)), svcs))
+        self.assertEqual(mon.plan.subgoal_id, orig_id)
+        clk.advance(300)
+        view_sev['t_ns'] = clk()
+        ex.tick(TickContext(Blackboard(), snap_sev, clk(), act, lambda s, k, d: evs.append((s, k, d)), svcs))
+        s_holds = [i for i in act.sent if i.kind == 'hold' and i.key == 's']
+        self.assertTrue(all(int(i.ms or 0) <= int(BACKSTEP_HOLD_MS) for i in s_holds))
+        self.assertFalse(any(i.key == 'w' and i.kind == 'hold' for i in act.sent))
+        self.assertTrue(mon.memory.is_blocked(0.0, clk()))
+        self.assertNotEqual(mon.plan.subgoal_id if mon.plan else 0, orig_id)
+
+        # Mid-backstep exit from gameplay emits ZERO stray 's' release, clears abort flag,
+        # and restores _backstep_used = False so proactive abort re-arms on gameplay return
+        act2 = _Act()
+        ex2 = ExecuteSubgoal()
+        mon.memory.clear()
+        mon._activate_plan(
+            goal_kind='parkour_climb', target_world_yaw=0.0, commit_s=8,
+            climb_taps=2, crouch=False, source='vlm', reason='climb shelf',
+            now_ns=clk(), snap={}, stable_m=10, marker_y=0.45, overhead_mode=True,
+        )
+        view_sev['t_ns'] = clk()
+        c_g = TickContext(Blackboard(), snap_sev, clk(), act2, lambda s, k, d: None, svcs)
+        ex2.start(c_g)
+        ex2.tick(c_g)
+        act2.sent.clear()
+        clk.advance(600)
+        bel_pause = SimpleNamespace(state='pause_menu', state_class='pause_menu', confidence=0.99, since_ns=clk(), version=2)
+        snap_pause = {'belief': bel_pause, 'obs': Observation(clk(), 2, 'pause_menu', 0.99, {}), 'view': view_sev}
+        ex2.tick(TickContext(Blackboard(), snap_pause, clk(), act2, lambda s, k, d: None, svcs))
+        self.assertEqual(act2.sent, [])
+        self.assertFalse(ex2._backstep_abort_after)
+        self.assertFalse(ex2._backstep_used)
+        # Re-entering gameplay on the same subgoal re-triggers proactive backstep instead of walking forward
+        view_sev['t_ns'] = clk()
+        ex2.tick(TickContext(Blackboard(), snap_sev, clk(), act2, lambda s, k, d: None, svcs))
+        self.assertTrue(ex2._backstep_abort_after)
+        self.assertFalse(any(i.key == 'w' and i.kind == 'hold' for i in act2.sent))
+
+        # 4) _unstuck turns 75 + 180 = 255 deg (gcd=15 -> 24 distinct headings vs 3-cycle)
+        ut = _unstuck(card)
+        looks = [c['args']['dx'] for c in ut['child']['children'] if c.get('action') == 'look']
+        self.assertEqual(looks, [750, 1800])
+        self.assertEqual(_math.gcd(sum(looks) // 10, 360), 15)
 
 
 if __name__ == '__main__':

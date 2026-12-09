@@ -63,6 +63,8 @@ def plan_visual_subgoal(
         'Only pick stepped climbable objects with open space/headroom above them — aim target_x at the CENTER of the LOWEST '
         'ground-level waist-high crate, cabinet, or shelf step leading upward, NOT at an empty wall gap beside it, '
         'NOT at a high second-floor balcony/mezzanine underside with empty air below it, and NOT at a flat tall back-walled shelf packed to the ceiling. '
+        'If depth.low_headroom is true, a low ceiling or overhang is directly overhead — do NOT pick "parkour_climb" upward into it; '
+        'pick "turn_search" or "walk_through_exit" toward open headroom away from the overhang. '
         'If overhead_goal is true, the objective is on a HIGHER floor above you: '
         'STRICT PRIORITY #1 — inspect the ENTIRE frame (especially center and the side matching objective_side) for ANY visible '
         'staircase/ramp ("climb_stairs"), ladder, stacked crates, dark cabinets, stepped storage shelves, racks with '
@@ -128,7 +130,7 @@ def plan_visual_subgoal(
     clean_avoid = [int(a) for a in avoid_relative_deg if _is_finite_number(a)][:8]
     sectors_summary: dict[str, Any] = {}
     if isinstance(depth_sectors, Mapping):
-        for key in ('left_open', 'center_open', 'right_open', 'front_blocked', 'upper_climbable'):
+        for key in ('left_open', 'center_open', 'right_open', 'front_blocked', 'upper_climbable', 'ceiling_close', 'low_headroom'):
             val = depth_sectors.get(key)
             if isinstance(val, bool):
                 sectors_summary[key] = val

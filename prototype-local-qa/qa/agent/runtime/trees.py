@@ -71,7 +71,7 @@ def _unstuck(card) -> dict:
     """막힘 사다리: 짧은 뒤로+회전 → 점프+앞으로 → 옆걸음 → 반대 방향."""
     steps = [
         act('hold_control', name='back', ms=250),
-        act('look', dx=_look_units(card, 60)),
+        act('look', dx=_look_units(card, 75)),  # 75+180=255 deg: gcd(255,360)=15 (24 headings vs 3-cycle at 60)
     ]
     if card.control('jump'):
         steps += [act('control', name='jump'), act('hold_control', name='forward', ms=1000)]

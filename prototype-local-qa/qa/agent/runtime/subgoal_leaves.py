@@ -72,6 +72,7 @@ SIDESTEP_TRIGGER_MS = 1_100.0
 CORNER_SLIDE_TRIGGER_MS = 350.0
 SIDESTEP_HOLD_MS = 450.0
 BACKSTEP_HOLD_MS = 280.0
+SEVERE_BACKSTEP_HOLD_MS = 520.0
 TURN_SEARCH_BACKSTEP_MS = 360.0
 CLOSE_NAV_DIST_M = 18
 CLOSE_MAX_DIVERGENCE_M = 12
@@ -83,6 +84,7 @@ PERIMETER_ARC_PROTECT_MS = 4_000.0
 EYE_LEVEL_CHEVRON_Y = 0.41
 CLOSE_FALLBACK_COMMIT_S = 7
 LOW_HEADROOM_CEIL_THRESH = 0.92
+LOW_HEADROOM_SEVERE_THRESH = 1.25
 AFFORDANCE_MAX_AGE_MS = 600.0
 AFFORDANCE_WALK_MIN = 0.62
 AFFORDANCE_CLIMB_MIN = 0.72
@@ -419,6 +421,7 @@ class SubgoalMonitor:
         self._pending_req_marker_y: Optional[float] = None
         self._pending_req_side: Optional[str] = None
         self._pending_req_depth: Optional[DepthSectors] = None
+        self._pending_req_hazard_front: bool = False
         self._pending_req_had_plan: bool = False
         self._pending_req_was_trapped: bool = False
         self._last_vlm_req_ns: Optional[int] = None
@@ -468,6 +471,7 @@ class SubgoalMonitor:
         self._pending_ticket = -1  # v5.32 P1: invalidate any in-flight VLM request from before death/loading reset
         self._pending_req_side = None
         self._pending_req_depth = None
+        self._pending_req_hazard_front = False
         self._pending_req_had_plan = False
         self._pending_req_was_trapped = False
         self._turn_search_streak = 0
@@ -1561,6 +1565,8 @@ class SubgoalMonitor:
             if isinstance(text_map, Mapping):
                 obj_text = str(text_map.get('quest') or '')
         avoid_rel = self.memory.avoid_relative_degrees(current_yaw, now_ns)
+        aff_v = self._fresh_affordance(snap, now_ns)
+        aff_v_hz = bool(aff_v is not None and getattr(aff_v, 'hazard_front', False) is True)
         depth_dict = None
         if depth is not None:
             depth_dict = {
@@ -1569,7 +1575,11 @@ class SubgoalMonitor:
                 'right_open': depth.right_open,
                 'front_blocked': depth.front_blocked,
                 'upper_climbable': depth.upper_climbable,
+                'ceiling_close': depth.ceiling_close,
+                'low_headroom': bool(depth.ceiling_close >= LOW_HEADROOM_SEVERE_THRESH or aff_v_hz),
             }
+        elif aff_v_hz:
+            depth_dict = {'low_headroom': True}
         obs = snap.get('obs') if isinstance(snap, Mapping) else None
         sigs = getattr(obs, 'signals', None) if obs is not None else None
         obj_side = self._live_objective_side(sigs, current_yaw, now_ns)
@@ -1597,6 +1607,7 @@ class SubgoalMonitor:
         self._pending_req_marker_y = marker_y
         self._pending_req_side = obj_side
         self._pending_req_depth = depth
+        self._pending_req_hazard_front = aff_v_hz
         self._pending_req_had_plan = self.plan is not None
         self._pending_req_was_trapped = bool(self._last_trapped)
         self._last_vlm_req_ns = now_ns
@@ -1844,6 +1855,8 @@ class SubgoalMonitor:
                             and req_d.left_open < 0.50
                             and req_d.upper_climbable
                             and req_d.climb_rel_deg <= 5.0
+                            and req_d.ceiling_close < LOW_HEADROOM_SEVERE_THRESH
+                            and not self._pending_req_hazard_front
                         ):
                             goal_kind = 'parkour_climb'
                             climb_taps = 2
@@ -1859,6 +1872,8 @@ class SubgoalMonitor:
                             and req_d.right_open < 0.50
                             and req_d.upper_climbable
                             and req_d.climb_rel_deg >= -5.0
+                            and req_d.ceiling_close < LOW_HEADROOM_SEVERE_THRESH
+                            and not self._pending_req_hazard_front
                         ):
                             goal_kind = 'parkour_climb'
                             climb_taps = 2
@@ -1881,8 +1896,73 @@ class SubgoalMonitor:
                             climb_taps = 0
                             reason = f'scan_toward_overhead_{req_side}'
                             source = 'vlm_shifted'
+                lh_repositioned = False
+                if goal_kind == 'parkour_climb':
+                    req_d_lh = self._pending_req_depth
+                    aff_lh = self._fresh_affordance(snap, now_ns)
+                    live_severe_lh = (
+                        angle_diff_deg(target_yaw, current_yaw) <= 35.0
+                        and (
+                            (depth is not None and depth.ceiling_close >= LOW_HEADROOM_SEVERE_THRESH)
+                            or (aff_lh is not None and getattr(aff_lh, 'hazard_front', False) is True)
+                        )
+                    )
+                    req_severe_lh = (
+                        angle_diff_deg(target_yaw, self._pending_req_yaw) <= 35.0
+                        and (
+                            (req_d_lh is not None and req_d_lh.ceiling_close >= LOW_HEADROOM_SEVERE_THRESH)
+                            or self._pending_req_hazard_front
+                        )
+                    )
+                    if live_severe_lh or req_severe_lh:
+                        climb_taps = 0
+                        crouch = False
+                        commit_s = min(commit_s, self.cfg.turn_search_commit_s)
+                        source = 'vlm_shifted'
+                        if not should_apply:
+                            goal_kind = 'turn_search'
+                            target_yaw = (current_yaw + 105.0) % 360.0
+                            reason = 'low_headroom_no_climb'
+                        else:
+                            self.memory.mark_failed(target_yaw, now_ns)
+                            if self._turn_search_streak >= TURN_SEARCH_MAX_STREAK:
+                                re_yaw: Optional[float] = None
+                                if depth is not None and depth.best_open >= 0.45:
+                                    dyaw = (current_yaw + depth.best_rel_deg) % 360.0
+                                    if not self.memory.is_blocked(dyaw, now_ns):
+                                        re_yaw = dyaw
+                                if re_yaw is None:
+                                    re_yaw, _, _ = self.memory.pick_next_heading(current_yaw, None, now_ns)
+                                target_yaw = re_yaw
+                                goal_kind = 'walk_through_exit'
+                                reason = 'turn_search_streak_reposition'
+                                lh_repositioned = True
+                            else:
+                                ny, _, _ = self.memory.pick_next_heading(current_yaw, None, now_ns)
+                                if (
+                                    angle_diff_deg(ny, current_yaw) < TURN_SEARCH_MIN_STEP_DEG
+                                    or self.memory.is_blocked(ny, now_ns)
+                                ):
+                                    cands_lh = tuple(
+                                        (current_yaw + off) % 360.0 for off in (105.0, -105.0, 180.0, 65.0, -65.0)
+                                    )
+                                    picked_lh: Optional[float] = None
+                                    for cy in cands_lh:
+                                        if not self.memory.is_blocked(cy, now_ns) and not self.memory.was_scanned_recently(cy, now_ns):
+                                            picked_lh = cy
+                                            break
+                                    if picked_lh is None:
+                                        for cy in cands_lh:
+                                            if not self.memory.is_blocked(cy, now_ns):
+                                                picked_lh = cy
+                                                break
+                                    ny = picked_lh if picked_lh is not None else (current_yaw + 105.0) % 360.0
+                                target_yaw = ny
+                                goal_kind = 'turn_search'
+                                reason = 'low_headroom_no_climb'
                 if (
-                    goal_kind not in ('parkour_climb', 'crouch_through', 'turn_search')
+                    not lh_repositioned
+                    and goal_kind not in ('parkour_climb', 'crouch_through', 'turn_search')
                     and (self.memory.is_blocked(target_yaw, now_ns) or same_as_failed)
                 ):
                     target_yaw, goal_kind, shift_why = self.memory.pick_next_heading(current_yaw, depth, now_ns)
@@ -2002,6 +2082,7 @@ class ExecuteSubgoal:
         self._sidestep_used: bool = False
         self._backstep_rem_ms: float = 0.0
         self._backstep_used: bool = False
+        self._backstep_abort_after: bool = False
         self._look_state = SmoothLookState()
         self._walking_aligned: bool = False
         self._burst_step: int = 0
@@ -2021,6 +2102,7 @@ class ExecuteSubgoal:
         self._sidestep_used = False
         self._backstep_rem_ms = 0.0
         self._backstep_used = False
+        self._backstep_abort_after = False
         self._look_state.reset()
         self._walking_aligned = False
         self._burst_step = 0
@@ -2045,6 +2127,7 @@ class ExecuteSubgoal:
                 if bk:
                     ctx.actuator.send(Intent('release', key=bk, tag='subgoal'))
             self._backstep_rem_ms = 0.0
+        self._backstep_abort_after = False
         if self._holding_fwd:
             fk = _key(ctx, 'forward')
             if fk:
@@ -2142,6 +2225,7 @@ class ExecuteSubgoal:
             self._sidestep_rem_ms = 0.0
             self._backstep_used = False
             self._backstep_rem_ms = 0.0
+            self._backstep_abort_after = False
             self._look_state.reset()
             self._walking_aligned = False
             self._burst_step = 0
@@ -2252,16 +2336,41 @@ class ExecuteSubgoal:
             (depth is not None and depth.ceiling_close >= LOW_HEADROOM_CEIL_THRESH)
             or (aff_fresh and getattr(aff_snap, 'hazard_front', False) is True)
         )
+        severe_headroom_now = (
+            (depth is not None and depth.ceiling_close >= LOW_HEADROOM_SEVERE_THRESH)
+            or (aff_fresh and getattr(aff_snap, 'hazard_front', False) is True)
+        )
         if self._backstep_rem_ms > 0.0:
             self._backstep_rem_ms = max(0.0, self._backstep_rem_ms - dt_ms)
             bk = _key(ctx, 'back')
             if bk and _backstep_gameplay_ok(ctx):
                 if self._backstep_rem_ms > 0.0:
-                    ctx.actuator.send(Intent('hold', key=bk, ms=int(BACKSTEP_HOLD_MS), tag='subgoal'))
+                    lease_ms = max(1, min(int(BACKSTEP_HOLD_MS), int(self._backstep_rem_ms)))
+                    ctx.actuator.send(Intent('hold', key=bk, ms=lease_ms, tag='subgoal'))
                     return RUNNING
                 ctx.actuator.send(Intent('release', key=bk, tag='subgoal'))
+                if self._backstep_abort_after:
+                    self._backstep_abort_after = False
+                    self._release_move(ctx)
+                    self._ensure_crouch(ctx, False)
+                    monitor.report_blocked(
+                        plan.subgoal_id, now_ns, snap=ctx.snap, current_yaw=cur_yaw, depth=depth,
+                    )
+                    self._blocked_ms = 0.0
+                    self._stagnant_ms = 0.0
+                    self._burst_step = 0
+                    self._stag_hist.clear()
+                    return RUNNING if monitor.plan is not None else FAILURE
+            else:
+                was_abort = self._backstep_abort_after
+                self._backstep_rem_ms = 0.0
+                self._backstep_abort_after = False
+                if was_abort:
+                    self._backstep_used = False
+                return RUNNING
 
-        # Trigger one-shot backstep escape BEFORE emitting forward/jump when already blocked under a ceiling beam
+        # Trigger one-shot backstep escape BEFORE emitting forward/jump when blocked under a ceiling beam,
+        # or proactively during parkour_climb when severe low headroom risks wedging under an overhang (v5.35).
         view_pre = ctx.snap.get('view')
         stuck_v5_now = _stuck_v5_active(ctx.snap, now_ns)
         pre_blocked = (
@@ -2270,9 +2379,12 @@ class ExecuteSubgoal:
             or (isinstance(view_pre, Mapping) and view_pre.get('motion_stalled') is True)
             or stuck_v5_now
         )
+        climb_proactive_lh = plan.goal_kind == 'parkour_climb' and severe_headroom_now
         if (
-            low_headroom_now
-            and (pre_blocked or self._blocked_ms >= 300.0 or self._stagnant_ms >= 600.0)
+            (
+                climb_proactive_lh
+                or (low_headroom_now and (pre_blocked or self._blocked_ms >= 300.0 or self._stagnant_ms >= 600.0))
+            )
             and not self._backstep_used
             and self._backstep_rem_ms <= 0.0
             and _backstep_gameplay_ok(ctx)
@@ -2280,9 +2392,11 @@ class ExecuteSubgoal:
             bk = _key(ctx, 'back')
             if bk:
                 self._release_move(ctx)
+                dur_ms = SEVERE_BACKSTEP_HOLD_MS if severe_headroom_now else BACKSTEP_HOLD_MS
                 if ctx.actuator.send(Intent('hold', key=bk, ms=int(BACKSTEP_HOLD_MS), tag='subgoal')):
-                    self._backstep_rem_ms = BACKSTEP_HOLD_MS
+                    self._backstep_rem_ms = dur_ms
                     self._backstep_used = True
+                    self._backstep_abort_after = climb_proactive_lh
                     ctx.emit(SRC, 'headroom_backstep', {'ceil': round(depth.ceiling_close, 2) if depth else None})
                     return RUNNING
 
