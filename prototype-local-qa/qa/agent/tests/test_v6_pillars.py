@@ -507,6 +507,25 @@ class CloseMarkerHomingTest(unittest.TestCase):
         bb_p.set('objective', {'id': 'q2', 't_ns': t0 + 50_000_000_000})
         self.assertFalse(_near_objective_for_prompt(_ctx(card, bb_p, act, t0 + 91_000_000_000)))
 
+        # Mid-dwell stage-1 right-side marker (+32 deg) keeps turning right to lock on (9162.jpg regression).
+        from agent.perception.prompt_classifier import classify_prompt
+        self.assertFalse(classify_prompt('a turn on r distract an', quest_text='Connect to the van.').allow_press)
+        self.assertTrue(classify_prompt('f distract guard', quest_text='Distract the guard.').allow_press)
+        leaf2._probe_dwelling = True
+        leaf2._probe_dwell_done = False
+        leaf2._probe_dwell_stage = 1
+        leaf2._probe_pitch_units = 140
+        leaf2._probe_lock_ms = 0.0
+        leaf2._probe_locked_hold_ms = 0.0
+        act2.sent.clear()
+        bb2.set('obs', _obs(22, t0 + 800_000_000, combat=False, route_visible=False, marker_seen=True,
+                            marker_edge='none', marker_bearing=32.0, marker_y=0.55))
+        c2c = _ctx(card, bb2, act2, t0 + 800_000_000)
+        c2c.services['subgoal_monitor'] = mon2
+        leaf2.tick(c2c)
+        dxs = [int(i.dx or 0) for i in act2.sent if i.kind == 'move']
+        self.assertTrue(dxs and dxs[-1] > 0)
+
 
 if __name__ == '__main__':
     unittest.main()

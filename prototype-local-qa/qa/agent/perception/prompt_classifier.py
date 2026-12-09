@@ -59,7 +59,7 @@ VEHICLE_TRAP_TERMS: tuple[str, ...] = (
     'ride', 'get in', 'drive', 'steal', 'enter vehicle', 'summon',
     'open trunk', 'trunk', 'stash', 'wardrobe', 'shower', 'sleep',
     'look in mirror', 'mirror', 'drop point', 'vending', 'buy', 'sell',
-    'fast travel', 'sit on bench',
+    'fast travel', 'sit on bench', 'distract',
 )
 
 QUEST_VEHICLE_VERBS: tuple[str, ...] = (
@@ -146,6 +146,8 @@ def classify_prompt(
     if vt == 'drive' and re.search(r'\b(hard|flash|usb|thumb|data|shard|disk|test)\s+drive\b', norm):
         vt = None
     if vt is not None:
+        if vt == 'distract' and 'distract' in normalize_prompt(quest_text):
+            return PromptVerdict('mission_interact', True, vt, norm, 'quest_distract')
         if vt in ('ride', 'get in', 'drive', 'steal', 'enter vehicle') and quest_wants_vehicle(quest_text):
             return PromptVerdict('mission_interact', True, vt, norm, f'quest_vehicle:{vt}')
         return PromptVerdict('vehicle_trap', False, vt, norm, f'vehicle_or_prop_trap:{vt}')

@@ -155,10 +155,13 @@ FLOOR_DROP_MIN_AGE_MS = 1_200.0
 FLOOR_DROP_MIN_MS = 350.0
 COLD_START_CHEVRON_GRACE_MS = 2_500.0
 EDGE_LOWER_CHEVRON_Y = 0.50
-DIRECT_PUSH_PROBE_COMMIT_S = 6
+DIRECT_PUSH_PROBE_COMMIT_S = 7
 DIRECT_PUSH_PROBE_PROTECT_MS = 5_000.0
 DIRECT_PROBE_SETTLE_MS = 120.0
 DIRECT_PROBE_DWELL_MS = 1_800.0
+DIRECT_PROBE_LOCK_HOLD_MS = 900.0
+DIRECT_PROBE_LOCK_MAX_MS = 3_000.0
+DIRECT_PROBE_PITCH_MAX_DEG = 20.0
 DIRECT_PROBE_REFACE_MAX_MS = 2_400.0
 DIRECT_PROBE_EDGE_DEG = 48.0
 DIRECT_PROBE_PITCH_DOWN_DEG = 14.0
@@ -2594,6 +2597,8 @@ class ExecuteSubgoal:
         self._probe_dwell_stage: int = 0
         self._probe_pitch_units: int = 0
         self._probe_pitch_wait_ms: float = 0.0
+        self._probe_lock_ms: float = 0.0
+        self._probe_locked_hold_ms: float = 0.0
         self._last_blind_dwell_ns: Optional[int] = None
 
     def _reset_probe_homing(self) -> None:
@@ -2607,6 +2612,8 @@ class ExecuteSubgoal:
         self._probe_dwell_done = False
         self._probe_dwell_stage = 0
         self._probe_pitch_wait_ms = 0.0
+        self._probe_lock_ms = 0.0
+        self._probe_locked_hold_ms = 0.0
 
     def _restore_probe_pitch(self, ctx, card: Any) -> None:
         left = self._probe_pitch_units
@@ -2810,6 +2817,7 @@ class ExecuteSubgoal:
         probe_r_vis = False
         probe_m_edge: Any = None
         probe_m_brg: Optional[float] = None
+        probe_m_y: Optional[float] = None
         probe_settled = False
         if is_close_walk:
             obs_p = ctx.snap.get('obs')
@@ -2826,8 +2834,11 @@ class ExecuteSubgoal:
                     probe_m_seen = True
                     probe_m_edge = sigs_p.get('marker_edge')
                     raw_mb = sigs_p.get('marker_bearing')
+                    raw_my = sigs_p.get('marker_y')
                     if probe_m_edge == 'none' and _is_finite(raw_mb):
                         probe_m_brg = wrap_deg(float(raw_mb))
+                    if _is_finite(raw_my) and 0.0 <= float(raw_my) <= 1.0:
+                        probe_m_y = float(raw_my)
             if is_direct_probe and not self._probe_saw_front and self._probe_init_edge is None and probe_m_edge in ('left', 'right'):
                 self._probe_init_edge = str(probe_m_edge)
             aligned_close_front = (
@@ -2930,31 +2941,63 @@ class ExecuteSubgoal:
                         if _send_look(ctx, 0, step_pu):
                             self._probe_pitch_units += step_pu
                     return RUNNING
-                self._probe_dwell_ms += dt_ms
-                if self._probe_dwell_stage == 0:
-                    if probe_settled and probe_m_edge == 'none' and probe_m_brg is not None and abs(probe_m_brg) > 3.0:
-                        dstep = max(-12.0, min(12.0, probe_m_brg * 0.55))
-                        units = look_units(card, dstep)
-                        if units != 0:
-                            _send_look(ctx, units)
-                    if self._probe_dwell_ms >= DIRECT_PROBE_DWELL_MS / 3.0:
-                        self._probe_dwell_stage = 1
-                        units = look_units(card, DIRECT_PROBE_GLANCE_DEG)
-                        if units != 0:
-                            _send_look(ctx, units)
-                elif self._probe_dwell_stage == 1:
-                    if self._probe_dwell_ms >= (2.0 * DIRECT_PROBE_DWELL_MS) / 3.0:
-                        self._probe_dwell_stage = 2
-                        units = look_units(card, -DIRECT_PROBE_GLANCE_DEG)
-                        if units != 0:
-                            _send_look(ctx, units)
-                elif self._probe_dwell_stage == 2:
-                    if self._probe_dwell_ms >= (2.0 * DIRECT_PROBE_DWELL_MS) / 3.0 + 140.0:
-                        self._probe_dwell_stage = 3
-                        units = look_units(card, -DIRECT_PROBE_GLANCE_DEG)
-                        if units != 0:
-                            _send_look(ctx, units)
-                if self._probe_dwell_ms >= DIRECT_PROBE_DWELL_MS:
+                self._probe_lock_ms += dt_ms
+                marker_trackable = probe_m_seen and (
+                    probe_m_edge in ('left', 'right')
+                    or (probe_m_edge == 'none' and probe_m_brg is not None)
+                )
+                dwell_finished = self._probe_lock_ms >= DIRECT_PROBE_LOCK_MAX_MS
+                if not dwell_finished and marker_trackable:
+                    # Override blind lateral glance whenever the objective marker enters view or sits on an edge.
+                    dx_u = 0
+                    dy_u = 0
+                    centered = False
+                    if probe_m_edge in ('left', 'right'):
+                        side_s = -1.0 if probe_m_edge == 'left' else 1.0
+                        if probe_settled:
+                            dx_u = look_units(card, side_s * DIRECT_PROBE_GLANCE_DEG)
+                    elif probe_m_brg is not None:
+                        if abs(probe_m_brg) <= 6.0:
+                            centered = True
+                        if probe_settled and abs(probe_m_brg) > 4.0:
+                            dx_u = look_units(card, max(-20.0, min(20.0, probe_m_brg * 0.72)))
+                    if probe_settled and probe_m_edge == 'none' and probe_m_y is not None and abs(probe_m_y - 0.50) > 0.08:
+                        vfov = _card_hfov(card) * 9.0 / 16.0
+                        want_dy = max(-DIRECT_PROBE_PITCH_STEP_DEG, min(DIRECT_PROBE_PITCH_STEP_DEG, (probe_m_y - 0.50) * vfov * 0.55))
+                        raw_dy_u = look_units(card, want_dy)
+                        max_pu = max(target_pu, look_units(card, DIRECT_PROBE_PITCH_MAX_DEG))
+                        clamped_next = max(0, min(max_pu, self._probe_pitch_units + raw_dy_u))
+                        dy_u = clamped_next - self._probe_pitch_units
+                    if dx_u != 0 or dy_u != 0:
+                        if _send_look(ctx, dx_u, dy_u):
+                            self._probe_pitch_units += dy_u
+                    if centered:
+                        self._probe_locked_hold_ms += dt_ms
+                        if self._probe_locked_hold_ms >= DIRECT_PROBE_LOCK_HOLD_MS:
+                            dwell_finished = True
+                elif not dwell_finished:
+                    self._probe_dwell_ms += dt_ms
+                    if self._probe_dwell_stage == 0:
+                        if self._probe_dwell_ms >= DIRECT_PROBE_DWELL_MS / 3.0:
+                            self._probe_dwell_stage = 1
+                            units = look_units(card, DIRECT_PROBE_GLANCE_DEG)
+                            if units != 0:
+                                _send_look(ctx, units)
+                    elif self._probe_dwell_stage == 1:
+                        if self._probe_dwell_ms >= (2.0 * DIRECT_PROBE_DWELL_MS) / 3.0:
+                            self._probe_dwell_stage = 2
+                            units = look_units(card, -DIRECT_PROBE_GLANCE_DEG)
+                            if units != 0:
+                                _send_look(ctx, units)
+                    elif self._probe_dwell_stage == 2:
+                        if self._probe_dwell_ms >= (2.0 * DIRECT_PROBE_DWELL_MS) / 3.0 + 140.0:
+                            self._probe_dwell_stage = 3
+                            units = look_units(card, -DIRECT_PROBE_GLANCE_DEG)
+                            if units != 0:
+                                _send_look(ctx, units)
+                    if self._probe_dwell_ms >= DIRECT_PROBE_DWELL_MS:
+                        dwell_finished = True
+                if dwell_finished:
                     self._restore_probe_pitch(ctx, card)
                     self._probe_dwelling = False
                     self._probe_dwell_done = True
@@ -3278,6 +3321,8 @@ class ExecuteSubgoal:
             self._probe_dwell_ms = 0.0
             self._probe_dwell_stage = 0
             self._probe_pitch_wait_ms = 0.0
+            self._probe_lock_ms = 0.0
+            self._probe_locked_hold_ms = 0.0
             return RUNNING
 
         # Brief one-shot sidestep / fast doorway corner slide before aborting the subgoal
