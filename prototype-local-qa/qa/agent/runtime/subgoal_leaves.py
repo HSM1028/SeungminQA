@@ -102,6 +102,8 @@ ROUTE_COLD_START_GRACE_MS = 5_000.0
 ROUTE_RETURN_STREAK = 4
 FOLDED_OVERHEAD_REACH_PX = 32.0
 FOLDED_OVERHEAD_HOLD_MS = 1_500.0
+OVERHEAD_HANDBACK_MIN_M = 35
+OVERHEAD_HANDBACK_REACH_PX = 55.0
 OPERATOR_RESUME_COOLDOWN_MS = 1_200.0
 RETREAT_ESCAPE_OPEN_MIN = 0.45
 FLAT_WALK_CLEAR_STREAK = 2
@@ -1263,12 +1265,21 @@ class SubgoalMonitor:
             and _is_finite(raw_reach_chk)
             and 0.0 < float(raw_reach_chk) <= FOLDED_OVERHEAD_REACH_PX
         )
+        overhead_escaped = bool(
+            plan.overhead_mode
+            and stable_m is not None
+            and stable_m >= OVERHEAD_HANDBACK_MIN_M
+            and _is_finite(raw_reach_chk)
+            and float(raw_reach_chk) >= OVERHEAD_HANDBACK_REACH_PX
+            and self._unfolded_route_streak >= ROUTE_RETURN_STREAK
+        )
         route_handback_ok = (
             (self._plan_root_trap in ('route_missing', 'elevation_chevron_up')
              and self._route_visible_streak >= ROUTE_RETURN_STREAK
              and not folded_chk)
             or (self._plan_root_trap == 'folded_overhead_route'
                 and self._unfolded_route_streak >= ROUTE_RETURN_STREAK)
+            or overhead_escaped
         )
         if (
             route_handback_ok

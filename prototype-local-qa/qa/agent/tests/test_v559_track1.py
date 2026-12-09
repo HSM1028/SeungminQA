@@ -486,5 +486,32 @@ class ReviewRegressionTest(unittest.TestCase):
         self.assertLessEqual(abs(leaf_fb._ds_off_deg), 34.0)
 
 
+    def test_v560_overhead_bump_loop_hands_back_on_far_unfolded_route(self):
+        from agent.runtime.subgoal_leaves import SubgoalMonitor, SubgoalPlan, ROUTE_RETURN_STREAK
+        mon = SubgoalMonitor(FakeCard())
+        events = []
+        mon._emit = lambda src, kind, data: events.append((src, kind, dict(data)))
+        t0 = 30_000_000_000
+        mon.plan = SubgoalPlan(
+            subgoal_id=4, goal_kind='walk_through_exit', target_world_yaw=80.0,
+            created_ns=t0 - 1_000_000_000, commit_until_ns=t0 + 10_000_000_000,
+            climb_taps=0, crouch=False, source='affordance', reason='bump_loop:exit',
+            start_dist_m=10, start_marker_y=0.3, overhead_mode=True,
+        )
+        mon._plan_root_trap = 'bump_loop'
+        mon._unfolded_route_streak = ROUTE_RETURN_STREAK
+        # Still close (15 m) -> keep overhead subgoal active.
+        mon._check_active_plan({}, t0, 80.0, {'route_visible': True, 'route_reach_px': 80.0}, None, 15, 0.4)
+        self.assertIsNotNone(mon.plan)
+        # Escaped outdoors (80 m) with short stub (30 px) -> keep active.
+        mon._check_active_plan({}, t0, 80.0, {'route_visible': True, 'route_reach_px': 30.0}, None, 80, 0.4)
+        self.assertIsNotNone(mon.plan)
+        # Escaped outdoors (80 m) with long unfolded route (80 px >= 55 px) -> hand back as route_restored.
+        mon._check_active_plan({}, t0, 80.0, {'route_visible': True, 'route_reach_px': 80.0}, None, 80, 0.4)
+        self.assertIsNone(mon.plan)
+        self.assertEqual(mon._plan_root_trap, '')
+        self.assertTrue(any(k == 'subgoal_end' and d.get('result') == 'route_restored' for _, k, d in events))
+
+
 if __name__ == '__main__':
     unittest.main()
