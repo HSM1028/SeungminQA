@@ -20,6 +20,7 @@ import os
 import re
 from collections import deque
 from collections.abc import Mapping
+from dataclasses import replace as _dc_replace
 from typing import Any, Optional
 
 import cv2
@@ -1033,6 +1034,7 @@ class SubgoalMonitor:
             and plan_age_ms >= FLOOR_DROP_MIN_AGE_MS
             and genuinely_overhead_start
             and not self.elevation_up
+            and not (plan.goal_kind == 'turn_search' and self.is_elevated_climb(now_ns))
             and marker_y >= FLOOR_DROP_Y
         ):
             cur_fid = getattr(snap.get('obs'), 'frame_id', None)
@@ -1398,10 +1400,14 @@ class SubgoalMonitor:
 
         # v5.1: Prefer <1ms 16-column SpatialAffordanceHead when confident and non-blocked.
         aff = self._fresh_affordance(snap, now_ns)
+        severe_lh_fb = bool(
+            (depth is not None and depth.ceiling_close >= LOW_HEADROOM_SEVERE_THRESH)
+            or (aff is not None and getattr(aff, 'hazard_front', False) is True)
+        )
         if aff is not None:
             # Note: summarize_affordance() already discounts low_headroom & closed_trap per column,
             # so off-center climb/exit columns stay selectable even if center cols are blocked!
-            if overhead_mode or self.elevation_up:
+            if (overhead_mode or self.elevation_up) and not severe_lh_fb:
                 cdeg = getattr(aff, 'best_climb_deg', None)
                 cscore = float(getattr(aff, 'best_climb_score', 0.0))
                 depth_agrees = (depth is None or depth.upper_climbable or cscore >= AFFORDANCE_CLIMB_SOLO_MIN)
@@ -1471,8 +1477,15 @@ class SubgoalMonitor:
                         prefer_yaw = (float(current_yaw) + rb) % 360.0
         elif close_non_overhead and obj_rel_deg is not None:
             prefer_yaw = (float(current_yaw) + obj_rel_deg) % 360.0
+        aff_conf_fb = getattr(aff, 'confidence', None) if aff is not None else None
+        aff_blind_fb = bool(aff_conf_fb is not None and (not _is_finite(aff_conf_fb) or float(aff_conf_fb) < 0.25))
+        pick_depth = (
+            _dc_replace(depth, upper_climbable=False)
+            if (depth is not None and depth.upper_climbable and (severe_lh_fb or aff_blind_fb))
+            else depth
+        )
         target_yaw, goal_kind, reason = self.memory.pick_next_heading(
-            current_yaw, depth, now_ns, prefer_yaw_deg=prefer_yaw,
+            current_yaw, pick_depth, now_ns, prefer_yaw_deg=prefer_yaw,
         )
         if goal_kind == 'turn_search':
             commit_s = self.cfg.turn_search_commit_s

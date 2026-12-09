@@ -4101,6 +4101,79 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         self.assertEqual(_eval_ba(160, 40.0), 'death') # healthy + forward toward objective allowed
         self.assertEqual(_eval_ba(70, -112.0), 'death')# hurt (<47.5%) + backward escape allowed
 
+    def test_v537_elevated_turn_and_fallback_climb(self) -> None:
+        """v5.37: suppress premature floor_changed during elevated turn_search; block fallback parkour_climb under severe low headroom or blind affordance."""
+        from types import SimpleNamespace
+        from agent.runtime.subgoal_leaves import FLOOR_DROP_MIN_AGE_MS, FLOOR_DROP_MIN_MS, FLOOR_DROP_STREAK, FLOOR_DROP_Y, SubgoalMonitor
+        from agent.world.subgoal_memory import DepthSectors
+        from agent.tests.test_v4_subgoal import FakeClock
+
+        clk = FakeClock()
+        mon = SubgoalMonitor(SimpleNamespace(raw={'controls': {}}), emit=lambda *a: None)
+        mon._last_climb_ns = clk()  # perched on intermediate crate (is_elevated_climb == True)
+        mon._activate_plan(
+            goal_kind='turn_search', target_world_yaw=130.0, commit_s=6,
+            climb_taps=0, crouch=False, source='vlm', reason='inspect upper walkway',
+            now_ns=clk(), snap={}, stable_m=10, marker_y=0.25, overhead_mode=True,
+        )
+        tid = mon.plan.subgoal_id
+        clk.advance(int(FLOOR_DROP_MIN_AGE_MS) + 200)
+        for i in range(FLOOR_DROP_STREAK + 2):
+            clk.advance(int(FLOOR_DROP_MIN_MS))
+            snap_i = {'obs': SimpleNamespace(frame_id=10 + i)}
+            mon._check_active_plan(snap_i, clk(), 130.0, {'marker_seen': True, 'marker_edge': 'none', 'marker_y': FLOOR_DROP_Y + 0.08}, None, 10, FLOOR_DROP_Y + 0.08)
+        self.assertIsNotNone(mon.plan)
+        self.assertEqual(mon.plan.subgoal_id, tid)  # did NOT prematurely declare floor_changed mid-turn_search
+
+        # Non-turn_search walk_through_exit still declares floor_changed normally even when recently elevated
+        mon._last_climb_ns = clk()
+        mon._activate_plan(
+            goal_kind='walk_through_exit', target_world_yaw=130.0, commit_s=8,
+            climb_taps=0, crouch=False, source='vlm', reason='walk onto floor',
+            now_ns=clk(), snap={}, stable_m=10, marker_y=0.25, overhead_mode=True,
+        )
+        clk.advance(int(FLOOR_DROP_MIN_AGE_MS) + 200)
+        for i in range(FLOOR_DROP_STREAK + 2):
+            clk.advance(int(FLOOR_DROP_MIN_MS))
+            snap_i = {'obs': SimpleNamespace(frame_id=50 + i)}
+            if mon.plan is not None:
+                mon._check_active_plan(snap_i, clk(), 130.0, {'marker_seen': True, 'marker_edge': 'none', 'marker_y': FLOOR_DROP_Y + 0.08}, None, 10, FLOOR_DROP_Y + 0.08)
+        self.assertIsNone(mon.plan)
+
+        # _start_fallback_plan: blocks both affordance_climb and depth_upper_ledge under severe ceiling_close
+        d_cl_sev = DepthSectors(
+            left_open=0.2, center_open=0.2, right_open=0.2,
+            best_rel_deg=0.0, best_open=0.2, front_blocked=False,
+            upper_climbable=True, climb_rel_deg=0.0, hfov_deg=80.0, ceiling_close=1.6,
+        )
+        aff_hi = SimpleNamespace(
+            t_ns=clk(), confidence=0.85, best_climb_deg=0.0, best_climb_score=0.90,
+            best_walk_deg=None, best_walk_score=0.1, hazard_front=False, trap_front=False,
+        )
+        mon.memory.clear()
+        p_sev = mon._start_fallback_plan(
+            snap={'affordance': aff_hi}, now_ns=clk(), current_yaw=0.0, depth=d_cl_sev,
+            stable_m=10, marker_y=0.25, overhead_mode=True, trap_reason='elevation_chevron_up',
+        )
+        self.assertNotEqual(p_sev.goal_kind, 'parkour_climb')
+
+        # _start_fallback_plan: blocks depth_upper_ledge when fresh affordance is blind (conf=0.052 < 0.25)
+        d_cl_ok = DepthSectors(
+            left_open=0.2, center_open=0.2, right_open=0.2,
+            best_rel_deg=0.0, best_open=0.2, front_blocked=False,
+            upper_climbable=True, climb_rel_deg=0.0, hfov_deg=80.0, ceiling_close=0.4,
+        )
+        aff_blind = SimpleNamespace(
+            t_ns=clk(), confidence=0.052, best_climb_deg=None, best_climb_score=0.05,
+            best_walk_deg=None, best_walk_score=0.1, hazard_front=False, trap_front=False,
+        )
+        mon.memory.clear()
+        p_blind = mon._start_fallback_plan(
+            snap={'affordance': aff_blind}, now_ns=clk(), current_yaw=0.0, depth=d_cl_ok,
+            stable_m=10, marker_y=0.25, overhead_mode=True, trap_reason='elevation_chevron_up',
+        )
+        self.assertNotEqual(p_blind.goal_kind, 'parkour_climb')
+
 
 if __name__ == '__main__':
     unittest.main()
