@@ -78,11 +78,11 @@ from typing import Any, Optional
 from agent.contracts import Intent, Status
 from agent.perception.depth import cover_cues
 from agent.runtime.leaves import _key, _send_look, look_units
-from agent.runtime.mission_combat import (_can_fire, _config, _finite, _frame_fresh, _signals, breaking_through,
-                                          enemy_engageable)
+from agent.runtime.mission_combat import (_can_fire, _config, _finite, _frame_fresh, _hp_dead, _signals,
+                                          breaking_through, enemy_engageable)
 from agent.runtime.mission_crouch import stand_before_move
 from agent.runtime.mission_firehold import fire_hold_enabled, note_tap, pressing
-from agent.runtime.mission_gate import trigger_block
+from agent.runtime.mission_gate import fire_block, trigger_block
 from agent.runtime.mission_goal import turn_allowed
 
 SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
@@ -115,6 +115,55 @@ def _spec(ctx) -> Optional[dict]:
 
 REDRAW_MS = 2000                                       # 넣은 무기를 다시 꺼내기까지 앞 탭 뒤 기다림(확정에 두 관측이 든다)
 DRAW_MAX = 3                                           # 한 전투의 꺼내기 탭 상한
+SUBGOAL_DRAW_MAX = 18                                  # v5.45 (subgoal): 그랩·경직 중 꺼내기 누락 시 슬롯 순환 재시도 상한
+SUBGOAL_REDRAW_MS = 2500                               # v5.45 (subgoal): DRAW_MAX 이후 holstered 확정 재시도 간격
+SUBGOAL_UNCONFIRMED_REDRAW_MS = 3500                   # v5.45 (subgoal): 전투 시작 뒤 무기 HUD 미확정 + reticle_unknown 재시도 간격
+_DRAW_SLOT_KEYS = ('1', '2', '3')
+
+
+def _is_subgoal_mode(ctx) -> bool:
+    svcs = getattr(ctx, 'services', None)
+    return isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
+
+
+def _input_resting(ctx) -> bool:
+    bb = getattr(ctx, 'bb', None)
+    snap = getattr(ctx, 'snap', None)
+    return bool((isinstance(snap, Mapping) and snap.get('input_rest') is True)
+                or (bb is not None and bb.get('input_rest') is True))
+
+
+def _has_drawn_hud(ctx) -> bool:
+    sigs = _signals(ctx)
+    if not isinstance(sigs, Mapping):
+        return False
+    if sigs.get('weapon_drawn') is True:
+        return True
+    mag = sigs.get('ammo_mag')
+    return isinstance(mag, int) and not isinstance(mag, bool)
+
+
+def _draw_switch_spec(ctx) -> tuple[tuple[str, ...], int]:
+    card = ctx.services.get('card') if isinstance(getattr(ctx, 'services', None), Mapping) else None
+    mission_fn = getattr(card, 'mission', None)
+    mission = mission_fn() if callable(mission_fn) else None
+    weapon = mission.get('weapon') if isinstance(mission, dict) else None
+    sw = weapon.get('switch') if isinstance(weapon, dict) else None
+    if not isinstance(sw, dict):
+        return (), 80
+    raw_keys = sw.get('keys')
+    keys = tuple(k for k in raw_keys if k in _DRAW_SLOT_KEYS) if isinstance(raw_keys, list) else ()
+    raw_ms = sw.get('tap_ms', 80)
+    tap_ms = int(raw_ms) if (_finite(raw_ms) and raw_ms > 0) else 80
+    return keys, tap_ms
+
+
+def _draw_combat_ok(ctx, use_sg: bool) -> bool:
+    if not use_sg:
+        return combat_on(ctx)
+    if _input_resting(ctx) or _spec(ctx) is None or not _can_fire(ctx) or _hp_dead(ctx):
+        return False
+    return combat_on(ctx) or trigger_block(ctx) == 'holstered'
 
 
 def _episode(ctx) -> Optional[int]:
@@ -168,34 +217,76 @@ def combat_hold_ready(ctx) -> bool:
 def weapon_draw_pending(ctx) -> bool:
     """전투 중이고 무기 꺼내기 탭을 보낼 때다(_draw_due)."""
     episode = _episode(ctx)
-    return combat_on(ctx) and episode is not None and _draw_due(ctx, _state(ctx, episode))
+    use_sg = _is_subgoal_mode(ctx)
+    if episode is None or not _draw_combat_ok(ctx, use_sg):
+        return False
+    state = _state(ctx, episode)
+    if use_sg and not state.get('ever_drawn') and _has_drawn_hud(ctx):
+        state['ever_drawn'] = True
+        ctx.bb.set('combat_retreat', state)
+    return _draw_due(ctx, state, use_sg=use_sg)
 
 
-def _draw_due(ctx, state: dict) -> bool:
-    """아직 안 꺼냈거나, 무기를 넣은 것이 확정(holstered)이고 앞 탭 뒤 REDRAW_MS가 지났고 이 전투의 탭이 DRAW_MAX 미만이다."""
+def _draw_due(ctx, state: dict, *, use_sg: bool = False) -> bool:
+    """아직 안 꺼냈거나, 무기를 넣은 것이 확정(holstered)이고 앞 탭 뒤 대기 시간이 지났고 상한 미만이다."""
     if not state['drawn']:
         return True
+    draws = int(state.get('draws', 0))
     last = state.get('draw_ns')
-    return (trigger_block(ctx) == 'holstered' and state.get('draws', 0) < DRAW_MAX
-            and (not _finite(last) or (ctx.now_ns - last) / 1e6 >= REDRAW_MS))
+    elapsed_ms = 1e9 if not _finite(last) else (ctx.now_ns - float(last)) / 1e6
+    if not use_sg:
+        return trigger_block(ctx) == 'holstered' and draws < DRAW_MAX and elapsed_ms >= REDRAW_MS
+    if draws >= SUBGOAL_DRAW_MAX:
+        return False
+    if trigger_block(ctx) == 'holstered':
+        gap_ms = REDRAW_MS if draws < DRAW_MAX else SUBGOAL_REDRAW_MS
+        return elapsed_ms >= gap_ms
+    if not state.get('ever_drawn') and not _has_drawn_hud(ctx) and fire_block(ctx) == 'reticle_unknown':
+        sigs = _signals(ctx)
+        wcls = sigs.get('weapon_class') if isinstance(sigs, Mapping) else None
+        if (
+            isinstance(sigs, Mapping)
+            and sigs.get('weapon_drawn') is None
+            and sigs.get('ammo_mag') is None
+            and wcls in (None, '', 'unknown')
+            and elapsed_ms >= SUBGOAL_UNCONFIRMED_REDRAW_MS
+        ):
+            return True
+    return False
 
 
 def draw_weapon(ctx) -> Status:
-    """fire_key를 한 번 탭한다(무기를 넣고 있으면 꺼내고, 들고 있으면 한 발 쏜다). 넣은 것이 확정될 때만 다시 한다(_draw_due)."""
+    """무기 꺼내기 탭을 보낸다. subgoal 모드에서는 첫 fire_key 탭 뒤에도 holstered가 이어지면 슬롯 키(1·2·3)를 순환한다."""
     episode = _episode(ctx)
-    if not combat_on(ctx) or episode is None:
+    use_sg = _is_subgoal_mode(ctx)
+    if episode is None or not _draw_combat_ok(ctx, use_sg):
         return FAILURE
     if trigger_block(ctx) == 'in_vehicle':             # 차 위에서는 누르지 않는다. 넣은 무기(holstered)는 이 탭으로 꺼낸다(U12)
         return FAILURE
     state = _state(ctx, episode)
-    state.update(drawn=True, draws=state.get('draws', 0) + 1, draw_ns=ctx.now_ns)
+    prior_draws = int(state.get('draws', 0))
+    if use_sg and _has_drawn_hud(ctx):
+        state['ever_drawn'] = True
+    state.update(drawn=True, draws=prior_draws + 1, draw_ns=ctx.now_ns)
     ctx.bb.set('combat_retreat', state)                # 보내기가 거절돼도 바로 되풀이하지 않는다
     cfg = _config(ctx)
     if pressing(ctx):                                  # 연사 누름 중이면 무기는 나와 있다: 탭은 누름의 기한만 늘린다
         return FAILURE
-    if not ctx.actuator.send(Intent('tap', key=cfg['fire_key'], ms=cfg['fire_ms'], tag='draw')):
+    send_key = cfg['fire_key']
+    send_ms = cfg['fire_ms']
+    send_tag = 'draw'
+    if use_sg and prior_draws >= 1:
+        sw_keys, sw_ms = _draw_switch_spec(ctx)
+        bel = ctx.bb.get('belief') if getattr(ctx, 'bb', None) is not None else None
+        bel_ok = bel is None or getattr(bel, 'state_class', None) == 'gameplay'
+        if sw_keys and bel_ok:
+            cycle = (*sw_keys, cfg['fire_key'])
+            cand = cycle[(prior_draws - 1) % len(cycle)]
+            if cand in _DRAW_SLOT_KEYS:
+                send_key, send_ms, send_tag = cand, sw_ms, 'weapon'
+    if not ctx.actuator.send(Intent('tap', key=send_key, ms=send_ms, tag=send_tag)):
         return FAILURE
-    if fire_hold_enabled(ctx):
+    if send_tag == 'draw' and fire_hold_enabled(ctx):
         note_tap(ctx, cfg['fire_ms'])                  # 바로 뒤의 누름이 이 탭에 이어 붙지 않게 gap_ms를 센다
     ctx.emit('bt', 'weapon_draw', {'ms': int((ctx.now_ns - episode) / 1e6)})
     return SUCCESS

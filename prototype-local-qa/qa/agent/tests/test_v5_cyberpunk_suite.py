@@ -4661,6 +4661,86 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
                 vaulted = any(i.tag == 'subgoal_vault' for i in act.sent)
                 self.assertEqual(vaulted, want_vault)
 
+    def test_v545_holstered_weapon_draw_recovery(self) -> None:
+        """v5.45: in subgoal mode, holstered draw_weapon cycles 1/2/3/fire past DRAW_MAX=3, handles unconfirmed reticle_unknown, and skips input_rest."""
+        from agent.contracts import Status
+        from agent.runtime.mission_retreat import draw_weapon, weapon_draw_pending
+        from agent.runtime.mission_weapon import weapon_switch_ready
+        from agent.spikes.input_watchdog import Watch
+        from agent.tests.test_mission_gate import HoldRig, gate_card
+
+        card = gate_card(retreat=True)
+        m_dict = dict(card.mission())
+        m_dict['weapon'] = {'switch': {'keys': ['1', '2', '3'], 'wait_ms': 1500, 'tap_ms': 80}}
+        card.mission = lambda: m_dict
+        rig = HoldRig(card)
+        rig.see(0, 'unknown', enemy_seen=False, weapon_drawn=False)
+        rig.see(100, 'unknown', enemy_seen=False, weapon_drawn=False)
+        rig.bb.set('combat_since_ns', int(rig.t_ms * 1_000_000))
+        rig.sent.clear()
+
+        def _ctx(input_rest: bool = False):
+            rig.bb.set('input_rest', input_rest)
+            ctx = rig.make_ctx()
+            ctx.services['subgoal_monitor'] = object()
+            return ctx
+
+        # 1) Holstered past DRAW_MAX=3 continues cycling: mouse_left, '1', '2', '3', mouse_left, '1'
+        emitted = []
+        w = Watch()
+        w.feed({'t_ns': 0, 'kind': 'belief_change', 'data': {'to': 'gameplay', 'class': 'gameplay'}})
+        w.feed({'t_ns': 0, 'kind': 'combat_start', 'data': {}})
+        viols = []
+        for step_ms in (0, 2000, 2000, 2500, 2500, 2500):
+            if step_ms > 0:
+                rig.see(step_ms - 100, 'unknown', enemy_seen=False, weapon_drawn=False)
+                rig.see(100, 'unknown', enemy_seen=False, weapon_drawn=False)
+            rig.sent.clear()
+            c = _ctx()
+            self.assertTrue(weapon_draw_pending(c), f'expected pending at {rig.t_ms}ms')
+            self.assertIs(draw_weapon(c), Status.SUCCESS)
+            it = rig.sent[-1]
+            emitted.append((it.key, it.tag))
+            viols.extend(w.feed({'t_ns': int(rig.t_ms * 1_000_000), 'kind': 'intent',
+                                 'data': {'kind': it.kind, 'key': it.key, 'ms': it.ms, 'tag': it.tag}}) or [])
+        self.assertEqual(emitted, [
+            ('mouse_left', 'draw'),
+            ('1', 'weapon'),
+            ('2', 'weapon'),
+            ('3', 'weapon'),
+            ('mouse_left', 'draw'),
+            ('1', 'weapon'),
+        ])
+        draw_evs = [d for _, k, d in rig.events if k == 'weapon_draw']
+        self.assertEqual(len(draw_evs), 6)
+        self.assertTrue(all(set(d.keys()) == {'ms'} for d in draw_evs))
+
+        # 2) Unconfirmed reticle_unknown (weapon_drawn=None, never seen drawn) triggers recovery after 3500 ms
+        rig.see(3500, 'unknown', enemy_seen=False, weapon_drawn=None)
+        rig.see(100, 'unknown', enemy_seen=False, weapon_drawn=None)
+        rig.sent.clear()
+        self.assertTrue(weapon_draw_pending(_ctx()))
+        self.assertIs(draw_weapon(_ctx()), Status.SUCCESS)
+        self.assertEqual((rig.sent[-1].key, rig.sent[-1].tag), ('2', 'weapon'))
+        viols.extend(w.feed({'t_ns': int(rig.t_ms * 1_000_000), 'kind': 'intent',
+                             'data': {'kind': 'tap', 'key': '2', 'ms': 80, 'tag': 'weapon'}}) or [])
+
+        # 3) Skipped while input_rest=True (does not burn draw or switch tries during operator pause)
+        rig.see(3500, 'unknown', enemy_seen=False, weapon_drawn=False)
+        rig.see(100, 'unknown', enemy_seen=False, weapon_drawn=False)
+        self.assertFalse(weapon_draw_pending(_ctx(input_rest=True)))
+        rig.bb.set('ammo_empty', True)
+        rig.see(100, 'red', enemy_seen=False, weapon_drawn=True, ammo_mag=0, ammo_reserve=0)
+        self.assertFalse(weapon_switch_ready(_ctx(input_rest=True)))
+
+        # 4) Once weapon_drawn=True is confirmed (2 frames), holstered & unconfirmed reticle_unknown stop firing redraws
+        rig.see(100, 'red', enemy_seen=False, weapon_drawn=True, ammo_mag=0, ammo_reserve=0)
+        self.assertFalse(weapon_draw_pending(_ctx(input_rest=False)))
+        rig.see(3900, 'unknown', enemy_seen=False, weapon_drawn=None)
+        rig.see(100, 'unknown', enemy_seen=False, weapon_drawn=None)
+        self.assertFalse(weapon_draw_pending(_ctx(input_rest=False)))
+        self.assertEqual(viols, [])
+
 
 if __name__ == '__main__':
     unittest.main()

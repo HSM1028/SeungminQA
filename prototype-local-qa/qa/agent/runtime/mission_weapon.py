@@ -412,6 +412,11 @@ def weapon_switch_ready(ctx) -> bool:
         return False
     if not _can_fire(ctx) or _hp_dead(ctx):
         return False
+    if _subgoal_mode(ctx) and (
+        (isinstance(getattr(ctx, 'snap', None), Mapping) and ctx.snap.get('input_rest') is True)
+        or (getattr(ctx, 'bb', None) is not None and ctx.bb.get('input_rest') is True)
+    ):
+        return False
     return _empty_switch_ready(ctx, spec, episode) or _melee_switch_ready(ctx, spec, episode)
 
 
@@ -420,6 +425,12 @@ def switch_weapon(ctx) -> Status:
     사건 weapon_switch{from, to, mag, reserve}. 탭을 보낸 뒤에도 늘 FAILURE다(곁가지: 뒤 가지의 지속형 잎을 끊지 않는다)."""
     spec, episode = _switch_spec(ctx), _episode(ctx)
     if spec is None or episode is None or not _can_fire(ctx) or _hp_dead(ctx):
+        return FAILURE
+    use_sg = _subgoal_mode(ctx)
+    if use_sg and (
+        (isinstance(getattr(ctx, 'snap', None), Mapping) and ctx.snap.get('input_rest') is True)
+        or (getattr(ctx, 'bb', None) is not None and ctx.bb.get('input_rest') is True)
+    ):
         return FAILURE
     if _empty_switch_ready(ctx, spec, episode):
         bb_key = 'combat_weapon'
@@ -431,7 +442,6 @@ def switch_weapon(ctx) -> Status:
         return FAILURE
     keys = spec['keys']
     slot = state['slot']
-    use_sg = _subgoal_mode(ctx)
     saved_melee = _saved_empty_melee_slot(ctx, episode, keys) if (use_sg and bb_key == 'combat_weapon') else None
     if bb_key == 'combat_weapon' and state['tries'] >= len(keys):
         pair = _fresh_pair(ctx)
