@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import ctypes
 import glob
 import hashlib
@@ -109,6 +110,8 @@ class _InProcTesseract:
                 bpp = 3
         else:
             raise ValueError(f'unsupported image shape: {arr.shape}')
+        if not self._api:
+            raise RuntimeError('TessBaseAPI is closed')
         if h <= 0 or w <= 0:
             return ''
         self._lib.TessBaseAPISetImage(self._api, arr.ctypes.data, int(w), int(h), int(bpp), int(arr.strides[0]))
@@ -178,8 +181,8 @@ class TesseractOcr:
         self._inproc_init_done = False
         self._inproc: Optional[_InProcTesseract] = None
         self._inproc_lock = threading.Lock()
-        self._last_key: Optional[tuple[tuple[int, ...], bytes]] = None
-        self._last_text: str = ''
+        self._cache: OrderedDict[tuple[tuple[int, ...], bytes], str] = OrderedDict()
+        self._cache_max = 8
         self.errors = 0
         self.last_error: Optional[str] = None
 
@@ -223,15 +226,20 @@ class TesseractOcr:
         if self._use_inproc:
             with self._inproc_lock:
                 key = (tuple(proc_img.shape), hashlib.blake2b(np.ascontiguousarray(proc_img).tobytes(), digest_size=16).digest())
-                if key == self._last_key:
-                    return self._last_text
+                cached = self._cache.get(key)
+                if cached is not None:
+                    self._cache.move_to_end(key)
+                    return cached
                 eng = self._get_inproc()
                 if eng is not None:
                     try:
                         text = eng.read(proc_img)
-                        self._last_key = key
-                        self._last_text = text
+                        self._cache[key] = text
+                        if len(self._cache) > self._cache_max:
+                            self._cache.popitem(last=False)
                         return text
+                    except ValueError as ex:
+                        return self._fail(f'{type(ex).__name__}: {ex}')
                     except Exception:
                         eng.close()
                         self._inproc = None
@@ -251,8 +259,9 @@ class TesseractOcr:
         text = str(out or '').strip()
         if self._use_inproc:
             with self._inproc_lock:
-                self._last_key = key
-                self._last_text = text
+                self._cache[key] = text
+                if len(self._cache) > self._cache_max:
+                    self._cache.popitem(last=False)
         return text
 
 

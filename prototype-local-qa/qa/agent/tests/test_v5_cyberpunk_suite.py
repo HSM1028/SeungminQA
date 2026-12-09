@@ -4569,6 +4569,36 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         self.assertIsNotNone(mon.plan)
         self.assertAlmostEqual(mon.plan.target_world_yaw, 300.0, delta=0.5)
 
+        # 6) Review fixes: LEFT-panel exit allowed even when objective_side=='behind'; EgoCeilingRing strict TTL;
+        #    PanoramaViewBuffer isolates nid=None once node_id is non-None; Advisor/SlowPerception call close() on stop.
+        mon._pending_ticket = 777
+        mon._pending_req_yaw = 0.0
+        mon._pending_req_hfov = 80.0
+        mon._pending_req_dist_m = 15
+        mon._pending_req_side = 'behind'
+        mon._pending_req_pano_yaws = (300.0, 0.0, 60.0)
+        adv.push_result({'goal_kind': 'walk_through_exit', 'target_x': 1.0 / 6.0, 'commit_s': 8,
+                         'climb_taps': 0, 'crouch': False, 'reason': 'left hall'}, ticket=777)
+        mon._poll_vlm(snap, clk(), 0.0, None, is_trapped=True)
+        self.assertEqual(mon.plan.goal_kind, 'walk_through_exit')
+        self.assertAlmostEqual(mon.plan.target_world_yaw, 300.0, delta=0.5)
+
+        cr2 = EgoCeilingRing(max_age_ms=4_000.0, decay_tau_s=3.5)
+        cr2.record(0.0, 3.0, 1_000_000_000)
+        cr2.record(0.0, 0.2, 4_000_000_000)  # must NOT extend timestamp of prior 3.0 peak
+        self.assertEqual(cr2.remembered(0.0, 5_100_000_000), 0.0)
+
+        pb2 = PanoramaViewBuffer(panel_size=(80, 45), max_age_ms=10_000.0, min_record_ms=0.0)
+        pb2.record(f_l, 300.0, 1_000_000_000, node_id=None)
+        pb2.record(f_r, 60.0, 1_000_000_000, node_id=0)
+        self.assertIsNone(pb2.select_side_views(0.0, 1_100_000_000, node_id=0))
+
+        closed = []
+        from agent.slm.advisor import Advisor
+        adv_real = Advisor(SimpleNamespace(ask=lambda *a, **k: {}, close=lambda: closed.append('client')))
+        adv_real.stop()
+        self.assertEqual(closed, ['client'])
+
 
 if __name__ == '__main__':
     unittest.main()

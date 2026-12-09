@@ -32,7 +32,7 @@ from agent.eval.train_affordance_v5 import (
 from agent.perception.vision_bus import default_models_dir
 
 
-def mine_verified_session_samples(session_dir: Path) -> list[dict[str, Any]]:
+def mine_verified_session_samples(session_dir: Path, *, forward_key: str = 'w') -> list[dict[str, Any]]:
     """Extract strictly outcome-verified train samples from one completed session directory."""
     sd = Path(session_dir)
     if any(sd.name.endswith(sfx) for sfx in HOLDOUT_AI_SUFFIXES):
@@ -54,6 +54,7 @@ def mine_verified_session_samples(session_dir: Path) -> list[dict[str, Any]]:
 
     dist_hist: list[tuple[int, int]] = []
     fwd_holds_ns: list[int] = []
+    look_ns: list[int] = []
     starts: dict[int, dict[str, Any]] = {}
     ends: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
     for line in tl.read_text(encoding='utf-8').splitlines():
@@ -70,8 +71,10 @@ def mine_verified_session_samples(session_dir: Path) -> list[dict[str, Any]]:
             continue
         if k == 'objective_dist' and isinstance(d.get('m'), int):
             dist_hist.append((t, int(d['m'])))
-        elif k == 'intent' and d.get('tag') == 'subgoal' and d.get('kind') == 'hold' and d.get('key') == 'w':
+        elif k == 'intent' and d.get('tag') == 'subgoal' and d.get('kind') == 'hold' and d.get('key') == forward_key:
             fwd_holds_ns.append(t)
+        elif k == 'intent' and d.get('kind') == 'look' and abs(int(d.get('dx') or 0)) >= 40:
+            look_ns.append(t)
         elif k == 'subgoal_start':
             sid = d.get('id')
             if isinstance(sid, int) and d.get('kind') in ('parkour_climb', 'walk_through_exit', 'climb_stairs'):
@@ -93,6 +96,7 @@ def mine_verified_session_samples(session_dir: Path) -> list[dict[str, Any]]:
 
     import bisect
     fwd_holds_ns.sort()
+    look_ns.sort()
     out: list[dict[str, Any]] = []
     for t_end, st, d in ends:
         res = str(d.get('result') or '')
@@ -107,16 +111,27 @@ def mine_verified_session_samples(session_dir: Path) -> list[dict[str, Any]]:
             outcome = f"fail_{st['kind']}"
         if outcome is None:
             continue
-        # E3a fix: align to the first post-turn forward locomotion hold ('w', tag='subgoal') so the camera
-        # actually faces the target_cols (6..9) instead of capturing the unaligned pre-turn subgoal_start view.
+        # E3a fix: pick first forward hold once initial steering turn (|dx| >= 40) settles, and restrict the
+        # matched frame to a tight forward-biased window [aligned - 50 ms, min(t_end, aligned + 400 ms)].
         hi_ns = min(t_end, st['t_ns'] + 3_500_000_000)
         pos = bisect.bisect_left(fwd_holds_ns, st['t_ns'])
-        if pos >= len(fwd_holds_ns) or fwd_holds_ns[pos] > hi_ns:
+        aligned_ns = None
+        while pos < len(fwd_holds_ns) and fwd_holds_ns[pos] <= hi_ns:
+            cand_ns = fwd_holds_ns[pos]
+            lpos = bisect.bisect_right(look_ns, cand_ns) - 1
+            if lpos < 0 or (cand_ns - look_ns[lpos]) >= 200_000_000:
+                aligned_ns = cand_ns
+                break
+            pos += 1
+        if aligned_ns is None:
             continue
-        aligned_ns = fwd_holds_ns[pos]
-        idx = int(np.argmin(np.abs(ft_arr - aligned_ns)))
-        if abs(int(ft_arr[idx]) - aligned_ns) > 800_000_000:
+        win_lo = aligned_ns - 50_000_000
+        win_hi = min(t_end, aligned_ns + 400_000_000)
+        lo_i = int(np.searchsorted(ft_arr, win_lo, side='left'))
+        hi_i = int(np.searchsorted(ft_arr, win_hi, side='right'))
+        if lo_i >= hi_i:
             continue
+        idx = lo_i + int(np.argmin(np.abs(ft_arr[lo_i:hi_i] - aligned_ns)))
         out.append({
             'path': str(frames[idx]),
             'source': f'distill_{sd.name[-15:]}',

@@ -219,11 +219,13 @@ class LmStudioClient:
                     self._conn = conn
                 else:
                     conn.timeout = self.timeout_s
+                    if conn.sock is not None:
+                        conn.sock.settimeout(self.timeout_s)
                 try:
                     conn.request('POST', self._path, body=payload, headers=headers)
                     resp = conn.getresponse()
                     raw = resp.read(MAX_RESPONSE_BYTES + 1)
-                    if resp.status != 200 or resp.will_close or len(raw) > MAX_RESPONSE_BYTES:
+                    if resp.status != 200 or resp.will_close or len(raw) > MAX_RESPONSE_BYTES or not resp.isclosed():
                         conn.close()
                         self._conn = None
                     if resp.status != 200:
@@ -231,7 +233,7 @@ class LmStudioClient:
                     return raw
                 except SlmError:
                     raise
-                except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError) as ex:
+                except (http.client.RemoteDisconnected, ConnectionResetError, ConnectionAbortedError, BrokenPipeError) as ex:
                     try:
                         conn.close()
                     except Exception:

@@ -607,40 +607,43 @@ def query_vlm_teacher(
     ok_n = 0
     fail_n = 0
     t_start = time.perf_counter()
-    with cache_path.open('a', encoding='utf-8') as fh:
-        for idx, x in enumerate(chosen, 1):
-            try:
-                im = enhance_low_light(np.asarray(Image.open(x['path']).convert('RGB')))
-                if use_grid_ruler:
-                    im = draw_column_ruler(im)
-                usr = (
-                    f"Source={x['seg_label']}. Using the numbered 0..15 top/bottom ruler, label columns "
-                    'for open_cols, climb_cols (stairs/ladders/climbable crates ONLY, NOT flat floor/road), '
-                    'trap_cols (must not overlap open_cols), low_headroom_cols.'
-                )
-                res = client.ask(_TEACHER_SYSTEM, usr, _TEACHER_SCHEMA, image=im, max_tokens=200)
-                raw_clean = {
-                    k: sorted({int(c) for c in (res.get(k) or ()) if isinstance(c, int) and 0 <= c < NUM_COLS})
-                    for k in ('open_cols', 'climb_cols', 'trap_cols', 'low_headroom_cols')
-                }
-                cached[x['path']] = raw_clean
-                fh.write(json.dumps({
-                    'path': x['path'],
-                    'model': model_id,
-                    'split': x['split'],
-                    'grid_v2': bool(use_grid_ruler),
-                    'labels': raw_clean,
-                }) + '\n')
-                fh.flush()
-                ok_n += 1
-                if ok_n % 25 == 0 or idx == len(chosen):
-                    el = time.perf_counter() - t_start
-                    print(f'[teacher:{model_id}] {ok_n}/{len(chosen)} ok ({fail_n} fail) in {el:.1f}s ({el/max(1,ok_n):.2f}s/img)', flush=True)
-            except (SlmError, OSError, ValueError) as ex:
-                fail_n += 1
-                if fail_n >= 5 and ok_n == 0:
-                    print(f'[teacher] aborting teacher labeling after {fail_n} early failures: {ex}', flush=True)
-                    break
+    try:
+        with cache_path.open('a', encoding='utf-8') as fh:
+            for idx, x in enumerate(chosen, 1):
+                try:
+                    im = enhance_low_light(np.asarray(Image.open(x['path']).convert('RGB')))
+                    if use_grid_ruler:
+                        im = draw_column_ruler(im)
+                    usr = (
+                        f"Source={x['seg_label']}. Using the numbered 0..15 top/bottom ruler, label columns "
+                        'for open_cols, climb_cols (stairs/ladders/climbable crates ONLY, NOT flat floor/road), '
+                        'trap_cols (must not overlap open_cols), low_headroom_cols.'
+                    )
+                    res = client.ask(_TEACHER_SYSTEM, usr, _TEACHER_SCHEMA, image=im, max_tokens=200)
+                    raw_clean = {
+                        k: sorted({int(c) for c in (res.get(k) or ()) if isinstance(c, int) and 0 <= c < NUM_COLS})
+                        for k in ('open_cols', 'climb_cols', 'trap_cols', 'low_headroom_cols')
+                    }
+                    cached[x['path']] = raw_clean
+                    fh.write(json.dumps({
+                        'path': x['path'],
+                        'model': model_id,
+                        'split': x['split'],
+                        'grid_v2': bool(use_grid_ruler),
+                        'labels': raw_clean,
+                    }) + '\n')
+                    fh.flush()
+                    ok_n += 1
+                    if ok_n % 25 == 0 or idx == len(chosen):
+                        el = time.perf_counter() - t_start
+                        print(f'[teacher:{model_id}] {ok_n}/{len(chosen)} ok ({fail_n} fail) in {el:.1f}s ({el/max(1,ok_n):.2f}s/img)', flush=True)
+                except (SlmError, OSError, ValueError) as ex:
+                    fail_n += 1
+                    if fail_n >= 5 and ok_n == 0:
+                        print(f'[teacher] aborting teacher labeling after {fail_n} early failures: {ex}', flush=True)
+                        break
+    finally:
+        client.close()
     return cached
 
 

@@ -56,6 +56,7 @@ MODE_PRESETS: dict[str, dict[str, Any]] = {
         'label': 'Dry Smoke (No Input)',
         'description': 'Capture + perception + BT smoke check without sending inputs.',
         'env': {
+            'QA_SUBGOAL': '0',
             'QA_SERVO': '0',
         },
         'extra_cli': ['--dry-input', '--no-slm', '--no-probe', '--no-perf'],
@@ -91,13 +92,10 @@ MODE_PRESETS: dict[str, dict[str, Any]] = {
     },
     'full_v3': {
         'label': 'Full v3 (WorldModel + Topo + Servo)',
-        'description': 'All v3 capabilities enabled (Topo + Semantic + Servo + DINO Topo + Latent WM).',
+        'description': 'Topological exploration + Servo (non-subgoal compatibility preset).',
         'env': {
-            'QA_TOPO_DEFAULT': '1',
-            'QA_SEMANTIC': '1',
+            'QA_SUBGOAL': '0',
             'QA_SERVO': '1',
-            'QA_DINO_TOPO': '1',
-            'QA_LATENT_WM': '1',
         },
         'extra_cli': ['--no-probe'],
     },

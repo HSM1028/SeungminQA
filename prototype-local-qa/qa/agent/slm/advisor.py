@@ -97,6 +97,10 @@ class Advisor:
         if dropped is not None:
             self._reject(dropped, 'stopped')
         self._thread.join(timeout=1.0)
+        if not self._thread.is_alive():
+            close_fn = getattr(self._client, 'close', None)
+            if callable(close_fn):
+                close_fn()
 
     # ------------------------------------------------------------ 작업 스레드
 

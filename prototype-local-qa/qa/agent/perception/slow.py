@@ -124,6 +124,10 @@ class SlowPerception:
         t = self._thread
         if t is not None and t is not threading.current_thread():
             t.join(timeout)
+        if t is None or not t.is_alive():
+            close_fn = getattr(self._ocr, 'close', None)
+            if callable(close_fn):
+                close_fn()
 
     def _run(self) -> None:
         while not self._stop.is_set() and self._available:

@@ -391,6 +391,7 @@ class SubgoalMonitor:
         self.pano_buf = PanoramaViewBuffer()
         self.ceil_ring = EgoCeilingRing(sector_deg=self.cfg.sector_deg)
         self._pending_req_pano_yaws: Optional[tuple[float, float, float]] = None
+        self._last_place_fid: Any = None
         self.vlm_three_view_requests = 0
         self.plan: Optional[SubgoalPlan] = None
         self._next_id = 1
@@ -508,6 +509,7 @@ class SubgoalMonitor:
         self.trap.reset()
         self.memory.clear()
         self.place_mem.clear()
+        self._last_place_fid = None
         self.pano_buf.clear()
         self.ceil_ring.clear()
 
@@ -727,7 +729,15 @@ class SubgoalMonitor:
         if self._topo_mem_on:
             vis_snap = snap.get('vision')
             vis_cls = getattr(vis_snap, 'cls_vec', None) if vis_snap is not None else None
-            if vis_cls is not None:
+            vis_fid = getattr(vis_snap, 'frame_id', None) if vis_snap is not None else None
+            vis_tns = getattr(vis_snap, 't_ns', None) if vis_snap is not None else None
+            vis_fresh = (
+                vis_cls is not None
+                and (vis_fid is None or vis_fid != self._last_place_fid)
+                and (not _is_finite(vis_tns) or 0.0 <= (now_ns - float(vis_tns)) / 1e6 <= 1_000.0)
+            )
+            if vis_fresh:
+                self._last_place_fid = vis_fid
                 sm_val = signals.get('self_motion')
                 in_place = bool(
                     (self.plan is not None and self.plan.goal_kind == 'turn_search')
@@ -1637,7 +1647,9 @@ class SubgoalMonitor:
             or self.place_mem.current_visits() >= 2
         )
         sides = self.pano_buf.select_side_views(current_yaw, now_ns, self.place_mem.current_id) if want_pano3 else None
-        is_real_advisor = type(self._advisor).__name__ == 'Advisor'
+        from agent.slm.advisor import Advisor as _RealAdvisor
+        is_real_advisor = isinstance(self._advisor, _RealAdvisor)
+        snap_img = img.copy() if (is_real_advisor and isinstance(img, np.ndarray) and img.flags.writeable) else img
         pano_labels: Optional[tuple[str, str, str]] = None
         pano_yaws: Optional[tuple[float, float, float]] = None
         if sides is not None:
@@ -1646,15 +1658,15 @@ class SubgoalMonitor:
             pano_yaws = (lyaw, current_yaw, ryaw)
             if is_real_advisor:
                 vlm_img: Any = (
-                    lambda l_im=lt, c_im=img, r_im=rt, lbl=pano_labels: stitch_three_view(
+                    lambda l_im=lt, c_im=snap_img, r_im=rt, lbl=pano_labels: stitch_three_view(
                         l_im, c_im, r_im, lbl, enhance_fn=enhance_low_light,
                     )
                 )
             else:
-                vlm_img = stitch_three_view(lt, img, rt, pano_labels, enhance_fn=enhance_low_light)
+                vlm_img = stitch_three_view(lt, snap_img, rt, pano_labels, enhance_fn=enhance_low_light)
             self.vlm_three_view_requests += 1
         else:
-            vlm_img = (lambda im=img: enhance_low_light(im)) if is_real_advisor else enhance_low_light(img)
+            vlm_img = (lambda im=snap_img: enhance_low_light(im)) if is_real_advisor else enhance_low_light(snap_img)
         obj = snap.get('objective')
         obj_text = str(obj.get('text') or '') if isinstance(obj, Mapping) else ''
         if not obj_text:
@@ -1918,10 +1930,12 @@ class SubgoalMonitor:
                 if req_pano_yaws is not None:
                     target_yaw = map_three_view_target_yaw(target_x, req_pano_yaws, self._pending_req_hfov)
                     in_center_panel = (1.0 / 3.0) <= float(target_x) <= (2.0 / 3.0)
+                    center_tx = (float(target_x) - 1.0 / 3.0) * 3.0
                 else:
                     rel_deg = (target_x - 0.5) * self._pending_req_hfov
                     target_yaw = (self._pending_req_yaw + rel_deg) % 360.0
                     in_center_panel = True
+                    center_tx = float(target_x)
                 source = 'vlm'
                 same_as_failed = (
                     just_failed_yaw is not None and angle_diff_deg(target_yaw, just_failed_yaw) < 30.0
@@ -1934,7 +1948,8 @@ class SubgoalMonitor:
                     if isinstance(live_sig_chk, Mapping) else None
                 )
                 is_behind_exit = (
-                    goal_kind == 'walk_through_exit'
+                    in_center_panel
+                    and goal_kind == 'walk_through_exit'
                     and (self._pending_req_dist_m is None or self._pending_req_dist_m <= BEHIND_GUARD_DIST_M)
                     and (self._pending_req_side == 'behind' or live_side_chk == 'behind')
                 )
@@ -1964,7 +1979,7 @@ class SubgoalMonitor:
                     req_side = self._pending_req_side
                     req_d = self._pending_req_depth
                     opp_delta: Optional[float] = None
-                    if req_side == 'right' and target_x < 0.35:
+                    if req_side == 'right' and center_tx < 0.35:
                         # If the left structure is actually a close climbable ledge (not an open opposite doorway),
                         # upgrade to parkour_climb instead of turning away from the step-up.
                         if (
@@ -1983,7 +1998,7 @@ class SubgoalMonitor:
                             source = 'vlm_shifted'
                         else:
                             opp_delta = OPPOSITE_EXIT_TURN_DEG
-                    elif req_side == 'left' and target_x > 0.65:
+                    elif req_side == 'left' and center_tx > 0.65:
                         if (
                             req_d is not None
                             and req_d.right_open < 0.50
@@ -2439,6 +2454,7 @@ class ExecuteSubgoal:
             else (ALIGN_STOP_DEG if self._walking_aligned else ALIGN_START_DEG)
         )
         if abs(err_deg) > stop_thresh:
+            self._severe_lh_ms = 0.0
             self._release_move(ctx)
             step = smooth_turn_step_deg(
                 err_deg, self._look_state, now_ns=now_ns, dt_ms=max(25.0, dt_ms or 100.0),
@@ -2494,6 +2510,11 @@ class ExecuteSubgoal:
                 self._backstep_abort_after = False
                 if was_abort:
                     self._backstep_used = False
+                    # Retain confirmed _severe_lh_ms across a brief mid-backstep interruption (e.g. pause menu)
+                    # so returning directly beneath an overhang resumes escaping immediately; turning off-angle,
+                    # normal backstep completion, plan switch, and halt() all clear _severe_lh_ms to 0.0.
+                else:
+                    self._severe_lh_ms = 0.0
                 return RUNNING
 
         # Trigger one-shot backstep escape BEFORE emitting forward/jump when blocked under a ceiling beam,

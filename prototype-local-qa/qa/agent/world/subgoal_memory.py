@@ -1107,7 +1107,7 @@ class PanoramaViewBuffer:
         best_r = None
         stale: list[int] = []
         for sec, (yaw, t_ns, nid, thumb) in self._slots.items():
-            if now_ns - t_ns > self.max_age_ns or (node_id is not None and nid is not None and nid != node_id):
+            if now_ns - t_ns > self.max_age_ns or (node_id is not None and nid != node_id):
                 stale.append(sec)
                 continue
             rel = wrap_deg(yaw - current_yaw_deg)
@@ -1160,4 +1160,5 @@ class EgoCeilingRing:
         if not _is_finite(ceiling_close) or ceiling_close <= 0.0:
             return
         cur = self.remembered(world_yaw_deg, now_ns)
-        self._ring[self._sec(world_yaw_deg)] = (max(cur, float(ceiling_close)), now_ns)
+        if float(ceiling_close) >= cur:
+            self._ring[self._sec(world_yaw_deg)] = (float(ceiling_close), now_ns)

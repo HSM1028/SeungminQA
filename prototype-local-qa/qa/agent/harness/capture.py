@@ -207,8 +207,9 @@ class WgcBackend:
 
         @self._cap.event
         def on_closed():
-            with self._lock:
+            with self._cond:
                 self._closed = True
+                self._cond.notify_all()
 
         self._control = self._cap.start_free_threaded()
 
@@ -490,8 +491,10 @@ class CaptureThread:
             deadline = self._clock()
             while not self._stop.is_set():
                 grabbed_before = self._grabbed
+                errs_before = self._errors
                 self.step()
                 got_new = self._grabbed != grabbed_before
+                had_err = self._errors != errs_before
                 deadline += self._period_ns
                 now = self._clock()
                 if deadline - now > self._period_ns:   # 시계가 뒤로 갔거나 크게 어긋남
@@ -500,7 +503,7 @@ class CaptureThread:
                     deadline = now
                 wait = (deadline - now) / 1e9
                 if wait > 0:
-                    if not got_new and callable(wait_backend):
+                    if not got_new and not had_err and callable(wait_backend):
                         if wait_backend(min(wait, 0.05)):
                             deadline = self._clock()
                     else:

@@ -141,7 +141,7 @@ def run_combo(
             im = enhance_low_light(np.asarray(Image.open(items[wi]['path']).convert('RGB'), dtype=np.uint8))
             sys_p, txt, schema, _ = plan_visual_subgoal(
                 objective='Reach the objective.', dist_m=30, overhead_goal=False,
-                elevated_climb=False, objective_side='ahead', trap_reason='blocked',
+                elevated_climb=False, objective_side='center', trap_reason='blocked',
                 avoid_relative_deg=[], depth_sectors=None,
             )
             try:
@@ -156,7 +156,7 @@ def run_combo(
                 dist_m=28,
                 overhead_goal=bool(it['overhead_goal']),
                 elevated_climb=False,
-                objective_side='ahead',
+                objective_side='center',
                 trap_reason=str(it['trap_reason']),
                 avoid_relative_deg=[],
                 depth_sectors=None,

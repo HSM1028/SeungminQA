@@ -570,7 +570,7 @@ class ViewPost:
     """strips_from_disparity + grid_from_disparity를 텐서 위에서(GPU면 GPU에서) 한 번에 하는 후처리.
 
     (h, w) 2차원 텐서를 받아 (strips, grid)를 낸다. 두 CPU 함수와 같은 정의다(띠·칸 경계, 낮은 5 % 분위수, ref 중앙값 + _EPS,
-    NaN·inf는 0, float64 계산, grid는 _EPS 아래로 내린 ref로 나눠 0..GRID_MAX로 자르고 소수 셋째 자리까지 반올림, strips는 0..1).
+    NaN·inf는 0, float32 계산, grid는 _EPS 아래로 내린 ref로 나눠 0..GRID_MAX로 자르고 소수 셋째 자리까지 반올림, strips는 0..1).
     칸·띠·ref의 색인은 만들 때 한 번 정하고, 텐서를 처음 받은 장치에 한 번 올린다. CPU로 돌아오는 것은 strips + rows*cols개의 수뿐이다.
     torch는 호출할 때 가져온다.
     """
@@ -649,6 +649,7 @@ class DepthModel:
         self._static_out: Any = None
         self._posts: dict = {}
         self._pin_buf: Any = None
+        self._pin_event: Any = None
         self._torch: Any = None
         self._mean: Any = None
         self._std: Any = None
@@ -705,6 +706,8 @@ class DepthModel:
             img = np.ascontiguousarray(img, dtype=np.uint8)
         th, tw = input_size(img.shape[0], img.shape[1], self._short_side)
         with torch.inference_mode():
+            if self._pin_event is not None:
+                self._pin_event.synchronize()
             pin = self._pin_buf
             if pin is None or tuple(pin.shape) != tuple(img.shape):
                 pin = torch.empty(img.shape, dtype=torch.uint8, pin_memory=True)
@@ -713,7 +716,13 @@ class DepthModel:
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore', UserWarning)
                 pin.copy_(torch.from_numpy(img))
-            x = pin.to('cuda', non_blocking=True).permute(2, 0, 1).unsqueeze(0).float().div_(255.0)
+            x = pin.to('cuda', non_blocking=True)
+            ev = self._pin_event
+            if ev is None:
+                ev = torch.cuda.Event()
+                self._pin_event = ev
+            ev.record()
+            x = x.permute(2, 0, 1).unsqueeze(0).float().div_(255.0)
             x = torch.nn.functional.interpolate(x, size=(th, tw), mode='bicubic', align_corners=False, antialias=True)
             x = (x - self._mean) / self._std
             if self._fp16:
