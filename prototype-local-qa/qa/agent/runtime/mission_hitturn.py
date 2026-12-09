@@ -355,6 +355,16 @@ def _radar_target(ctx, spec: Optional[dict]) -> Optional[tuple[float, float]]:
     sigs = _signals(ctx)
     has_weak_cue = sigs.get('enemy_chevron') is True or sigs.get('enemy_cover') is True
     close_alert = _close_alert(sigs, spec['max_dist']) if _subgoal_mode(ctx) else None
+    if _subgoal_mode(ctx):
+        svcs_r = getattr(ctx, 'services', None)
+        tracker_r = svcs_r.get('threat_tracker') if isinstance(svcs_r, Mapping) else None
+        dec_r = tracker_r.last_decision if tracker_r is not None else None
+        if (dec_r is not None and not dec_r.occluded and dec_r.has_radar_dist
+                and dec_r.last_radar_ns is not None and 0.0 <= (ctx.now_ns - dec_r.last_radar_ns) / 1e6 <= 250.0
+                and _finite(dec_r.radar_dist_px)
+                and 0.0 <= float(dec_r.radar_dist_px) <= min(CLOSE_RADAR_DIST_PX, spec['max_dist'])
+                and abs(float(dec_r.rel_yaw_deg)) >= CLOSE_RADAR_MIN_DEG):
+            close_alert = (float(dec_r.rel_yaw_deg), float(dec_r.radar_dist_px))
     close_override = False
     if close_alert is not None and not _actively_engaging_live(ctx, sigs, CLOSE_RADAR_ACTIVE_MS):
         point_blank = close_alert[1] <= POINT_BLANK_RADAR_DIST_PX

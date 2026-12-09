@@ -206,7 +206,10 @@ def _enemy_marker(card: Any, shared: dict) -> Optional[Callable]:
 
 def _minimap_route(card: Any, shared: dict) -> Optional[Callable]:
     spec = _spec(card, 'minimap_route')
-    return None if spec is None else _combat_throttle(_mod('minimap_route').make_signals(spec, include_reach=True), 2)
+    if spec is None:
+        return None
+    fn = _mod('minimap_route').make_signals(spec, include_reach=True, include_alerts_all=True)
+    return _combat_throttle(fn, 2)
 
 
 def _quest_marker(card: Any, shared: dict) -> Optional[Callable]:

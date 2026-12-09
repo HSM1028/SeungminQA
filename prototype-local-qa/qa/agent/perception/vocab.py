@@ -66,6 +66,7 @@ SIGNALS: dict[str, Signal] = {
     'hit_direction_deg': _s('hostile_signal', '피격 방향(정면 0, 시계 방향 +), 없으면 None'),
     'threat_alert_bearing_deg': _s('hostile_signal', '미니맵 경계 표시 방위'),
     'threat_alert_dist': _s('hostile_signal', '미니맵 경계 표시 거리'),
+    'hostile_alerts': _s('hostile_signal', '미니맵 경계 표시 전체 (방위 도, 거리 px) 목록(최대 8개)', 'threat_alerts'),
     'threat_icon_bearing_deg': _s('hostile_signal', '미니맵 위협 아이콘 방위'),
     'threat_icon_dist': _s('hostile_signal', '미니맵 위협 아이콘 거리'),
     # objective: 목표 표시와 경로

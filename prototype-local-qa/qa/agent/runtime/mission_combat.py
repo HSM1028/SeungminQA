@@ -1101,7 +1101,19 @@ def _chevron_target(ctx) -> Optional[tuple[float, float]]:
     pyaw = float(yaw)
     if _is_subgoal_mode(ctx):
         recorded_cyan = _in_recorded_cyan_yaws(ctx, pyaw)
-        if (_cyan_now(ctx) and abs(pyaw) <= 10.0) or recorded_cyan:
+        center_cyan = _cyan_now(ctx) and abs(pyaw) <= 10.0
+        svcs = getattr(ctx, 'services', None)
+        tracker = svcs.get('threat_tracker') if isinstance(svcs, Mapping) else None
+        byaw = _current_body_yaw(ctx)
+        has_alts = isinstance(signals.get('enemy_chevron_alts'), (list, tuple)) and bool(signals.get('enemy_chevron_alts'))
+        if (tracker is not None and byaw is not None and signals.get('reticle_state') != 'red'
+                and (has_alts or recorded_cyan or center_cyan)):
+            picked = tracker.best_visual_chevron(byaw, ctx.now_ns, exclude_occluded=True)
+            if (picked is not None and not _yaw_recently_cyan(ctx, picked[0])
+                    and not (_cyan_now(ctx) and abs(picked[0]) <= 10.0)
+                    and (not (center_cyan or recorded_cyan) or abs(picked[0] - pyaw) >= 10.0)):
+                return picked
+        if center_cyan or recorded_cyan:
             alt = _alt_chevron_target(ctx, signals, pyaw)
             if alt is not None:
                 return alt

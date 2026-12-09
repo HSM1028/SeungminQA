@@ -695,6 +695,11 @@ class CombatRelocate:
             return False
         if self._key is not None and (self._key.lower() not in ('s', 'r') or _restricted_key_ok(ctx)):
             ctx.actuator.send(Intent('release', key=self._key, tag='relocate'))
+        svcs_rel = getattr(ctx, 'services', None)
+        chan_rel = svcs_rel.get('channel_controller') if isinstance(svcs_rel, Mapping) else None
+        if chan_rel is not None:
+            chan_rel.combat_move.release_all(ctx)
+            chan_rel.look.reset('combat_reloc')
         self._kind = 'advance'
         self._key = fwd
         self._ms = adv_ms
@@ -738,9 +743,34 @@ class CombatRelocate:
             return
         if self._kind == 'advance' and _depth_signals(ctx)[0] is True:
             return
-        target_yaw, va_fid, pivot_wy = _relocate_look_yaw(
-            ctx, self._kind, self._started_blocked, last_act, self._servo_va_fid, self._servo_cyan_yaws,
-        )
+        svcs = ctx.services
+        tracker = svcs.get('threat_tracker')
+        dec = tracker.last_decision if tracker is not None else None
+        sigs_lk = _signals(ctx)
+        target_yaw: Optional[float] = None
+        va_fid: Any = None
+        pivot_wy: Optional[float] = None
+        if dec is not None and not dec.occluded and sigs_lk.get('reticle_state') != 'red':
+            byaw = _current_body_yaw(ctx)
+            cand_yaw = float(dec.rel_yaw_deg)
+            live_cyan_hit = sigs_lk.get('reticle_state') == 'cyan' and abs(cand_yaw) <= 10.0
+            if not live_cyan_hit and not _servo_yaw_cyan_blocked(ctx, cand_yaw, byaw, self._servo_cyan_yaws):
+                if self._kind == 'advance':
+                    if dec.on_screen and dec.confirmed_visual and abs(cand_yaw) <= RELOCATE_ADVANCE_MAX_YAW_DEG:
+                        target_yaw = cand_yaw
+                elif dec.kind == 'hit':
+                    if not self._started_blocked:
+                        target_yaw = cand_yaw
+                elif dec.kind == 'radar':
+                    max_d = RELOCATE_BLOCKED_ALERT_DIST if self._started_blocked else RELOCATE_ALERT_LOOK_MAX_DIST
+                    if dec.has_radar_dist and _finite(dec.radar_dist_px) and 0.0 <= float(dec.radar_dist_px) <= max_d:
+                        target_yaw = cand_yaw
+                else:
+                    target_yaw = cand_yaw
+        if target_yaw is None and (dec is None or not dec.occluded):
+            target_yaw, va_fid, pivot_wy = _relocate_look_yaw(
+                ctx, self._kind, self._started_blocked, last_act, self._servo_va_fid, self._servo_cyan_yaws,
+            )
         if target_yaw is None:
             return
         target_yaw = ((target_yaw + 180.0) % 360.0) - 180.0
@@ -749,11 +779,20 @@ class CombatRelocate:
         if self._kind == 'advance' and abs(target_yaw) > RELOCATE_ADVANCE_MAX_YAW_DEG:
             return
         max_step = RELOCATE_ADVANCE_MAX_STEP_DEG if self._kind == 'advance' else RELOCATE_LOOK_MAX_STEP_DEG
-        step_deg = max(-max_step, min(max_step, target_yaw * RELOCATE_LOOK_GAIN))
-        if not turn_allowed(ctx, step_deg):
-            return
-        units = look_units(ctx.services.get('card'), step_deg)
-        if units != 0 and _send_look(ctx, units):
+        chan = svcs.get('channel_controller')
+        if chan is not None:
+            sent_ok = chan.look.send_track(
+                ctx, 'combat_reloc', target_yaw,
+                max_vel_deg=max_step, max_accel_deg=18.0,
+                gain=RELOCATE_LOOK_GAIN, deadband_deg=RELOCATE_LOOK_DEADZONE_DEG,
+            )
+        else:
+            step_deg = max(-max_step, min(max_step, target_yaw * RELOCATE_LOOK_GAIN))
+            if not turn_allowed(ctx, step_deg):
+                return
+            units = look_units(svcs.get('card'), step_deg)
+            sent_ok = units != 0 and bool(_send_look(ctx, units))
+        if sent_ok:
             self._servo_look_ns = ctx.now_ns
             self._servo_look_fid = fid
             if va_fid is not None:
@@ -762,6 +801,41 @@ class CombatRelocate:
                 kept = [cy for cy in self._servo_cyan_yaws if _rb_diff_deg(pivot_wy, cy) >= CYAN_ALT_MIN_SEP_DEG * 0.6]
                 kept.append(pivot_wy)
                 self._servo_cyan_yaws = kept[-3:]
+
+    def _tick_aux_move(self, ctx, lease: int) -> None:
+        """Apply collision-aware orthogonal axis hold via MoveChannel (never shares a key with ``self._key``)."""
+        if (not _subgoal_mode(ctx) or self._wall_escape or self._kind not in ('strafe', 'advance')
+                or (self._orig_kind == 'strafe' and self._in_chained_advance)):
+            return
+        svcs = ctx.services
+        costmap = svcs.get('local_costmap')
+        chan = svcs.get('channel_controller')
+        byaw = _current_body_yaw(ctx)
+        if costmap is None or chan is None or byaw is None:
+            return
+        tracker = svcs.get('threat_tracker')
+        dec = tracker.last_decision if tracker is not None else None
+        tgt_yaw = float(dec.rel_yaw_deg) if dec is not None else 0.0
+        tgt_dist = dec.dist_px if dec is not None else None
+        flanks = dec.flank_bearings_deg if dec is not None else ()
+        right_k = _key(ctx, 'right')
+        s_sign = 1 if (self._key == right_k or self._open_hint_side == 'right') else -1
+        blk_now = ctx.bb.get('blocked') is True
+        if self._kind == 'strafe':
+            allow_back = _restricted_key_ok(ctx)
+            fwd_v, _ = costmap.best_combat_move_vec(
+                tgt_yaw, byaw, preferred_strafe_sign=s_sign,
+                want_advance=False, target_dist_px=tgt_dist, flank_bearings_deg=flanks,
+                lock_side=float(s_sign), allow_back=allow_back,
+            )
+            chan.combat_move.apply_fwd(ctx, fwd_v, lease_ms=lease, force_change=blk_now, allow_back=allow_back)
+        else:
+            _, side_v = costmap.best_combat_move_vec(
+                tgt_yaw, byaw, preferred_strafe_sign=s_sign,
+                want_advance=True, target_dist_px=tgt_dist, flank_bearings_deg=flanks,
+                lock_fwd=1.0,
+            )
+            chan.combat_move.apply_side(ctx, side_v, lease_ms=lease, force_change=blk_now)
 
     def tick(self, ctx) -> Status:
         if not self._active:
@@ -820,6 +894,7 @@ class CombatRelocate:
         lease = max(1, min(LEASE_MS, int(self._ms - elapsed)))
         if not ctx.actuator.send(Intent('hold', key=self._key, ms=lease, tag='relocate')):
             return self._finish(ctx, 'refused', FAILURE)
+        self._tick_aux_move(ctx, lease)
         self._tick_look_servo(ctx)
         return RUNNING
 
@@ -832,6 +907,11 @@ class CombatRelocate:
         self._result = status
         if self._key is not None and (self._key.lower() not in ('s', 'r') or _restricted_key_ok(ctx)):
             ctx.actuator.send(Intent('release', key=self._key, tag='relocate'))
+        svcs_rel = getattr(ctx, 'services', None)
+        chan_rel = svcs_rel.get('channel_controller') if isinstance(svcs_rel, Mapping) else None
+        if chan_rel is not None:
+            chan_rel.combat_move.release_all(ctx)
+            chan_rel.look.reset('combat_reloc')
         state = _state(ctx, self._episode)
         state['running'] = False
         state['wall_escape'] = False

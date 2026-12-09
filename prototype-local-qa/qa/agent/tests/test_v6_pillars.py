@@ -1,0 +1,412 @@
+"""Unit tests for v6 3-pillar layer: LocalCostmap2D, MultiThreatTracker, and ChannelController."""
+from __future__ import annotations
+
+import unittest
+from types import SimpleNamespace
+
+from agent.contracts import Belief, Blackboard, Observation, Status
+from agent.control.channel_controller import ChannelController, MoveChannel
+from agent.runtime.mission_combat import _chevron_target, _record_cyan_world_yaw
+from agent.runtime.mission_hitturn import radar_turn_ready
+from agent.runtime.mission_relocate import CombatRelocate
+from agent.runtime.route_leaves import FollowMinimapRoute
+from agent.tests.test_mission_combat import FakeCard
+from agent.tests.test_mission_relocate import LCard
+from agent.world.local_costmap import LocalCostmap2D
+from agent.world.threat_tracker import MultiThreatTracker
+
+
+class _Act:
+    def __init__(self, dx: int = 0) -> None:
+        self.sent: list = []
+        self.look_dx_total: int = dx
+        self.last_look_ns = None
+
+    def send(self, intent) -> bool:
+        self.sent.append(intent)
+        if intent.kind == 'move':
+            self.look_dx_total += int(intent.dx or 0)
+        return True
+
+
+def _obs(fid: int, t_ns: int, state: str = 'play', **signals) -> Observation:
+    return Observation(frame_id=fid, t_ns=t_ns, state=state, confidence=1.0, signals=dict(signals))
+
+
+def _ctx(card, bb, act, now_ns: int, *, state_class: str = 'gameplay', **extra_svcs):
+    svcs = {'card': card, 'subgoal_monitor': object(), **extra_svcs}
+    bb.set('belief', Belief('play' if state_class == 'gameplay' else 'menu', state_class, 0, 1, 1.0))
+    bb.set('frame_age_ms', 0)
+    return SimpleNamespace(
+        card=card, services=svcs, bb=bb, snap=bb.snapshot(), actuator=act,
+        now_ns=now_ns, emit=lambda src, kind, data: None,
+    )
+
+
+class LocalCostmap2DTest(unittest.TestCase):
+    def test_plans_right_around_left_wall_and_rolls_on_motion(self):
+        cm = LocalCostmap2D()
+        t0 = 1_000_000_000
+        # Left 9 columns very close (g=1.2 -> ~1.67 m), right 7 columns open (g=0.1).
+        row = [1.2] * 9 + [0.1] * 7
+        grid = [list(row) for _ in range(9)]
+        snap = {'view': {'t_ns': t0, 'grid': grid, 'hfov_deg': 80.0}, 'depth_yaw_deg': 0.0, 'obs': _obs(1, t0)}
+        cm.update(snap, t0, 0.0, in_gameplay=True)
+        plan = cm.plan_steering(0.0, 0.0)
+        self.assertIsNotNone(plan)
+        self.assertGreater(plan.steer_bearing_deg, 10.0)
+        self.assertIn(plan.source, ('astar_dwa', 'dwa'))
+        # Open view clears smoothly to source='clear'.
+        cm2 = LocalCostmap2D()
+        open_grid = [[0.1] * 16 for _ in range(9)]
+        cm2.update({'view': {'t_ns': t0, 'grid': open_grid, 'hfov_deg': 80.0}, 'depth_yaw_deg': 0.0}, t0, 0.0)
+        plan_open = cm2.plan_steering(0.0, 0.0)
+        self.assertEqual(plan_open.source, 'clear')
+        self.assertEqual(plan_open.strafe_bias, 0.0)
+        # Verify ego-frame motion roll shifts occupied cells backward along +z travel.
+        import numpy as np
+        ys_before, xs_before = np.where(cm._log >= 0.70)
+        mean_z_before = float(np.mean(ys_before))
+        cm.update({'obs': _obs(2, t0 + 400_000_000, self_motion=0.05)}, t0 + 400_000_000, 0.0, move_fwd=1.0, in_gameplay=True)
+        ys_after, _ = np.where(cm._log >= 0.50)
+        self.assertGreater(len(ys_after), 0)
+        self.assertLess(float(np.mean(ys_after)), mean_z_before)
+        # Non-gameplay resets grid cleanly and disables plan_steering until next depth grid.
+        occ_before = cm.stats()['occ_cells']
+        self.assertGreater(occ_before, 0)
+        cm.update(snap, t0 + 500_000_000, 0.0, in_gameplay=False)
+        self.assertEqual(cm.stats()['occ_cells'], 0)
+        self.assertIsNone(cm.plan_steering(0.0, 0.0))
+
+    def test_thin_single_column_obstacle_survives_adjacent_open_rays(self):
+        cm = LocalCostmap2D()
+        t0 = 1_500_000_000
+        row = [0.1] * 8 + [1.4] + [0.1] * 7
+        cm.update({'view': {'t_ns': t0, 'grid': [row] * 9, 'hfov_deg': 80.0}, 'depth_yaw_deg': 0.0}, t0, 0.0)
+        self.assertGreater(cm.stats()['occ_cells'], 0)
+
+    def test_combat_move_vec_avoids_blocked_side(self):
+        cm = LocalCostmap2D()
+        t0 = 2_000_000_000
+        # Obstacle immediately on the right.
+        row = [0.1] * 8 + [1.6] * 8
+        grid = [list(row) for _ in range(9)]
+        cm.update({'view': {'t_ns': t0, 'grid': grid, 'hfov_deg': 80.0}, 'depth_yaw_deg': 0.0}, t0, 0.0)
+        fwd, side = cm.best_combat_move_vec(0.0, 0.0, preferred_strafe_sign=1, want_advance=True)
+        self.assertGreater(fwd, 0.0)
+        self.assertLessEqual(side, 0.0)
+        # Locked forward axis only returns achievable vectors with fwd=1.0 and avoids blocked right.
+        lf_fwd, lf_side = cm.best_combat_move_vec(0.0, 0.0, preferred_strafe_sign=1, want_advance=True, lock_fwd=1.0)
+        self.assertEqual(lf_fwd, 1.0)
+        self.assertLessEqual(lf_side, 0.0)
+        # Locked strafe axis respects allow_back=False even at point-blank distance.
+        ls_fwd, ls_side = cm.best_combat_move_vec(0.0, 0.0, preferred_strafe_sign=1, target_dist_px=8.0, lock_side=1.0, allow_back=False)
+        self.assertEqual(ls_side, 1.0)
+        self.assertGreaterEqual(ls_fwd, 0.0)
+
+    def test_depth_yaw_deg_projects_into_world_frame(self):
+        cm = LocalCostmap2D()
+        t0 = 3_000_000_000
+        row = [1.5] * 16
+        grid = [list(row) for _ in range(9)]
+        cm.update({'view': {'t_ns': t0, 'grid': grid, 'hfov_deg': 80.0}, 'depth_yaw_deg': 90.0}, t0, 0.0)
+        self.assertLess(cm.ray_clearance(90.0, 2.5), cm.ray_clearance(0.0, 2.5))
+
+
+class MultiThreatTrackerTest(unittest.TestCase):
+    def test_prefers_closer_flank_chevron_over_far_center_and_applies_hysteresis(self):
+        tr = MultiThreatTracker()
+        t0 = 5_000_000_000
+        # Matches T1_12860 geometry: center -3 deg is 49.8 px far, left -28 deg is 27.5 px close.
+        sigs = dict(
+            combat=True,
+            enemy_chevron=True, enemy_chevron_yaw=-3.0, enemy_chevron_pitch=0.0,
+            enemy_chevron_alts=((-28.0, 0.0), (19.5, -1.5)),
+            threat_alerts=((-34.0, 27.5), (28.0, 38.4), (-2.1, 49.8)),
+        )
+        tr.update({'combat_since_ns': t0 - 1_000_000_000, 'obs': _obs(1, t0, **sigs)}, t0, 0.0)
+        dec = tr.update({'combat_since_ns': t0 - 1_000_000_000, 'obs': _obs(2, t0 + 33_000_000, **sigs)}, t0 + 33_000_000, 0.0)
+        self.assertIsNotNone(dec)
+        self.assertEqual(dec.threat_count, 3)
+        self.assertLess(dec.rel_yaw_deg, -20.0)
+        picked = tr.best_visual_chevron(0.0, t0 + 33_000_000)
+        self.assertIsNotNone(picked)
+        self.assertLess(picked[0], -20.0)
+
+        # Marking left track occluded cleanly transfers focus to right exposed track (+19.5 deg).
+        snap_occ = {
+            'combat_since_ns': t0 - 1_000_000_000,
+            'combat_cyan_world_yaw': [{'t_ns': t0 + 40_000_000, 'yaw': -28.0}, {'t_ns': t0 + 40_000_000, 'yaw': -3.0}],
+            'obs': _obs(3, t0 + 66_000_000, **sigs),
+        }
+        dec2 = tr.update(snap_occ, t0 + 66_000_000, 0.0)
+        self.assertGreater(dec2.rel_yaw_deg, 12.0)
+
+    def test_hit_arc_boosts_attacking_flanker_and_resets_out_of_combat(self):
+        tr = MultiThreatTracker()
+        t0 = 6_000_000_000
+        sigs = dict(combat=True, threat_alerts=((100.0, 22.0), (-100.0, 20.0)), hit_direction_deg=105.0)
+        dec = tr.update({'combat_since_ns': t0, 'obs': _obs(1, t0, **sigs)}, t0, 0.0)
+        self.assertIsNotNone(dec)
+        self.assertGreater(dec.rel_yaw_deg, 80.0)
+        self.assertIsNone(tr.update({'obs': _obs(2, t0 + 50_000_000, combat=False)}, t0 + 50_000_000, 0.0))
+        self.assertEqual(tr.stats()['tracks'], 0)
+
+    def test_mission_combat_and_hitturn_consume_tracker(self):
+        card = FakeCard(
+            hit_turn={'min_deg': 60, 'streak': 2, 'gap_ms': 2000, 'hold_ms': 1200, 'gain': 0.5, 'behind_gain': 1.0, 'target_ms': 1000},
+            reflex={'radar_turn': True, 'radar_min_deg': 45, 'radar_max_dist': 40, 'radar_gap_ms': 2200, 'radar_gain': 0.85, 'radar_target_ms': 1100},
+        )
+        bb = Blackboard()
+        act = _Act(0)
+        tr = MultiThreatTracker()
+        t0 = 8_000_000_000
+        bb.set('combat_since_ns', t0 - 2_000_000_000)
+        sigs = dict(
+            combat=True, hp=170, enemy_seen=False, enemy_chevron=True,
+            enemy_chevron_yaw=-2.0, enemy_chevron_pitch=0.0,
+            enemy_chevron_alts=((-26.0, -1.0),),
+            threat_alerts=((-26.0, 19.0), (-2.0, 52.0)),
+            reticle_state='unknown',
+        )
+        bb.set('obs', _obs(1, t0, **sigs))
+        tr.update(bb.snapshot(), t0, 0.0)
+        bb.set('obs', _obs(2, t0 + 33_000_000, **sigs))
+        tr.update(bb.snapshot(), t0 + 33_000_000, 0.0)
+        tgt = _chevron_target(_ctx(card, bb, act, t0 + 33_000_000, threat_tracker=tr))
+        self.assertIsNotNone(tgt)
+        self.assertLess(tgt[0], -20.0)
+
+        # Off-axis close unoccluded tracked threat enables radar_turn.
+        bb2 = Blackboard()
+        tr2 = MultiThreatTracker()
+        bb2.set('combat_since_ns', t0 - 2_000_000_000)
+        bb2.set('obs', _obs(1, t0, combat=True, hp=170, threat_alerts=((-95.0, 18.0),), reticle_state='unknown'))
+        tr2.update(bb2.snapshot(), t0, 0.0)
+        self.assertTrue(radar_turn_ready(_ctx(card, bb2, _Act(0), t0, threat_tracker=tr2)))
+
+    def test_tracker_dedup_chevron_streak_radar_freshness_and_episode_cyan(self):
+        tr = MultiThreatTracker()
+        t0 = 9_000_000_000
+        # Same-tick twin radar pips keep closer distance (T2_18039 pattern).
+        dec_twin = tr.update({
+            'combat_since_ns': t0,
+            'obs': _obs(1, t0, combat=True, threat_alerts=((-28.6, 27.8), (-32.7, 42.7))),
+        }, t0, 0.0)
+        self.assertIsNotNone(dec_twin)
+        self.assertAlmostEqual(dec_twin.radar_dist_px, 27.8, places=2)
+        self.assertAlmostEqual(dec_twin.dist_px, 27.8, places=2)
+        # Radar pip at 15.5 deg still merges into the track within RADAR_ASSOC_DEG=16.0.
+        dec_merge = tr.update({
+            'combat_since_ns': t0,
+            'obs': _obs(2, t0 + 33_000_000, combat=True, threat_alerts=((-13.1, 25.0),)),
+        }, t0 + 33_000_000, 0.0)
+        self.assertEqual(dec_merge.threat_count, 1)
+
+        # Cached visual_aim & targets payloads with same (t_ns, frame_id) are ingested only once.
+        tr_d = MultiThreatTracker()
+        va = {'t_ns': t0, 'frame_id': 7, 'prob': 0.9, 'yaw_deg': 12.0, 'pitch_deg': 0.0}
+        ext = {'t_ns': t0, 'frame_id': 7, 'items': [{'yaw_deg': -18.0, 'pitch_deg': 0.0}]}
+        tr_d.update({'combat_since_ns': t0, 'visual_aim': va, 'targets': ext, 'obs': _obs(1, t0, combat=True)}, t0, 0.0)
+        dec_d = tr_d.update({'combat_since_ns': t0, 'visual_aim': va, 'targets': ext, 'obs': _obs(2, t0 + 33_000_000, combat=True)}, t0 + 33_000_000, 0.0)
+        self.assertIsNone(dec_d)  # neither single-shot async cue auto-confirmed to hits>=2
+
+        # Cross-cue visual_aim + single-frame chevron or large pitch jump cannot confirm best_visual_chevron.
+        tr_d.update({'combat_since_ns': t0, 'obs': _obs(3, t0 + 66_000_000, combat=True, enemy_chevron=True, enemy_chevron_yaw=12.0, enemy_chevron_pitch=0.0)}, t0 + 66_000_000, 0.0)
+        self.assertIsNone(tr_d.best_visual_chevron(0.0, t0 + 66_000_000))
+        tr_d.update({'combat_since_ns': t0, 'obs': _obs(4, t0 + 99_000_000, combat=True, enemy_chevron=True, enemy_chevron_yaw=12.0, enemy_chevron_pitch=10.5)}, t0 + 99_000_000, 0.0)
+        self.assertIsNone(tr_d.best_visual_chevron(0.0, t0 + 99_000_000))
+
+        # Prior-episode cyan world yaw (t_ns < combat_since_ns) does not occlude a new episode track.
+        tr_ep = MultiThreatTracker()
+        dec_ep = tr_ep.update({
+            'combat_since_ns': t0,
+            'combat_cyan_world_yaw': [{'t_ns': t0 - 100_000_000, 'yaw': 20.0}],
+            'obs': _obs(1, t0 + 30_000_000, combat=True, threat_alerts=((20.0, 22.0),)),
+        }, t0 + 30_000_000, 0.0)
+        self.assertFalse(dec_ep.occluded)
+
+        # Depth-only distance (no minimap radar pip) and stale radar pip (>250 ms) do not fire radar_turn_ready.
+        card = FakeCard(
+            reflex={'radar_turn': True, 'radar_min_deg': 45, 'radar_max_dist': 40, 'radar_gap_ms': 2200, 'radar_gain': 0.85, 'radar_target_ms': 1100},
+        )
+        bb_grid = Blackboard()
+        tr_grid = MultiThreatTracker()
+        bb_grid.set('combat_since_ns', t0 - 1_000_000_000)
+        bb_grid.set('view', {'t_ns': t0, 'grid': [[1.5] * 16 for _ in range(9)], 'hfov_deg': 120.0})
+        bb_grid.set('obs', _obs(1, t0, combat=True, hp=170, enemy_seen=True, enemy_yaw=55.0, enemy_pitch=0.0, reticle_state='unknown'))
+        dec_g = tr_grid.update(bb_grid.snapshot(), t0, 0.0)
+        self.assertFalse(dec_g.has_radar_dist)
+        bb_grid.set('obs', _obs(2, t0 + 33_000_000, combat=True, hp=170, enemy_chevron=True, enemy_chevron_yaw=0.0, enemy_chevron_pitch=0.0, reticle_state='unknown'))
+        self.assertFalse(radar_turn_ready(_ctx(card, bb_grid, _Act(0), t0 + 33_000_000, threat_tracker=tr_grid)))
+
+        bb_stale = Blackboard()
+        tr_stale = MultiThreatTracker()
+        bb_stale.set('combat_since_ns', t0 - 1_000_000_000)
+        bb_stale.set('obs', _obs(1, t0, combat=True, hp=170, threat_alerts=((-95.0, 16.0),), reticle_state='unknown'))
+        tr_stale.update(bb_stale.snapshot(), t0, 0.0)
+        bb_stale.set('obs', _obs(2, t0 + 400_000_000, combat=True, hp=170, reticle_state='unknown'))
+        tr_stale.update(bb_stale.snapshot(), t0 + 400_000_000, 0.0)
+        self.assertFalse(radar_turn_ready(_ctx(card, bb_stale, _Act(0), t0 + 400_000_000, threat_tracker=tr_stale)))
+
+        # Live center_cyan prevents _chevron_target from returning the occluded primary chevron via tracker.
+        bb_cy = Blackboard()
+        tr_cy = MultiThreatTracker()
+        bb_cy.set('combat_since_ns', t0 - 1_000_000_000)
+        sigs_cy = dict(combat=True, hp=170, enemy_chevron=True, enemy_chevron_yaw=1.0, enemy_chevron_pitch=0.0, reticle_state='cyan')
+        bb_cy.set('obs', _obs(1, t0, **sigs_cy))
+        tr_cy.update(bb_cy.snapshot(), t0, 0.0)
+        bb_cy.set('obs', _obs(2, t0 + 33_000_000, **sigs_cy))
+        tr_cy.update(bb_cy.snapshot(), t0 + 33_000_000, 0.0)
+        self.assertIsNone(_chevron_target(_ctx(card, bb_cy, _Act(0), t0 + 33_000_000, threat_tracker=tr_cy)))
+
+
+class ChannelControllerTest(unittest.TestCase):
+    def test_move_channel_dwell_and_restricted_key_guard(self):
+        card = LCard()
+        card._controls['back'] = {'key': 's'}
+        bb = Blackboard()
+        act = _Act(0)
+        mc = MoveChannel(min_dwell_ms=180.0)
+        t0 = 10_000_000_000
+        bb.set('obs', _obs(1, t0))
+        mc.apply_side(_ctx(card, bb, act, t0), 0.8)
+        self.assertEqual(mc.held_keys(), ('d',))
+        # Flip within 180 ms dwell stays on 'd'.
+        mc.apply_side(_ctx(card, bb, act, t0 + 80_000_000), -0.8)
+        self.assertEqual(mc.held_keys(), ('d',))
+        # Flip after dwell switches cleanly to 'a'.
+        mc.apply_side(_ctx(card, bb, act, t0 + 200_000_000), -0.8)
+        self.assertEqual(mc.held_keys(), ('a',))
+        # Restricted 's' key blocked outside gameplay.
+        mc.release_all(_ctx(card, bb, act, t0 + 210_000_000))
+        bb.set('obs', _obs(2, t0 + 220_000_000, state='menu'))
+        mc.apply_fwd(_ctx(card, bb, act, t0 + 220_000_000, state_class='menu'), -0.9)
+        self.assertEqual(mc.held_keys(), ())
+        # Stale snap belief (non-gameplay) blocks restricted 's' even when live bb.belief is gameplay.
+        bb.set('obs', _obs(3, t0 + 240_000_000, state='play'))
+        ctx_stale = _ctx(card, bb, act, t0 + 240_000_000, state_class='menu')
+        bb.set('belief', Belief('play', 'gameplay', 0, 1, 1.0))
+        mc.apply_fwd(ctx_stale, -0.9)
+        self.assertEqual(mc.held_keys(), ())
+        # allow_back=False releases held 's' immediately without waiting for dwell, and rejects bool/None.
+        mc.apply_fwd(_ctx(card, bb, act, t0 + 260_000_000), -0.9, allow_back=True)
+        self.assertEqual(mc.held_keys(), ('s',))
+        mc.apply_fwd(_ctx(card, bb, act, t0 + 290_000_000), -0.9, allow_back=False)
+        self.assertEqual(mc.held_keys(), ())
+        self.assertTrue(mc.apply_fwd(_ctx(card, bb, act, t0 + 300_000_000), None, allow_back=False))
+        self.assertTrue(mc.apply_fwd(_ctx(card, bb, act, t0 + 310_000_000), True, allow_back=False))
+        self.assertEqual(mc.held_keys(), ())
+
+        # Failed renewal of a held key sends release before dropping it from tracking.
+        class _FailRenew(_Act):
+            def __init__(self):
+                super().__init__(0)
+                self.holds = 0
+            def send(self, intent) -> bool:
+                self.sent.append(intent)
+                if intent.kind == 'hold':
+                    self.holds += 1
+                    return self.holds == 1
+                return True
+
+        fr = _FailRenew()
+        mc2 = MoveChannel(min_dwell_ms=180.0)
+        self.assertTrue(mc2.apply_side(_ctx(card, bb, fr, t0 + 320_000_000), 0.8))
+        self.assertFalse(mc2.apply_side(_ctx(card, bb, fr, t0 + 350_000_000), 0.8))
+        self.assertEqual(fr.sent[-1].kind, 'release')
+        self.assertEqual(mc2.held_keys(), ())
+
+    def test_relocate_look_servo_enforces_distance_blocked_hit_and_cyan_guards(self):
+        lcard = LCard()
+        t0 = 12_000_000_000
+        # Far radar alert (>36 px) suppressed during strafe.
+        tr_far = MultiThreatTracker()
+        bb = Blackboard()
+        bb.set('combat_since_ns', t0 - 2_000_000_000)
+        bb.set('obs', _obs(1, t0, combat=True, hp=180, threat_alerts=((60.0, 52.0),), reticle_state='unknown'))
+        tr_far.update(bb.snapshot(), t0, 0.0)
+        act = _Act(0)
+        leaf = CombatRelocate()
+        leaf._active, leaf._kind, leaf._orig_kind, leaf._started_blocked = True, 'strafe', 'strafe', False
+        leaf._wall_escape = False
+        leaf._in_chained_advance = False
+        leaf._servo_look_ns = None
+        leaf._servo_look_fid = None
+        leaf._servo_va_fid = None
+        leaf._servo_cyan_yaws = []
+        leaf._tick_look_servo(_ctx(lcard, bb, act, t0, threat_tracker=tr_far, channel_controller=ChannelController()))
+        self.assertEqual([i for i in act.sent if i.kind == 'move'], [])
+        # Hit track suppressed when started_blocked=True.
+        tr_hit = MultiThreatTracker()
+        bb.set('obs', _obs(2, t0 + 300_000_000, combat=True, hp=180, hit_direction_deg=80.0, reticle_state='unknown'))
+        tr_hit.update(bb.snapshot(), t0 + 300_000_000, 0.0)
+        leaf._started_blocked = True
+        leaf._tick_look_servo(_ctx(lcard, bb, act, t0 + 300_000_000, threat_tracker=tr_hit, channel_controller=ChannelController()))
+        self.assertEqual([i for i in act.sent if i.kind == 'move'], [])
+        # Local cyan-blocked yaw suppressed (and unblocked close alert DOES emit a look move).
+        tr_cy = MultiThreatTracker()
+        bb.set('obs', _obs(3, t0 + 600_000_000, combat=True, hp=180, threat_alerts=((30.0, 18.0),), reticle_state='unknown'))
+        tr_cy.update(bb.snapshot(), t0 + 600_000_000, 0.0)
+        leaf._started_blocked = False
+        leaf._servo_cyan_yaws = [30.0]
+        leaf._tick_look_servo(_ctx(lcard, bb, act, t0 + 600_000_000, threat_tracker=tr_cy, channel_controller=ChannelController()))
+        self.assertEqual([i for i in act.sent if i.kind == 'move'], [])
+        leaf._servo_cyan_yaws = []
+        leaf._tick_look_servo(_ctx(lcard, bb, act, t0 + 600_000_000, threat_tracker=tr_cy, channel_controller=ChannelController()))
+        self.assertEqual(len([i for i in act.sent if i.kind == 'move']), 1)
+
+    def test_look_channel_resets_velocity_on_external_aim_and_relocate_releases_aux(self):
+        chan = ChannelController()
+        act = _Act(0)
+        t0 = 11_000_000_000
+        s1 = chan.look.step_deg('nav', 30.0, t0, act)
+        act.look_dx_total += int(round(s1 * 10))
+        chan.look.note_sent(act)
+        self.assertGreater(abs(chan.look._states['nav'].vel_deg), 0.0)
+        # External fine aim updates look_dx_total -> LookChannel resets velocity automatically.
+        act.look_dx_total += 55
+        chan.look.step_deg('nav', 0.0, t0 + 50_000_000, act)
+        self.assertEqual(chan.look._states['nav'].vel_deg, 0.0)
+
+        # FollowMinimapRoute releases nav_move on halt.
+        class RCard:
+            def minimap_route(self): return {'turn_deadzone_deg': 4.0}
+            def state_class(self, s): return 'gameplay' if s == 'play' else s
+            def control(self, n):
+                return {'forward': {'key': 'w'}, 'sprint': {'key': 'shift'}, 'left': {'key': 'a'},
+                        'right': {'key': 'd'}, 'look': {'units_per_degree': 10.0}}.get(n)
+            def camera(self): return {'hfov_deg': 80.0}
+
+        cm = LocalCostmap2D()
+        row = [1.4] * 9 + [0.1] * 7
+        cm.update({'view': {'t_ns': t0, 'grid': [row] * 9, 'hfov_deg': 80.0}, 'depth_yaw_deg': 0.0}, t0, 0.0)
+        bb = Blackboard()
+        bb.set('obs', _obs(1, t0, combat=False, route_visible=True, route_bearing=0.0))
+        rleaf = FollowMinimapRoute(ms=5000)
+        ctx = _ctx(RCard(), bb, _Act(0), t0, local_costmap=cm, channel_controller=chan)
+        rleaf.start(ctx)
+        rleaf.tick(ctx)
+        rleaf.halt(ctx)
+        self.assertEqual(chan.nav_move.held_keys(), ())
+
+        # CombatRelocate releases combat_move on halt.
+        lcard = LCard()
+        lcard._mission['retreat'] = {
+            'run_ms': 3500, 'settle_ms': 1000, 'max_retreats': 3, 'hold_max_ms': 45000,
+            'relocate': {'stall_ms': 1500, 'strafe_ms': 1200, 'advance_ms': 1200},
+        }
+        bbc = Blackboard()
+        bbc.set('combat_since_ns', t0 - 4_000_000_000)
+        bbc.set('obs', _obs(1, t0, combat=True, hp=180, reticle_state='unknown'))
+        c_act = _Act(0)
+        cleaf = CombatRelocate()
+        cctx = _ctx(lcard, bbc, c_act, t0, local_costmap=cm, threat_tracker=MultiThreatTracker(), channel_controller=chan)
+        cleaf.start(cctx)
+        cleaf.tick(cctx)
+        cleaf.halt(cctx)
+        self.assertEqual(chan.combat_move.held_keys(), ())
+
+
+if __name__ == '__main__':
+    unittest.main()

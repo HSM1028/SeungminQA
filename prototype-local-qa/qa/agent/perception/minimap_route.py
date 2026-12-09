@@ -449,19 +449,17 @@ def threat_icons(rgb: np.ndarray, roi: Sequence[float], arrow: Optional[tuple[fl
     return float(np.degrees(np.arctan2(best[1], -best[2]))), best[0]
 
 
-def threat_alerts(rgb: np.ndarray, roi: Sequence[float], arrow: Optional[tuple[float, float]], *,
-                  hsv_ranges: Sequence[Sequence[Sequence[int]]], area_px: Sequence[int], max_side_px: int,
-                  min_dist_px: float, top_band: float, bottom_band: float) -> Optional[tuple[float, float]]:
-    """미니맵에서 가장 가까운 경보(빨간 표시)의 (방향 도, 거리 ROI 픽셀). 없으면 None. threat_icons와 같은 꼴이다.
-    마스크는 hsv_ranges([[lo, hi], ...]. 빨강은 H가 0과 180 양쪽 끝에 걸쳐 두 범위)의 합집합이고 top_band·bottom_band 행을 뺀다.
-    넓이가 area_px 안이고 가로·세로 중 긴 쪽이 max_side_px 이하인 연결 성분만 본다(전투 중 미니맵 테두리의 빨간 띠는 5x115 px쯤이라 긴 쪽 상한이 거른다).
-    중심이 화살표에서 min_dist_px 이상 떨어진 것 중 가장 가까운 것을 낸다. 방향은 threat_icons와 같다."""
-    if arrow is None:
-        return None
+def threat_alerts_all(rgb: np.ndarray, roi: Sequence[float], arrow: Optional[tuple[float, float]], *,
+                      hsv_ranges: Sequence[Sequence[Sequence[int]]], area_px: Sequence[int], max_side_px: int,
+                      min_dist_px: float, top_band: float, bottom_band: float,
+                      limit: int = 8) -> list[tuple[float, float]]:
+    """미니맵의 모든 경보(빨간 표시)를 가까운 순으로 최대 ``limit``개의 ``(방향 도, 거리 ROI 픽셀)`` 목록으로 반환."""
+    if arrow is None or limit <= 0:
+        return []
     h, w = rgb.shape[:2]
     x0, y0, x1, y1 = int(roi[0] * w), int(roi[1] * h), int(roi[2] * w), int(roi[3] * h)
     if y1 <= y0 or x1 <= x0:
-        return None
+        return []
     hsv = _hsv_roi(rgb, x0, y0, x1, y1)
     ch = hsv.shape[0]
     mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
@@ -471,7 +469,7 @@ def threat_alerts(rgb: np.ndarray, roi: Sequence[float], arrow: Optional[tuple[f
     mask[int((1.0 - bottom_band) * ch):] = 0
     n, _, stats, cent = cv2.connectedComponentsWithStats(mask, connectivity=8)
     ax, ay = arrow
-    best = None
+    found: list[tuple[float, float, float]] = []
     for i in range(1, n):
         if not area_px[0] <= stats[i, cv2.CC_STAT_AREA] <= area_px[1]:
             continue
@@ -481,14 +479,22 @@ def threat_alerts(rgb: np.ndarray, roi: Sequence[float], arrow: Optional[tuple[f
         dist = float(np.hypot(dx, dy))
         if dist < min_dist_px:
             continue
-        if best is None or dist < best[0]:
-            best = (dist, dx, dy)
-    if best is None:
-        return None
-    return float(np.degrees(np.arctan2(best[1], -best[2]))), best[0]
+        found.append((dist, float(np.degrees(np.arctan2(dx, -dy))), dist))
+    found.sort(key=lambda item: item[0])
+    return [(b, d) for _, b, d in found[:limit]]
 
 
-def make_signals(spec: Mapping, *, include_reach: bool = False) -> Callable[[np.ndarray], dict]:
+def threat_alerts(rgb: np.ndarray, roi: Sequence[float], arrow: Optional[tuple[float, float]], *,
+                  hsv_ranges: Sequence[Sequence[Sequence[int]]], area_px: Sequence[int], max_side_px: int,
+                  min_dist_px: float, top_band: float, bottom_band: float) -> Optional[tuple[float, float]]:
+    """미니맵에서 가장 가까운 경보(빨간 표시)의 (방향 도, 거리 ROI 픽셀). 없으면 None."""
+    items = threat_alerts_all(rgb, roi, arrow, hsv_ranges=hsv_ranges, area_px=area_px, max_side_px=max_side_px,
+                              min_dist_px=min_dist_px, top_band=top_band, bottom_band=bottom_band, limit=1)
+    return items[0] if items else None
+
+
+def make_signals(spec: Mapping, *, include_reach: bool = False,
+                 include_alerts_all: bool = False) -> Callable[[np.ndarray], dict]:
     """카드 perception.minimap_route spec(GameCard.minimap_route())로 프레임 -> 신호 dict 함수를 만든다.
 
     반환 키: route_visible(bool), route_bearing(float 도. 0 정면, + 오른쪽. 경로가 안 보이면 0.0),
@@ -526,11 +532,17 @@ def make_signals(spec: Mapping, *, include_reach: bool = False) -> Callable[[np.
             out['threat_icon_dist'] = None if hit is None else float(hit[1])
             alert = threat.get('alert')
             if alert:
-                red = threat_alerts(image, roi, obs.arrow, hsv_ranges=alert['hsv_ranges'], area_px=alert['area_px'],
-                                    max_side_px=int(alert['max_side_px']), min_dist_px=float(threat['min_dist_px']),
-                                    top_band=float(threat['top_band']), bottom_band=params.bottom_band)
+                all_red = threat_alerts_all(
+                    image, roi, obs.arrow, hsv_ranges=alert['hsv_ranges'], area_px=alert['area_px'],
+                    max_side_px=int(alert['max_side_px']), min_dist_px=float(threat['min_dist_px']),
+                    top_band=float(threat['top_band']), bottom_band=params.bottom_band,
+                    limit=8 if include_alerts_all else 1,
+                )
+                red = all_red[0] if all_red else None
                 out['threat_alert_bearing_deg'] = None if red is None else float(red[0])
                 out['threat_alert_dist'] = None if red is None else float(red[1])
+                if include_alerts_all:
+                    out['threat_alerts'] = tuple((round(float(b), 1), round(float(d), 1)) for b, d in all_red)
         return out
 
     return signals

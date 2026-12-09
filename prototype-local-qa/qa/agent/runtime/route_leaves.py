@@ -809,6 +809,8 @@ class FollowMinimapRoute:
         self._ds_world_yaw: Optional[float] = None       # 5 Hz 깊이 갱신 사이에 유지할 월드 회피 방위
         self._ds_off_deg = 0.0
         self._ds_sign = 0
+        self._nav_strafe_bias = 0.0
+        self._nav_look_used = False
         self._t0 = 0
 
     def start(self, ctx) -> None:
@@ -1423,6 +1425,13 @@ class FollowMinimapRoute:
         for tag, key in self._wt_keys.items():
             ctx.actuator.send(Intent('release', key=key, tag=tag))
         self._wt_keys.clear()
+        svcs = getattr(ctx, 'services', None)
+        chan = svcs.get('channel_controller') if isinstance(svcs, Mapping) else None
+        if chan is not None:
+            chan.nav_move.release_all(ctx)
+            chan.look.reset('nav')
+        self._nav_strafe_bias = 0.0
+        self._nav_look_used = False
         self._pressed = False
         self._walk = None
 
@@ -1599,6 +1608,13 @@ class FollowMinimapRoute:
             self._write_bb(ctx, 'route_scan_active', True)
             self._write_bb(ctx, 'route_scan_until_ns', obs.t_ns + int(cfg['max_ms'] * 1e6))
             if not self._look_settled(ctx):                         # 시작 화면이 아직 안 돌았다: 마커 yaw가 어긋났을 수 있으니 안정된 화면을 기다린다
+                svcs = getattr(ctx, 'services', None)
+                chan = svcs.get('channel_controller') if isinstance(svcs, Mapping) else None
+                if chan is not None:
+                    chan.nav_move.release_all(ctx)
+                    chan.look.reset('nav')
+                self._nav_strafe_bias = 0.0
+                self._nav_look_used = False
                 self._sc_phase, self._sc_look_t0 = 'settle', ctx.now_ns
                 return True
         return self._scan_next(ctx, new_frame)
@@ -1738,9 +1754,13 @@ class FollowMinimapRoute:
         self._ds_world_yaw = None
         self._ds_off_deg = 0.0
         self._ds_sign = 0
+        self._nav_strafe_bias = 0.0
+        self._nav_look_used = False
 
     def _apply_depth_steer(self, ctx, steer: Steer) -> Steer:
-        """In subgoal non-combat forward walking, curve gently around narrow front obstacles before stalling."""
+        """In subgoal non-combat forward walking, plan via 2D local costmap (A*+DWA) with smooth look & diagonal slide,
+        falling back to single-frame torso-grid steering when no local costmap service is attached."""
+        self._nav_look_used = False
         svcs = getattr(ctx, 'services', None)
         if not (isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None):
             return steer
@@ -1748,7 +1768,38 @@ class FollowMinimapRoute:
             self._ds_reset()
             return steer
         base = self._steer._prev
-        if base is None or abs(base) > DEPTH_STEER_MAX_BASE_DEG:
+        if base is None:
+            self._ds_reset()
+            return steer
+        cur_yaw = self._scan_yaw(ctx)
+        costmap = svcs.get('local_costmap')
+        chan = svcs.get('channel_controller')
+        if costmap is not None and cur_yaw is not None:
+            stable_m = self._scan_stable_m(ctx)
+            g_dist = float(stable_m) if stable_m is not None else 5.2
+            plan = costmap.plan_steering(base, cur_yaw, goal_dist_m=g_dist)
+            if plan is not None:
+                self._nav_strafe_bias = float(plan.strafe_bias)
+                blended = float(plan.steer_bearing_deg)
+                is_clear = plan.source == 'clear'
+                dz = self._steer.deadzone_deg if is_clear else min(self._steer.deadzone_deg, DEPTH_STEER_DEADZONE_DEG)
+                if chan is not None:
+                    turn = chan.look.step_deg(
+                        'nav', blended, int(ctx.now_ns), ctx.actuator,
+                        max_vel_deg=MAX_TURN_DEG,
+                        max_accel_deg=14.0 if is_clear else 16.0,
+                        gain=TURN_GAIN if is_clear else 0.58,
+                        deadband_deg=dz,
+                    )
+                    self._nav_look_used = True
+                else:
+                    g = TURN_GAIN if is_clear else 0.58
+                    turn = max(-MAX_TURN_DEG, min(MAX_TURN_DEG, blended * g)) if abs(blended) > dz else 0.0
+                self._steer._track = _wrap(base - turn)
+                sprint = steer.sprint and plan.speed_scale >= 0.70 and ctx.snap.get('front_blocked') is not True
+                return Steer(turn, True, sprint)
+        self._nav_strafe_bias = 0.0
+        if abs(base) > DEPTH_STEER_MAX_BASE_DEG:
             self._ds_reset()
             return steer
         view = _fresh_view(ctx.snap, ctx.now_ns, CUE_MAX_AGE_MS)
@@ -1756,7 +1807,6 @@ class FollowMinimapRoute:
             self._ds_reset()
             return steer
         vt = view['t_ns']
-        cur_yaw = self._scan_yaw(ctx)
         if vt != self._ds_view_t:
             self._ds_view_t = vt
             hfov = view.get('hfov_deg')
@@ -1970,10 +2020,19 @@ class FollowMinimapRoute:
 
     def _send(self, ctx, steer: Steer, stats) -> bool:
         card = ctx.services['card']
+        nav_used = self._nav_look_used
+        self._nav_look_used = False
         if steer.turn_deg:
             dx = max(-MAX_MOVE, min(MAX_MOVE, look_units(card, steer.turn_deg)))
             if not ctx.actuator.send(Intent('move', dx=dx, tag='route')):
                 return False
+            svcs = getattr(ctx, 'services', None)
+            chan = svcs.get('channel_controller') if isinstance(svcs, Mapping) else None
+            if chan is not None:
+                if nav_used:
+                    chan.look.note_sent(ctx.actuator)
+                else:
+                    chan.look.reset('nav')
             _bump(stats, 'moves')
         return self._walk_inputs(ctx, steer.forward, steer.sprint, True)
 
@@ -1997,6 +2056,13 @@ class FollowMinimapRoute:
                     return False
             elif releases:
                 ctx.actuator.send(Intent('release', key=key, tag=tag))
+        svcs = getattr(ctx, 'services', None)
+        chan = svcs.get('channel_controller') if isinstance(svcs, Mapping) else None
+        if chan is not None:
+            if forward and self._dt_phase is None and self._sc_phase is None and self._wt is None and self._depth_on(ctx):
+                chan.nav_move.apply_side(ctx, self._nav_strafe_bias, lease_ms=HOLD_LEASE_MS)
+            else:
+                chan.nav_move.release_all(ctx)
         return True
 
     def _fail(self, ctx) -> Status:
@@ -2024,6 +2090,13 @@ class FollowMinimapRoute:
             if tag != 'forward':
                 ctx.actuator.send(Intent('release', key=key, tag=tag))
         self._wt_keys.clear()
+        svcs = getattr(ctx, 'services', None)
+        chan = svcs.get('channel_controller') if isinstance(svcs, Mapping) else None
+        if chan is not None:
+            chan.nav_move.release_all(ctx)
+            chan.look.reset('nav')
+        self._nav_strafe_bias = 0.0
+        self._nav_look_used = False
         self._pressed = False
         self._walk = None
 

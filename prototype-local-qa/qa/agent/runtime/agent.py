@@ -56,6 +56,9 @@ from agent.world.landmarks import LandmarkMemory
 from agent.world.loopclose import LoopCloser, LoopConfig
 from agent.world.odometry import Odometry
 from agent.world.spatial import SpatialMap
+from agent.world.local_costmap import LocalCostmap2D
+from agent.world.threat_tracker import MultiThreatTracker
+from agent.control.channel_controller import ChannelController
 
 BLIND_AGE_MS = 1e9
 """프레임이 한 장도 없을 때의 프레임 나이."""
@@ -283,6 +286,9 @@ class Agent:
                     self._subgoal_advisor = Advisor(sg_client, clock=clock, emit=emit, deadline_ms=12_000)
                     self._own_subgoal_advisor = True
             self.subgoal = SubgoalMonitor(card, emit, advisor=self._subgoal_advisor, frame_source=source)
+        self.local_costmap: Optional[LocalCostmap2D] = LocalCostmap2D() if self.subgoal is not None else None
+        self.threat_tracker: Optional[MultiThreatTracker] = MultiThreatTracker() if self.subgoal is not None else None
+        self.channel_ctrl: Optional[ChannelController] = ChannelController() if self.subgoal is not None else None
         # 범용 시각 위상 프론티어 탐색기: 카드에 navigation.topo가 있고 월드모델이 켜져 있으며 v4 subgoal이 꺼져 있을 때 활성화
         topo_spec = (card.topo_nav() if world_model and not self._subgoal_on and callable(getattr(card, 'topo_nav', None))
                      else None)
@@ -462,6 +468,9 @@ class Agent:
             'topo_graph': self.topo.graph if self.topo is not None else None,
             'topo_monitor': self.topo,
             'subgoal_monitor': self.subgoal,
+            'local_costmap': self.local_costmap,
+            'threat_tracker': self.threat_tracker,
+            'channel_controller': self.channel_ctrl,
             # 깊이 지각이 올라오는 중이면 탐색이 첫 view를 기다린다. 없거나 쓸 수 없게 되면 기다리지 않는다
             'view_pending': lambda: (self._depth_started and self.depth is not None
                                      and bool(getattr(self.depth, 'available', False))),
@@ -759,6 +768,40 @@ class Agent:
         if self.subgoal is not None:
             self.subgoal.update(snap, now, self.bb, look_total=getattr(self.actuator, 'look_dx_total', None),
                                 bumps=self.bump.count)
+        if self.local_costmap is not None or self.threat_tracker is not None:
+            cur_snap = self.bb.snapshot()
+            look_spec = self.card.control('look') or {}
+            upd = look_spec.get('units_per_degree')
+            dx_tot = getattr(self.actuator, 'look_dx_total', None)
+            cur_yaw = (dx_tot / float(upd)) if (
+                isinstance(dx_tot, int) and not isinstance(dx_tot, bool)
+                and isinstance(upd, (int, float)) and not isinstance(upd, bool) and math.isfinite(upd) and upd > 0
+            ) else None
+            bel = cur_snap.get('belief')
+            in_gp = getattr(bel, 'state_class', None) == 'gameplay' and not cur_snap.get('forbidden')
+            if self.local_costmap is not None:
+                held = self.actuator.held(now)
+                fk = (self.card.control('forward') or {}).get('key')
+                bk = (self.card.control('back') or {}).get('key')
+                rk = (self.card.control('right') or {}).get('key')
+                lk = (self.card.control('left') or {}).get('key')
+                sk = (self.card.control('sprint') or {}).get('key')
+                mf = (1.0 if (fk and fk in held) else 0.0) - (1.0 if (bk and bk in held) else 0.0)
+                ms = (1.0 if (rk and rk in held) else 0.0) - (1.0 if (lk and lk in held) else 0.0)
+                self.local_costmap.update(
+                    cur_snap, now, cur_yaw, move_fwd=mf, move_side=ms,
+                    sprinting=bool(sk and sk in held),
+                    blocked=cur_snap.get('blocked') is True,
+                    in_gameplay=in_gp,
+                )
+            if self.threat_tracker is not None:
+                if in_gp:
+                    self.threat_tracker.update(
+                        cur_snap, now, cur_yaw,
+                        last_look_ns=getattr(self.actuator, 'last_look_ns', None),
+                    )
+                else:
+                    self.threat_tracker.reset()
         for pmon in self._plugin_monitors:
             pmon.update(snap, now, self.bb)
         if self.strategy is not None:                 # 맨 뒤: 예외가 나도 앞 감시자는 돈다
@@ -852,6 +895,8 @@ class Agent:
             self._obs_cond.notify_all()
         ctx = TickContext(self.bb, self.bb.snapshot(), self.clock(), self.actuator, self.emit, self.services)
         self.tree.halt(ctx)
+        if self.channel_ctrl is not None:
+            self.channel_ctrl.release_all(ctx)
         self.actuator.release_all()
         if not self.inline_perception:
             self.perception.stop()
@@ -920,6 +965,8 @@ class Agent:
             'upper_escape': self.upper_escape.stats() if self.upper_escape is not None else None,
             'topo_nav': self.topo.stats() if self.topo is not None else None,
             'subgoal': self.subgoal.stats() if self.subgoal is not None else None,
+            'local_costmap': self.local_costmap.stats() if self.local_costmap is not None else None,
+            'threat_tracker': self.threat_tracker.stats() if self.threat_tracker is not None else None,
             'plugins': [p.name for p in self._active_plugins],
             'strategy': self.strategy.stats() if self.strategy is not None else None,
         }
