@@ -4822,6 +4822,43 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         self.assertTrue(_chevron_hit_ok(c3, None, False))
         self.assertEqual(_chevron_block(c3), 'at_cover')
 
+    def test_v548_no_mid_firefight_redraw_after_recent_shot(self) -> None:
+        """v5.48: recent combat_fire_ns/aim_good_ns marks ever_drawn and defers holstered/unknown redraws for 6s to prevent outdoor HUD flicker weapon swapping."""
+        from agent.runtime.mission_retreat import weapon_draw_pending
+        from agent.tests.test_mission_gate import HoldRig, gate_card
+
+        card = gate_card(retreat=True)
+        rig = HoldRig(card)
+        rig.see(0, 'unknown', enemy_seen=False, weapon_drawn=False, hp=200)
+        rig.see(100, 'unknown', enemy_seen=False, weapon_drawn=False, hp=200)
+        ep_ns = int(rig.t_ms * 1_000_000)
+        rig.bb.set('combat_since_ns', ep_ns)
+        rig.bb.set('combat_retreat', {'episode': ep_ns, 'retreats': 0, 'drawn': True, 'draws': 1, 'draw_ns': ep_ns,
+                                      'running': False, 'heals': 0, 'ever_drawn': False})
+        rig.see(2500, 'unknown', enemy_seen=False, weapon_drawn=None, hp=173)
+        rig.see(100, 'unknown', enemy_seen=False, weapon_drawn=None, hp=173)
+        rig.bb.set('combat_fire_ns', int((rig.t_ms - 500) * 1_000_000))
+
+        def _ctx():
+            ctx = rig.make_ctx()
+            ctx.services['subgoal_monitor'] = object()
+            return ctx
+
+        # Suppressed immediately after live fire even if HUD reads None or False, and marks ever_drawn=True
+        self.assertFalse(weapon_draw_pending(_ctx()))
+        self.assertTrue(rig.bb.get('combat_retreat')['ever_drawn'])
+        # After >=6s with no shots: unconfirmed reticle_unknown stays suppressed (ever_drawn=True), confirmed holstered recovers
+        rig.see(5600, 'unknown', enemy_seen=False, weapon_drawn=None, hp=173)
+        rig.see(100, 'unknown', enemy_seen=False, weapon_drawn=None, hp=173)
+        rig.bb.set('weapon_gate', None)
+        self.assertFalse(weapon_draw_pending(_ctx()))
+        rig.see(100, 'unknown', enemy_seen=False, weapon_drawn=False, hp=173)
+        rig.see(100, 'unknown', enemy_seen=False, weapon_drawn=False, hp=173)
+        self.assertTrue(weapon_draw_pending(_ctx()))
+        # Confirmed holstered is still suppressed while within 6s of the latest shot
+        rig.bb.set('combat_fire_ns', int((rig.t_ms - 1500) * 1_000_000))
+        self.assertFalse(weapon_draw_pending(_ctx()))
+
 
 if __name__ == '__main__':
     unittest.main()

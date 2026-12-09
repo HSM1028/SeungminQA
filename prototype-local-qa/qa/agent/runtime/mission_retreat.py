@@ -118,6 +118,7 @@ DRAW_MAX = 3                                           # 한 전투의 꺼내기
 SUBGOAL_DRAW_MAX = 18                                  # v5.45 (subgoal): 그랩·경직 중 꺼내기 누락 시 슬롯 순환 재시도 상한
 SUBGOAL_REDRAW_MS = 2500                               # v5.45 (subgoal): DRAW_MAX 이후 holstered 확정 재시도 간격
 SUBGOAL_UNCONFIRMED_REDRAW_MS = 3500                   # v5.45 (subgoal): 전투 시작 뒤 무기 HUD 미확정 + reticle_unknown 재시도 간격
+SUBGOAL_FIRE_DRAW_COOLDOWN_MS = 6000.0                 # v5.48 (subgoal): 최근 빨강·발사 직후 실외 HUD 깜박임·재장전 중 무기 교체 방지 창
 _DRAW_SLOT_KEYS = ('1', '2', '3')
 
 
@@ -156,6 +157,28 @@ def _draw_switch_spec(ctx) -> tuple[tuple[str, ...], int]:
     raw_ms = sw.get('tap_ms', 80)
     tap_ms = int(raw_ms) if (_finite(raw_ms) and raw_ms > 0) else 80
     return keys, tap_ms
+
+
+def _has_episode_weapon_use(ctx, episode: Optional[int]) -> bool:
+    bb = getattr(ctx, 'bb', None)
+    if bb is None or episode is None:
+        return False
+    for key in ('combat_fire_ns', 'aim_good_ns'):
+        ts = bb.get(key)
+        if _finite(ts) and float(ts) >= float(episode):
+            return True
+    return False
+
+
+def _recent_weapon_use(ctx, episode: Optional[int], window_ms: float = SUBGOAL_FIRE_DRAW_COOLDOWN_MS) -> bool:
+    bb = getattr(ctx, 'bb', None)
+    if bb is None or episode is None:
+        return False
+    for key in ('combat_fire_ns', 'aim_good_ns'):
+        ts = bb.get(key)
+        if _finite(ts) and float(ts) >= float(episode) and 0.0 <= (ctx.now_ns - float(ts)) / 1e6 < window_ms:
+            return True
+    return False
 
 
 def _draw_combat_ok(ctx, use_sg: bool) -> bool:
@@ -221,20 +244,20 @@ def weapon_draw_pending(ctx) -> bool:
     if episode is None or not _draw_combat_ok(ctx, use_sg):
         return False
     state = _state(ctx, episode)
-    if use_sg and _has_drawn_hud(ctx):
+    if use_sg:
         changed = False
-        if not state.get('ever_drawn'):
+        if not state.get('ever_drawn') and (_has_drawn_hud(ctx) or _has_episode_weapon_use(ctx, episode)):
             state['ever_drawn'] = True
             changed = True
-        if not state.get('drawn') and trigger_block(ctx) != 'holstered':
+        if _has_drawn_hud(ctx) and not state.get('drawn') and trigger_block(ctx) != 'holstered':
             state['drawn'] = True
             changed = True
         if changed:
             ctx.bb.set('combat_retreat', state)
-    return _draw_due(ctx, state, use_sg=use_sg)
+    return _draw_due(ctx, state, use_sg=use_sg, episode=episode)
 
 
-def _draw_due(ctx, state: dict, *, use_sg: bool = False) -> bool:
+def _draw_due(ctx, state: dict, *, use_sg: bool = False, episode: Optional[int] = None) -> bool:
     """아직 안 꺼냈거나, 무기를 넣은 것이 확정(holstered)이고 앞 탭 뒤 대기 시간이 지났고 상한 미만이다."""
     if not state['drawn']:
         return True
@@ -244,6 +267,8 @@ def _draw_due(ctx, state: dict, *, use_sg: bool = False) -> bool:
     if not use_sg:
         return trigger_block(ctx) == 'holstered' and draws < DRAW_MAX and elapsed_ms >= REDRAW_MS
     if draws >= SUBGOAL_DRAW_MAX:
+        return False
+    if _recent_weapon_use(ctx, episode):
         return False
     if trigger_block(ctx) == 'holstered':
         gap_ms = REDRAW_MS if draws < DRAW_MAX else SUBGOAL_REDRAW_MS
@@ -272,14 +297,15 @@ def draw_weapon(ctx) -> Status:
         return FAILURE
     state = _state(ctx, episode)
     prior_draws = int(state.get('draws', 0))
-    if use_sg and _has_drawn_hud(ctx):
-        state['ever_drawn'] = True
-        if not state.get('drawn') and trigger_block(ctx) != 'holstered':
+    if use_sg:
+        if _has_drawn_hud(ctx) or _has_episode_weapon_use(ctx, episode):
+            state['ever_drawn'] = True
+        if _has_drawn_hud(ctx) and not state.get('drawn') and trigger_block(ctx) != 'holstered':
             state['drawn'] = True
             ctx.bb.set('combat_retreat', state)
             return FAILURE
-    if use_sg and not _draw_due(ctx, state, use_sg=True):
-        return FAILURE
+        if not _draw_due(ctx, state, use_sg=True, episode=episode):
+            return FAILURE
     state.update(drawn=True, draws=prior_draws + 1, draw_ns=ctx.now_ns)
     ctx.bb.set('combat_retreat', state)                # 보내기가 거절돼도 바로 되풀이하지 않는다
     cfg = _config(ctx)
