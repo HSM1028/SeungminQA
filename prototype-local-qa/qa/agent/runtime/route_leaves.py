@@ -1743,6 +1743,9 @@ class FollowMinimapRoute:
             self._still_bout, self._still_n = self._dt.bouts, 0
         self._dt_t0 = ctx.now_ns
         bout = self._dt.bouts
+        svcs = getattr(ctx, 'services', None)
+        if svcs is not None and callable(getattr(svcs, 'get', None)) and svcs.get('subgoal_monitor') is not None:
+            self._write_bb(ctx, 'route_detour_state', {'bout': int(bout), 'step': int(self._dt.k), 't_ns': int(ctx.now_ns)})
         if not turn:                                  # 점프 걸음(새 묶음의 첫 걸음, R18의 다시·방향 바꿈): 앞을 누른 채 점프하고 걷는다
             why = {'why': self._dt.jump_why} if self._dt.jump_why else {}
             ctx.emit('bt', 'route_detour', {'kind': 'jump', 'bout': bout, 'step': 0, **why})

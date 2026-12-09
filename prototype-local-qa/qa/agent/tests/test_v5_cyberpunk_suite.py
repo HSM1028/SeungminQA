@@ -2164,13 +2164,21 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         mon.update({'belief': bel, 'obs': obs_eye, 'objective_dist': {'stable_m': 10, 'stable_t_ns': now}}, now, bb)
         self.assertFalse(mon._last_trapped)
         self.assertFalse(mon._last_overhead_mode)
-        # Truly overhead marker (my=0.22) STILL hijacks promptly as elevation_chevron_up!
+        # v5.49 Navigation-First: overhead marker (my=0.22) defers to follow_route while route_visible=True,
+        # and hijacks promptly as elevation_chevron_up once route_visible drops to False.
         now2 = now + 200_000_000
         obs_hi = Observation(now2, 2, 'gameplay', 0.95, {
             'combat': False, 'marker_seen': True, 'marker_edge': 'none', 'marker_x': 0.46, 'marker_y': 0.22,
             'route_visible': True, 'route_bearing': 8.0,
         })
         mon.update({'belief': bel, 'obs': obs_hi, 'objective_dist': {'stable_m': 10, 'stable_t_ns': now2}}, now2, bb)
+        self.assertFalse(mon._last_trapped)
+        now3 = now2 + 200_000_000
+        obs_hi_noroute = Observation(now3, 3, 'gameplay', 0.95, {
+            'combat': False, 'marker_seen': True, 'marker_edge': 'none', 'marker_x': 0.46, 'marker_y': 0.22,
+            'route_visible': False,
+        })
+        mon.update({'belief': bel, 'obs': obs_hi_noroute, 'objective_dist': {'stable_m': 10, 'stable_t_ns': now3}}, now3, bb)
         self.assertTrue(mon._last_trapped)
         self.assertEqual(mon._last_trap_reason, 'elevation_chevron_up')
         self.assertTrue(mon._last_overhead_mode)
@@ -3557,8 +3565,8 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         self.assertEqual(_ba_why(bctx_sg_c, _ba_state(bctx_sg_c, bb_ctx_c.bb.get('combat_since_ns')), _ba_cfg(bctx_sg_c)), 'close')
 
         # 6) SubgoalMonitor: diverged cone blocks boundary neighbor, diverging room_shift keeps memory,
-        #    behind turn_search tries +180 first, direct_push_probe expire marks failed, max streak == 3
-        self.assertEqual(TURN_SEARCH_MAX_STREAK, 3)
+        #    behind turn_search tries +180 first, direct_push_probe expire marks failed, max streak == 2 (v5.49)
+        self.assertEqual(TURN_SEARCH_MAX_STREAK, 2)
         clk = FakeClock()
         src = FakeFrameSource(clk, _img(40))
         adv = FakeAdvisor()
@@ -3638,7 +3646,7 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         o_st = Observation(clk(), 4, 'gameplay', 0.9, {'combat': False})
         mon._poll_vlm({'belief': bel, 'obs': o_st}, clk(), 280.0, None, is_trapped=True)
         self.assertEqual(mon.plan.goal_kind, 'walk_through_exit')
-        self.assertEqual(mon.plan.reason, 'turn_search_streak_reposition')
+        self.assertIn('turn_search_streak_reposition', mon.plan.reason)
 
         # 7) FollowMinimapRoute._threat_gate caps hold_ms in subgoal mode
         fm = FollowMinimapRoute()
@@ -3824,7 +3832,7 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
                          'climb_taps': 2, 'crouch': False, 'reason': 'climb crates'}, ticket=103)
         mon._poll_vlm({'belief': bel, 'obs': obs}, clk(), 90.0, d_sev, is_trapped=True)
         self.assertEqual(mon.plan.goal_kind, 'walk_through_exit')
-        self.assertEqual(mon.plan.reason, 'turn_search_streak_reposition')
+        self.assertIn('turn_search_streak_reposition', mon.plan.reason)
         self.assertEqual(mon.plan.climb_taps, 0)
         self.assertFalse(mon.plan.crouch)
 
@@ -3886,15 +3894,16 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         self.assertEqual(mon.plan.reason, 'low_headroom_no_climb')
         mon._pending_req_hazard_front = False
 
-        # Moderate ceiling_close (1.05 < 1.25) still permits parkour_climb
+        # Clear ceiling_close (0.72 < 0.88 v5.49 climb veto threshold) still permits parkour_climb when enclosed
         mon.memory.clear()
+        mon.ceil_ring.clear()
         mon.plan = None
         d_mod = DepthSectors(
             left_open=0.4, center_open=0.4, right_open=0.4,
             best_rel_deg=0.0, best_open=0.4, front_blocked=False,
-            upper_climbable=True, hfov_deg=80.0, ceiling_close=1.05,
+            upper_climbable=True, hfov_deg=80.0, ceiling_close=0.72,
         )
-        self.assertLess(1.05, LOW_HEADROOM_SEVERE_THRESH)
+        self.assertLess(0.72, LOW_HEADROOM_SEVERE_THRESH)
         mon._pending_ticket = 102
         mon._pending_req_yaw = 45.0
         mon._pending_req_depth = d_mod
@@ -4858,6 +4867,117 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         # Confirmed holstered is still suppressed while within 6s of the latest shot
         rig.bb.set('combat_fire_ns', int((rig.t_ms - 1500) * 1_000_000))
         self.assertFalse(weapon_draw_pending(_ctx()))
+
+    def test_v549_navigation_first_and_detour_loop(self) -> None:
+        """v5.49: route_visible defers elevation_chevron_up, flat exit beats parkour_climb, headroom backstep persists, non-climb progress clears overhead, and detour loops escalate."""
+        from agent.runtime.subgoal_leaves import (
+            ROUTE_DETOUR_LOOP_COUNT,
+            TURN_SEARCH_MAX_STREAK,
+            DepthSectors,
+            SubgoalMonitor,
+        )
+
+        clk = FakeClock()
+        src = FakeFrameSource(clk, _img(50))
+        adv = FakeAdvisor()
+        mon = SubgoalMonitor(FakeCard(), advisor=adv, frame_source=src)
+        bb = Blackboard()
+        bel = SimpleNamespace(state_class='gameplay', version=1)
+        now = clk()
+        obs_route = Observation(now, 1, 'gameplay', 0.95, {
+            'combat': False, 'route_visible': True, 'route_bearing': 5.0,
+            'marker_seen': True, 'marker_edge': 'none', 'marker_x': 0.5, 'marker_y': 0.20,
+        })
+
+        # 1) Preemptive elevation_chevron_up yields to follow_route while route_visible=True
+        mon._elev_up_until_ns = now + 20_000_000_000
+        mon.update({'belief': bel, 'obs': obs_route, 'objective_dist': {'stable_m': 12, 'stable_t_ns': now}}, now, bb)
+        self.assertFalse(mon._last_trapped)
+        self.assertIsNone(mon.plan)
+
+        # 2) _start_fallback_plan prefers affordance_open over affordance_climb and breaks turn_search streak
+        aff = SimpleNamespace(
+            t_ns=now, confidence=0.92, hazard_front=False, trap_front=False,
+            best_walk_deg=18.0, best_walk_score=0.82,
+            best_climb_deg=-10.0, best_climb_score=0.88,
+        )
+        d_closed = DepthSectors(0.3, 0.3, 0.3, 0.0, 0.3, True, True, 80.0, ceiling_close=0.4)
+        mon._recent_blocked_streak = 1
+        mon._start_fallback_plan(
+            snap={'belief': bel, 'obs': obs_route, 'affordance': aff}, now_ns=now,
+            current_yaw=0.0, depth=d_closed, stable_m=12, marker_y=0.2,
+            overhead_mode=True, trap_reason='bump_loop',
+        )
+        self.assertEqual(mon.plan.goal_kind, 'walk_through_exit')
+        self.assertIn('affordance_open', mon.plan.reason)
+
+        mon._turn_search_streak = TURN_SEARCH_MAX_STREAK
+        mon.plan = None
+        d_open_right = DepthSectors(0.2, 0.2, 0.46, 32.0, 0.46, True, False, 80.0, ceiling_close=0.3)
+        mon._start_fallback_plan(
+            snap={'belief': bel, 'obs': obs_route}, now_ns=now,
+            current_yaw=10.0, depth=d_open_right, stable_m=12, marker_y=0.2,
+            overhead_mode=False, trap_reason='bump_loop',
+        )
+        self.assertEqual(mon.plan.goal_kind, 'walk_through_exit')
+        self.assertIn('turn_search_streak_reposition', mon.plan.reason)
+
+        # 3) VLM parkour_climb demoted to walk_through_exit when wide open flat exit exists (last-resort climb)
+        mon.memory.clear()
+        mon.ceil_ring.clear()
+        mon.plan = None
+        mon._recent_blocked_streak = 0
+        mon._turn_search_streak = 0
+        mon._pending_ticket = 201
+        mon._pending_req_yaw = 40.0
+        d_wide = DepthSectors(0.3, 0.4, 0.78, 35.0, 0.78, False, True, 80.0, ceiling_close=0.4)
+        mon._pending_req_depth = d_wide
+        adv.push_result({'goal_kind': 'parkour_climb', 'target_x': 0.5, 'commit_s': 8,
+                         'climb_taps': 2, 'crouch': False, 'reason': 'climb rack'}, ticket=201)
+        mon._poll_vlm({'belief': bel, 'obs': obs_route}, now, 40.0, d_wide, is_trapped=True)
+        self.assertEqual(mon.plan.goal_kind, 'walk_through_exit')
+        self.assertEqual(mon.plan.reason, 'prefer_flat_exit_over_climb')
+
+        # 4) note_headroom_backstep rejects subsequent VLM parkour_climb on the same heading even with clear live ceiling
+        mon.plan = None
+        mon._turn_search_streak = 0
+        mon.note_headroom_backstep(90.0, now, 0.96)
+        mon._pending_ticket = 202
+        mon._pending_req_yaw = 90.0
+        d_tight = DepthSectors(0.3, 0.3, 0.3, 0.0, 0.3, False, True, 80.0, ceiling_close=0.45)
+        mon._pending_req_depth = d_tight
+        adv.push_result({'goal_kind': 'parkour_climb', 'target_x': 0.5, 'commit_s': 8,
+                         'climb_taps': 2, 'crouch': False, 'reason': 'climb rack again'}, ticket=202)
+        mon._poll_vlm({'belief': bel, 'obs': obs_route}, now + 500_000_000, 90.0, d_tight, is_trapped=True)
+        self.assertNotEqual(mon.plan.goal_kind, 'parkour_climb')
+        self.assertEqual(mon.plan.reason, 'low_headroom_no_climb')
+
+        # 5) Non-climb dist_progressed clears overhead latch even under recent upward chevron
+        t_prog = now + 5_000_000_000
+        mon.elevation_up = True
+        mon._elev_up_until_ns = t_prog + 20_000_000_000
+        mon._last_chev_hit_ns = t_prog
+        mon._last_overhead_mode = True
+        mon._activate_plan(
+            goal_kind='walk_through_exit', target_world_yaw=0.0, commit_s=10,
+            climb_taps=0, crouch=False, source='vlm', reason='open corridor',
+            now_ns=now + 1_000_000_000, snap={}, stable_m=20, marker_y=0.25, overhead_mode=True,
+        )
+        mon._check_active_plan({}, t_prog, 0.0, {'route_visible': True}, None, 10, 0.25)
+        self.assertFalse(mon.elevation_up)
+        self.assertFalse(mon._last_overhead_mode)
+
+        # 6) Repeated route_detour_state steps inside window escalate to route_detour_loop and blacklist facing yaw
+        mon.reset()
+        base_ns = t_prog + 1_000_000_000
+        for i in range(ROUTE_DETOUR_LOOP_COUNT):
+            ti = base_ns + i * 2_000_000_000
+            bb.set('route_detour_state', {'bout': 1, 'step': i, 't_ns': ti})
+            obs_i = Observation(ti, 10 + i, 'gameplay', 0.95, {'combat': False, 'route_visible': True, 'route_bearing': 0.0})
+            mon.update({'belief': bel, 'obs': obs_i}, ti, bb, look_total=0)
+        self.assertTrue(mon._last_trapped)
+        self.assertEqual(mon._last_trap_reason, 'route_detour_loop')
+        self.assertTrue(mon.memory.is_blocked(0.0, base_ns + ROUTE_DETOUR_LOOP_COUNT * 2_000_000_000))
 
 
 if __name__ == '__main__':

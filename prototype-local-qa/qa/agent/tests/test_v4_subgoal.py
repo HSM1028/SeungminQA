@@ -1480,6 +1480,7 @@ class SubgoalRuntimeAndActionTest(unittest.TestCase):
         )
         mon.memory.clear()
         mon.plan = None
+        mon._turn_search_streak = 0
         mon._last_vlm_req_ns = None
         mon._maybe_request_vlm(
             snap=snap_r, now_ns=clock(), current_yaw=45.0, depth=d_climb,
@@ -1521,6 +1522,7 @@ class SubgoalRuntimeAndActionTest(unittest.TestCase):
         # 4. Ambiguous near-center turn_search (tx=0.40) biases toward live objective_side ('right' -> +105 deg)
         mon.memory.clear()
         mon.plan = None
+        mon._turn_search_streak = 0
         mon._last_vlm_req_ns = None
         mon._maybe_request_vlm(
             snap=snap_r, now_ns=clock(), current_yaw=45.0, depth=None,

@@ -72,7 +72,9 @@ TURN_SEARCH_DONE_DEG = 12.0
 TURN_SEARCH_SETTLE_MS = 400.0
 TURN_SEARCH_VLM_WAIT_MS = 3_400.0
 TURN_SEARCH_MIN_STEP_DEG = 55.0
-TURN_SEARCH_MAX_STREAK = 3
+TURN_SEARCH_MAX_STREAK = 2
+TURN_SEARCH_REPOS_MIN_S = 4
+TURN_SEARCH_REPOS_MAX_S = 6
 DIVERGE_BLOCK_SPREAD_DEG = 22.0
 SIDESTEP_TRIGGER_MS = 1_100.0
 CORNER_SLIDE_TRIGGER_MS = 350.0
@@ -89,8 +91,13 @@ PERIMETER_ARC_COMMIT_S = 5
 PERIMETER_ARC_PROTECT_MS = 4_000.0
 EYE_LEVEL_CHEVRON_Y = 0.41
 CLOSE_FALLBACK_COMMIT_S = 7
+LOW_HEADROOM_CLIMB_VETO_THRESH = 0.88
 LOW_HEADROOM_CEIL_THRESH = 0.92
 LOW_HEADROOM_SEVERE_THRESH = 1.25
+CLIMB_FLAT_BYPASS_OPEN = 0.68
+ROUTE_DETOUR_LOOP_COUNT = 4
+ROUTE_DETOUR_LOOP_WINDOW_MS = 25_000.0
+FLAT_WALK_CLEAR_STREAK = 2
 CLIMB_PROACTIVE_LH_MIN_AGE_MS = 1_400.0
 CLIMB_PROACTIVE_LH_SUSTAIN_MS = 700.0
 CLIMB_PROACTIVE_LH_EXTREME_CEIL = 2.20
@@ -446,6 +453,9 @@ class SubgoalMonitor:
         self._last_vlm_req_ns: Optional[int] = None
         self._turn_search_streak: int = 0
         self._recent_blocked_streak: int = 0
+        self._flat_walk_progress_streak: int = 0
+        self._detour_events: deque[tuple[int, float]] = deque(maxlen=16)
+        self._last_detour_key: Optional[tuple[int, int, int]] = None
         self._last_progress_ns: Optional[int] = None
         self._last_aff_emit_ns: Optional[int] = None
         self.plans_affordance = 0
@@ -496,6 +506,9 @@ class SubgoalMonitor:
         self._pending_req_was_trapped = False
         self._turn_search_streak = 0
         self._recent_blocked_streak = 0
+        self._flat_walk_progress_streak = 0
+        self._detour_events.clear()
+        self._last_detour_key = None
         self._last_progress_ns = None
         self._last_aff_emit_ns = None
         self._last_trapped = False
@@ -517,6 +530,83 @@ class SubgoalMonitor:
         """Record a vault/mantle jump so elevated climb pacing and lateral probing stay active."""
         self._last_vault_ns = now_ns
         self._last_climb_ns = now_ns
+
+    def note_headroom_backstep(self, yaw_deg: float, now_ns: int, ceil_val: Optional[float] = None) -> None:
+        """Blacklist headings that triggered a low-headroom backstep so climbs do not re-enter tight overhangs."""
+        recorded = max(float(ceil_val) if _is_finite(ceil_val) else 0.0, LOW_HEADROOM_SEVERE_THRESH)
+        self.ceil_ring.record(float(yaw_deg) % 360.0, recorded, now_ns)
+        self.memory.mark_failed(float(yaw_deg) % 360.0, now_ns)
+        if self._topo_mem_on:
+            self.place_mem.record_failed_exit(float(yaw_deg) % 360.0, 'low_headroom', now_ns)
+
+    def _clear_overhead_latch(self) -> None:
+        self._elev_up_until_ns = 0
+        self.elevation_up = False
+        self._last_overhead_mode = False
+        self._pending_req_overhead = False
+        self._flat_walk_progress_streak = 0
+
+    def _climb_low_headroom(
+        self,
+        target_yaw: float,
+        current_yaw: float,
+        depth: Optional[DepthSectors],
+        now_ns: int,
+        *,
+        aff: Any = None,
+        req_depth: Optional[DepthSectors] = None,
+        req_yaw: Optional[float] = None,
+        req_hazard: bool = False,
+    ) -> bool:
+        live_lh = (
+            angle_diff_deg(target_yaw, current_yaw) <= 35.0
+            and (
+                (depth is not None and depth.ceiling_close >= LOW_HEADROOM_CLIMB_VETO_THRESH)
+                or (aff is not None and (getattr(aff, 'hazard_front', False) is True or getattr(aff, 'trap_front', False) is True))
+            )
+        )
+        req_lh = (
+            req_yaw is not None
+            and angle_diff_deg(target_yaw, req_yaw) <= 35.0
+            and (
+                (req_depth is not None and req_depth.ceiling_close >= LOW_HEADROOM_CLIMB_VETO_THRESH)
+                or req_hazard
+            )
+        )
+        mem_lh = bool(self.ceil_ring.remembered(target_yaw, now_ns) >= LOW_HEADROOM_CLIMB_VETO_THRESH)
+        return live_lh or req_lh or mem_lh
+
+    def _open_reposition_yaw(
+        self,
+        current_yaw: float,
+        depth: Optional[DepthSectors],
+        now_ns: int,
+        *,
+        use_depth: bool = True,
+    ) -> float:
+        if use_depth and depth is not None and depth.best_open >= 0.45:
+            dyaw = (float(current_yaw) + depth.best_rel_deg) % 360.0
+            if not self.memory.is_blocked(dyaw, now_ns):
+                return dyaw
+        re_yaw, _, _ = self.memory.pick_next_heading(current_yaw, depth if use_depth else None, now_ns)
+        return re_yaw
+
+    def _track_route_detour(self, bb: Any, current_yaw: float, now_ns: int) -> bool:
+        """Escalate repeated route_detour bounces (e.g. blocked shutter on GPS line) into subgoal recovery."""
+        rec = bb.get('route_detour_state') if bb is not None else None
+        if isinstance(rec, Mapping):
+            bout = rec.get('bout')
+            step = rec.get('step')
+            t_ns = rec.get('t_ns')
+            if isinstance(bout, int) and isinstance(step, int) and _is_finite(t_ns):
+                key = (bout, step, int(t_ns))
+                if key != self._last_detour_key:
+                    self._last_detour_key = key
+                    self._detour_events.append((int(t_ns), float(current_yaw) % 360.0))
+        cutoff = now_ns - int(ROUTE_DETOUR_LOOP_WINDOW_MS * 1e6)
+        while self._detour_events and self._detour_events[0][0] < cutoff:
+            self._detour_events.popleft()
+        return len(self._detour_events) >= ROUTE_DETOUR_LOOP_COUNT
 
     def recently_vaulted(self, now_ns: int) -> bool:
         return self._last_vault_ns is not None and (now_ns - self._last_vault_ns) / 1e6 <= CLIMB_SLOW_HOLD_MS
@@ -764,11 +854,18 @@ class SubgoalMonitor:
         trap_state = self.trap.update(snap, now_ns, bumps=bumps, subgoal_running=(self.plan is not None))
         is_trapped = trap_state.trapped
         trap_reason = trap_state.reason
-        overhead_mode = trap_state.overhead_mode or elev_up
+        detour_loop = self._track_route_detour(bb, current_yaw, now_ns)
+        if detour_loop and not is_trapped and self.plan is None:
+            self.memory.mark_failed(current_yaw, now_ns)
+            if self._topo_mem_on:
+                self.place_mem.record_failed_exit(current_yaw, 'detour_loop', now_ns)
+            self._detour_events.clear()
+            is_trapped = True
+            trap_reason = 'route_detour_loop'
+        overhead_mode = (trap_state.overhead_mode or elev_up) if trap_reason != 'route_detour_loop' else False
         if elev_up and not is_trapped:
-            # Close objective with confirmed upward UI chevron: take over promptly instead of walking into wall under !
-            # Skip preemptive hijack when the live world marker sits clearly at/below eye level inside the frame
-            # with a visible walking route, OR on cold-start before distance stabilizes (v5.31 N3).
+            # v5.49 Navigation-First: while a walkable minimap route is visible and no active plan/trap exists,
+            # trust follow_route to reach stairs/corridors instead of preemptively hijacking into climb/scan loops.
             raw_my = signals.get('marker_y')
             route_vis_now = signals.get('route_visible') is True
             valid_my = _is_finite(raw_my) and 0.0 <= float(raw_my) <= 1.0
@@ -784,7 +881,7 @@ class SubgoalMonitor:
             )
             gp_age_ms = 0.0 if self._gameplay_since_ns is None else max(0.0, (now_ns - self._gameplay_since_ns) / 1e6)
             if route_vis_now and self.plan is None:
-                close_m = trap_state.stable_m is not None and trap_state.stable_m <= self.cfg.overhead_max_m
+                close_m = False
             elif trap_state.stable_m is not None:
                 close_m = trap_state.stable_m <= self.cfg.overhead_max_m
             else:
@@ -1043,9 +1140,9 @@ class SubgoalMonitor:
             if stable_m <= plan.start_dist_m - self.cfg.progress_drop_m:
                 self.memory.clear()
                 self.trap.clear_trap()
-                if not recent_chev:
-                    self._elev_up_until_ns = 0
-                    self.elevation_up = False
+                self._detour_events.clear()
+                if plan.goal_kind != 'parkour_climb' or not recent_chev:
+                    self._clear_overhead_latch()
                 self._finish_plan('dist_progressed', now_ns, progressed=True)
                 self._pending_ticket = -1
                 self._last_plan_progressed = True
@@ -1206,17 +1303,35 @@ class SubgoalMonitor:
                             # v5.33: Never erase failed-heading memory while walking farther from the objective.
                             if not (stable_m is not None and plan.start_dist_m is not None and stable_m > plan.start_dist_m):
                                 self.memory.clear()
+                                self._detour_events.clear()
+                                if (
+                                    plan.goal_kind == 'walk_through_exit'
+                                    and signals.get('route_visible') is True
+                                    and not self.is_elevated_climb(now_ns)
+                                ):
+                                    self._clear_overhead_latch()
 
         # Timeout
         if now_ns >= plan.commit_until_ns:
-            if (
+            stalled_exit = (
                 plan.goal_kind != 'turn_search'
                 and (
                     ':direct_push_probe' in plan.reason
                     or (not self._plan_room_shifted and self._plan_max_desc_shift < 0.16)
                 )
-            ):
+            )
+            if stalled_exit:
                 self.memory.mark_failed(plan.target_world_yaw, now_ns)
+                self._flat_walk_progress_streak = 0
+            elif (
+                plan.goal_kind == 'walk_through_exit'
+                and signals.get('route_visible') is True
+                and not self.is_elevated_climb(now_ns)
+            ):
+                self._flat_walk_progress_streak += 1
+                if self._flat_walk_progress_streak >= FLAT_WALK_CLEAR_STREAK:
+                    self._clear_overhead_latch()
+                    self.trap.clear_trap()
             self.plans_expired += 1
             self._finish_plan('expired', now_ns)
 
@@ -1462,37 +1577,23 @@ class SubgoalMonitor:
                                 overhead_mode=overhead_mode,
                             )
 
-        # v5.1: Prefer <1ms 16-column SpatialAffordanceHead when confident and non-blocked.
+        # v5.49: Prefer <1ms 16-column SpatialAffordanceHead walkable exit BEFORE parkour_climb (climb is last resort).
         aff = self._fresh_affordance(snap, now_ns)
         severe_lh_fb = bool(
             (depth is not None and depth.ceiling_close >= LOW_HEADROOM_SEVERE_THRESH)
             or (aff is not None and getattr(aff, 'hazard_front', False) is True)
         )
+        climb_allowed_fb = bool(
+            (overhead_mode or self.elevation_up)
+            and not severe_lh_fb
+            and (depth is None or depth.ceiling_close < LOW_HEADROOM_CLIMB_VETO_THRESH)
+            and (
+                self._recent_blocked_streak >= 1
+                or trap_reason in ('bump_loop', 'dist_stall', 'stuck_v5', 'route_detour_loop')
+                or self.is_elevated_climb(now_ns)
+            )
+        )
         if aff is not None:
-            # Note: summarize_affordance() already discounts low_headroom & closed_trap per column,
-            # so off-center climb/exit columns stay selectable even if center cols are blocked!
-            if (overhead_mode or self.elevation_up) and not severe_lh_fb:
-                cdeg = getattr(aff, 'best_climb_deg', None)
-                cscore = float(getattr(aff, 'best_climb_score', 0.0))
-                depth_agrees = (depth is None or depth.upper_climbable or cscore >= AFFORDANCE_CLIMB_SOLO_MIN)
-                if cdeg is not None and cscore >= AFFORDANCE_CLIMB_MIN and depth_agrees:
-                    cyaw = (float(current_yaw) + float(cdeg)) % 360.0
-                    if not self.memory.is_blocked(cyaw, now_ns):
-                        self.plans_affordance += 1
-                        return self._activate_plan(
-                            goal_kind='parkour_climb',
-                            target_world_yaw=cyaw,
-                            commit_s=min(self.cfg.default_commit_s, CLIMB_COMMIT_MAX_S),
-                            climb_taps=2,
-                            crouch=False,
-                            source='affordance',
-                            reason=f'{trap_reason}:affordance_climb_{cscore:.2f}',
-                            now_ns=now_ns,
-                            snap=snap,
-                            stable_m=stable_m,
-                            marker_y=marker_y,
-                            overhead_mode=overhead_mode,
-                        )
             wdeg = getattr(aff, 'best_walk_deg', None)
             wscore = float(getattr(aff, 'best_walk_score', 0.0))
             opposite_close = (
@@ -1524,6 +1625,28 @@ class SubgoalMonitor:
                         marker_y=marker_y,
                         overhead_mode=overhead_mode,
                     )
+            if climb_allowed_fb:
+                cdeg = getattr(aff, 'best_climb_deg', None)
+                cscore = float(getattr(aff, 'best_climb_score', 0.0))
+                depth_agrees = (depth is None or depth.upper_climbable or cscore >= AFFORDANCE_CLIMB_SOLO_MIN)
+                if cdeg is not None and cscore >= AFFORDANCE_CLIMB_MIN and depth_agrees:
+                    cyaw = (float(current_yaw) + float(cdeg)) % 360.0
+                    if not self.memory.is_blocked(cyaw, now_ns) and not self._climb_low_headroom(cyaw, current_yaw, depth, now_ns, aff=aff):
+                        self.plans_affordance += 1
+                        return self._activate_plan(
+                            goal_kind='parkour_climb',
+                            target_world_yaw=cyaw,
+                            commit_s=min(self.cfg.default_commit_s, CLIMB_COMMIT_MAX_S),
+                            climb_taps=2,
+                            crouch=False,
+                            source='affordance',
+                            reason=f'{trap_reason}:affordance_climb_{cscore:.2f}',
+                            now_ns=now_ns,
+                            snap=snap,
+                            stable_m=stable_m,
+                            marker_y=marker_y,
+                            overhead_mode=overhead_mode,
+                        )
 
         prefer_yaw: Optional[float] = None
         if (overhead_mode or self.elevation_up) and (stable_m is None or stable_m <= 25):
@@ -1543,15 +1666,25 @@ class SubgoalMonitor:
             prefer_yaw = (float(current_yaw) + obj_rel_deg) % 360.0
         aff_conf_fb = getattr(aff, 'confidence', None) if aff is not None else None
         aff_blind_fb = bool(aff_conf_fb is not None and (not _is_finite(aff_conf_fb) or float(aff_conf_fb) < 0.25))
+        depth_climb_lh = bool(
+            depth is not None
+            and depth.upper_climbable
+            and self._climb_low_headroom((float(current_yaw) + depth.climb_rel_deg) % 360.0, current_yaw, depth, now_ns, aff=aff)
+        )
         pick_depth = (
             _dc_replace(depth, upper_climbable=False)
-            if (depth is not None and depth.upper_climbable and (severe_lh_fb or aff_blind_fb))
+            if (depth is not None and depth.upper_climbable and (not climb_allowed_fb or aff_blind_fb or depth_climb_lh))
             else depth
         )
         target_yaw, goal_kind, reason = self.memory.pick_next_heading(
             current_yaw, pick_depth, now_ns, prefer_yaw_deg=prefer_yaw,
         )
-        if goal_kind == 'turn_search':
+        if goal_kind == 'turn_search' and self._turn_search_streak >= TURN_SEARCH_MAX_STREAK:
+            target_yaw = self._open_reposition_yaw(current_yaw, pick_depth, now_ns)
+            goal_kind = 'walk_through_exit'
+            reason = 'turn_search_streak_reposition'
+            commit_s = max(TURN_SEARCH_REPOS_MIN_S, min(TURN_SEARCH_REPOS_MAX_S, self.cfg.default_commit_s))
+        elif goal_kind == 'turn_search':
             commit_s = self.cfg.turn_search_commit_s
         elif goal_kind == 'parkour_climb':
             commit_s = min(self.cfg.default_commit_s, CLIMB_COMMIT_MAX_S)
@@ -1861,17 +1994,10 @@ class SubgoalMonitor:
                     continue
                 self.memory.mark_scanned(self._pending_req_yaw, now_ns)
                 if self._turn_search_streak >= TURN_SEARCH_MAX_STREAK:
-                    # Break infinite stationary scan loops by stepping toward the openest heading.
-                    re_yaw: Optional[float] = None
-                    if depth is not None and depth.best_open >= 0.45:
-                        dyaw = (current_yaw + depth.best_rel_deg) % 360.0
-                        if not self.memory.is_blocked(dyaw, now_ns):
-                            re_yaw = dyaw
-                    if re_yaw is None:
-                        re_yaw, _, _ = self.memory.pick_next_heading(current_yaw, depth, now_ns)
+                    # Break stationary scan loops by advancing 4-6s toward the openest heading.
                     goal_kind = 'walk_through_exit'
-                    target_yaw = re_yaw
-                    commit_s = min(commit_s, self.cfg.turn_search_commit_s)
+                    target_yaw = self._open_reposition_yaw(current_yaw, depth, now_ns)
+                    commit_s = max(TURN_SEARCH_REPOS_MIN_S, min(TURN_SEARCH_REPOS_MAX_S, self.cfg.default_commit_s))
                     climb_taps = 0
                     crouch = False
                     source = 'vlm_shifted'
@@ -1987,7 +2113,8 @@ class SubgoalMonitor:
                             and req_d.left_open < 0.50
                             and req_d.upper_climbable
                             and req_d.climb_rel_deg <= 5.0
-                            and req_d.ceiling_close < LOW_HEADROOM_SEVERE_THRESH
+                            and req_d.ceiling_close < LOW_HEADROOM_CLIMB_VETO_THRESH
+                            and not self._climb_low_headroom((self._pending_req_yaw + req_d.climb_rel_deg) % 360.0, current_yaw, depth, now_ns, req_depth=req_d, req_yaw=self._pending_req_yaw, req_hazard=self._pending_req_hazard_front)
                             and not self._pending_req_hazard_front
                         ):
                             goal_kind = 'parkour_climb'
@@ -2004,7 +2131,8 @@ class SubgoalMonitor:
                             and req_d.right_open < 0.50
                             and req_d.upper_climbable
                             and req_d.climb_rel_deg >= -5.0
-                            and req_d.ceiling_close < LOW_HEADROOM_SEVERE_THRESH
+                            and req_d.ceiling_close < LOW_HEADROOM_CLIMB_VETO_THRESH
+                            and not self._climb_low_headroom((self._pending_req_yaw + req_d.climb_rel_deg) % 360.0, current_yaw, depth, now_ns, req_depth=req_d, req_yaw=self._pending_req_yaw, req_hazard=self._pending_req_hazard_front)
                             and not self._pending_req_hazard_front
                         ):
                             goal_kind = 'parkour_climb'
@@ -2032,25 +2160,16 @@ class SubgoalMonitor:
                 if goal_kind == 'parkour_climb':
                     req_d_lh = self._pending_req_depth
                     aff_lh = self._fresh_affordance(snap, now_ns)
-                    live_severe_lh = (
-                        angle_diff_deg(target_yaw, current_yaw) <= 35.0
-                        and (
-                            (depth is not None and depth.ceiling_close >= LOW_HEADROOM_SEVERE_THRESH)
-                            or (aff_lh is not None and getattr(aff_lh, 'hazard_front', False) is True)
-                        )
-                    )
-                    req_severe_lh = (
-                        angle_diff_deg(target_yaw, self._pending_req_yaw) <= 35.0
-                        and (
-                            (req_d_lh is not None and req_d_lh.ceiling_close >= LOW_HEADROOM_SEVERE_THRESH)
-                            or self._pending_req_hazard_front
-                        )
-                    )
-                    mem_severe_lh = bool(
-                        self._ceil_ring_on
-                        and 0.85 * self.ceil_ring.remembered(target_yaw, now_ns) >= LOW_HEADROOM_SEVERE_THRESH
-                    )
-                    if live_severe_lh or req_severe_lh or mem_severe_lh:
+                    if self._climb_low_headroom(
+                        target_yaw,
+                        current_yaw,
+                        depth,
+                        now_ns,
+                        aff=aff_lh,
+                        req_depth=req_d_lh,
+                        req_yaw=self._pending_req_yaw,
+                        req_hazard=self._pending_req_hazard_front,
+                    ):
                         climb_taps = 0
                         crouch = False
                         commit_s = min(commit_s, self.cfg.turn_search_commit_s)
@@ -2098,6 +2217,26 @@ class SubgoalMonitor:
                                 target_yaw = ny
                                 goal_kind = 'turn_search'
                                 reason = 'low_headroom_no_climb'
+                    elif (
+                        not self.is_elevated_climb(now_ns)
+                        and self._recent_blocked_streak < 2
+                        and depth is not None
+                        and depth.best_open >= CLIMB_FLAT_BYPASS_OPEN
+                    ):
+                        flat_yaw = (float(current_yaw) + depth.best_rel_deg) % 360.0
+                        flat_trap = bool(
+                            aff_lh is not None
+                            and getattr(aff_lh, 'trap_front', False) is True
+                            and abs(depth.best_rel_deg) <= 22.0
+                        )
+                        if not flat_trap and not self.memory.is_blocked(flat_yaw, now_ns):
+                            target_yaw = flat_yaw
+                            goal_kind = 'walk_through_exit'
+                            climb_taps = 0
+                            crouch = False
+                            commit_s = max(TURN_SEARCH_REPOS_MIN_S, min(CLIMB_COMMIT_MAX_S, commit_s))
+                            source = 'vlm_shifted'
+                            reason = 'prefer_flat_exit_over_climb'
                 if (
                     not lh_repositioned
                     and goal_kind not in ('parkour_climb', 'crouch_through', 'turn_search')
@@ -2565,6 +2704,7 @@ class ExecuteSubgoal:
                     self._backstep_rem_ms = dur_ms
                     self._backstep_used = True
                     self._backstep_abort_after = climb_proactive_lh
+                    monitor.note_headroom_backstep(cur_yaw, now_ns, depth.ceiling_close if depth is not None else None)
                     ctx.emit(SRC, 'headroom_backstep', {'ceil': round(depth.ceiling_close, 2) if depth else None})
                     return RUNNING
 
