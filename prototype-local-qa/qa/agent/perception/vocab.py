@@ -79,6 +79,7 @@ SIGNALS: dict[str, Signal] = {
     'route_branches': _s('route', '경로 갈래'),
     'route_arrow': _s('route', '자기 화살표'),
     'route_thumb': _s('route', '미니맵 썸네일'),
+    'route_reach_px': _s('route', '화살표에서 주 경로 최원점까지 직선 거리(ROI 픽셀)'),
     'route_remaining': _s('route', '남은 경로(읽기만 약속, 지금 생산자 없음)'),
     # hp, ammo, weapon
     'hp': _s('hp', '체력 숫자(확정값), 모르면 None'),

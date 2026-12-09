@@ -100,6 +100,8 @@ ROUTE_DETOUR_LOOP_WINDOW_MS = 25_000.0
 ROUTE_HIDDEN_DEBOUNCE_MS = 2_500.0
 ROUTE_COLD_START_GRACE_MS = 5_000.0
 ROUTE_RETURN_STREAK = 4
+FOLDED_OVERHEAD_REACH_PX = 32.0
+FOLDED_OVERHEAD_HOLD_MS = 1_500.0
 OPERATOR_RESUME_COOLDOWN_MS = 1_200.0
 RETREAT_ESCAPE_OPEN_MIN = 0.45
 FLAT_WALK_CLEAR_STREAK = 2
@@ -463,7 +465,9 @@ class SubgoalMonitor:
         self._last_detour_key: Optional[tuple[int, int, int]] = None
         self._route_hidden_since_ns: Optional[int] = None
         self._route_visible_streak: int = 0
+        self._unfolded_route_streak: int = 0
         self._route_streak_fid: Optional[int] = None
+        self._folded_overhead_since_ns: Optional[int] = None
         self._plan_root_trap: str = ''
         self._last_input_rest_ns: Optional[int] = None
         self._last_progress_ns: Optional[int] = None
@@ -521,7 +525,9 @@ class SubgoalMonitor:
         self._last_detour_key = None
         self._route_hidden_since_ns = None
         self._route_visible_streak = 0
+        self._unfolded_route_streak = 0
         self._route_streak_fid = None
+        self._folded_overhead_since_ns = None
         self._plan_root_trap = ''
         self._last_input_rest_ns = None
         self._last_progress_ns = None
@@ -906,6 +912,10 @@ class SubgoalMonitor:
 
         # 1. Update deterministic trap detector BEFORE polling VLM so orphaned replies drop when untrapped (v5.31 N5)
         route_vis_now = signals.get('route_visible') is True
+        raw_reach_px = signals.get('route_reach_px')
+        has_reach_px = _is_finite(raw_reach_px) and float(raw_reach_px) > 0.0
+        folded_route_now = bool(route_vis_now and has_reach_px and float(raw_reach_px) <= FOLDED_OVERHEAD_REACH_PX)
+        unfolded_route_now = bool(route_vis_now and has_reach_px and float(raw_reach_px) > FOLDED_OVERHEAD_REACH_PX)
         obs_obj_rv = snap.get('obs')
         obs_fid_rv = getattr(obs_obj_rv, 'frame_id', None)
         if route_vis_now:
@@ -913,8 +923,10 @@ class SubgoalMonitor:
             if obs_fid_rv is None or obs_fid_rv != self._route_streak_fid:
                 self._route_streak_fid = obs_fid_rv
                 self._route_visible_streak += 1
+                self._unfolded_route_streak = (self._unfolded_route_streak + 1) if unfolded_route_now else 0
         else:
             self._route_visible_streak = 0
+            self._unfolded_route_streak = 0
             self._route_streak_fid = obs_fid_rv
             if self._route_hidden_since_ns is None:
                 self._route_hidden_since_ns = now_ns
@@ -967,6 +979,33 @@ class SubgoalMonitor:
                 overhead_mode = True
             elif eye_level_direct or not close_m:
                 overhead_mode = trap_state.overhead_mode
+
+        # v5.53: Break out of short folded minimap stubs directly underneath an overhead target when cramped or stalled
+        # so the game's GPS can reroute onto an alternate flat/staircase path instead of circling beneath the ceiling.
+        overhead_close = bool(
+            (overhead_mode or elev_up or trap_state.overhead_mode)
+            and not self.is_elevated_climb(now_ns)
+            and (trap_state.stable_m is None or trap_state.stable_m <= self.cfg.overhead_max_m)
+        )
+        cramped_or_stalled = bool(
+            (depth is not None and (depth.ceiling_close >= LOW_HEADROOM_CLIMB_VETO_THRESH or depth.front_blocked))
+            or self._recent_blocked_streak >= 1
+            or (bb is not None and bb.get('stuck') is True)
+        )
+        conf_ok_rv = not (_is_finite(obs_conf_rv) and float(obs_conf_rv) < 0.70)
+        if folded_route_now and overhead_close and cramped_or_stalled and conf_ok_rv:
+            if self._folded_overhead_since_ns is None:
+                self._folded_overhead_since_ns = now_ns
+            folded_hold_ms = max(0.0, (now_ns - self._folded_overhead_since_ns) / 1e6)
+        else:
+            self._folded_overhead_since_ns = None
+            folded_hold_ms = 0.0
+        if not is_trapped and self.plan is None and folded_hold_ms >= FOLDED_OVERHEAD_HOLD_MS:
+            self.memory.mark_failed(current_yaw, now_ns)
+            self._folded_overhead_since_ns = None
+            is_trapped = True
+            trap_reason = 'folded_overhead_route'
+            overhead_mode = True
 
         self._last_trapped = is_trapped
         self._last_trap_reason = trap_reason
@@ -1199,11 +1238,19 @@ class SubgoalMonitor:
             self.plan = plan
 
         plan_age_ms = max(0.0, (now_ns - plan.created_ns) / 1e6)
-        # v5.50: Hand promptly back to follow_route when a non-physical-trap subgoal (route_missing or
-        # elevation_chevron_up) regains a sustained visible minimap route without frontal blockage.
+        # v5.50 / v5.53: Hand promptly back to follow_route when a non-physical-trap subgoal regains a sustained
+        # visible minimap route (and, for folded_overhead_route, after the route unfolds past FOLDED_OVERHEAD_REACH_PX).
+        raw_reach_chk = signals.get('route_reach_px')
+        folded_chk = bool(_is_finite(raw_reach_chk) and 0.0 < float(raw_reach_chk) <= FOLDED_OVERHEAD_REACH_PX)
+        route_handback_ok = (
+            (self._plan_root_trap in ('route_missing', 'elevation_chevron_up')
+             and self._route_visible_streak >= ROUTE_RETURN_STREAK
+             and not folded_chk)
+            or (self._plan_root_trap == 'folded_overhead_route'
+                and self._unfolded_route_streak >= ROUTE_RETURN_STREAK)
+        )
         if (
-            self._plan_root_trap in ('route_missing', 'elevation_chevron_up')
-            and self._route_visible_streak >= ROUTE_RETURN_STREAK
+            route_handback_ok
             and signals.get('route_visible') is True
             and not (depth is not None and depth.front_blocked)
             and not self.is_elevated_climb(now_ns)
@@ -1677,6 +1724,7 @@ class SubgoalMonitor:
         )
         climb_allowed_fb = bool(
             (overhead_mode or self.elevation_up)
+            and trap_reason != 'folded_overhead_route'
             and not severe_lh_fb
             and (depth is None or depth.ceiling_close < LOW_HEADROOM_CLIMB_VETO_THRESH)
             and (
@@ -1696,7 +1744,11 @@ class SubgoalMonitor:
             )
             if wdeg is not None and wscore >= AFFORDANCE_WALK_MIN and not opposite_close:
                 wyaw = (float(current_yaw) + float(wdeg)) % 360.0
-                if not self.memory.is_blocked(wyaw, now_ns):
+                folded_low_ceil = bool(
+                    trap_reason == 'folded_overhead_route'
+                    and self.ceil_ring.remembered(wyaw, now_ns) >= LOW_HEADROOM_CEIL_THRESH
+                )
+                if not self.memory.is_blocked(wyaw, now_ns) and not folded_low_ceil:
                     self.plans_affordance += 1
                     w_commit = (
                         min(self.cfg.default_commit_s, CLOSE_FALLBACK_COMMIT_S)
@@ -1742,10 +1794,15 @@ class SubgoalMonitor:
 
         prefer_yaw: Optional[float] = None
         under_overhang_trap = bool(
-            trap_reason in ('spin_loop', 'dist_stall', 'bump_loop')
-            and depth is not None
-            and depth.ceiling_close >= LOW_HEADROOM_CEIL_THRESH
-            and not self.is_elevated_climb(now_ns)
+            not self.is_elevated_climb(now_ns)
+            and (
+                trap_reason == 'folded_overhead_route'
+                or (
+                    trap_reason in ('spin_loop', 'dist_stall', 'bump_loop')
+                    and depth is not None
+                    and depth.ceiling_close >= LOW_HEADROOM_CEIL_THRESH
+                )
+            )
         )
         if under_overhang_trap:
             esc = self._retreat_escape_yaw(current_yaw, snap, now_ns)

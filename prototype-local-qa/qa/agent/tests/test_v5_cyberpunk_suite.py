@@ -5086,6 +5086,72 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         self.assertEqual(res_cool['trap_reason'], 'input_rest')
         self.assertIsNone(mon.plan)
 
+    def test_v553_short_route_anchor_and_folded_overhead_escape(self) -> None:
+        """v5.53: short curved minimap route trims lookahead using arrow anchor without collapsing side-offset straight stubs, and folded overhead route triggers non-climb escape until unfolded."""
+        from agent.perception import vocab
+        from agent.perception.minimap_route import _aim, make_signals
+        from agent.runtime.subgoal_leaves import (
+            FOLDED_OVERHEAD_HOLD_MS,
+            ROUTE_RETURN_STREAK,
+            SubgoalMonitor,
+        )
+
+        self.assertIn('route_reach_px', vocab.SIGNALS)
+        blank = np.zeros((100, 100, 3), dtype=np.uint8)
+        mspec = {
+            'roi': [0.0, 0.0, 1.0, 1.0],
+            'arrow': {'hsv_lo': [70, 130, 150], 'hsv_hi': [82, 255, 255], 'area_px': [10, 200]},
+            'route': {'hsv_lo': [10, 100, 150], 'hsv_hi': [30, 255, 255], 'min_extent_px': 10, 'min_area_px': 15},
+            'bottom_band': 0.0, 'look_px': 22, 'seed_slack_px': 10.0,
+        }
+        self.assertNotIn('route_reach_px', make_signals(mspec)(blank))
+        self.assertEqual(make_signals(mspec, include_reach=True)(blank)['route_reach_px'], 0.0)
+        # 1a) Short curved path bending sharply right from arrow anchor clamps near start/apex
+        curved = [(76 - i, 70 + i // 2) for i in range(6)] + [(70, 73 + j) for j in range(1, 20)]
+        ay, ax = _aim(curved, dstart=10.3, look_px=22, anchor=(85.8, 73.3), short_route=True)
+        self.assertLessEqual(ax, 76)
+        # 1b) Short straight side-offset stub keeps advancing along path (does not collapse onto path[0])
+        straight_stub = [(78 + i, 64) for i in range(14)]
+        sy, sx = _aim(straight_stub, dstart=9.0, look_px=22, anchor=(80.0, 73.0), short_route=True)
+        self.assertEqual(sx, 64)
+        self.assertGreaterEqual(sy, 84)
+
+        # 2) Folded overhead route under low ceiling waits for hold debounce, escapes via retreat_open without climbing
+        clk = FakeClock()
+        src = FakeFrameSource(clk, _img(45))
+        mon = SubgoalMonitor(FakeCard(), advisor=FakeAdvisor(), frame_source=src)
+        bb = Blackboard()
+        bel = SimpleNamespace(state_class='gameplay', version=1)
+        t0 = clk()
+        mon.elevation_up = True
+        mon._elev_up_until_ns = t0 + 30_000_000_000
+        grid_lh = [[0.2] * 16 for _ in range(9)]
+        grid_lh[0] = [1.35] * 16
+        grid_lh[1] = [1.35] * 16
+        view_lh = {'t_ns': t0, 'strips': [0.5] * 16, 'grid': grid_lh, 'retreat_open': 0.85, 'retreat_open_deg': 155.0}
+        sig_folded = {'combat': False, 'route_visible': True, 'route_bearing': 40.0, 'route_reach_px': 24.0, 'marker_dist_m': 10}
+        mon.update({'belief': bel, 'obs': Observation(t0, 1, 'gameplay', 0.95, sig_folded), 'view': view_lh}, t0, bb)
+        self.assertIsNone(mon.plan)
+        t_trig = t0 + int((FOLDED_OVERHEAD_HOLD_MS + 100.0) * 1e6)
+        view_t = dict(view_lh, t_ns=t_trig)
+        mon.update({'belief': bel, 'obs': Observation(t_trig, 2, 'gameplay', 0.95, sig_folded), 'view': view_t}, t_trig, bb)
+        self.assertIsNotNone(mon.plan)
+        self.assertEqual(mon._plan_root_trap, 'folded_overhead_route')
+        self.assertNotEqual(mon.plan.goal_kind, 'parkour_climb')
+
+        # 3) Plan stays active while route_reach_px remains folded, then hands back after ROUTE_RETURN_STREAK unfolded frames
+        for i in range(ROUTE_RETURN_STREAK + 1):
+            ti = t_trig + (i + 1) * 300_000_000
+            mon.update({'belief': bel, 'obs': Observation(ti, 10 + i, 'gameplay', 0.95, sig_folded), 'view': dict(view_lh, t_ns=ti)}, ti, bb)
+        self.assertIsNotNone(mon.plan)
+        sig_open = {'combat': False, 'route_visible': True, 'route_bearing': 25.0, 'route_reach_px': 80.0, 'marker_dist_m': 90}
+        view_open = {'t_ns': t_trig, 'strips': [0.8] * 16, 'grid': [[0.2] * 16 for _ in range(9)]}
+        t_base = t_trig + (ROUTE_RETURN_STREAK + 2) * 300_000_000
+        for i in range(ROUTE_RETURN_STREAK):
+            ti = t_base + i * 300_000_000
+            mon.update({'belief': bel, 'obs': Observation(ti, 30 + i, 'gameplay', 0.95, sig_open), 'view': dict(view_open, t_ns=ti)}, ti, bb)
+        self.assertIsNone(mon.plan)
+
 
 if __name__ == '__main__':
     unittest.main()

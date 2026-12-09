@@ -179,9 +179,14 @@ def _weapon(card: Any, shared: dict) -> Optional[Callable]:
     return None if spec is None else _mod('weapon_hud').make_signals(spec, card.base_dir, shared.get('ammo_present'))
 
 
+def _minimap_route(card: Any, shared: dict) -> Optional[Callable]:
+    spec = _spec(card, 'minimap_route')
+    return None if spec is None else _mod('minimap_route').make_signals(spec, include_reach=True)
+
+
 FAST: tuple = (
     # (평평한 자리, 만드는 함수). 이 순서로 만들고, 신호는 거꾸로 적용한다(뒤에 만든 것이 먼저 돈다).
-    ('minimap_route', _plain('minimap_route', 'minimap_route')),
+    ('minimap_route', _minimap_route),
     ('quest_marker', _plain('quest_marker', 'quest_marker')),
     ('combat', _combat),
     ('enemy_marker', _plain('enemy_marker', 'enemy_marker')),

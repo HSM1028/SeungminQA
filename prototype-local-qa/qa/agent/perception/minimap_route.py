@@ -50,6 +50,9 @@ CORNER_MIN_STEP_PX = 4    # 급커브·헤어핀 코너 정점 최소 인덱스(
 CORNER_MAX_DEV_PX = 3.0   # 시작점→조준점 현(chord)에서 허용할 최대 수직 편차(벽 가로지르기 방지)
 CORNER_CHORD_GAP_PX = 3   # 현이 경로 마스크 밖 빈 공간으로 이 반경(픽셀) 초과 이탈할 때 벽 가로지르기로 판정
 CORNER_MIN_BEND_COS = 0.25  # 마스크가 없을 때 폴백 꺾임 문턱(약 75도)
+ARROW_ANCHOR_BEND_COS = 0.50  # 짧은 실내 경로에서 화살표→시드→끝 꺾임 정지 문턱(약 60도)
+SHORT_ROUTE_LOOK_MIN_PX = 6   # 짧은 경로(reach < look_px * HAIRPIN_REACH_MULT) 최소 룩어헤드(ROI 픽셀)
+SHORT_ROUTE_LOOK_FRAC = 0.45  # 짧은 경로에서 끝점까지 한 번에 단축하지 않도록 path 길이의 이 비율만 앞을 본다
 HAIRPIN_REACH_MULT = 1.5  # 유클리드 도달 거리가 look_px * 이 배수 미만이고 경로가 접혀 있으면 BFS 측지 끝점 사용
 HAIRPIN_EXTRA_PX = 4.0
 
@@ -111,6 +114,7 @@ class RouteObs:
     dist_px: float = 0.0                   # 화살표에서 가장 가까운 경로까지(ROI 픽셀)
     path_px: int = 0                       # 되짚은 길의 길이
     branches: tuple[float, ...] = ()       # 화살표 둘레 원과 만나는 갈래들의 방향(도). 비어 있지 않으면 첫 원소가 angle_deg
+    reach_px: float = 0.0                  # 화살표에서 주 경로 성분 최원점까지 직선 거리(ROI 픽셀)
 
 
 def _in_range(a: np.ndarray, lo: int, hi: int) -> np.ndarray:
@@ -187,29 +191,50 @@ def _chord_leaves_mask(mask: np.ndarray, p0: tuple[int, int], p1: tuple[int, int
 
 
 def _aim(path: Sequence[tuple[int, int]], dstart: float, look_px: int,
-         mask: Optional[np.ndarray] = None) -> tuple[int, int]:
-    """시작점 -> 끝 순서의 길에서 겨눌 픽셀(y, x). 직선·완만한 길은 look_px 앞, 현이 경로 밖을 가로지르는 급커브는 코너 정점에서 멈춘다."""
+         mask: Optional[np.ndarray] = None,
+         anchor: Optional[tuple[float, float]] = None,
+         short_route: bool = False) -> tuple[int, int]:
+    """시작점 -> 끝 순서의 길에서 겨눌 픽셀(y, x). 직선·완만한 길은 look_px 앞, 짧은 실내 경로는 초반 비율로 줄이고 급커브는 코너 정점에서 멈춘다."""
     if dstart > look_px or len(path) <= 1:
         return path[0]
-    end = min(look_px, len(path) - 1)
-    y0, x0 = float(path[0][0]), float(path[0][1])
+    eff_look = min(look_px, max(SHORT_ROUTE_LOOK_MIN_PX, int(len(path) * SHORT_ROUTE_LOOK_FRAC))) if short_route else look_px
+    end = min(eff_look, len(path) - 1)
+    # 짧은 경로라도 선로 자체가 직선인 옆 오프셋 토막(f56/f87 등)은 화살표 수선으로 접지 않고 선로를 따라 겨눈다.
+    use_anchor = False
+    if short_route and anchor is not None and end > CORNER_MIN_STEP_PX:
+        p0y, p0x = float(path[0][0]), float(path[0][1])
+        pey, pex = float(path[end][0]), float(path[end][1])
+        pdy, pdx = pey - p0y, pex - p0x
+        pseg = float(np.hypot(pdy, pdx))
+        if pseg >= 1e-3:
+            path_dev = max(abs((py - p0y) * pdx - (px - p0x) * pdy) / pseg for py, px in path[1:end])
+            use_anchor = path_dev >= 2.0
+    y0, x0 = (float(anchor[0]), float(anchor[1])) if use_anchor else (float(path[0][0]), float(path[0][1]))
+    min_apex = 0 if use_anchor else CORNER_MIN_STEP_PX
     for _ in range(2):
-        if end <= CORNER_MIN_STEP_PX:
+        if end <= min_apex:
             break
         ey, ex = float(path[end][0]), float(path[end][1])
         dy, dx = ey - y0, ex - x0
         seg = float(np.hypot(dy, dx))
-        apex_i = 0
+        apex_i = -1
         max_dev = 0.0
-        for i in range(1, end):
+        start_i = 0 if use_anchor else 1
+        for i in range(start_i, end):
             py, px = float(path[i][0]), float(path[i][1])
             dev = float(np.hypot(py - y0, px - x0)) if seg < 1e-3 else abs((py - y0) * dx - (px - x0) * dy) / seg
             if dev > max_dev:
                 max_dev = dev
                 apex_i = i
-        if apex_i < CORNER_MIN_STEP_PX or max_dev <= CORNER_MAX_DEV_PX:
+        if apex_i < min_apex or max_dev <= CORNER_MAX_DEV_PX:
             break
-        if mask is not None:
+        if use_anchor:
+            v1y, v1x = float(path[apex_i][0]) - y0, float(path[apex_i][1]) - x0
+            v2y, v2x = ey - float(path[apex_i][0]), ex - float(path[apex_i][1])
+            n1, n2 = float(np.hypot(v1y, v1x)), float(np.hypot(v2y, v2x))
+            if n1 < 4.0 or n2 < 4.0 or (v1y * v2y + v1x * v2x) / (n1 * n2) > ARROW_ANCHOR_BEND_COS:
+                break
+        elif mask is not None:
             if not _chord_leaves_mask(mask, path[0], path[end], CORNER_CHORD_GAP_PX):
                 break
         else:
@@ -292,12 +317,13 @@ def detect_route(rgb: np.ndarray, roi: Sequence[float], *, params: RouteParams) 
                     arc_path.append(cprev[arc_path[-1]])
                 arc_path.reverse()                       # 시작점 -> 호의 픽셀
                 aims.append((_aim(arc_path, float(cd[j]), params.look_px, comp), c, set(zip(py.tolist(), px.tolist()))))
-    _, start, far, prev, dstart, best_c, best_comp = best
+    best_reach, start, far, prev, dstart, best_c, best_comp = best
     path = [far]
     while path[-1] != start:
         path.append(prev[path[-1]])
     path.reverse()                                   # 시작점 -> 가장 먼 픽셀
-    main = _aim(path, dstart, params.look_px, best_comp)  # 경로가 멀면 가장 가까운 점부터 간다
+    short_main = best_reach < params.look_px * HAIRPIN_REACH_MULT
+    main = _aim(path, dstart, params.look_px, best_comp, anchor=(ay, ax), short_route=short_main)  # 경로가 멀면 가장 가까운 점부터 간다
 
     def bearing(t: tuple[int, int]) -> float:
         return float(np.degrees(np.arctan2(t[1] - ax, -(t[0] - ay))))
@@ -338,7 +364,7 @@ def detect_route(rgb: np.ndarray, roi: Sequence[float], *, params: RouteParams) 
                         seen.add(t)
                         out.append(bearing(t))
         branches = tuple(out)
-    return RouteObs(arrow=arrow, visible=True, angle_deg=angle, dist_px=dmin, path_px=len(path), branches=branches)
+    return RouteObs(arrow=arrow, visible=True, angle_deg=angle, dist_px=dmin, path_px=len(path), branches=branches, reach_px=float(best_reach))
 
 
 def route_thumb(rgb: np.ndarray, roi: Sequence[float], arrow: Optional[tuple[float, float]], *,
@@ -438,7 +464,7 @@ def threat_alerts(rgb: np.ndarray, roi: Sequence[float], arrow: Optional[tuple[f
     return float(np.degrees(np.arctan2(best[1], -best[2]))), best[0]
 
 
-def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
+def make_signals(spec: Mapping, *, include_reach: bool = False) -> Callable[[np.ndarray], dict]:
     """카드 perception.minimap_route spec(GameCard.minimap_route())로 프레임 -> 신호 dict 함수를 만든다.
 
     반환 키: route_visible(bool), route_bearing(float 도. 0 정면, + 오른쪽. 경로가 안 보이면 0.0),
@@ -461,6 +487,8 @@ def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
             'route_bearing': float(obs.angle_deg) if obs.visible else 0.0,
             'route_arrow': obs.arrow is not None,
         }
+        if include_reach:
+            out['route_reach_px'] = float(obs.reach_px) if obs.visible else 0.0
         if params.branch_ring_px > 0:
             out['route_branches'] = list(obs.branches) if obs.visible else []
         if stall:
