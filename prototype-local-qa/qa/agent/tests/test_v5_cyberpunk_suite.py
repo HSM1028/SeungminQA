@@ -5037,6 +5037,49 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         self.assertIs(tap_control(ctx_clear, 'jump'), Status.SUCCESS)
         self.assertEqual(len(sent), 1)
 
+    def test_v551_minimap_corner_aim_corner_escape_and_rest_debounce(self) -> None:
+        """v5.51: _aim stops at sharp 90-deg corner apex instead of cutting across walls, cramped reposition uses retreat_open_deg, operator_pause cools down 1.2s, and loop_heading yields to subgoal/stuck."""
+        from agent.perception.minimap_route import _aim
+        from agent.runtime.subgoal_leaves import DepthSectors, SubgoalMonitor
+
+        # 1) Sharp L-shaped path: 12px straight up (-y), then 16px right (+x); old look_px=22 cut diagonally to (-12, +10)
+        l_path = [(50 - i, 50) for i in range(13)] + [(38, 50 + j) for j in range(1, 17)]
+        ay, ax = _aim(l_path, dstart=2.0, look_px=22)
+        self.assertLessEqual(abs(ax - 50), 4)
+        self.assertLessEqual(ay, 40)
+        # Straight path still advances full look_px=22
+        s_path = [(50 - i, 50) for i in range(30)]
+        self.assertEqual(_aim(s_path, dstart=2.0, look_px=22), (28, 50))
+
+        # 2) Cramped front-blocked narrow center slot redirects to retreat_open_deg instead of diving into wall corner
+        clk = FakeClock()
+        mon = SubgoalMonitor(FakeCard(), advisor=FakeAdvisor(), frame_source=FakeFrameSource(clk, _img(40)))
+        now = clk()
+        d_corner = DepthSectors(0.1, 0.2, 0.1, 5.0, 0.80, True, False, 80.0, ceiling_close=1.40)
+        snap_ret = {'view': {'retreat_open': 0.85, 'retreat_open_deg': 160.0}}
+        ry = mon._open_reposition_yaw(20.0, d_corner, now, snap=snap_ret)
+        self.assertAlmostEqual(ry, 180.0, delta=0.5)
+
+        # 3) Under low-ceiling overhang during spin_loop, fallback escapes via retreat_open_deg instead of back toward overhead
+        bb = Blackboard()
+        bel = SimpleNamespace(state_class='gameplay', version=1)
+        obs_ov = Observation(now, 1, 'gameplay', 0.95, {'combat': False, 'marker_seen': True, 'marker_edge': 'right', 'route_visible': False})
+        mon._start_fallback_plan(
+            snap={'belief': bel, 'obs': obs_ov, 'view': {'retreat_open': 0.82, 'retreat_open_deg': 150.0}},
+            now_ns=now, current_yaw=10.0, depth=d_corner, stable_m=10, marker_y=0.25,
+            overhead_mode=True, trap_reason='spin_loop',
+        )
+        self.assertAlmostEqual(mon.plan.target_world_yaw, 160.0, delta=25.0)
+
+        # 4) Operator resume cooldown suppresses immediate throwaway subgoal re-creation for 1.2s
+        bb.set('input_rest', True)
+        res_pause = mon.update({'belief': bel, 'obs': obs_ov}, now + 100_000_000, bb)
+        self.assertEqual(res_pause['trap_reason'], 'input_rest')
+        bb.set('input_rest', False)
+        res_cool = mon.update({'belief': bel, 'obs': obs_ov}, now + 150_000_000, bb)
+        self.assertEqual(res_cool['trap_reason'], 'input_rest')
+        self.assertIsNone(mon.plan)
+
 
 if __name__ == '__main__':
     unittest.main()

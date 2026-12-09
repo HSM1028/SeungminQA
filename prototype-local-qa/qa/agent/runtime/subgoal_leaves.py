@@ -100,6 +100,8 @@ ROUTE_DETOUR_LOOP_WINDOW_MS = 25_000.0
 ROUTE_HIDDEN_DEBOUNCE_MS = 2_500.0
 ROUTE_COLD_START_GRACE_MS = 5_000.0
 ROUTE_RETURN_STREAK = 4
+OPERATOR_RESUME_COOLDOWN_MS = 1_200.0
+RETREAT_ESCAPE_OPEN_MIN = 0.45
 FLAT_WALK_CLEAR_STREAK = 2
 CLIMB_PROACTIVE_LH_MIN_AGE_MS = 1_400.0
 CLIMB_PROACTIVE_LH_SUSTAIN_MS = 700.0
@@ -463,6 +465,7 @@ class SubgoalMonitor:
         self._route_visible_streak: int = 0
         self._route_streak_fid: Optional[int] = None
         self._plan_root_trap: str = ''
+        self._last_input_rest_ns: Optional[int] = None
         self._last_progress_ns: Optional[int] = None
         self._last_aff_emit_ns: Optional[int] = None
         self.plans_affordance = 0
@@ -520,6 +523,7 @@ class SubgoalMonitor:
         self._route_visible_streak = 0
         self._route_streak_fid = None
         self._plan_root_trap = ''
+        self._last_input_rest_ns = None
         self._last_progress_ns = None
         self._last_aff_emit_ns = None
         self._last_trapped = False
@@ -587,6 +591,26 @@ class SubgoalMonitor:
         mem_lh = bool(self.ceil_ring.remembered(target_yaw, now_ns) >= LOW_HEADROOM_CLIMB_VETO_THRESH)
         return live_lh or req_lh or mem_lh
 
+    def _retreat_escape_yaw(
+        self,
+        current_yaw: float,
+        snap: Optional[Mapping[str, Any]],
+        now_ns: int,
+    ) -> Optional[float]:
+        view = snap.get('view') if isinstance(snap, Mapping) else None
+        if not isinstance(view, Mapping):
+            return None
+        r_open = view.get('retreat_open')
+        r_deg = view.get('retreat_open_deg')
+        if not (_is_finite(r_open) and _is_finite(r_deg) and float(r_open) >= RETREAT_ESCAPE_OPEN_MIN):
+            return None
+        ryaw = (float(current_yaw) + float(r_deg)) % 360.0
+        if self.memory.is_blocked(ryaw, now_ns):
+            return None
+        if self.ceil_ring.remembered(ryaw, now_ns) >= LOW_HEADROOM_CEIL_THRESH:
+            return None
+        return ryaw
+
     def _open_reposition_yaw(
         self,
         current_yaw: float,
@@ -594,11 +618,23 @@ class SubgoalMonitor:
         now_ns: int,
         *,
         use_depth: bool = True,
+        snap: Optional[Mapping[str, Any]] = None,
     ) -> float:
+        cramped = bool(depth is not None and (depth.front_blocked or depth.ceiling_close >= LOW_HEADROOM_CEIL_THRESH))
         if use_depth and depth is not None and depth.best_open >= 0.45:
             dyaw = (float(current_yaw) + depth.best_rel_deg) % 360.0
-            if not self.memory.is_blocked(dyaw, now_ns):
+            narrow_front_wall = bool(depth.front_blocked and abs(depth.best_rel_deg) < 28.0)
+            low_ceil_dir = bool(self.ceil_ring.remembered(dyaw, now_ns) >= LOW_HEADROOM_CEIL_THRESH)
+            if not narrow_front_wall and not low_ceil_dir and not self.memory.is_blocked(dyaw, now_ns):
                 return dyaw
+        if cramped:
+            esc_yaw = self._retreat_escape_yaw(current_yaw, snap, now_ns)
+            if esc_yaw is not None:
+                return esc_yaw
+            for off in (135.0, -135.0, 180.0, 90.0, -90.0):
+                cy = (float(current_yaw) + off) % 360.0
+                if not self.memory.is_blocked(cy, now_ns) and self.ceil_ring.remembered(cy, now_ns) < LOW_HEADROOM_CEIL_THRESH:
+                    return cy
         re_yaw, _, _ = self.memory.pick_next_heading(current_yaw, depth if use_depth else None, now_ns)
         return re_yaw
 
@@ -779,13 +815,20 @@ class SubgoalMonitor:
             self.reset()
             return self._publish(bb, now_ns, False, '')
 
-        # Freeze cleanly when operator is intervening or window is not foreground
+        # Freeze cleanly when operator is intervening or window is not foreground (with short resume debounce)
         if input_rest:
+            self._last_input_rest_ns = now_ns
             if self.plan is not None:
                 self._finish_plan('operator_pause', now_ns)
             self._drain_advisor()
             self._last_trapped = False
             return self._publish(bb, now_ns, False, 'input_rest')
+        if self._last_input_rest_ns is not None:
+            rest_gap_ms = (now_ns - self._last_input_rest_ns) / 1e6
+            if 0.0 <= rest_gap_ms < OPERATOR_RESUME_COOLDOWN_MS:
+                self._last_trapped = False
+                return self._publish(bb, now_ns, False, 'input_rest')
+            self._last_input_rest_ns = None
 
         current_yaw = _yaw_from_look_total(self._card, look_total)
         depth = depth_open_sectors(snap.get('view'), now_ns=now_ns, default_hfov=_card_hfov(self._card))
@@ -1698,7 +1741,16 @@ class SubgoalMonitor:
                         )
 
         prefer_yaw: Optional[float] = None
-        if (overhead_mode or self.elevation_up) and (stable_m is None or stable_m <= 25):
+        under_overhang_trap = bool(
+            trap_reason in ('spin_loop', 'dist_stall', 'bump_loop')
+            and depth is not None
+            and depth.ceiling_close >= LOW_HEADROOM_CEIL_THRESH
+            and not self.is_elevated_climb(now_ns)
+        )
+        if under_overhang_trap:
+            esc = self._retreat_escape_yaw(current_yaw, snap, now_ns)
+            prefer_yaw = esc if esc is not None else (float(current_yaw) + 180.0) % 360.0
+        elif (overhead_mode or self.elevation_up) and (stable_m is None or stable_m <= 25):
             elevated = self.is_elevated_climb(now_ns)
             if isinstance(sigs_fb, Mapping):
                 edge = sigs_fb.get('marker_edge') if sigs_fb.get('marker_seen') is True else None
@@ -1729,7 +1781,7 @@ class SubgoalMonitor:
             current_yaw, pick_depth, now_ns, prefer_yaw_deg=prefer_yaw,
         )
         if goal_kind == 'turn_search' and self._turn_search_streak >= TURN_SEARCH_MAX_STREAK:
-            target_yaw = self._open_reposition_yaw(current_yaw, pick_depth, now_ns)
+            target_yaw = self._open_reposition_yaw(current_yaw, pick_depth, now_ns, snap=snap)
             goal_kind = 'walk_through_exit'
             reason = 'turn_search_streak_reposition'
             commit_s = max(TURN_SEARCH_REPOS_MIN_S, min(TURN_SEARCH_REPOS_MAX_S, self.cfg.default_commit_s))
@@ -2043,9 +2095,9 @@ class SubgoalMonitor:
                     continue
                 self.memory.mark_scanned(self._pending_req_yaw, now_ns)
                 if self._turn_search_streak >= TURN_SEARCH_MAX_STREAK:
-                    # Break stationary scan loops by advancing 4-6s toward the openest heading.
+                    # Break stationary scan loops by advancing 4-6s toward the openest heading (away from corners/overhangs).
                     goal_kind = 'walk_through_exit'
-                    target_yaw = self._open_reposition_yaw(current_yaw, depth, now_ns)
+                    target_yaw = self._open_reposition_yaw(current_yaw, depth, now_ns, snap=snap)
                     commit_s = max(TURN_SEARCH_REPOS_MIN_S, min(TURN_SEARCH_REPOS_MAX_S, self.cfg.default_commit_s))
                     climb_taps = 0
                     crouch = False

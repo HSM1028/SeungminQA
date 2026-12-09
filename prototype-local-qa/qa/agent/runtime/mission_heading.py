@@ -372,6 +372,12 @@ class LoopHeading:
     def _issue(self, bb, obs, now_ns: int, m: Optional[int], last_look_ns: Optional[int]) -> None:
         if now_ns < self._resend_after_ns:
             return                                      # 잎이 잠깐 못 받는 동안 몇 틱 만에 모든 후보를 써 버리지 않게
+        if bb is not None:
+            if bb.get('stuck') is True:
+                return
+            sg = bb.get('subgoal')
+            if isinstance(sg, Mapping) and sg.get('active') is True:
+                return
         offset = self._next_offset()
         if offset is None:
             self._state = 'exhausted'

@@ -46,6 +46,11 @@ import numpy as np
 
 THUMB_N = 16              # route_thumb 축소 그림의 한 변(칸)
 INNER_BEHIND_DEG = 90.0   # 바깥 원의 유일한 갈래가 이보다 더 뒤(|각도|)를 향할 때만 안쪽 원 갈래를 더한다
+CORNER_MIN_STEP_PX = 6    # 급커브·헤어핀 코너 정점 탐색 시작 보폭(ROI 픽셀)
+CORNER_MAX_DEV_PX = 3.5   # 시작점→조준점 현(chord)에서 허용할 최대 수직 편차(벽 가로지르기 방지)
+CORNER_MIN_BEND_COS = 0.25  # 약 75도 이상 직각·헤어핀 꺾임에서만 정지(8-이웃 BFS 45도 대각 편향 무시)
+HAIRPIN_REACH_MULT = 1.5  # 유클리드 도달 거리가 look_px * 이 배수 미만이고 경로가 접혀 있으면 BFS 측지 끝점 사용
+HAIRPIN_EXTRA_PX = 4.0
 
 @dataclass(frozen=True)
 class RouteParams:
@@ -166,10 +171,39 @@ def _bfs(mask: np.ndarray, start: tuple[int, int]):
 
 
 def _aim(path: Sequence[tuple[int, int]], dstart: float, look_px: int) -> tuple[int, int]:
-    """시작점 -> 끝 순서의 길에서 겨눌 픽셀(y, x). 시작점에서 look_px칸 앞, 시작점이 look_px보다 멀면 시작점."""
-    if dstart > look_px:
+    """시작점 -> 끝 순서의 길에서 겨눌 픽셀(y, x). 직선·완만한 길은 look_px 앞, 급커브·헤어핀은 첫 코너 정점에서 멈춘다."""
+    if dstart > look_px or len(path) <= 1:
         return path[0]
-    return path[min(look_px, len(path) - 1)]
+    end = min(look_px, len(path) - 1)
+    if end <= CORNER_MIN_STEP_PX:
+        return path[end]
+    y0, x0 = float(path[0][0]), float(path[0][1])
+    best_i = CORNER_MIN_STEP_PX
+    for i in range(CORNER_MIN_STEP_PX, end + 1):
+        yi, xi = float(path[i][0]), float(path[i][1])
+        dy, dx = yi - y0, xi - x0
+        seg = float(np.hypot(dy, dx))
+        if seg < 1e-3:
+            continue
+        max_dev = 0.0
+        for py, px in path[1:i]:
+            dev = abs((py - y0) * dx - (px - x0) * dy) / seg
+            if dev > max_dev:
+                max_dev = dev
+                if max_dev > CORNER_MAX_DEV_PX:
+                    break
+        if max_dev <= CORNER_MAX_DEV_PX:
+            best_i = i
+        else:
+            break
+    if best_i >= end - 2:
+        return path[end]
+    v1y, v1x = float(path[best_i][0]) - y0, float(path[best_i][1]) - x0
+    v2y, v2x = float(path[end][0]) - float(path[best_i][0]), float(path[end][1]) - float(path[best_i][1])
+    n1, n2 = float(np.hypot(v1y, v1x)), float(np.hypot(v2y, v2x))
+    if n1 >= 4.0 and n2 >= 4.0 and (v1y * v2y + v1x * v2x) / (n1 * n2) <= CORNER_MIN_BEND_COS:
+        return path[best_i]
+    return path[end]
 
 
 def detect_route(rgb: np.ndarray, roi: Sequence[float], *, params: RouteParams) -> RouteObs:
@@ -224,8 +258,11 @@ def detect_route(rgb: np.ndarray, roi: Sequence[float], *, params: RouteParams) 
         ry, rx = np.nonzero(cdist >= 0)
         k = int(np.argmax(np.hypot(rx - ax, ry - ay)))
         reach = float(np.hypot(rx[k] - ax, ry[k] - ay))
+        kg = int(np.argmax(cdist[ry, rx]))
+        geo_len = float(cdist[ry[kg], rx[kg]])
+        end_k = kg if (reach < params.look_px * HAIRPIN_REACH_MULT and geo_len > reach + HAIRPIN_EXTRA_PX) else k
         if best is None or reach > best[0]:
-            best = (reach, cstart, (int(ry[k]), int(rx[k])), cprev, float(cd[j]), c)
+            best = (reach, cstart, (int(ry[end_k]), int(rx[end_k])), cprev, float(cd[j]), c)
         if ring_px > 0:
             pieces.append((c, cstart, cdist, cprev, float(cd[j])))
             # 원과 만나는 픽셀을 8-연결 호로 나누고, 호마다 시작점에 가장 가까운(BFS 거리) 픽셀까지 길을 되짚는다.
