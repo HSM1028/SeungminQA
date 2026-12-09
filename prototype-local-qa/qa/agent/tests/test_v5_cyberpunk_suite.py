@@ -2179,6 +2179,13 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
             'route_visible': False,
         })
         mon.update({'belief': bel, 'obs': obs_hi_noroute, 'objective_dist': {'stable_m': 10, 'stable_t_ns': now3}}, now3, bb)
+        self.assertFalse(mon._last_trapped)  # v5.50: debounce brief (<2.5s) route_visible drop
+        now4 = now3 + 2_600_000_000
+        obs_hi_noroute2 = Observation(now4, 4, 'gameplay', 0.95, {
+            'combat': False, 'marker_seen': True, 'marker_edge': 'none', 'marker_x': 0.46, 'marker_y': 0.22,
+            'route_visible': False,
+        })
+        mon.update({'belief': bel, 'obs': obs_hi_noroute2, 'objective_dist': {'stable_m': 10, 'stable_t_ns': now4}}, now4, bb)
         self.assertTrue(mon._last_trapped)
         self.assertEqual(mon._last_trap_reason, 'elevation_chevron_up')
         self.assertTrue(mon._last_overhead_mode)
@@ -4978,6 +4985,57 @@ class V5CombatStuckAndShowcaseTest(unittest.TestCase):
         self.assertTrue(mon._last_trapped)
         self.assertEqual(mon._last_trap_reason, 'route_detour_loop')
         self.assertTrue(mon.memory.is_blocked(0.0, base_ns + ROUTE_DETOUR_LOOP_COUNT * 2_000_000_000))
+
+    def test_v550_route_restored_handback_and_low_ceiling_unstuck_jump_skip(self) -> None:
+        """v5.50: sustained route_visible hands non-physical subgoal plans back to follow_route, and unstuck skips jump under low headroom."""
+        from agent.contracts import Status
+        from agent.runtime.leaves import control as tap_control
+        from agent.runtime.subgoal_leaves import ROUTE_RETURN_STREAK, SubgoalMonitor
+
+        clk = FakeClock()
+        src = FakeFrameSource(clk, _img(50))
+        mon = SubgoalMonitor(FakeCard(), advisor=FakeAdvisor(), frame_source=src)
+        bb = Blackboard()
+        bel = SimpleNamespace(state_class='gameplay', version=1)
+        now = clk()
+        mon._plan_root_trap = 'route_missing'
+        mon.elevation_up = True
+        mon._elev_up_until_ns = now + 20_000_000_000
+        mon._last_overhead_mode = True
+        mon._activate_plan(
+            goal_kind='walk_through_exit', target_world_yaw=10.0, commit_s=14,
+            climb_taps=0, crouch=False, source='vlm', reason='open exit ahead',
+            now_ns=now, snap={}, stable_m=15, marker_y=0.25, overhead_mode=True,
+        )
+        for i in range(ROUTE_RETURN_STREAK):
+            ti = now + (i + 1) * 400_000_000
+            obs_i = Observation(ti, 100 + i, 'gameplay', 0.95, {'combat': False, 'route_visible': True, 'route_bearing': 0.0})
+            mon.update({'belief': bel, 'obs': obs_i}, ti, bb)
+            if i < ROUTE_RETURN_STREAK - 1:
+                self.assertIsNotNone(mon.plan)
+        self.assertIsNone(mon.plan)
+        self.assertFalse(mon.elevation_up)
+        self.assertFalse(mon._last_overhead_mode)
+
+        # Low-headroom unstuck jump skip (subgoal mode only)
+        sent = []
+        act = SimpleNamespace(send=lambda it: sent.append(it) or True)
+        grid = [[0.2] * 16 for _ in range(9)]
+        grid[0] = [1.5] * 16
+        grid[1] = [1.5] * 16
+        view = {'t_ns': now, 'strips': [0.5] * 16, 'grid': grid}
+        bb.set('stuck', True)
+        jcard = SimpleNamespace(control=lambda n: {'key': 'space'} if n == 'jump' else None)
+        ctx = TickContext(bb, {'view': view, 'stuck': True}, now, act, lambda *_: None,
+                          {'card': jcard, 'subgoal_monitor': mon})
+        self.assertIs(tap_control(ctx, 'jump'), Status.SUCCESS)
+        self.assertEqual(sent, [])
+        # Sanity: clear ceiling still dispatches space
+        grid_clear = [[0.2] * 16 for _ in range(9)]
+        ctx_clear = TickContext(bb, {'view': {'t_ns': now, 'strips': [0.5] * 16, 'grid': grid_clear}, 'stuck': True},
+                                now, act, lambda *_: None, {'card': jcard, 'subgoal_monitor': mon})
+        self.assertIs(tap_control(ctx_clear, 'jump'), Status.SUCCESS)
+        self.assertEqual(len(sent), 1)
 
 
 if __name__ == '__main__':

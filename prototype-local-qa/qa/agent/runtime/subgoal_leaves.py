@@ -97,6 +97,9 @@ LOW_HEADROOM_SEVERE_THRESH = 1.25
 CLIMB_FLAT_BYPASS_OPEN = 0.68
 ROUTE_DETOUR_LOOP_COUNT = 4
 ROUTE_DETOUR_LOOP_WINDOW_MS = 25_000.0
+ROUTE_HIDDEN_DEBOUNCE_MS = 2_500.0
+ROUTE_COLD_START_GRACE_MS = 5_000.0
+ROUTE_RETURN_STREAK = 4
 FLAT_WALK_CLEAR_STREAK = 2
 CLIMB_PROACTIVE_LH_MIN_AGE_MS = 1_400.0
 CLIMB_PROACTIVE_LH_SUSTAIN_MS = 700.0
@@ -456,6 +459,10 @@ class SubgoalMonitor:
         self._flat_walk_progress_streak: int = 0
         self._detour_events: deque[tuple[int, float]] = deque(maxlen=16)
         self._last_detour_key: Optional[tuple[int, int, int]] = None
+        self._route_hidden_since_ns: Optional[int] = None
+        self._route_visible_streak: int = 0
+        self._route_streak_fid: Optional[int] = None
+        self._plan_root_trap: str = ''
         self._last_progress_ns: Optional[int] = None
         self._last_aff_emit_ns: Optional[int] = None
         self.plans_affordance = 0
@@ -509,6 +516,10 @@ class SubgoalMonitor:
         self._flat_walk_progress_streak = 0
         self._detour_events.clear()
         self._last_detour_key = None
+        self._route_hidden_since_ns = None
+        self._route_visible_streak = 0
+        self._route_streak_fid = None
+        self._plan_root_trap = ''
         self._last_progress_ns = None
         self._last_aff_emit_ns = None
         self._last_trapped = False
@@ -851,9 +862,32 @@ class SubgoalMonitor:
         elev_up = self._update_chevron(snap, now_ns, signals)
 
         # 1. Update deterministic trap detector BEFORE polling VLM so orphaned replies drop when untrapped (v5.31 N5)
+        route_vis_now = signals.get('route_visible') is True
+        obs_obj_rv = snap.get('obs')
+        obs_fid_rv = getattr(obs_obj_rv, 'frame_id', None)
+        if route_vis_now:
+            self._route_hidden_since_ns = None
+            if obs_fid_rv is None or obs_fid_rv != self._route_streak_fid:
+                self._route_streak_fid = obs_fid_rv
+                self._route_visible_streak += 1
+        else:
+            self._route_visible_streak = 0
+            self._route_streak_fid = obs_fid_rv
+            if self._route_hidden_since_ns is None:
+                self._route_hidden_since_ns = now_ns
+        route_hidden_ms = (
+            0.0 if (route_vis_now or self._route_hidden_since_ns is None)
+            else max(0.0, (now_ns - self._route_hidden_since_ns) / 1e6)
+        )
+        gp_age_ms = 0.0 if self._gameplay_since_ns is None else max(0.0, (now_ns - self._gameplay_since_ns) / 1e6)
+
         trap_state = self.trap.update(snap, now_ns, bumps=bumps, subgoal_running=(self.plan is not None))
         is_trapped = trap_state.trapped
         trap_reason = trap_state.reason
+        obs_conf_rv = getattr(obs_obj_rv, 'confidence', 1.0)
+        if is_trapped and trap_reason == 'route_missing' and gp_age_ms < ROUTE_COLD_START_GRACE_MS and _is_finite(obs_conf_rv) and float(obs_conf_rv) < 0.70:
+            is_trapped = False
+            trap_reason = ''
         detour_loop = self._track_route_detour(bb, current_yaw, now_ns)
         if detour_loop and not is_trapped and self.plan is None:
             self.memory.mark_failed(current_yaw, now_ns)
@@ -864,10 +898,9 @@ class SubgoalMonitor:
             trap_reason = 'route_detour_loop'
         overhead_mode = (trap_state.overhead_mode or elev_up) if trap_reason != 'route_detour_loop' else False
         if elev_up and not is_trapped:
-            # v5.49 Navigation-First: while a walkable minimap route is visible and no active plan/trap exists,
-            # trust follow_route to reach stairs/corridors instead of preemptively hijacking into climb/scan loops.
+            # v5.49/v5.50 Navigation-First: defer to follow_route while route_visible is present or only briefly
+            # flickering (< ROUTE_HIDDEN_DEBOUNCE_MS), preventing transient post-load or 2-frame drops from locking climb/scan.
             raw_my = signals.get('marker_y')
-            route_vis_now = signals.get('route_visible') is True
             valid_my = _is_finite(raw_my) and 0.0 <= float(raw_my) <= 1.0
             in_frame_my = (
                 signals.get('marker_seen') is True
@@ -879,8 +912,7 @@ class SubgoalMonitor:
                 float(raw_my) >= 0.40
                 or (trap_state.stable_m is not None and trap_state.stable_m >= 25 and float(raw_my) >= 0.34)
             )
-            gp_age_ms = 0.0 if self._gameplay_since_ns is None else max(0.0, (now_ns - self._gameplay_since_ns) / 1e6)
-            if route_vis_now and self.plan is None:
+            if not self.is_elevated_climb(now_ns) and (route_vis_now or route_hidden_ms < ROUTE_HIDDEN_DEBOUNCE_MS):
                 close_m = False
             elif trap_state.stable_m is not None:
                 close_m = trap_state.stable_m <= self.cfg.overhead_max_m
@@ -922,6 +954,7 @@ class SubgoalMonitor:
 
         # 4. If trapped and no active subgoal, commit immediately via depth fallback + request VLM
         if self.plan is None and is_trapped:
+            self._plan_root_trap = trap_reason
             self._start_fallback_plan(
                 snap=snap,
                 now_ns=now_ns,
@@ -1123,6 +1156,22 @@ class SubgoalMonitor:
             self.plan = plan
 
         plan_age_ms = max(0.0, (now_ns - plan.created_ns) / 1e6)
+        # v5.50: Hand promptly back to follow_route when a non-physical-trap subgoal (route_missing or
+        # elevation_chevron_up) regains a sustained visible minimap route without frontal blockage.
+        if (
+            self._plan_root_trap in ('route_missing', 'elevation_chevron_up')
+            and self._route_visible_streak >= ROUTE_RETURN_STREAK
+            and signals.get('route_visible') is True
+            and not (depth is not None and depth.front_blocked)
+            and not self.is_elevated_climb(now_ns)
+        ):
+            self.trap.clear_trap()
+            self._clear_overhead_latch()
+            self._plan_root_trap = ''
+            self._finish_plan('route_restored', now_ns, progressed=True)
+            self._pending_ticket = -1
+            self._last_plan_progressed = True
+            return
         recent_chev = (
             self.elevation_up
             and self._last_chev_hit_ns is not None

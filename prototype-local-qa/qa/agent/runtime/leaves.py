@@ -42,6 +42,15 @@ def control(ctx, name: str, ms: Optional[float] = None) -> Status:
     spec = card.control(name) if card is not None else None
     if not spec or not spec.get('key'):
         return FAILURE
+    if name == 'jump' and ctx.services.get('subgoal_monitor') is not None:
+        bb = getattr(ctx, 'bb', None)
+        stuck_now = bool((bb is not None and callable(getattr(bb, 'get', None)) and bb.get('stuck') is True)
+                         or ctx.snap.get('stuck') is True)
+        if stuck_now:
+            from agent.world.subgoal_memory import depth_open_sectors
+            d = depth_open_sectors(ctx.snap.get('view'), now_ns=ctx.now_ns)
+            if d is not None and d.ceiling_close >= 0.88:
+                return SUCCESS
     hold_ms = int(ms if ms is not None else spec.get('ms', DEFAULT_TAP_MS))
     return SUCCESS if ctx.actuator.send(Intent('tap', key=spec['key'], ms=hold_ms, tag=name)) else FAILURE
 
