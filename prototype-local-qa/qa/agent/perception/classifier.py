@@ -201,10 +201,16 @@ def _area(image: np.ndarray, rect: tuple, kind: str, cache: dict) -> np.ndarray:
     return cache[key]
 
 
+DIALOG_STACK_MIN_Y0 = 0.45    # 하단 기준 다중 선택지 대화창(5줄 이상)이 rect 위쪽으로 밀려 올라갈 때만 확장
+DIALOG_STACK_PAD_Y = 0.14
+DIALOG_STACK_MIN_GT = 0.72
+
+
 class _Template:
     """template 조건. 그림은 만들 때 한 번 읽어 회색조로 둔다(읽지 못하면 ValueError)."""
 
-    def __init__(self, state: str, spec: Mapping[str, Any], base_dir: Optional[Path]) -> None:
+    def __init__(self, state: str, spec: Mapping[str, Any], base_dir: Optional[Path],
+                 *, dialog_stack: bool = False) -> None:
         path = Path(spec['path'])
         if not path.is_absolute() and base_dir is not None:
             path = Path(base_dir) / path
@@ -219,6 +225,7 @@ class _Template:
         self.rect = tuple(float(v) for v in spec.get('rect', _FULL))
         self.gt = float(spec.get('gt', DEFAULT_TEMPLATE_GT))
         self.ref_width: Optional[int] = spec.get('ref_width')
+        self._dialog_stack = bool(dialog_stack) and self.rect[1] >= DIALOG_STACK_MIN_Y0
         self._scaled: dict[int, np.ndarray] = {}
 
     def _for_width(self, frame_w: int) -> np.ndarray:
@@ -233,12 +240,19 @@ class _Template:
                                                interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_LINEAR)
         return self._scaled[frame_w]
 
-    def holds(self, image: np.ndarray, cache: dict) -> bool:
+    def holds(self, image: np.ndarray, cache: dict, *, signals: Optional[Mapping[str, Any]] = None) -> bool:
         area = _area(image, self.rect, 'gray', cache)
         tmpl = self._for_width(image.shape[1])
-        if tmpl.shape[0] > area.shape[0] or tmpl.shape[1] > area.shape[1]:
-            return False
-        return float(cv2.matchTemplate(area, tmpl, cv2.TM_CCOEFF_NORMED).max()) > self.gt
+        if tmpl.shape[0] <= area.shape[0] and tmpl.shape[1] <= area.shape[1]:
+            if float(cv2.matchTemplate(area, tmpl, cv2.TM_CCOEFF_NORMED).max()) > self.gt:
+                return True
+        if self._dialog_stack and not (signals and signals.get('combat') is True):
+            x0, y0, x1, y1 = self.rect
+            overlap = max(0.05, tmpl.shape[0] / max(1, image.shape[0]) + 0.01)
+            upper = _area(image, (x0, max(0.0, y0 - DIALOG_STACK_PAD_Y), x1, min(y1, y0 + overlap)), 'gray', cache)
+            if tmpl.shape[0] <= upper.shape[0] and tmpl.shape[1] <= upper.shape[1]:
+                return float(cv2.matchTemplate(upper, tmpl, cv2.TM_CCOEFF_NORMED).max()) > max(self.gt, DIALOG_STACK_MIN_GT)
+        return False
 
 
 class _HsvFrac:
@@ -288,9 +302,10 @@ class RuleClassifier:
             for rule in detect:
                 _check_rule(name, rule)
             rules = [dict(r) for r in detect]
+            is_dialog = spec.get('class') == 'dialog'
             for r in rules:
                 if 'template' in r:
-                    r['template'] = _Template(name, r['template'], base)
+                    r['template'] = _Template(name, r['template'], base, dialog_stack=is_dialog)
                 if 'hsv_frac' in r:
                     r['hsv_frac'] = _HsvFrac(r['hsv_frac'])
             self._states.append((name, rules))
@@ -313,7 +328,9 @@ class RuleClassifier:
             return s is not None and bool(s) == value
         if key == 'default':
             return value
-        if key in ('template', 'hsv_frac'):
+        if key == 'template':
+            return value.holds(image, luma_cache, signals=signals)
+        if key == 'hsv_frac':
             return value.holds(image, luma_cache)
         rect = tuple(float(x) for x in value['rect'])
         if rect not in luma_cache:

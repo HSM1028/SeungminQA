@@ -640,6 +640,30 @@ class CloseMarkerHomingTest(unittest.TestCase):
         ))
         self.assertTrue(radar_turn_ready(_ctx(card, bb2, act2, t0 + 200_000_000, subgoal=True)))
 
+    def test_v67_dialog_stack_upward_template_match(self):
+        import tempfile
+        from pathlib import Path
+        import numpy as np
+        from PIL import Image
+        from agent.perception.classifier import RuleClassifier, UNKNOWN_STATE
+
+        rng = np.random.default_rng(7)
+        tmpl = rng.integers(30, 230, size=(19, 21, 3), dtype=np.uint8)
+        frame = np.zeros((360, 640, 3), dtype=np.uint8)
+        # Paste template at y=0.65 (above rect y0=0.68, simulating a 5+ line bottom-anchored dialogue stack).
+        y_top = int(0.65 * 360)
+        x_left = int(0.30 * 640)
+        frame[y_top:y_top + 19, x_left:x_left + 21] = tmpl
+        with tempfile.TemporaryDirectory() as tmp:
+            Image.fromarray(tmpl).save(Path(tmp) / 'dlg.png')
+            rule = [{'template': {'path': 'dlg.png', 'rect': [0.22, 0.68, 0.62, 0.82], 'gt': 0.68}}]
+            rc_dlg = RuleClassifier({'dialogue': {'class': 'dialog', 'detect': rule}}, base_dir=tmp)
+            rc_menu = RuleClassifier({'menu': {'class': 'menu', 'detect': rule}}, base_dir=tmp)
+            self.assertEqual(rc_dlg.predict(frame, {'combat': False})[0], 'dialogue')
+            self.assertEqual(rc_dlg.predict(frame, {})[0], 'dialogue')
+            self.assertEqual(rc_dlg.predict(frame, {'combat': True})[0], UNKNOWN_STATE)
+            self.assertEqual(rc_menu.predict(frame, {'combat': False})[0], UNKNOWN_STATE)
+
 
 if __name__ == '__main__':
     unittest.main()
