@@ -1,83 +1,128 @@
 # SeungminQA
 
-화면 캡처와 OS 입력만으로 상용 3D Windows 게임을 자율 플레이하고, 실행 타임라인·이상 징후(Incident)·자연스러움 지표를 기록하는 **블랙박스 게임 QA 에이전트 및 데스크톱 프로토타입**입니다.  
-게임 메모리 읽기나 내부 SDK 훅 없이 동작하며, 행동 트리(BT)·로컬 비전-언어 모델(VLM)·고주파 위협 서보를 결합했습니다.
+게임 내부 메모리나 소스코드에 손대지 않고, **사람처럼 모니터 화면만 보고 키보드·마우스로 상용 3D Windows 게임을 플레이하며 QA(품질 보증) 데이터를 기록하는 자율 테스트 시스템**입니다.  
+사전에 정의한 빠른 규칙(행동 트리 · 추적 서보)과 화면을 이해하는 로컬 AI(비전-언어 모델)를 역할별로 분리해 실시간 게임플레이와 증거 자동 수집을 동시에 구현했습니다.
 
-- **상세 기술 문서 (Notion):** [SeungminQA — 기술 아키텍처 & 연구 포트폴리오](https://app.notion.com/p/SeungminQA-4328ccce350981b294c8e58fcca4d580) *(아키텍처·모듈 계약, R6~R13 시행착오·트러블슈팅, `EXP-001~010` · `ADR 0001~0007`, UNLOAD 4P LAN 분석 노트)*
-- **시연 영상 (YouTube):** [Cyberpunk 2077 3분 자율 플레이](https://youtu.be/fVKYUq4A8vg) · [UNLOAD 4인 LAN 3분 버그 탐색](https://youtu.be/mY2Ev6O4CLU)
-
-> **개발 기간 및 커밋 일자 안내**
-> - **실제 개발 기간:** `2026.09 ~ 2026.12` (1인 개인 프로젝트, 2026-10-27 이전 프로젝트명 `SentinelQA`에서 개명)
-> - **커밋 일자 관련:** 개인 프로젝트 특성상 초기 `SentinelQA` 저장소에서의 분리·개명 과정 중 기준선 재구성(`f5a39da`, `2026-11-02`), 로컬 실험 후 일괄 커밋, 병렬 `git worktree` 실험 및 병합으로 인해 **GitHub에 표시되는 커밋/업로드 일자는 실제 일별 개발 시점과 정확히 일치하지 않습니다.** (현재 저장소 히스토리는 `2026-11` 39건, `2026-12` 709건으로 집중 기록되어 있습니다.)
-> - `2026.09` 초기 기획·발표 산출물은 [Presentation_2026-09-10/](Presentation_2026-09-10/)와 [Presentation_2026-09-11/](Presentation_2026-09-11/)에 남아 있습니다.
+- **상세 기술 문서 (Notion):** [SeungminQA 기술 아키텍처 및 연구 포트폴리오](https://app.notion.com/p/SeungminQA-4328ccce350981b294c8e58fcca4d580)
+- **시연 영상 1 (YouTube):** [Cyberpunk 2077 3분 블랙박스 자율 플레이](https://youtu.be/fVKYUq4A8vg)
+- **시연 영상 2 (YouTube):** [UNLOAD 4인 LAN 3분 멀티플레이 버그 탐색](https://youtu.be/mY2Ev6O4CLU)
 
 ---
 
-## 1. 데모 영상
+## 한눈에 보는 프로젝트 요약
 
-> 대용량 미디어(`*.mp4`, `**/artifacts/`)는 `.gitignore`로 Git 추적에서 제외되어 있습니다.
+| 항목 | 내용 |
+| --- | --- |
+| 문서 용도 | 청강문화산업대학교 4학년 전공심화 지원 포트폴리오 |
+| 작성자 및 기여도 | 하승민 (1인 개인 프로젝트 · 기획, 아키텍처 설계, 구현, 실험 설계 및 검증 전담) |
+| 실제 개발 기간 | 2026.09 – 2026.12 (2026-10-27 이전 프로젝트명 `SentinelQA`에서 개명) |
+| 해결하려는 문제 | 게임 엔진 내부 코드에 의존하는 QA 봇은 게임마다 새로 만들어야 하며, AI 모델 단독 제어는 추론 지연(수 초) 때문에 실시간 3D 액션을 감당하기 어려움 |
+| 핵심 해결 전략 | 느린 AI(로컬 VLM)에는 방향·출구 제안만 맡기고, 빠른 규칙(30 Hz 행동 트리 · 위협 서보 · 안전 감시기)이 실시간 조작을 전담하도록 주파수를 분리 |
+| 대표 실측 성과 | Cyberpunk 2077 메인 퀘스트 **연속 7개 목표 완료**(600초 연속 세션 R6–R10, 사망 0), 자연스러움 점수 **88.0 / 100**, 범용 코어 누출 검사 **0건**, 단위 테스트 **5,677 / 5,679 통과**, UNLOAD 4인 LAN 실제 결함 **2건 자동 포착** |
+| 검증 방식과 태도 | Unity 6 자체 시험 환경에서 사전등록 실험 10건(`EXP-001`–`010`)과 설계 결정 기록 7건(`ADR 0001`–`0007`)을 수행하고, 실패·예측 오류·한계를 모두 원문 그대로 기록 |
+| 현재 기준 코드선 | `main` (`c17a82c`, `arch-v6.12` `d87d96e` 트리 병합본) |
+
+> **개발 기간 및 GitHub 커밋 일자 안내**  
+> 초기 `SentinelQA` 저장소 분리·개명 과정의 기준선 재구성(`f5a39da`, 2026-11-02), 로컬 실험 후 일괄 커밋, 병렬 `git worktree` 병합으로 인해 GitHub에 표시되는 커밋 일자(2026-11월 39건, 2026-12월 709건)는 실제 일별 작업 시점과 일치하지 않습니다. 2026년 9월 초기 기획·발표 자료는 [Presentation_2026-09-10/](Presentation_2026-09-10/)와 [Presentation_2026-09-11/](Presentation_2026-09-11/)에 남아 있습니다.
+
+---
+
+## 직접 구현한 범위 vs 활용한 외부 도구
+
+평가 시 본인 기여 범위와 외부 오픈소스를 명확히 구분하기 위해 분리 표기합니다.
+
+| 구분 | 구성 요소 | 세부 내용 |
+| --- | --- | --- |
+| **직접 설계·구현** | 블랙박스 자율 QA 에이전트 | `prototype-local-qa/qa/agent/` — 프로덕션 191개 파일(56,845줄) 및 단위 테스트 153개 파일(64,549줄). 행동 트리 실행기, 비동기 AI 서브목표 검증기, 2D 장애물 비용지도, 360도 위협 추적기, 이동·시점 채널 조율기, 이상 징후 탐지기, HTML/영상 보고서 생성기, 정적 누출 감사 도구(`c5_audit.py`) |
+| **직접 설계·구현** | 데스크톱 운영 GUI (Studio) | `prototype-local-qa/src/` — C# / .NET 10 / Avalonia 기반 4계층 데스크톱 앱. 빌드 SHA-256 등록, 조작 프로필 매핑, JSON 시나리오 편집기, 2인/4인 LAN 창 배치·실행 관리 |
+| **직접 설계·구현** | 검증 환경 및 실험 프로토콜 | `arena/`(Unity 6 자체 시험 아레나, 정답 좌표·시드 분리), 선언형 게임 설정 카드 6종(`gamecard.json`), 사전등록 실험 10건(`EXP-001`–`010`), 설계 결정 기록 7건(`ADR 0001`–`0007`) |
+| **직접 제작 (보조 옵션)** | UNLOAD 4인 동시 제어 옵션 | 게임 내 보조 봇(`inGameBot`, `-ckg-qa-bot`). 한 대의 Windows PC에서 창 4개를 동시에 움직이기 위한 전용 컨트롤 옵션이며, 블랙박스 에이전트 본체와 구분됨 |
+| **외부 오픈소스 · 도구** | 추론 · 비전 · UI 라이브러리 | Python 3.11.9, PyTorch, OpenCV, Tesseract OCR, DXcam, FFmpeg, Avalonia UI 11.3.7, LM Studio 및 로컬 가중치 모델(`qwen/qwen3.5-9b`, `qwen3.5-4b` — 외부 유료 API 미사용, 파인튜닝 없이 추론·구조화 검증으로 결합) |
+
+<details>
+<summary>처음 보는 주요 용어 해설 (펼치기)</summary>
+
+| 용어 | 쉬운 설명 |
+| --- | --- |
+| **블랙박스(Black-box) QA** | 게임 내부 메모리나 소스코드를 읽지 않고, 실제 플레이어처럼 화면 영상과 키보드·마우스 입력만으로 테스트하는 방식입니다. |
+| **행동 트리 (BT)** | 게임 AI에서 널리 쓰는 규칙 구조로, "위험하면 피하고 → 적이 보이면 싸우고 → 평소에는 길을 찾는다" 같은 우선순위를 트리 형태로 실행합니다. |
+| **로컬 VLM (비전-언어 모델)** | 인터넷 클라우드가 아니라 내 PC 그래픽카드에서 실행되며, 게임 스크린샷을 보고 "어느 쪽 문·계단으로 이동할지" 제안하는 인공지능 모델입니다. |
+| **서보 (Servo)** | 목표 방향과 현재 시점의 오차를 초당 수십 번 계산해 부드럽고 빠르게 따라가는 저수준 제어 모듈입니다. |
+| **OCR / 화이트 탑햇** | OCR은 화면 이미지에서 글자(예: `[F] Jack In`)를 읽어내는 기술이며, 화이트 탑햇은 어두운 배경 위의 밝은 발광 글씨만 돋보이게 하는 영상 전처리 기법입니다. |
+| **게임 카드 (`gamecard.json`)** | 특정 게임에만 필요한 UI 위치, 템플릿 이미지, 색상 기준을 코드 밖 JSON 파일 하나로 모아 둔 설정 파일입니다. |
+| **누출 감사 (`c5_audit`)** | 다른 게임에도 재사용해야 할 공용 코드 안에 특정 게임 이름(`cyberpunk`, `unload` 등)이나 전용 규칙이 섞여 들어가지 않았는지 자동으로 검사하는 도구입니다. |
+| **SLOC** | 주석과 빈 줄을 제외한 실제 동작 소스코드의 줄 수입니다. |
+
+</details>
+
+---
+
+## 1. 시연 영상 및 데스크톱 GUI
+
+대용량 원본 영상(`*.mp4`)과 실행 로그(`**/artifacts/`)는 `.gitignore`로 저장소에서 제외되어 있으며, 요약본 두 편을 YouTube에 업로드했습니다.
 
 ### 1-1. Cyberpunk 2077 — 블랙박스 자율 플레이 (3분 하이라이트)
 
-[![SeungminQA Cyberpunk 2077 테스트 영상](https://img.youtube.com/vi/fVKYUq4A8vg/hqdefault.jpg)](https://youtu.be/fVKYUq4A8vg)
+[![Cyberpunk 2077 자율 플레이 3분 테스트 영상](https://img.youtube.com/vi/fVKYUq4A8vg/hqdefault.jpg)](https://youtu.be/fVKYUq4A8vg)
 
-- **YouTube:** https://youtu.be/fVKYUq4A8vg (`하승민_SeungminQA_CyberPunk2077_테스트영상`)
-- 로컬 보관 경로: `prototype-local-qa/artifacts/archive/videos/cyberpunk_highlight_180s.mp4` (`00:02:59.97`, `52.74 MB`, `1280×720`, `30 fps`, `H.264 High`, `yuv420p bt709`, 무음)
+- **영상 링크:** https://youtu.be/fVKYUq4A8vg (`00:02:59.97`, 1280×720, 30 fps, 실속 1.0배속, 무음)
+- **촬영 조건:** 메인 퀘스트 `I WALK THE LINE` 구간. 전 구간 수동 개입 0회, 사망 0회, 메모리 접근 없음.
 
-`I WALK THE LINE` 메인 퀘스트 구간, 전 구간 수동 입력 `0` · 사망 `0` · 실속 `1.0×` 기준:
+<details>
+<summary>9개 챕터 타임스탬프 상세 보기</summary>
 
 | 구간 | 챕터 | 주요 동작 |
 | --- | --- | --- |
-| `00:00 – 00:20` | `01` 몰 외부 진입 교전 | 돌진 적 제압, 이동 중 재장전, 피격 방향 회전 후 연속 헤드샷 |
-| `00:19 – 00:40` | `02` 정문 돌파 · 로비 진입 | 외부 교전 후 정문 정렬 및 이중 유리문 통과, 아트리움 진입 |
-| `00:40 – 01:01` | `03` 로비 실내 교전 및 회복 | 엄폐물 사이 근·중거리 교전, 저체력 회복 아이템 사용 후 제압 |
-| `01:00 – 01:20` | `04` 주변 제압 · 목표 차량 확보 | 목표 차량 접근, 차량 도달·적 처치 동시 완료 후 다음 단계 전환 |
-| `01:19 – 01:40` | `05` 차량 접근 · 단말 접속 | 차량 측면 우회, `[F] Jack In` OCR 인식 및 1회 시도 성공 |
-| `01:40 – 02:01` | `06` 접속 후 로비 교전 | 근접 돌진 적 후퇴 사격 대응, 원거리 표적 전환 및 이동 재장전 |
-| `02:00 – 02:21` | `07` 시네마 요원 대면 · 목표 완료 | 대화 분기 처리, 샤드 전달 후 몰 탈출 목표 전환 |
-| `02:21 – 02:41` | `08` 접선 지점 도달 · 몰 이탈 | 광장 이동, 대기 차량 접선 완료 후 대로 방향 이탈 |
-| `02:40 – 03:00` | `09` 야간 도로 경로 주행 | 야간 오픈월드 미니맵 경로선 추종 (급회전·충돌·우회·정지 `0`건) |
+| 00:00 – 00:20 | 01. 몰 외부 진입 교전 | 돌진 적 제압, 이동 중 재장전, 피격 방향 회전 후 연속 헤드샷 |
+| 00:19 – 00:40 | 02. 정문 돌파 · 로비 진입 | 정문 정렬 및 이중 유리문 통과, 실내 아트리움 진입 |
+| 00:40 – 01:01 | 03. 로비 실내 교전 및 회복 | 엄폐물 사이 교전, 저체력 회복 아이템 사용 후 제압 |
+| 01:00 – 01:20 | 04. 주변 제압 · 차량 확보 | 목표 차량 도달과 적 처치를 동시에 완료하고 다음 단계로 전환 |
+| 01:19 – 01:40 | 05. 차량 접근 · 단말 접속 | 측면 우회 후 `[F] Jack In` 글자를 인식해 1회 시도로 접속 성공 |
+| 01:40 – 02:01 | 06. 접속 후 로비 교전 | 근접 돌진 적 후퇴 사격, 원거리 표적 전환 및 이동 재장전 |
+| 02:00 – 02:21 | 07. 시네마 요원 대면 | 대화 분기 처리, 샤드 전달 후 몰 탈출 목표로 전환 |
+| 02:21 – 02:41 | 08. 접선 지점 도달 · 이탈 | 광장 이동, 대기 차량 접선 완료 후 대로 방향 이탈 |
+| 02:40 – 03:00 | 09. 야간 도로 경로 주행 | 야간 미니맵 경로선 추종 (급회전·충돌·우회·정지 0건) |
 
-### 1-2. UNLOAD — 4인 LAN 멀티플레이 동시 QA 및 버그 탐색 (구 SentinelQA 시기)
+</details>
 
-이전 프로젝트명 **SentinelQA** 시절(개명 전후 초기 단계), 4인 협동 배송 게임 **UNLOAD**에서 2×2 LAN 4개 창을 한 PC에서 동시에 실행·배치·녹화하며 정상 플레이와 비정상 플레이(`chaos`)를 병행해 결함을 탐색한 영상입니다.
+### 1-2. UNLOAD — 4인 LAN 멀티플레이 버그 탐색 (3분, 구 SentinelQA 시기)
 
-> **참고:** 여기서 사용된 `inGameBot` (`-ckg-qa-bot`, [cgw-4p-bot.json](prototype-local-qa/qa/parties/cgw-4p-bot.json))은 단일 PC의 Windows 전경 포커스 제약을 넘어 **동시 4개 클라이언트 오케스트레이션만을 위해 추가한 전용 컨트롤 옵션**입니다. 프로젝트의 핵심 QA 에이전트 아키텍처는 아니며, 외부 상용 게임 범용 적용을 위한 본체는 화면 캡처와 OS 입력만으로 동작하는 블랙박스 `agent/`입니다.
+4인 협동 배송 게임 **UNLOAD**에서 한 대의 PC 화면에 게임 창 4개를 2×2로 띄우고, **정상 플레이 3명과 비정상(버그 유발) 플레이 1명**을 동시에 실행·녹화하며 실제 멀티플레이 결함을 찾은 기록입니다.
 
-[![SeungminQA UNLOAD 4인 LAN 테스트 영상](https://img.youtube.com/vi/mY2Ev6O4CLU/hqdefault.jpg)](https://youtu.be/mY2Ev6O4CLU)
+> **구현 방식 구분:** 이 테스트에서 사용된 게임 내 자동 봇(`inGameBot`, [cgw-4p-bot.json](prototype-local-qa/qa/parties/cgw-4p-bot.json))은 Windows에서 키보드·마우스 입력이 활성 창 1개에만 들어가는 OS 제약을 넘어, **4개 클라이언트를 동시에 구동하기 위해 추가한 전용 컨트롤 옵션**입니다. 프로젝트의 핵심 기술 본체는 외부 게임에도 그대로 적용할 수 있는 블랙박스 에이전트(`qa/agent/`)입니다.
 
-- **YouTube:** https://youtu.be/mY2Ev6O4CLU (`하승민_SeungminQA_2_Unload 테스트 영상`)
-- 로컬 보관 경로 (3분 편집본 · 권장): `prototype-local-qa/artifacts/archive/videos/unload_4p_lan_highlight_180s.mp4` (`00:03:00.00`, `88.79 MB`, `1920×1080`, `30 fps`, `H.264 High`, `yuv420p bt709`, 원본 무음 트랙 유지)
-- 로컬 보관 경로 (7분 풀 자막본): `prototype-local-qa/artifacts/archive/videos/unload_4p_lan_bug_discovery_sub.mp4` (`00:07:13.23`, `394.94 MB`, `1920×1080`, `30 fps`)
+[![UNLOAD 4인 LAN 3분 테스트 영상](https://img.youtube.com/vi/mY2Ev6O4CLU/hqdefault.jpg)](https://youtu.be/mY2Ev6O4CLU)
 
-| 사분면 | 역할 (`inGameBot`) | 수행 동작 |
+- **영상 링크:** https://youtu.be/mY2Ev6O4CLU (`00:03:00.00`, 1920×1080, 30 fps, 원본 무음 트랙 유지 · 7분 풀 자막본 별도 보관)
+
+| 위치 | 역할 | 수행 동작 |
 | --- | --- | --- |
-| **P1** (좌상단 · Host) | 정상 · 소형 수거 (`loot`) | 매장 소형 아이템 수거 및 복귀 적재 (3종 합계 `2,500` 적재 완료 후 동료 대기) |
-| **P2** (우상단 · Client) | 정상 · 협동 운반 (`cargo`) | 포털 너머 백룸 진입, 크리처 회피, 대형 화물 포장 및 2인 협동 운반 |
-| **P3** (좌하단 · Client) | 정상 · 협동 운반 (`cargo`, `coop`) | 대형 화물 발차기 각도 보정, P2와 포털·트럭 구역까지 2인 협동 운반 |
-| **P4** (우하단 · Client) | 비정상 · 버그 유발 (`chaos`) | 벽 비비기(`rub wall`), 벽 앞 드롭·픽업 반복(`drop/pick at wall`), 입력 연타(`input spam`) |
+| 좌상단 (P1 · 호스트) | 정상 · 소형 수거 (`loot`) | 매장 소형 아이템 3종(합계 2,500)을 수거·적재한 뒤 동료 대기 |
+| 우상단 (P2 · 클라이언트) | 정상 · 협동 운반 (`cargo`) | 백룸 진입, 크리처 회피, 대형 화물 포장 및 2인 협동 운반 |
+| 좌하단 (P3 · 클라이언트) | 정상 · 협동 운반 (`coop`) | 발차기 각도 보정, P2와 트럭 구역까지 대형 화물 공동 운반 |
+| 우하단 (P4 · 클라이언트) | 비정상 · 버그 유발 (`chaos`) | 벽 비비기, 벽 앞 아이템 버리기·줍기 반복, 입력 연타 |
 
-**영상에서 자동 포착된 실제 이상 징후 2건:**
+**자동 포착된 실제 결함 2건:**
 
-- **대형 화물 투입구 끼임** (3분본 `01:48 – 02:02` / 원본 `03:34 – 03:46`): P2·P3가 협동 운반한 대형 흰색 화물이 트럭 `ITEM INTAKE` 투입구에 비스듬히 끼여 수납되지 않고 세션 후반까지 잔존.
-- **가방 UI 고정 및 복귀 소프트락** (3분본 `02:08 – 02:31`, 경고 `02:47 – 03:00` / 원본 `03:57 → 07:13`): P4(`chaos`, `PLAYER-0175`)가 벽 앞에서 `drop/pick at wall`을 수행한 직후 `[BAG]` UI가 닫히지 않고 3분 이상 고정. 가방 창에는 `현재 : 01 (가방 내 금액 : 1,200)`이 표시되나 하단 HUD는 `BAG 현재 00`으로 수량 상태가 불일치하며, `06:20` 복귀 단계에서도 미탑승 상태에 머물러 출발 단말에 `"전 인원이 도착하지 않았습니다."` 경고가 발생.
+1. **대형 화물 투입구 끼임** (3분본 01:48–02:02 / 원본 03:34–03:46): P2·P3가 정상 협동 운반한 대형 화물이 트럭 투입구(`ITEM INTAKE`)에 비스듬히 끼여 수납되지 않은 채 세션 후반까지 잔존했습니다.
+2. **가방 UI 고정 및 팀 출발 불가 소프트락** (3분본 02:08–02:31, 경고 02:47–03:00 / 원본 03:57–07:13): P4(`PLAYER-0175`)가 벽 앞에서 버리기·줍기를 반복한 뒤 가방 창이 3분 이상 닫히지 않았습니다. 가방 창에는 `현재 : 01 (금액 1,200)`으로 보이지만 하단 HUD는 `BAG 현재 00`으로 수량이 어긋났고, 결국 출발 단말에 `"전 인원이 도착하지 않았습니다."` 경고가 떠서 동료 3명까지 복귀가 막혔습니다.
 
-### 1-3. SeungminQA Studio GUI (빌드 · 조작 · 시나리오 설정)
+### 1-3. SeungminQA Studio — 운영용 데스크톱 GUI
 
-`prototype-local-qa/src/`의 데스크톱 프로토타입(C# / `.NET 10` / `Avalonia 11.3.7`)에서 빌드 등록(폴더 SHA-256 지문), 조작 프로필 매핑, JSON 시나리오 편집, 로컬 LM Studio 모델 연결, 실행 이력 조회를 GUI로 수행할 수 있습니다.
+개발자가 아닌 QA 담당자도 실행 파일 등록, 키 설정, JSON 시나리오 편집, 로컬 AI 모델 연결, 실행 기록 조회를 화면에서 바로 처리할 수 있도록 데스크톱 도구(`prototype-local-qa/src/`)를 함께 제작했습니다.
 
-| 빌드 라이브러리 (SHA-256 지문 등록) | 조작 프로필 (키·유지시간 매핑) |
+| 1. 빌드 라이브러리 (폴더 SHA-256 지문 등록) | 2. 조작 프로필 (행동명과 키·유지시간 연결) |
 | :---: | :---: |
 | ![빌드 라이브러리](prototype-local-qa/docs/images/studio/05-demo-builds.png) | ![조작 프로필](prototype-local-qa/docs/images/studio/03-controls.png) |
 
-| 시나리오 편집기 (단계 + 상태 분류 JSON) | 게임 실행 (대상 빌드·시나리오·파티 선택) |
+| 3. 시나리오 편집기 (단계·상태 조건 JSON) | 4. 게임 실행 (빌드·시나리오·파티 선택) |
 | :---: | :---: |
 | ![시나리오 편집기](prototype-local-qa/docs/images/studio/02-scenarios.png) | ![게임 실행](prototype-local-qa/docs/images/studio/01-run.png) |
 
 <details>
-<summary>추가 화면 보기: 실행 기록 / 로컬 모델 설정</summary>
+<summary>추가 GUI 화면 보기: 실행 기록 / 로컬 모델 설정</summary>
 
-| 실행 기록 (단계 결과·증거 폴더) | 설정 · 모델 (로컬 LM Studio) |
+| 5. 실행 기록 (단계 결과 및 증거 폴더) | 6. 설정 · 모델 (로컬 LM Studio 원클릭 연결) |
 | :---: | :---: |
 | ![실행 기록](prototype-local-qa/docs/images/studio/04-history.png) | ![설정 및 모델](prototype-local-qa/docs/images/studio/08-settings.png) |
 
@@ -85,125 +130,142 @@
 
 ---
 
-## 2. 검증된 핵심 결과
+## 2. 검증된 핵심 결과 (실측 수치)
 
-모든 수치는 로컬 실행 로그 및 병합된 `main`(`c17a82c`, `arch-v6.12` `d87d96e` 트리 기준) 실측 값입니다.
+모든 수치는 병합된 `main`(`c17a82c`, `arch-v6.12`)과 로컬 실행 로그에서 직접 확인한 값입니다.
 
-| 항목 | 결과 | 비고 / 산출 기준 |
+| 평가 항목 | 실측 결과 | 의미 및 산출 기준 |
 | --- | --- | --- |
-| 상용 3D 게임 목표 진행 | 메인 퀘스트 **연속 7개 목표 완료** | Cyberpunk 2077 `mission_v4` (`arch-v6.5~v6.9`, 600초 연속 세션 R6~R10). OCR 플리커 및 보조 행 삽입은 완료 수에서 제외 |
-| 장시간 주행 안전성 | 워치독 위반 `0` · 런타임 에러 `0` · 세션 중 사망 `0` | R6~R12 600초 세션 기준. `dt_ms > 500 ms` `0`건 |
-| 자연스러움 정량 점수 | 완주 대표 세션 **`88.0 / 100`** | [naturalness_score.py](prototype-local-qa/qa/agent/metrics/naturalness_score.py) 기준(`20261208-121923`, 600.8초 수록, `active_decision_flow 24.9/25`, `combat_quality 13.3/15`, `deaths=0`, `operator_input=0`) |
-| 범용 코어 누출 감사 | **`CLEAN (0 hits)`** | `python -m agent.eval.c5_audit --fail-on-leak` (v2 범용 코어 9개 모듈, `6,938 SLOC`) |
-| 에이전트 코드 규모 | 프로덕션 `191`파일 (`56,845 SLOC`) | 테스트 `153`파일 (`64,549 SLOC`) 별도 (`c5_audit` 집계) |
-| 자동화 단위 테스트 | **`5,677 / 5,679` 통과** (`162.4 s`, 에러 `0`) | `python -m unittest discover -s agent/tests -t .` (실패 2건 상세는 하단 [현재 한계](#6-현재-한계-및-알려진-이슈) 참조) |
+| 상용 3D 퀘스트 진행 | **연속 7개 목표 완료** | Cyberpunk 2077 600초 연속 세션 R6–R10 기준 (화면 글자 깜박임 오인 제외) |
+| 장시간 실행 안전성 | **위반 0 · 에러 0 · 사망 0** | R6–R12 각 600초 세션. 0.5초 초과 멈춤 0건, R7–R12 좌우 이동키 누름·뗌 100% 일치 |
+| 움직임 자연스러움 점수 | **88.0 / 100점** | [naturalness_score.py](prototype-local-qa/qa/agent/metrics/naturalness_score.py) 완주 대표 세션(`20261208-121923`, 600.8초, 수동 개입 0) |
+| 공용 코드 분리도 감사 | **누출 0건 (`CLEAN`)** | 신규 범용 코어 9개 모듈(6,938줄)에 게임명·전용 문자열 미포함 |
+| 자동화 단위 테스트 | **5,677 / 5,679 통과** | 실행 시간 162.4초, 런타임 에러 0건 (구버전 설정 기대값 불일치 2건은 하단 한계에 명시) |
+| 멀티플레이 결함 탐지 | **실제 결함 2건 포착** | UNLOAD 4인 LAN (`inGameBot` 동시 제어 옵션 사용) |
 
-**R6~R12 연속 진행 타임라인 (Cyberpunk 2077, `I WALK THE LINE`, 600초 세션):**
-
-- **R6 (`arch-v6.5`):** `Connect to the van.` 완료(`275.98 s` 1회 접속 → `322.00 s` 완료) + `75.9 s` 실교전
-- **R7 (`arch-v6.6`):** `Confront the agent.` 진입, 적대 배너 네온 오탐 제거 (`cbt_start 27→4`)
-- **R8 (`arch-v6.7`):** `Find the agent in the cinema.` → `Confront the agent.` → `Talk to the agent.` 연속 3목표 완료 (필수 대화 9턴)
-- **R9 (`arch-v6.8a`):** 반복 선택 대화 이탈(`away_route`) 후 `Leave the Grand Imperial Mall.` → `Talk to Placide.` 연속 2목표 완료 (`stall 0.0`)
-- **R10 (`arch-v6.9`):** 잠긴 문 우회 도입(`prompt_locked_skip 75→8`), `Meet with Placide’s people.` 완료 후 퍼시피카 오픈월드 `350M → 100M` 진입
-- **R11~R12 (`arch-v6.10~v6.11`):** `Head to Batty’s Hotel.` `25M` 계단 직전 도달 (`route_restored 0→4`, `prompt_locked_skip 0`)
+- **Cyberpunk 2077 R6–R12 진행 흐름:** 차량 단말 접속 1회 성공 및 75.9초 교전(R6) → 요원 대면 진입(R7) → 필수 대화 9턴 포함 연속 3개 목표 완료(R8) → 반복 대화 자동 이탈 후 연속 2개 목표 완료(R9) → 잠긴 문 우회 도입 후 접선 완료·퍼시피카 도로 주행(R10) → 최종 목적지 호텔 앞 25 m 계단 직전 도달(R11–R12). 세부 라운드 표는 [Notion 02번 페이지](https://app.notion.com/p/4328ccce3509811cab0ece60f4554151)에 정리했습니다.
 
 ---
 
-## 3. 아키텍처
+## 3. 동작 원리와 아키텍처
+
+사람이 게임을 할 때와 마찬가지로 **눈(화면 수집 및 인식) → 상황 판단(느린 AI + 빠른 규칙) → 손(키보드·마우스 제어)** 으로 역할을 나눴습니다. 추론에 몇 초가 걸리는 AI 모델이 실시간 교전과 이동을 가로막지 않도록 **저주파 판단(비동기 AI)과 고주파 실행(초당 30회 규칙 제어)을 분리**한 것이 핵심입니다.
 
 ```mermaid
 flowchart LR
-  Cap["Screen Capture (DXcam / WGC / GDI)"] --> Perc["Perception (Classifier, Depth, OCR, Minimap, HUD)"]
-  Perc --> World["World & Memory (gamecard, Costmap, TopoNav, SubgoalMemory, ThreatTracker)"]
-  World --> BT["Behavior Tree (bt/)"]
-  World --> VLM["Async Local VLM Advisor (slm/subgoal_v4.py)"]
-  World --> Servo["Threat Servo (control/servo.py)"]
+  Cap["화면 수집 (DXcam / WGC / GDI, 30 Hz)"] --> Perc["시각 인식 (상태 분류 · 깊이 · 글자 OCR · 미니맵)"]
+  Perc --> World["공간 · 상태 기억 (게임 카드 · 2D 비용지도 · 위상 지도 · 위협 추적)"]
+  World --> VLM["저주파 로컬 AI (출구 · 계단 방향 제안)"]
+  World --> BT["고주파 행동 트리 (우선순위 의사결정)"]
+  World --> Servo["위협 추적 서보 (교전 · 회피 보정)"]
   VLM --> BT
-  BT --> Ctrl["Control (channel_controller.py, smooth_motor.py)"]
+  BT --> Ctrl["이동 · 시점 채널 조율기 (키 충돌 방지)"]
   Servo --> Ctrl
-  Ctrl --> Guard["Safety Watchdog (F8 / Foreground / Operator Yield)"]
-  Guard --> Input["Input Harness (OS SendInput / Virtual IPC)"]
-  Cap --> Ev["Timeline, Incident Detectors & Naturalness Scorer"]
+  Ctrl --> Guard["안전 감시기 (F8 즉시 중단 · 수동 입력 양보)"]
+  Guard --> Input["입력 송출 (OS 키보드·마우스 / 가상 입력)"]
+  Cap --> Ev["타임라인 · 이상 탐지 · 자연스러움 채점"]
   Ctrl --> Ev
-  Ev --> Report["HTML / SVG / MP4 Evidence Report"]
+  Ev --> Report["HTML · 그래프 · 오버레이 영상 보고서"]
 ```
 
-### 아키텍처 진화 요약
-
-| 단계 | 핵심 전환 | 의도 |
+| 개발 단계 | 핵심 변경 | 전환 이유 |
 | --- | --- | --- |
-| **Studio Pilot (`0.2`)** | C# / Avalonia 데스크톱 도구 + JSON 시나리오 + 합성 Test Arena | 시나리오 검증, 다중 창 파티 실행, 증거 보고 골격 구축 |
-| **4P LAN 오케스트레이션 (`inGameBot`)** | 동시 4창 LAN 제어 전용 옵션 ([cgw-4p-bot.json](prototype-local-qa/qa/parties/cgw-4p-bot.json)) | 단일 PC 4클라이언트 동시 오케스트레이션만을 위해 추가한 컨트롤 옵션으로, 투입구 끼임·가방 UI 고정 결함을 자동 포착 |
-| **arch-v2 ~ v3** ([ADR 0007](research/decisions/0007-gemini-arch-v2-pivot.md)) | `plugins.py`, `c5_audit.py`, `topo_nav.py`, `servo.py` 도입 | 게임 특화 코드와 범용 코어 분리, 위상 프론티어 탐색 및 고주파 추적 서보 |
-| **arch-v4 ~ v5** | `subgoal_v4.py`, `subgoal_memory.py`, `subgoal_leaves.py`, `naturalness_score.py` | 저주파 비동기 VLM의 시각 서브목표를 고주파 BT 실행과 분리해 반응성 확보 |
-| **arch-v6.0 ~ v6.12** | `channel_controller.py`, `local_costmap.py`, `threat_tracker.py` + 실게임 결함 패치 12회 | 입력 채널 단일 소유권·키 짝(down/up) 정합, HUD 오인식·잠긴 문·반복 대화 루프 해소 |
+| Studio Pilot (0.2) | C# / Avalonia GUI, JSON 시나리오, 합성 시험 환경 | 실행·검증·보고서 생성 기본 골격 구축 |
+| 4인 LAN 옵션 | `inGameBot` 동시 4창 배치·녹화·로그 수집 | 단일 PC에서 정상 3명 + 비정상 1명 동시 실험 수행 |
+| `arch-v2` – `v3` | 플러그인 경계, 누출 감사, 위상 탐색, 추적 서보 도입 ([ADR 0007](research/decisions/0007-gemini-arch-v2-pivot.md)) | 게임 전용 규칙 비대화(70.8%)와 전투 승리 0회 정체 해결 |
+| `arch-v4` – `v5` | 비동기 AI 서브목표 플래너, 자연스러움 점수 도입 | 느린 AI 판단을 실시간 제어에서 완전히 분리 |
+| `arch-v6.0` – `v6.12` | 2D 비용지도, 360도 위협 추적, 채널 조율기 + 실게임 패치 12회 | 키 해제 누락 차단 및 HUD 오인식·길막힘 교착 해소 |
 
 ---
 
-## 4. 주요 구현 및 실게임 문제 해결
+## 4. 실게임 주요 문제 해결 사례
 
-- **입력 소유권과 안전장치:** `control/channel_controller.py`로 이동·전투 입력 소유권을 분리해 방향키 down/up 누수를 차단했습니다. `F8` 비상 정지, 전경 창 이탈 시 자동 정지, 사용자 키보드·마우스 개입(`operator_input`) 즉시 양보, 조준선 확인 기반 사격 게이트를 유지합니다.
-- **메모리 접근 없는 노이즈 HUD 인식:** 어두운/발광 배경에 묻히는 상호작용 프롬프트는 화이트 탑햇 기반 밝은 획 전처리 폴백 OCR(`arch-v6.4`)로 보완했습니다. 붉은 네온 번짐에 따른 적대 배너 오탐을 이미 잠긴 상태 유지 조건과 마진 기준으로 줄였고(`arch-v6.6`), 5줄 이상 쌓이는 대화 선택지는 하단 기준 템플릿 상단 여백 보정(`arch-v6.7`)으로 인식했습니다.
-- **탐색 교착 및 대화 루프 탈출:** 잠긴 문(`Force Open` 등) 프롬프트 반복 시 방위 섹터를 차단하고 28초 우회 래치를 걸어 경로 복귀 진동을 줄였습니다(`arch-v6.9~v6.10`). 연속 서브목표 체인이 시작 거리보다 크게 멀어지면 경로 추종으로 반환하고(`arch-v6.11`), 천장이 낮은 계단의 `parkour_climb` 오지시를 도보 상승으로 하향했습니다(`arch-v6.12`). 미니맵 경로가 뒤쪽으로 이어지는 반복 선택 대화는 자동 이탈합니다(`arch-v6.8/v6.8a`).
-- **게임 비의존성 관리:** `agent/eval/c5_audit.py`로 신규 범용 모듈 9개의 게임 특화 문자열 누출을 자동 검사하며, 게임별 좌표·템플릿·규칙은 `prototype-local-qa/qa/games/<game>/gamecard.json`에 분리합니다.
+실제 플레이 로그와 실패 화면을 확인한 뒤, 특정 게임 좌표를 덧칠하는 대신 **다른 게임에도 재사용할 수 있는 범용 보정**으로 해결하고 오프라인 재생으로 오탐 0건을 먼저 확인했습니다.
+
+| 발생한 문제 (원인 근거) | 범용 해결 방식 | 검증 결과 |
+| --- | --- | --- |
+| **어두운 배경의 발광 글자 누락** — 서버실 초록 발광 `[F] Jack In`을 기본 OCR이 놓침 | 밝은 획만 추출하는 화이트 탑햇 전처리 폴백과 도착 시 잠깐 살피는 동작 추가 (`arch-v6.4`–`v6.5`) | R6에서 1회 시도(`tries=1`) 만에 단말 접속 성공 |
+| **붉은 네온 번짐으로 가짜 전투 전환** — 비전투 구간에서 거짓 전투 시작 21회 발생 | 이미 진입한 적대 상태 유지에 신뢰도·마진 기준 적용, 근접 레이더 회전 거리 분리 (`arch-v6.6`) | 오프라인 오탐 `19/158 → 0/158`, 실전 전투 11/11 유지, R7 전투 오발동 `27 → 4` |
+| **5줄 대화 선택지 화면 미탐지** — 선택지가 위로 7 px 밀려 고정 인식 영역을 벗어남 | 동결된 게임 카드를 고치지 않고 상단 여백 패딩 스트립을 강화 임계치로 재검사 (`arch-v6.7`) | 오탐 검사 R6 `0/524` · R7 `0/517`, R8 필수 대화 9턴 연속 통과 |
+| **반복 선택 대화 및 잠긴 문 교착** — 동일 대화 15회 반복(R8), 잠긴 셔터 75회 재시도(R9) | 뒤쪽 경로가 보이는 반복 대화 자동 이탈, 잠긴 문 방위 섹터 차단 및 28초 우회 유지 (`arch-v6.8`–`v6.10`) | 정체율 `0.636 → 0.000`(R9), 잠긴 문 반복 `75 → 8 → 0` |
+| **방향키 해제 누락 및 제어 안전 위험** — 이동·전투 모듈이 같은 키를 덮어쓸 위험 | 이동·시점 채널 소유권 분리, `F8` 비상 정지, 창 이탈 정지, 사용자 조작 즉시 양보 (`arch-v6.0`) | R7–R12 `a/d` 키 누름·뗌 100% 일치, R13 수동 입력 184건 즉시 양보 |
 
 ---
 
-## 5. 기술 스택 및 저장소 구조
+## 5. 통제된 연구 과정 (`EXP-001`–`010` · `ADR 0001`–`0007`)
 
-- **QA Agent (`prototype-local-qa/qa/agent/`):** Python `3.11.9`, PyTorch `2.14.1+cu130`, Transformers `5.24.1`, OpenCV `5.1.0.95`, NumPy `2.4.6`, Pillow `13.0.0`, DXcam `0.3.0`, imageio-ffmpeg `0.8.2`, Tesseract OCR, LM Studio 로컬 VLM (`qwen/qwen3.5-9b` 등 OpenAI 호환 API)
-- **Desktop Studio (`prototype-local-qa/src/`):** C#, `.NET 10` (`net10.0-windows10.0.19041.0`), Avalonia UI `11.3.7` (`Core` / `Application` / `Adapters` / `Studio` 계층 분리)
-- **자체 시험 환경 (`arena/`):** Unity 기반 자체 아레나 프로젝트
+상용 게임만으로는 캐릭터의 정확한 위치 정답과 맵 내 총 버그 수를 알 수 없기 때문에, Unity 6으로 자체 시험 아레나(`arena/`)를 만들어 5단계(탐색 → 장소 인식 → 위치 보정 → 표지 기억 · 과제 완주 → 다회차 표지 재사용) 실험 10건을 진행했습니다.
+
+- **사전등록 방식:** 모든 실험은 실행 전 `prereg.md`에 가설, 수치 예측, 통과선, 반증 조건을 먼저 커밋하고 측정 중 코드를 수정하지 않았습니다.
+- **실패에서 얻은 핵심 발견:** 초기 10건 중 상당수에서 실패와 예측 오류가 발생했으며(`EXP-001` 캡처 프레임 중단, `EXP-003` 장소 서술자 기준 미달, `EXP-005` 과거 기억 재적합 시 오차 `4.28 → 6.62 m` 악화, `EXP-006` AI 서버 미기동 이탈, `EXP-008` 단말기 접근 각도 부족), 이 과정을 통해 **"실시간 루프에서 AI를 빼는 편이 정확하고, 보수적 기억 갱신이 유리하다"** 는 설계 근거를 확보했습니다.
+- 전체 실험 결과표와 설계 결정 7건의 원문 요약은 [Notion 03번 페이지](https://app.notion.com/p/4328ccce3509818dbf56da59ab7712c1) 및 [research/](research/) 폴더에서 확인할 수 있습니다.
+
+---
+
+## 6. 현재 한계 및 4학년 전공심화 연구 계획
+
+현재 구현된 경계를 과장 없이 기록하고, 각 한계를 전공심화 과정의 구체적인 후속 연구 주제로 연결했습니다.
+
+| 현재 한계 (실측 사실) | 4학년 전공심화 후속 연구 · 고도화 계획 |
+| --- | --- |
+| **검증 게임 편중:** 선언형 게임 카드 6종 모두 `verified: false` 상태이며, 장시간 블랙박스 실측은 Cyberpunk 2077 중심 | **다중 상용 게임 일반화 검증:** UNLOAD와 L4D2 게임 카드로 코어 수정 0줄 조건의 블랙박스 실게임 검증 및 `verified` 전환 |
+| **초기 레거시 코드 잔존:** 전체 프로덕션 56,845줄 중 초기 미션 코드 30개 파일(12,271줄, 21.6%)이 남아 있음 | **모듈 분리 및 테스트 동기화:** 레거시 미션 코드를 플러그인으로 이관하고, 기존 단위 테스트 기대값 불일치 2건 정비 |
+| **OS 단일 창 포커스 제약:** 실제 키보드·마우스 입력 모드는 창 1개만 제어 가능해 4인 LAN에서 보조 봇 옵션을 사용함 | **비독점 병렬 블랙박스 QA:** 가상 입력 IPC 또는 VM 격리 워커를 결합해 게임 내부 수정 없이 다중 클라이언트 동시 테스트 구현 |
+| **세션 연속 실행 및 경미한 핸들 증가:** 세이브 보호 제약으로 연속 세션 수행. R13에서 프로세스 핸들 소폭 증가(7,213 → 7,266, 분당 11.99건) 관측 | **장시간 내구 테스트 자동화:** 독립 테스트 환경에서 자동 세이브 복구·반복 회귀 스위트와 메모리·핸들 누수 추적 정밀화 |
+
+<details>
+<summary>단위 테스트 기존 실패 2건 및 보존 브랜치 상세</summary>
+
+- `agent.tests.test_game_cards.L3CardTest.test_scope_promises (game='unload')`: 구 규칙(`probe.allowed == []`) 기대값과 ADR 0007에서 추가한 탐침 6종 간의 불일치
+- `agent.tests.test_visual_wiring.DepthWithoutMapTest.test_cyberpunk_card_turns_depth_on`: 깊이 인식 주기 구 기대값 `3`과 현재 설정 `6` 간의 불일치
+- 병합 전 `main`의 병렬 탐색 실험 트랙(`nav-wire U1`–`U3e`)은 삭제하지 않고 첫 번째 병합 부모(`91ac8a8`)와 태그 `archive/main-nav-wire-u3e`에 보존했습니다.
+
+</details>
+
+---
+
+## 7. 기술 스택 · 저장소 구조 · 검증 명령
+
+- **QA 에이전트:** Python 3.11.9, PyTorch 2.14.1+cu130, Transformers 5.24.1, OpenCV 5.1.0.95, NumPy 2.4.6, Pillow 13.0.0, DXcam 0.3.0, imageio-ffmpeg 0.8.2, Tesseract OCR, LM Studio (`qwen/qwen3.5-9b`)
+- **데스크톱 GUI:** C#, .NET 10 (`net10.0-windows10.0.19041.0`), Avalonia UI 11.3.7 (`Core` / `Application` / `Adapters` / `Studio` 4계층)
+- **자체 시험 환경:** Unity 6 (`arena/`)
+
+<details>
+<summary>저장소 폴더 구조 및 재현 명령 보기</summary>
 
 ```text
 SeungminQA/
 ├── prototype-local-qa/
-│   ├── qa/
-│   │   ├── agent/                 # 자율 QA 에이전트 (bt, control, eval, harness, incidents, metrics, perception, probe, report, runtime, slm, spikes, timeline, world, tests)
-│   │   └── games/                 # 게임 카드 (arena, cyberpunk2077, gta5, l4d2, stardew, unload)
-│   ├── src/                       # SeungminQA Studio (.NET 10 / Avalonia 11)
-│   ├── eng/                       # 검증 스크립트 (verify.ps1 등)
-│   └── docs/                      # 아키텍처·프로토콜·검증 문서
-├── plans/                         # 설계 계획서, 게이트 정의, 진행 상태 (STATUS.md)
-├── research/                      # 실험 사전등록·결과 (EXP-001~010), 연구 일지, 결정 기록 (ADR 0001~0007)
-├── arena/                         # 자체 시험용 Unity 아레나
-├── Presentation_2026-09-10/       # 초기 포트폴리오 기획·발표 자료 (2026.09)
-└── Presentation_2026-09-11/       # 초기 아키텍처 다이어그램·메모 (2026.09)
+│   ├── qa/agent/              # 자율 QA 에이전트 16개 모듈 + tests (153개 파일)
+│   ├── qa/games/              # 선언형 게임 카드 6종 (cyberpunk2077, unload, gta5, l4d2, arena, stardew)
+│   ├── qa/parties/            # 멀티플레이 LAN 파티 설정 (cgw-4p-bot.json 등)
+│   ├── src/                   # SeungminQA Studio 데스크톱 앱 (.NET 10 / Avalonia 11)
+│   └── docs/                  # 아키텍처·검증 문서 및 Studio GUI 캡처 6종
+├── plans/                     # 설계 계획서, 게이트 기준, 진행 상태 (STATUS.md)
+├── research/                  # 사전등록 실험 (EXP-001~010), 연구 일지 7편, 결정 기록 (ADR 0001~0007)
+├── arena/                     # 자체 시험용 Unity 6 아레나 프로젝트
+├── Presentation_2026-09-10/   # 초기 기획·발표 자료 (2026.09)
+└── Presentation_2026-09-11/   # 초기 아키텍처·일정 자료 (2026.09)
 ```
 
----
-
-## 6. 현재 한계 및 알려진 이슈
-
-- **다중 게임 실측 범위:** 블랙박스 `agent/`의 6개 `gamecard.json`은 모두 `verified: false` 상태이며, 장시간 블랙박스 자율 플레이 검증은 Cyberpunk 2077에 집중되어 있습니다. UNLOAD 4인 LAN 버그 탐색의 `inGameBot`은 동시 4개 오케스트레이션만을 위해 추가한 컨트롤 옵션이며, 블랙박스 `agent/`용 나머지 카드(`arena`, `gta5`, `l4d2`, `stardew`, `unload`)는 설계·초기 실험 수준입니다.
-- **레거시 미션 코드 잔존:** `c5_audit` 기준 프로덕션 SLOC의 `21.6%`(`30`파일, `12,271 SLOC`)가 `legacy_mission_bloat`로 분류되어 있으며, 점진적 이관 대상입니다.
-- **단위 테스트 기존 단언 불일치 2건:** `5,679`건 중 2건이 실패합니다.
-  - `agent.tests.test_game_cards.L3CardTest.test_scope_promises` (`game='unload'`): 구 규칙(`probe.allowed == []`) 단언과 ADR `0007`에서 추가한 탐침 6종 간의 불일치
-  - `agent.tests.test_visual_wiring.DepthWithoutMapTest.test_cyberpunk_card_turns_depth_on`: `depth.hz` 구 기대값 `3`과 현재 카드 설정 `6` 간의 불일치
-- **OS 입력 및 세이브 리로드 제약:** `--input os` 모드는 Windows 전경 포커스를 독점합니다. 세이브 보호 및 실행 환경 격리 제약으로 사이버펑크 R6~R13은 특정 수동 세이브 자동 리로드 대신 연속 진행 세션으로 수행했습니다.
-- **관측된 저심각도 이상 징후:** 장시간 실행 시 게임 프로세스의 S3 `handle_growth`(R13 실측 `7213 → 7266`, `11.99 handles/min`)가 기록되었습니다.
-- **병렬 실험 브랜치 보존:** `c17a82c` 병합에서 `main` 작업 트리는 실게임 검증본인 `gemini/arch-v4-subgoal`(`arch-v6.12`, `d87d96e`)으로 채택했습니다. 이전 `main`의 `nav-wire U1~U3e` 트랙(`Navigator`, `PlaceStore`, `--load-save`)은 첫 번째 병합 부모(`91ac8a8`)와 태그 `archive/main-nav-wire-u3e`에 그대로 남아 있습니다.
-
----
-
-## 7. 실행 및 검증 방법
-
 ```powershell
-# 1) 환경 점검 (패키지, 캡처 백엔드, LM Studio, GPU)
+# 1) 환경 점검 (패키지, 캡처, LM Studio, GPU)
 Set-Location prototype-local-qa\qa
 ..\.venv\Scripts\python -m agent doctor
 
-# 2) 입력 없이 관측·인식만 확인 (dry-input)
+# 2) 입력 없이 관측·인식만 확인 (안전 시험)
 ..\.venv\Scripts\python -m agent run --game cyberpunk2077 --seconds 60 --dry-input --no-probe
 
-# 3) 자율 에이전트 실행 (실행 중 F8로 즉시 중단)
+# 3) 자율 에이전트 실행 (실행 중 F8 키로 즉시 중단)
 $env:QA_SUBGOAL = "1"
 $env:QA_SERVO = "1"
 ..\.venv\Scripts\python -m agent run --game cyberpunk2077 --seconds 600 --no-probe
 
-# 4) 범용 코어 누출 감사 및 단위 테스트
+# 4) 공용 코드 누출 감사 및 단위 테스트
 ..\.venv\Scripts\python -m agent.eval.c5_audit --fail-on-leak
 ..\.venv\Scripts\python -m unittest discover -s agent/tests -t .
 ```
 
-세부 실행 옵션과 Desktop Studio 프로토타입 안내는 [prototype-local-qa/qa/agent/README.md](prototype-local-qa/qa/agent/README.md) 및 [prototype-local-qa/README.md](prototype-local-qa/README.md)에서 확인할 수 있습니다.
+세부 실행 옵션과 Desktop Studio 안내는 [prototype-local-qa/qa/agent/README.md](prototype-local-qa/qa/agent/README.md)와 [prototype-local-qa/README.md](prototype-local-qa/README.md)에 있습니다.
+
+</details>
