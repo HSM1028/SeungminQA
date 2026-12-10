@@ -3,12 +3,50 @@ from __future__ import annotations
 
 import threading
 from collections import deque
-from typing import Any, Callable, Optional
+from contextlib import contextmanager
+from typing import Any, Callable, Iterator, Optional
 
 import numpy as np
 
 from agent.contracts import SELF_MOTION, Clock, Emit, FrameSource, Observation, default_clock, null_emit
 from agent.perception import signals as sg
+
+_HSV_TLS = threading.local()
+
+
+@contextmanager
+def hsv_frame_scope(image: np.ndarray) -> Iterator[None]:
+    """Scope a 1-frame thread-local RGB->HSV + detector memo cache across detectors on the same immutable frame."""
+    prev = getattr(_HSV_TLS, 'entry', None)
+    _HSV_TLS.entry = [image, None, {}]
+    try:
+        yield
+    finally:
+        _HSV_TLS.entry = prev
+
+
+def rgb_to_hsv_cached(image_rgb: np.ndarray) -> np.ndarray:
+    """Return full-frame OpenCV HSV uint8 array, reusing the scoped conversion inside FastPerception."""
+    import cv2
+
+    entry = getattr(_HSV_TLS, 'entry', None)
+    if entry is not None and entry[0] is image_rgb:
+        cached = entry[1]
+        if cached is None:
+            cached = cv2.cvtColor(np.ascontiguousarray(image_rgb[..., :3]), cv2.COLOR_RGB2HSV)
+            cached.setflags(write=False)
+            entry[1] = cached
+        return cached
+    return cv2.cvtColor(np.ascontiguousarray(image_rgb[..., :3]), cv2.COLOR_RGB2HSV)
+
+def frame_combat_active() -> bool:
+    """Return False inside FastPerception when the game card tracks 'combat' and combat is inactive."""
+    entry = getattr(_HSV_TLS, 'entry', None)
+    if entry is None:
+        return True
+    val = entry[2].get('combat_active')
+    return True if val is None else bool(val)
+
 
 _STAGES = ('grab', 'signals', 'classify', 'publish', 'total')
 _WINDOW = 600  # 단계별로 최근 이만큼의 시간을 남긴다
@@ -67,6 +105,8 @@ class FastPerception:
             self._self_mask = sg.cell_mask(shape, motion_roi.get('include', [0.0, 0.0, 1.0, 1.0]),
                                            motion_roi.get('exclude', []))
         self._prev_self_thumb: Optional[np.ndarray] = None
+        self._has_combat_signal: bool = False
+        self._last_combat: bool = False
         self._last_event_ns: Optional[int] = None
         self._processed = 0
         self._errors = 0
@@ -83,28 +123,49 @@ class FastPerception:
             self._last_error = f'{type(ex).__name__}: {ex}'
 
     def _compute_signals(self, image: np.ndarray) -> dict[str, Any]:
-        thumb = sg.thumbnail(image)
+        # v5.31 L1: single full-frame INTER_AREA downscale (64x36 -> 32x18 -> 8x8) avoids 3x full-frame PIL resizes
+        if self._self_mask is not None:
+            self_u8 = sg._resize_gray_u8(image, sg.SELF_MOTION_SIZE)
+            self_thumb = self_u8.astype(np.float32) * np.float32(1.0 / 255.0)
+            thumb_u8 = sg._resize_gray_u8(self_u8, (32, 18))
+            thumb = thumb_u8.astype(np.float32) * np.float32(1.0 / 255.0)
+            place = sg.place_fingerprint_from_gray(self_u8)
+        else:
+            thumb_u8 = sg._resize_gray_u8(image, (32, 18))
+            thumb = thumb_u8.astype(np.float32) * np.float32(1.0 / 255.0)
+            self_thumb = None
+            place = sg.place_fingerprint_from_gray(thumb_u8)
         fx, fy = sg.flow_bias(self._prev_thumb, thumb)
         out: dict[str, Any] = {
             'motion': sg.motion(self._prev_thumb, thumb),
             'dark': sg.darkness(thumb),
             'letterbox': sg.letterbox(image),
-            'place': sg.place_fingerprint(image),
+            'place': place,
             'flow_x': fx,
             'flow_y': fy,
         }
         self._prev_thumb = thumb
-        if self._self_mask is not None:
-            self_thumb = sg.thumbnail(image, sg.SELF_MOTION_SIZE)
+        if self._self_mask is not None and self_thumb is not None:
             value = sg.masked_motion(self._prev_self_thumb, self_thumb, self._self_mask, self._self_stat)
             self._prev_self_thumb = self_thumb
             if value is not None:
                 out[SELF_MOTION] = value
-        for fn in self._extra:
-            try:
-                out.update(fn(image))
-            except Exception as ex:
-                self._fail(ex)
+        with hsv_frame_scope(image):
+            memo = _HSV_TLS.entry[2]
+            if self._has_combat_signal:
+                memo['combat_active'] = self._last_combat
+            for fn in self._extra:
+                try:
+                    sig_part = fn(image)
+                    out.update(sig_part)
+                    if 'combat' in sig_part:
+                        self._has_combat_signal = True
+                        cur_c = bool(sig_part['combat'])
+                        memo['combat_active'] = cur_c or self._last_combat
+                except Exception as ex:
+                    self._fail(ex)
+            if self._has_combat_signal and 'combat' in out:
+                self._last_combat = bool(out['combat'])
         return {k: _plain(v) for k, v in out.items()}
 
     def step(self) -> Optional[Observation]:
@@ -178,14 +239,34 @@ class FastPerception:
             t.join(timeout)
 
     def _run(self) -> None:
+        wait_next = getattr(self._source, 'wait_next', None)
         while not self._stop.is_set():
             began = self._clock()
+            errs_before = self._errors
+            obs = None
             try:
-                self.step()
+                obs = self.step()
             except Exception as ex:  # step이 스스로 못 잡은 예외에도 스레드는 산다
                 self._fail(ex)
             elapsed = self._clock() - began
-            self._stop.wait(max(0.0, (self._period_ns - elapsed) / 1e9))
+            if self._errors == errs_before and callable(wait_next):
+                if obs is not None:
+                    min_rem = (int(self._period_ns * 0.95) - elapsed) / 1e9
+                    if min_rem > 0.0:
+                        self._stop.wait(min_rem)
+                    wait_rem = (self._period_ns - (self._clock() - began)) / 1e9
+                    timeout_s = min(0.05, max(0.005, wait_rem))
+                else:
+                    timeout_s = min(0.05, max(0.005, self._period_ns / 1e9))
+                if not self._stop.is_set():
+                    nxt = wait_next(self._last_frame_id, timeout_s)
+                    rem_s = (self._period_ns - (self._clock() - began)) / 1e9
+                    if (nxt is None or nxt.frame_id == self._last_frame_id) and rem_s > 0.0:
+                        self._stop.wait(rem_s)
+            else:
+                rem_s = (self._period_ns - elapsed) / 1e9
+                if rem_s > 0.0:
+                    self._stop.wait(rem_s)
 
     # ------------------------------------------------------------ 통계
 

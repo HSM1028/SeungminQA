@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import subprocess
 import threading
@@ -82,12 +83,41 @@ class SessionOptions:
     map_in: Optional[str] = None      # 지난 실행의 표지 파일. 주면 시작할 때 읽어 표지 기억을 미리 채운다
     map_out: Optional[str] = None     # 이번 실행이 본 표지를 끝날 때 쓸 파일
     map_key: Optional[str] = None     # 같은 맵임을 가리는 운영자 키(예: arena-seed3). map_in·map_out과 같이 준다
-    nav_in: Optional[str] = None      # 지난 실행의 길 찾기 선택 기억(PlaceStore 파일). QA_NAV=1이고 카드에 mission.nav가 있을 때만 쓴다(--map-key 필요)
-    nav_out: Optional[str] = None     # 이번 실행의 선택 기억을 끝날 때 쓸 파일(깨끗한 정상 종료일 때만 쓴다)
-    load_save: Optional[str] = None   # 에이전트 앞에서 불러올 수동 세이브 이름(카드 save_load.name_pattern에 맞아야 한다). load_save_time과 함께 준다
-    load_save_time: Optional[str] = None   # 그 세이브의 시각('YYYY-MM-DD HH:MM' 또는 화면 표기 'M/D/YY, h:mm AM|PM')
-    load_save_verify_only: bool = False    # 행을 클릭하지 않고 찾아 확인만 한다(끝에서 Esc 한 번)
     extra: dict = field(default_factory=dict)
+
+
+_THREADS_CAPPED = False
+
+
+def _cap_worker_threads(default_threads: Optional[int] = None) -> None:
+    """v5.31 L1 / v5.58: Cap OpenCV/PyTorch thread pools (4 on >=24-thread CPUs, else 2) without thrashing live capture."""
+    global _THREADS_CAPPED
+    if _THREADS_CAPPED:
+        return
+    _THREADS_CAPPED = True
+    import sys
+    raw = os.environ.get('QA_NUM_THREADS', '').strip()
+    n = default_threads if default_threads is not None else (4 if (os.cpu_count() or 0) >= 24 else 2)
+    if raw:
+        try:
+            v = int(raw)
+            if v >= 1:
+                n = v
+        except ValueError:
+            pass
+    os.environ.setdefault('OMP_NUM_THREADS', str(n))
+    os.environ.setdefault('MKL_NUM_THREADS', str(n))
+    try:
+        import cv2
+        cv2.setNumThreads(n)
+    except Exception:
+        pass
+    torch_mod = sys.modules.get('torch')
+    if torch_mod is not None:
+        try:
+            torch_mod.set_num_threads(n)
+        except Exception:
+            pass
 
 
 def find_window_by_prefix(prefix: str) -> int:
@@ -416,70 +446,6 @@ def _load_prior(map_in: Optional[str], map_key: Optional[str], game: str, notes:
         return None
 
 
-def _load_nav_memory(opt: 'SessionOptions', card: Any, notes: list) -> Any:
-    """길 찾기 선택기(Navigator)의 실행 사이 기억. QA_NAV가 꺼졌거나 구동기가 bt가 아니면 None.
-    map_key가 없으면 None(실행 안 학습만). nav_in 파일이 없으면 새로 만들고, 있는데 깨졌으면 ValueError를 그대로 올린다:
-    게임에 붙기 전에 세션 시작 실패(end_reason error)로 끝나, 깨진 기억으로 조용히 도는 일이 없다."""
-    from agent.runtime.nav_wiring import nav_enabled
-    if opt.driver != 'bt' or not nav_enabled(card):
-        if opt.nav_in or opt.nav_out:
-            notes.append('nav: QA_NAV가 꺼졌거나 카드에 mission.nav가 없어 --nav-in/--nav-out을 쓰지 않았습니다')
-        return None
-    if not opt.map_key:
-        notes.append('nav: map_key가 없어 실행 사이 기억 없이(실행 안 학습만) 돕니다')
-        return None
-    from agent.runtime.navigator import NavParams
-    from agent.world.place_memory import PlaceStore
-    weights = NavParams.from_spec(card.mission()['nav']).weights      # 카드 mission.nav.reward: 한 곳에서 정한다
-    if opt.nav_in and Path(opt.nav_in).exists():
-        store = PlaceStore.load(opt.nav_in, card.game, opt.map_key, weights)
-        store.nav_loaded = True
-        return store
-    if opt.nav_in:
-        notes.append(f'nav: {opt.nav_in} 파일이 없어 새 기억으로 시작합니다')
-    store = PlaceStore(card.game, opt.map_key, None, weights)
-    store.nav_loaded = False                          # 시작 때 파일에서 불러왔는가(저장 뒤 파일 유무로 판단하지 않는다)
-    return store
-
-
-_NAV_SAVE_REASONS = ('done',)      # 계획된 종료(시간 만료)만. stopped(F8 비상 정지·입력 프로세스 유실)·interrupted·game_exit는 저장하지 않는다
-
-
-def _save_nav(opt: 'SessionOptions', memory: Any, reason: str, events: list, capture_stats: dict, notes: list,
-              agent_report: Optional[dict]) -> None:
-    """계획된 종료(end_reason done)일 때만 선택 기억을 저장한다. 사람 입력(operator_input·intervention_mark)이 섞였거나,
-    done이 아닌 모든 끝 사유(stopped·interrupted·game_exit·error·crash 등)이거나, stop_latched 사건(F8·입력 프로세스 유실)이 있거나,
-    캡처가 무효(받은 프레임 0.9 미만)이면 저장하지 않고 notes와 summary.agent.nav.store.why_not_saved에 까닭을 남긴다."""
-    nav = (agent_report or {}).get('nav')
-    if nav is None:
-        return
-    why = None
-    if memory is None:
-        why = 'no_memory'
-    elif not opt.nav_out:
-        why = 'no_nav_out'
-    elif reason not in _NAV_SAVE_REASONS:
-        why = f'end_reason:{reason}'
-    elif capture_stats.get('frames') and capture_stats.get('grabbed', 0) / capture_stats['frames'] < 0.9:
-        why = 'capture_invalid'
-    elif any(ev.get('kind') == 'stop_latched' for ev in events):
-        why = 'stop_latched'                          # F8·입력 프로세스 유실은 끝 사유가 stopped라도 사건으로 한 번 더 막는다
-    elif any(ev.get('kind') in ('operator_input', 'intervention_mark') for ev in events):
-        why = 'operator_input'
-    saved = False
-    if why is None:
-        try:
-            Path(opt.nav_out).parent.mkdir(parents=True, exist_ok=True)
-            memory.save(opt.nav_out)
-            saved = True
-        except Exception as exc:                      # noqa: BLE001  저장이 틀려도 summary는 남긴다
-            why = f'save_failed:{type(exc).__name__}: {exc}'
-    if why is not None and memory is not None and opt.nav_out:
-        notes.append(f'nav: 선택 기억을 저장하지 않았습니다({why})')
-    nav['store'] = {'key': opt.map_key, 'in': opt.nav_in, 'out': opt.nav_out, 'loaded': bool(getattr(memory, 'nav_loaded', False)),
-                    'saved': saved, 'why_not_saved': why}
-
-
 def _note_unused_prior(doc: Optional[dict], agent_prior: Optional[dict], notes: list) -> None:
     """표지 파일을 읽었는데 에이전트가 채운 표지가 없으면 notes에 적는다."""
     if doc is not None and agent_prior is None:
@@ -531,89 +497,6 @@ def _save_prior(map_out: Optional[str], map_key: Optional[str], game: str, sourc
     return True
 
 
-LOAD_SAVE_FIRST_FRAME_S = 3.0
-"""세이브 불러오기 사전 단계가 첫 프레임을 기다리는 최대 초. 그 뒤에도 없으면 run_load_save가 frame_stale로 끝낸다."""
-_LOAD_SAVE_INPUT_EVENTS = frozenset({'operator_input', 'input_rejected', 'stop_latched', 'heartbeat_lost'})
-
-
-def _load_save_setup(opt: 'SessionOptions', card: Any) -> Optional[tuple]:
-    """꺼짐(load_save 세 값이 모두 없음)이면 None, 아니면 (요청, spec, reader). 인자가 틀리면 ValueError:
-    게임에 붙기 전에 세션 시작 실패(end_reason error)로 끝난다."""
-    if opt.load_save is None and opt.load_save_time is None and not opt.load_save_verify_only:
-        return None
-    from agent.runtime import load_save_reader
-    spec = card.save_load()
-    req = load_save_reader.build_request(spec, opt.load_save, opt.load_save_time, opt.load_save_verify_only)
-    return req, spec, load_save_reader.build_reader(card, spec)
-
-
-def _load_save_stage(spec: dict, req: Any, reader: Any, *, capture: Any, classifier: Any, actuator: Any, bus: Any,
-                     emit: Any, clock: Any, stop: threading.Event, dry: bool, sleep: Any = time.sleep) -> Any:
-    """watcher 시작 뒤 agent.run 앞의 세이브 불러오기 사전 단계(BT 밖). 입력은 에이전트에 넘기는 것과 같은 입력 프로세스 통로(actuator)를
-    거치고(F8·사람 입력 감지를 받는다), TrackingActuator로 의도 사건이 timeline에 남는다. dry면 입력 의도 0으로 읽기만 한다."""
-    from agent.perception import signals as sg
-    from agent.runtime import load_save, load_save_reader
-    from agent.runtime.monitors import TrackingActuator
-
-    def classify(image):
-        return classifier.predict(image, {'dark': sg.darkness(sg.thumbnail(image)), 'letterbox': sg.letterbox(image)})
-
-    def stage_emit(kind: str, data: dict) -> None:
-        emit('load_save', kind, data)
-
-    sub = None if dry else bus.subscribe('load_save', maxsize=256, kinds=_LOAD_SAVE_INPUT_EVENTS)
-    try:
-        deadline = time.monotonic() + LOAD_SAVE_FIRST_FRAME_S
-        while capture.latest() is None and not stop.is_set() and time.monotonic() < deadline:
-            sleep(0.05)
-        if dry:
-            return load_save_reader.dry_check(spec, req, source=capture, classify=classify, reader=reader,
-                                              emit=stage_emit, clock=clock, sleep=sleep, stop=stop.is_set)
-        return load_save.run_load_save(spec, req, source=capture, classify=classify, reader=reader,
-                                       actuator=TrackingActuator(actuator, emit, clock),
-                                       input_events=lambda: [ev['kind'] for ev in sub.drain()],
-                                       emit=stage_emit, clock=clock, sleep=sleep, stop=stop.is_set)
-    finally:
-        if sub is not None:
-            # timeline/bus.py에 구독 하나만 닫는 공개 경로가 없다(TimelineBus.close는 모든 구독을 닫고 Subscription에는 읽기 전용 closed뿐).
-            # 다른 구독(incidents 등)을 건드리지 않으려고 Subscription._close를 쓴다: 닫힌 구독은 사건을 더 받지 않는다(_put이 버린다).
-            # bus.py에 공개 close/unsubscribe가 생기면 그것으로 바꾼다.
-            sub._close()
-
-
-def _load_save_after(events: list) -> Optional[int]:
-    """load_save_end 뒤 첫 gameplay 확정(belief_change의 state_class gameplay)까지 걸린 ms. 에이전트가 그 사이에 못 정했으면 None."""
-    end_ns = None
-    for ev in events:
-        if ev['kind'] == 'load_save_end':
-            end_ns = ev['t_ns']
-        elif end_ns is not None and ev['kind'] == 'belief_change' and (ev.get('data') or {}).get('state_class') == 'gameplay':
-            return int((ev['t_ns'] - end_ns) // 1_000_000)
-    return None
-
-
-def _load_save_block(opt: 'SessionOptions', req: Any, result: Any, events: list, watch_reason: Optional[str]) -> dict:
-    """summary.load_save. result가 None이면 사전 단계가 결과를 못 낸 것(중단·예외).
-    loaded면 after에 load_save_end 뒤 첫 gameplay까지 ms(못 정했으면 None)와 reached_gameplay(그 gameplay 확정이 있었는가)를 함께 남긴다.
-    result.blocked_click이 있으면(클릭 직전 재확인이 막은 menu|row) blocked_before_click=True와 blocked_click을 남기고, 없으면(None) 두 키 모두 넣지 않는다."""
-    block: dict = {'name': req.name, 'time': opt.load_save_time, 'when': list(req.when),
-                   'verify_only': req.verify_only, 'dry_input': opt.dry_input}
-    if result is None:
-        block.update(result='failed', reason='no_result')
-        return block
-    block.update(result=result.result, reason=result.reason, phase=result.phase, start_state=result.start_state,
-                 matched=result.matched, counts=result.counts, read=result.read, elapsed_ms=result.elapsed_ms)
-    if result.result == 'loaded':
-        block['after'] = _load_save_after(events)
-        block['reached_gameplay'] = block['after'] is not None
-    blocked_click = getattr(result, 'blocked_click', None)
-    if blocked_click is not None:                     # 클릭 직전 재확인이 막았다: 클릭은 나가지 않았다(counts.mouse_left에 안 센다)
-        block.update(blocked_before_click=True, blocked_click=blocked_click)
-    if watch_reason:
-        block['watch_reason'] = watch_reason          # 감시 스레드가 먼저 정한 끝 사유(창 소실·최소화·멈춤 등)
-    return block
-
-
 def run_session(opt: SessionOptions) -> dict:
     card_path = QA_DIR / 'games' / opt.game / 'gamecard.json'
     card = GameCard.load(card_path)
@@ -657,15 +540,8 @@ def run_session(opt: SessionOptions) -> dict:
     reason = 'done'
     agent = None
     notes: list[str] = []
-    nav_memory_early = None
-    load_save_setup = None                        # (요청, spec, reader). 꺼져 있으면 None이고 사전 단계 코드는 아예 안 탄다
-    ls_result = None
-    ls_end_reason: Optional[str] = None           # 사전 단계가 정한 끝 사유(load_save_failed·load_save_verified). 없으면 에이전트가 돈 것
-    ls_watch_reason: Optional[str] = None
-    ls_skipped_run = False                        # 사전 단계가 loaded가 아니어서 agent.run을 부르지 않았다
     try:
-        nav_memory_early = _load_nav_memory(opt, card, notes)     # 게임에 붙기 전: 깨진 기억이면 여기서 세션 시작 실패
-        load_save_setup = _load_save_setup(opt, card)             # 게임에 붙기 전: 인자·카드가 틀리면 여기서 세션 시작 실패
+        _cap_worker_threads()
         classifier = None
         if opt.driver != 'slm_only':
             # 카드가 kNN을 지정하면 규칙 → kNN 체인이다. 템플릿·kNN 자료가 틀리면 게임을 띄우기 전에 error로 끝낸다
@@ -750,8 +626,12 @@ def run_session(opt: SessionOptions) -> dict:
 
         if opt.slm:
             from agent.slm.advisor import Advisor
-            from agent.slm.client import LmStudioClient
-            advisor = Advisor(LmStudioClient(model=opt.model), clock=clock, emit=emit)
+            from agent.slm.client import LmStudioClient, resolve_loaded_model
+            env_model = os.environ.get('QA_SLM_MODEL', '').strip()
+            chosen_model = env_model or (resolve_loaded_model(default=opt.model) if opt.model == 'qwen3.5-4b' else opt.model)
+            if chosen_model != opt.model:
+                notes.append(f'slm_model: {chosen_model}')
+            advisor = Advisor(LmStudioClient(model=chosen_model), clock=clock, emit=emit)
 
         if opt.driver == 'slm_only':
             from agent.runtime.slm_only import SlmOnlyAgent
@@ -774,11 +654,22 @@ def run_session(opt: SessionOptions) -> dict:
                 if opt.task and trees_path.exists() else {}
             prior = _load_prior(opt.map_in, opt.map_key, card.game, notes)
             strategy_runner = _strategy_runner(card, opt, bus, emit, notes)
+            eff_hz = opt.hz
+            if opt.hz == 10.0 and os.environ.get('QA_SUBGOAL') == '1':
+                import math
+                raw_hz = os.environ.get('QA_TICK_HZ', '30.0').strip()
+                try:
+                    val_hz = float(raw_hz)
+                    if math.isfinite(val_hz) and 5.0 <= val_hz <= 30.0:
+                        eff_hz = val_hz
+                except ValueError:
+                    pass
+            if eff_hz != opt.hz:
+                notes.append(f'hz: {eff_hz}')
             agent = Agent(card, capture, actuator, clock=clock, emit=emit, advisor=advisor, classifier=classifier,
-                          probe=opt.probe, hz=opt.hz, seed=opt.seed, world_model=opt.world_model,
+                          probe=opt.probe, hz=eff_hz, seed=opt.seed, world_model=opt.world_model,
                           extra_library=game_trees.get('library'), task_subtrees=game_trees.get('tasks'),
-                          goal=game_trees.get('default_goal'), prior=prior, strategy=strategy_runner,
-                          nav_memory=nav_memory_early)
+                          goal=game_trees.get('default_goal'), prior=prior, strategy=strategy_runner)
             _note_unused_prior(prior, agent.prior, notes)
 
         def watch() -> None:
@@ -829,18 +720,7 @@ def run_session(opt: SessionOptions) -> dict:
         watcher = threading.Thread(target=watch, name='session-watch', daemon=True)
         watcher.start()
         try:
-            if load_save_setup is not None:
-                from agent.perception.classifier import build_classifier
-                ls_req, ls_spec, ls_reader = load_save_setup
-                ls_result = _load_save_stage(ls_spec, ls_req, ls_reader, capture=capture,
-                                             classifier=classifier or build_classifier(card),   # slm_only 구동기는 분류기가 없다
-                                             actuator=actuator, bus=bus, emit=emit, clock=clock, stop=stop,
-                                             dry=opt.dry_input)
-                if ls_result.result != 'loaded':
-                    ls_skipped_run = True
-                    ls_end_reason = {'verified': 'load_save_verified', 'stopped': 'stopped'}.get(ls_result.result, 'load_save_failed')
-            if not ls_skipped_run:
-                agent.run(stop, opt.seconds)
+            agent.run(stop, opt.seconds)
         except KeyboardInterrupt:
             reason = 'interrupted'
     except Exception as exc:                      # noqa: BLE001  세션 준비·실행 실패도 기록으로 남긴다
@@ -851,9 +731,6 @@ def run_session(opt: SessionOptions) -> dict:
         # session_end보다 늦게 바뀌지 않고, 쓰고 있는 프로세스 핸들을 닫지 않는다
         if watcher is not None:
             watcher.join(EXIT_WAIT_S + 1.0)
-        if ls_end_reason is not None:             # 감시 스레드가 끝난 뒤에 정한다(덮어쓰이지 않게). 감시 스레드의 사유는 summary.load_save에 남는다
-            ls_watch_reason = reason if reason != 'done' else None
-            reason = ls_end_reason
         for closer in (
             lambda: actuator.close() if hasattr(actuator, 'close') else None,
             *[src.stop for src in perf_sources],
@@ -895,8 +772,7 @@ def run_session(opt: SessionOptions) -> dict:
                 bundles.append(str(write_bundle(ev['data'], events, out / 'frames', out / 'incidents')))
             except Exception as exc:              # noqa: BLE001
                 notes.append(f'bundle: {type(exc).__name__}: {exc}')
-    agent_report = agent.report() if agent is not None and not ls_skipped_run else None
-    _save_nav(opt, nav_memory_early, reason, events, stats, notes, agent_report)
+    agent_report = agent.report() if agent is not None else None
     saved = _save_prior(opt.map_out, opt.map_key, card.game, session_id, agent_report, stats, notes)
     summary = {
         'session': session_id,
@@ -918,18 +794,27 @@ def run_session(opt: SessionOptions) -> dict:
         'recorder': recorder.stats() if recorder is not None else None,
         'incidents': bundles,
         'metrics': continuity.summarize(events),
+        'naturalness': _naturalness_summary(events, card),
         'perf': perf_report(events),
         'prior': _prior_summary(opt, agent, saved),
         'incident_stats': pipeline.stats(),           # R0의 탐지기 가동 표가 읽는다(받은 사건 수, 판정 수, 후보, 억제, 오류)
     }
-    if load_save_setup is not None:
-        summary['load_save'] = _load_save_block(opt, load_save_setup[0], ls_result, events, ls_watch_reason)
     _write_summary(out, summary)
     # R0는 summary.json을 읽어 보고서를 만든다. 그 뒤 결과(또는 실패 까닭)를 더해 summary를 다시 쓴다.
     # 실패해도 end_reason과 다른 값은 그대로다
     summary['r0'] = _render_r0(out, notes)
     _write_summary(out, summary)
     return summary
+
+
+def _naturalness_summary(events: list, card: Any) -> dict:
+    try:
+        from agent.metrics.naturalness_score import score_events
+        look = (card.control('look') if card is not None and callable(getattr(card, 'control', None)) else None) or {}
+        upd = float(look.get('units_per_degree') or 18.95)
+        return score_events(events, units_per_degree=upd)
+    except Exception as ex:
+        return {'error': f'{type(ex).__name__}: {ex}'}
 
 
 def _write_summary(out: Path, summary: dict) -> None:

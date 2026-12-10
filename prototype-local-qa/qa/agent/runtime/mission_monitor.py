@@ -221,8 +221,9 @@ def _num(value: Any, default: float, low: float) -> float:
 class MissionMonitor:
     """퀘스트 문구 변화와 전투 가장자리를 사건으로 낸다."""
 
-    def __init__(self, card, emit: Emit) -> None:
+    def __init__(self, card, emit: Emit, *, subgoal: bool = False) -> None:
         self._emit = emit
+        self._subgoal = bool(subgoal)
         mission = self._section(card, 'mission')
         quest = mission.get('quest') if isinstance(mission, Mapping) else None
         self._quest: Optional[dict] = None
@@ -234,14 +235,6 @@ class MissionMonitor:
                 'min_chars': int(_num(quest.get('min_chars'), _DEFAULT_MIN_CHARS, 0)),
             }
         self._combat = self._section(card, 'combat_hud') is not None
-        blocked = quest.get('blocked_ms') if isinstance(quest, Mapping) else None
-        self._blocked_ms: Optional[float] = (       # 목표 진행 불가(U2): 카드 mission.quest.blocked_ms가 양수일 때만
-            float(blocked) if isinstance(blocked, (int, float)) and not isinstance(blocked, bool) and blocked > 0 else None)
-        self._blk_id: Optional[str] = None          # 진행 없는 시간을 세는 목표 id
-        self._blk_acc_ms = 0.0                      # 그 목표에서 진행 없이 쌓인 gameplay 시간(ms)
-        self._blk_prog: Any = None                  # 앞서 본 bb.last_progress_ns
-        self._blk_tick_ns: Optional[int] = None     # 앞 갱신 시각
-        self._blk_done = False                      # 이 목표에서 objective_blocked를 이미 냈다
         self._crouch = crouch_clause(mission)       # 자세 믿음(U8a): mission.crouch가 있을 때만
         gate = gate_clause(mission)                 # 입력 안전 문(U12): mission.safety_gate가 있을 때만
         self._gate = MissionGate(gate) if gate is not None else None
@@ -264,8 +257,13 @@ class MissionMonitor:
         self._red_seen = False                      # reticle_state 신호를 한 번이라도 받았다
         combat_spec = mission.get('combat') if isinstance(mission, Mapping) else None
         hit_turn = combat_spec.get('hit_turn') if isinstance(combat_spec, Mapping) else None
-        self._hit_min: Optional[float] = (          # 피격 방향 연속(U4b): 카드에 mission.combat.hit_turn 절이 있을 때만
-            _num(hit_turn.get('min_deg'), HIT_TURN_MIN_DEG, 0.0) or HIT_TURN_MIN_DEG if isinstance(hit_turn, Mapping) else None)
+        rfx = combat_spec.get('reflex') if (subgoal and isinstance(combat_spec, Mapping) and isinstance(combat_spec.get('reflex'), Mapping)) else None
+        base_min = _num(hit_turn.get('min_deg'), HIT_TURN_MIN_DEG, 0.0) or HIT_TURN_MIN_DEG if isinstance(hit_turn, Mapping) else None
+        if base_min is not None and rfx is not None:
+            r_min = _num(rfx.get('hit_min_deg'), base_min, 0.0)
+            if r_min is not None and 0.0 < r_min < 180.0:
+                base_min = r_min
+        self._hit_min: Optional[float] = base_min
         self._behind_deg = (                        # 바로 뒤 연속(U4c): 연속 관측이 모두 이 각을 넘으면 behind_n이 센다
             _num(hit_turn.get('behind_deg'), HIT_BEHIND_CARD_DEG, 0.0) or HIT_BEHIND_CARD_DEG if isinstance(hit_turn, Mapping) else None)
         self._hit_behind_n = 0                      # 같은 연속 안에서 |각| > behind_deg로 이어진 관측 수
@@ -279,6 +277,28 @@ class MissionMonitor:
         hp_spec = self._section(card, 'hp_number')
         self._hit_tol = _num(hp_spec.get('tol'), 3.0, 0.0) if isinstance(hp_spec, Mapping) else 3.0
         self._track: Optional[dict] = None          # 고립 갈매기표 연속 관측
+        # v5.31 C7: camera scale parameters for ego-motion-compensated chevron tracking
+        look_ctrl = None
+        ctrl_fn = getattr(card, 'control', None)
+        if callable(ctrl_fn):
+            try:
+                look_ctrl = ctrl_fn('look')
+            except Exception:
+                look_ctrl = None
+        upd_raw = look_ctrl.get('units_per_degree') if isinstance(look_ctrl, Mapping) else None
+        self._look_upd: Optional[float] = (
+            float(upd_raw) if isinstance(upd_raw, (int, float)) and not isinstance(upd_raw, bool) and math.isfinite(upd_raw) and upd_raw > 0 else None
+        )
+        em_spec = self._section(card, 'enemy_marker')
+        cam_spec = self._section(card, 'camera')
+        hfov_raw = (em_spec.get('hfov_deg') if isinstance(em_spec, Mapping) else None) or (
+            cam_spec.get('hfov_deg') if isinstance(cam_spec, Mapping) else None
+        )
+        self._hfov_deg: float = _num(hfov_raw, 80.0, 20.0)
+        ps_raw = combat_spec.get('pitch_scale') if isinstance(combat_spec, Mapping) else None
+        self._pitch_scale: float = (
+            float(ps_raw) if isinstance(ps_raw, (int, float)) and not isinstance(ps_raw, bool) and math.isfinite(ps_raw) and abs(ps_raw) > 1e-6 else 1.0
+        )
         self._last_t: Optional[int] = None          # 마지막으로 센 글자 기록의 t_ns
         self._cand = ''                             # 후보 글자(정규화)
         self._run = 0
@@ -311,17 +331,15 @@ class MissionMonitor:
     def enabled(self) -> bool:
         return self._quest is not None or self._combat
 
-    def update(self, snap: Mapping[str, Any], now_ns: int, bb) -> None:
+    def update(self, snap: Mapping[str, Any], now_ns: int, bb, *, look_xy: Optional[tuple[int, int]] = None) -> None:
         if not self.enabled or not isinstance(snap, Mapping):
             return
         if bb is not None:
             self._input.update(bb, now_ns)          # 웅크리기 감시와 이 틱의 BT보다 먼저
         if self._quest is not None:
             self._update_quest(snap, now_ns, bb)
-        if self._blocked_ms is not None and bb is not None:
-            self._update_blocked(snap, now_ns, bb)
         if self._combat:
-            self._update_combat(snap, now_ns, bb)
+            self._update_combat(snap, now_ns, bb, look_xy=look_xy)
         if self._crouch is not None:
             watch_crouch(self._crouch, snap, now_ns, bb, self._emit)
         if self._gate is not None:
@@ -348,6 +366,13 @@ class MissionMonitor:
         since = getattr(belief, 'since_ns', None)
         if getattr(belief, 'state_class', None) != 'gameplay' or (isinstance(since, int) and since > t_ns):
             self._not_gameplay += 1
+            self._run = 0
+            return
+        # v5.21 (subgoal mode): ignore death-ragdoll objective flickers emitted while HP == 0 / hp_dead
+        obs_sig = getattr(snap.get('obs'), 'signals', None)
+        cur_hp_q = obs_sig.get('hp') if isinstance(obs_sig, Mapping) else None
+        if self._subgoal and (self._dead or (self._hp is not None and self._hp <= 0)
+                              or (isinstance(cur_hp_q, (int, float)) and not isinstance(cur_hp_q, bool) and cur_hp_q <= 0)):
             self._run = 0
             return
         norm = _normalize(raw)
@@ -414,46 +439,14 @@ class MissionMonitor:
         self._emit(SRC, 'progress', {'signal': 'objective', 'value': self._n})
         bb.set('objective', {'id': oid, 'type': 'quest', 'text': text, 't_ns': now_ns})
 
-    # ------------------------------------------------------------ 목표 진행 불가
-
-    BLOCKED_STALE_MS = 2000.0
-    """프레임이 이보다 낡은 동안은 쌓지 않는다(캡처가 멎은 눈먼 상태)."""
-    BLOCKED_MAX_STEP_MS = 1000.0
-    """한 갱신에서 쌓는 시간의 상한(ms). 긴 정지(일시중지·프레임 끊김)가 한 번에 가뭄으로 쌓이지 않게 한다."""
-
-    def _update_blocked(self, snap: Mapping[str, Any], now_ns: int, bb) -> None:
-        """확정된 목표가 열린 채 진행 신호(bb.last_progress_ns, 진행 감시자의 v1 progress와 같은 원천) 없이 blocked_ms가
-        지나면 objective_blocked {id, reason: 'no_progress', drought_ms}를 가뭄마다 한 번 낸다(낸 뒤에는 진행이 다시 오거나 목표가 바뀔 때까지 다시 내지 않는다). gameplay이고 탐침 중이 아닌 시간만 쌓는다.
-        새 목표(id가 바뀜)이거나 진행이 오면 다시 0부터 센다."""
-        prev, self._blk_tick_ns = self._blk_tick_ns, now_ns
-        cur = self._cur
-        cid = cur.get('id') if isinstance(cur, Mapping) else None
-        prog = bb.get('last_progress_ns')
-        if cid is None or cid != self._blk_id:
-            self._blk_id, self._blk_acc_ms, self._blk_done, self._blk_prog = cid, 0.0, False, prog
-            return
-        if prog != self._blk_prog:
-            self._blk_prog, self._blk_acc_ms, self._blk_done = prog, 0.0, False   # 진행이 오면 다음 가뭄은 다시 한 번 낸다
-            return
-        gameplay = getattr(snap.get('belief'), 'state_class', None) == 'gameplay'
-        age = snap.get('frame_age_ms')
-        stale = isinstance(age, (int, float)) and not isinstance(age, bool) and age > self.BLOCKED_STALE_MS
-        if prev is None or not gameplay or snap.get('mode') == 'probe' or self._in_combat or stale:
-            return                                  # 전투 중(제자리 교전)·화면이 멎은 동안은 진행 없음으로 세지 않는다
-        self._blk_acc_ms += min(max(0.0, (now_ns - prev) / 1e6), self.BLOCKED_MAX_STEP_MS)
-        if self._blk_acc_ms >= self._blocked_ms and not self._blk_done:
-            self._blk_done = True
-            self._emit(SRC, 'objective_blocked', {'id': cid, 'reason': 'no_progress',
-                                                                'drought_ms': int(self._blk_acc_ms)})
-
     # ------------------------------------------------------------ 전투
 
-    def _update_combat(self, snap: Mapping[str, Any], now_ns: int, bb=None) -> None:
+    def _update_combat(self, snap: Mapping[str, Any], now_ns: int, bb=None, *, look_xy: Optional[tuple[int, int]] = None) -> None:
         obs = snap.get('obs')
         signals = getattr(obs, 'signals', None)
         if not isinstance(signals, Mapping):
             return
-        self._update_hit_and_chevron(obs, signals, now_ns, bb)
+        self._update_hit_and_chevron(obs, signals, now_ns, bb, look_xy=look_xy)
         self._update_ammo(snap, obs, signals, now_ns, bb)
         self._update_reticle(snap, obs, signals, now_ns, bb)
         self._update_hit_dir(snap, obs, signals, now_ns, bb)
@@ -477,6 +470,8 @@ class MissionMonitor:
             self._combat_ms += ms
             self._emit(SRC, 'combat_end', {'ms': ms})
             if bb is not None:
+                bb.set('_combat_end_ns', now_ns)
+                bb.set('_combat_end_ep', self._combat_t_ns)
                 bb.set('combat_since_ns', None)
                 bb.set('combat_seen_ns', None)
                 bb.set('combat_cover_ns', None)
@@ -507,7 +502,7 @@ class MissionMonitor:
         return (signals.get('enemy_chevron') is True and track is not None
                 and track['n'] >= HOLD_CHEVRON_STREAK)
 
-    def _update_hit_and_chevron(self, obs, signals: Mapping, now_ns: int, bb) -> None:
+    def _update_hit_and_chevron(self, obs, signals: Mapping, now_ns: int, bb, *, look_xy: Optional[tuple[int, int]] = None) -> None:
         hp = signals.get('hp')
         if isinstance(hp, (int, float)) and not isinstance(hp, bool) and math.isfinite(hp):
             if self._hp is not None and 0 < hp < self._hp - self._hit_tol and bb is not None:
@@ -529,13 +524,35 @@ class MissionMonitor:
         if (signals.get('enemy_chevron') is True and isinstance(signals.get('combat'), bool)
                 and _num(x, -1.0, -1.0) >= 0 and _num(y, -1.0, -1.0) >= 0):
             prev = self._track
-            near = (prev is not None and prev['n'] > 0 and abs(x - prev['x']) * 1280 <= CHEVRON_TRACK_PX
-                    and abs(y - prev['y']) * 720 <= CHEVRON_TRACK_PX)
-            self._track = {'frame_id': frame_id, 'n': prev['n'] + 1 if near else 1, 'x': float(x), 'y': float(y)}
+            near = False
+            if prev is not None and prev['n'] > 0:
+                px, py = prev['x'] * 1280.0, prev['y'] * 720.0
+                cx, cy = float(x) * 1280.0, float(y) * 720.0
+                tol_x = float(CHEVRON_TRACK_PX)
+                tol_y = float(CHEVRON_TRACK_PX)
+                prev_lxy = prev.get('look_xy')
+                if (self._subgoal and self._look_upd is not None and look_xy is not None and prev_lxy is not None
+                        and (look_xy[0] != prev_lxy[0] or look_xy[1] != prev_lxy[1])):
+                    d_yaw = (look_xy[0] - prev_lxy[0]) / self._look_upd
+                    d_pitch = (look_xy[1] - prev_lxy[1]) / (self._look_upd * self._pitch_scale)
+                    if abs(d_yaw) <= 40.0 and abs(d_pitch) <= 30.0:
+                        f = 640.0 / math.tan(math.radians(self._hfov_deg) / 2.0)
+                        pred_yaw = math.atan((px - 640.0) / f) - math.radians(d_yaw)
+                        pred_pitch = math.atan((py - 360.0) / f) - math.radians(d_pitch)
+                        if abs(pred_yaw) < 1.35 and abs(pred_pitch) < 1.2:
+                            px = 640.0 + f * math.tan(pred_yaw)
+                            py = 360.0 + f * math.tan(pred_pitch)
+                            # Allow bounded slack for WGC frame-capture phase skew during active camera turns
+                            tol_x = CHEVRON_TRACK_PX + min(30.0, abs(d_yaw) * 2.5)
+                            tol_y = CHEVRON_TRACK_PX + min(30.0, abs(d_pitch) * 2.5)
+                            near = abs(cx - px) <= tol_x and abs(cy - py) <= tol_y
+                if not near:
+                    near = abs(cx - prev['x'] * 1280.0) <= CHEVRON_TRACK_PX and abs(cy - prev['y'] * 720.0) <= CHEVRON_TRACK_PX
+            self._track = {'frame_id': frame_id, 'n': prev['n'] + 1 if near else 1, 'x': float(x), 'y': float(y), 'look_xy': look_xy}
         else:
-            self._track = {'frame_id': frame_id, 'n': 0, 'x': -1.0, 'y': -1.0}
+            self._track = {'frame_id': frame_id, 'n': 0, 'x': -1.0, 'y': -1.0, 'look_xy': look_xy}
         if bb is not None:
-            bb.set('chevron_track', dict(self._track))
+            bb.set('chevron_track', {k: self._track[k] for k in ('frame_id', 'n', 'x', 'y')})
 
     def _update_reticle(self, snap: Mapping[str, Any], obs, signals: Mapping, now_ns: int, bb) -> None:
         """조준선 빨강 연속 관측 수(모듈 설명 U5c). 카드에 crosshair 지각이 없으면(reticle_state 신호가 없으면) bb 키를 건드리지 않는다."""

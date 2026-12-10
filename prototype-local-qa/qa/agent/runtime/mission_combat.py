@@ -137,16 +137,18 @@ fire_key를 ms 동안 누른다(hold 한 번, 다시 보내지 않는다). 문(�
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import math
 from numbers import Real
 from typing import Any, Optional
 
 from agent.bt.registry import Registry
 from agent.contracts import MAX_MOVE, MOUSE_KEYS, Intent, Status, resolve
-from agent.runtime.leaves import _send_look, look_units
-from agent.runtime.mission_firehold import (fire_hold_clause, note_tap, pressing, register_firehold_leaves, release_hold,
+from agent.runtime.leaves import _key, _send_look, look_units
+from agent.runtime.mission_firehold import (fire_hold_clause, note_tap, pressing, recoil_deg_per_s,
+                                             register_firehold_leaves, release_hold,
                                             since_end_ms, start_hold)
-from agent.runtime.mission_gate import fire_block
+from agent.runtime.mission_gate import fire_block, trigger_block
 from agent.runtime.mission_steer import LOOK_SETTLE_MS
 
 SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
@@ -161,8 +163,20 @@ DEFAULT_ENGAGE_MS = 1500
 DEFAULT_YIELD_MS = 2500
 DEFAULT_LOST_MS = 500
 COVER_ALIGN_DEG = 5.0                                 # 마름모가 이 안이면 돌지 않고 선다(물러나기는 막힌다)
+COVER_STUCK_MIN_YAW = 10.0                            # 이 이상 돌았는데도 cyaw가 그대로면 고정 HUD 오검출 후보
+COVER_STUCK_DELTA_DEG = 1.2
+COVER_STUCK_MIN_RB_DELTA = 5.0                        # 미니맵 방위가 실제로 이 이상 회전했음이 확인될 때만 고정 HUD로 판정
+COVER_STUCK_WINDOW_MS = 1500.0
+COVER_STUCK_STREAK = 2
+COVER_STUCK_COOLDOWN_MS = 2500.0
+RECOIL_KICK_MIN_DEG = 0.5                             # 발사 직후 같은 표적의 최소 상향 반동 인식 각도
+RECOIL_KICK_MAX_DEG = 12.0                            # 급격한 표적 전환 오인 방지 상한
+RECOIL_CREDIT_CAP_DEG = 8.0                           # 단일 발사당 수평선 보정 최대 각도
+RECOIL_SAME_YAW_DEG = 10.0
+RECOIL_OBS_MAX_MS = 1500.0
 CHEVRON_HIT_MS = 3000                                 # 고립 갈매기표로 쏘려면 이 안에 피격(체력 감소)이 있어야 한다
 CHEVRON_STREAK = 2                                    # 고립 갈매기표가 같은 자리에서 이어져야 하는 관측 수
+CHEVRON_STANDOFF_MS = 5000.0                          # v5.46 (subgoal): 무피격 장기 교전 대치 시 추적된 갈매기표 조준 허용(U5 청록 발사 금지는 유지)
 CYAN_GRACE_MS = 2500                                  # cyan으로 끝난 뒤 이 안이면 조준선 밖 표적도 다시 겨누지 않는다(U5, _cyan_ended_recently)
 CYAN_HOLD_MS = 2000                                   # 마지막 청록 판독을 이 안에서는 모름 틱에도 청록으로 붙든다(57차 20261205-224529 243.3·243.6·244.3·150.1초 청록-모름 깜박임)
 FINE_ALIGN_DEG = 1.0                                  # 청록에서 표적이 이 안이면 엄폐물로 보고 끝낸다, 밖이면 미세 조준한다(57차 2~3도 비킨 작은 적)
@@ -245,6 +259,9 @@ def _config(ctx) -> Optional[dict]:
         'yield_ms': _pos(section, 'yield_ms', DEFAULT_YIELD_MS),
         'lost_ms': _pos(section, 'lost_ms', DEFAULT_LOST_MS),
         'cyan_grace_ms': _pos(section, 'cyan_grace_ms', CYAN_GRACE_MS),
+        'chevron_hit_ms': _pos(section, 'chevron_hit_ms', CHEVRON_HIT_MS),
+        'retreat_delay_ms': _pos(section, 'retreat_delay_ms', 0.0) if _finite(section.get('retreat_delay_ms')) and section.get('retreat_delay_ms') > 0 else 0.0,
+        'keep_pitch_in_combat': section.get('keep_pitch_in_combat') is True,
         'reticle_streak': reticle_streak,
         'cyan_unlock_streak': int(unlock),
         'fire_hold': fire_hold_clause(section),           # 절이 없으면 None: 단발 탭만(U10)
@@ -299,10 +316,19 @@ def _pending(ctx) -> int:
     return int(v) if _finite(v) else 0
 
 
-def _set_pending(ctx, units: int) -> None:
+def _combat_pitch(ctx) -> int:
+    """전투 중 교전 사이에 유지 중인 세로 회전 단위(keep_pitch_in_combat 전용). 없으면 0."""
+    v = _state(ctx).get('combat_pitch_units')
+    return int(v) if _finite(v) else 0
+
+
+def _set_pending(ctx, units: int, *, clear_combat: bool = False) -> None:
     bb = getattr(ctx, 'bb', None)
     if bb is not None:
-        bb.set('combat_engage', dict(_state(ctx), pitch_pending_units=int(units)))
+        nxt = dict(_state(ctx), pitch_pending_units=int(units))
+        if clear_combat and 'combat_pitch_units' in nxt:
+            nxt['combat_pitch_units'] = 0
+        bb.set('combat_engage', nxt)
 
 
 def _input_rest(ctx) -> bool:
@@ -421,10 +447,88 @@ def _fine_deg(cfg: dict) -> float:
     return min(FINE_ALIGN_DEG, cfg['align_deg'])
 
 
+_MELEE_FALLBACK_CLASSES = frozenset({'melee', 'knife', 'blade', 'blunt', 'fists', 'unarmed'})
+MELEE_REACH_M = 4.6
+MELEE_CLOSE_M = 3.8
+MELEE_STANDOFF_M = 2.2
+MELEE_CYAN_APPROACH_N = 24
+MELEE_CYAN_APPROACH_MIN_MS = 2400.0
+MELEE_CYAN_SWING_MAX = 4
+CYAN_ALIGN_BAIL_N = 4
+CYAN_PEEK_MIN_MS = 550.0
+HEAD_PEEK_HOLD_MAX_DEG = 5.0
+CYAN_BAIL_MIN_MS = 700.0
+COVER_PROBE_PITCH_DEG = -5.0
+COVER_PROBE_COOLDOWN_MS = 2500.0
+COVER_PROBE_HOLD_MS = 750.0
+HPBAR_STREAK = 2
+HPBAR_TRACK_TTL_MS = 1000.0
+CHEVRON_PROACTIVE_MS = 18000.0
+SUBGOAL_LOOK_SETTLE_MS = 60.0
+RESTORE_UP_MAX_UNITS = 60
+RESTORE_DOWN_MAX_UNITS = 260
+
+
+def _is_subgoal_mode(ctx) -> bool:
+    svcs = getattr(ctx, 'services', None)
+    return isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
+
+
 def _ammo_empty(ctx) -> bool:
     """MissionMonitor가 확정한 탄약 없음(bb.ammo_empty가 True 그 자체, U5 탄약)."""
     bb = getattr(ctx, 'bb', None)
     return bb is not None and bb.get('ammo_empty') is True
+
+
+def _melee_fallback_active(ctx) -> bool:
+    """True in subgoal mode when all ranged ammo is empty and a confirmed melee weapon is drawn.
+
+    v5.31 C2: Bridges 1-frame HUD skin-bleed/dodge/swing dropouts using confirmed ``bb['_weapon_empty_melee']``
+    for the current combat episode, unless explicit ammo digits, a confirmed ranged class, vehicle, or
+    confirmed holster contradicts it.
+    """
+    if not _is_subgoal_mode(ctx) or not _ammo_empty(ctx):
+        return False
+    sigs = _signals(ctx)
+    if sigs.get('in_vehicle') is True:
+        return False
+    if sigs.get('ammo_mag') is not None or sigs.get('ammo_reserve') is not None:
+        return False
+    wc = sigs.get('weapon_class')
+    wc_low = wc.strip().lower() if isinstance(wc, str) else ''
+    if wc_low and wc_low != 'unknown' and wc_low not in _MELEE_FALLBACK_CLASSES:
+        return False
+    if sigs.get('weapon_drawn') is True and wc_low in _MELEE_FALLBACK_CLASSES:
+        return True
+    bb = getattr(ctx, 'bb', None)
+    if bb is None:
+        return False
+    since = bb.get('combat_since_ns')
+    mem = bb.get('_weapon_empty_melee')
+    if not (isinstance(mem, Mapping) and mem.get('confirmed') is True and _finite(since) and mem.get('episode') == int(since)):
+        return False
+    cw = bb.get('combat_weapon')
+    if isinstance(cw, Mapping) and cw.get('episode') == int(since) and cw.get('slot') is not None:
+        if cw.get('slot') != mem.get('slot'):
+            return False
+    if isinstance(bb.get('safety_gate'), Mapping):
+        return trigger_block(ctx) is None
+    return sigs.get('weapon_drawn') is not False
+
+
+def _melee_in_reach(ctx, max_m: float = MELEE_REACH_M, *, allow_unknown: bool = False) -> bool:
+    """Check whether the tracked enemy is within melee swing distance using fresh DepthPerception cues."""
+    from agent.perception.depth import threat_cues
+    tc = threat_cues(ctx.snap, ctx.now_ns)
+    dm = tc.get('threat_dist_m')
+    band = tc.get('threat_dist_band')
+    if _finite(dm):
+        return float(dm) <= max_m
+    if band == 'near':
+        return True
+    if band in ('mid', 'far'):
+        return False
+    return allow_unknown
 
 
 def _ammo_reloading(ctx) -> bool:
@@ -439,13 +543,31 @@ def _at_cover(ctx, cfg: dict, target: Optional[tuple[float, float]], running: bo
     끝났거나(_cyan_ended_recently) 자리 옮기기가 도는 중이다(_relocating): 겨눈 곳이 엄폐물이다. 앞의 둘은 붙든 청록으로도 막는다(_cyan_blocked 기준).
     표적이 안 보이는 프레임은 청록만으로는 막지 않는다(조준선 밖 표적과 같다). FINE 밖이거나 지금 모름이면 가드가 열려 잎이 미세 조준을 하거나 기다린다.
     running(도는 교전 붙들기, U8c)이고 survive.cyan_streak가 1보다 크면 FINE 안 청록 한 관측으로는 닫지 않는다(잎의 _judge가 세어 끝낸다)."""
+    if _melee_fallback_active(ctx):
+        return _relocating(ctx) or (not running and _cyan_ended_recently(ctx, cfg))
+    use_sg = _is_subgoal_mode(ctx)
+    distinct_alt = False
+    if use_sg:
+        # v5.31 C3: While relocating, never preempt on cyan/unknown flicker — require verified red unlock.
+        if _relocating(ctx):
+            return not _red_unlocks(ctx, cfg)
+        # Prevent cyan<->unknown start-halt churn right after a cyan end until grace expires or red unlocks,
+        # except when acquiring a distinct alternate target lane far from every recently cyan-blocked world yaw
+        # (still flows through the U5d fine-aligned live-cyan check below).
+        if not running and _cyan_ended_recently(ctx, cfg) and not _red_unlocks(ctx, cfg):
+            if target is not None and _distinct_from_cyan_yaws(ctx, target[0]):
+                distinct_alt = True
+            else:
+                return True
     if not _cyan_blocked(ctx, cfg):
         return False
     fine = _fine_deg(cfg)
     counted = running and cfg['survive']['cyan_streak'] > 1
     if not counted and target is not None and abs(target[0]) <= fine and abs(target[1]) <= fine and _cyan_now(ctx):
         return True
-    return _cyan_ended_recently(ctx, cfg) or _relocating(ctx)
+    if use_sg and running:
+        return False  # v5.31 C3: never abort an already-running engage via stale combat_cyan_end_ns
+    return (not distinct_alt and _cyan_ended_recently(ctx, cfg)) or _relocating(ctx)
 
 
 def _relocating(ctx) -> bool:
@@ -508,7 +630,7 @@ def _body_block(ctx, cfg: Optional[dict]) -> Optional[str]:
         return 'combat_off'
     if _hp_dead(ctx):                                     # 죽는 화면(38차 145초): 쏘지 않는다
         return 'dead'
-    return 'ammo_empty' if _ammo_empty(ctx) else None
+    return 'ammo_empty' if (_ammo_empty(ctx) and not _melee_fallback_active(ctx)) else None
 
 
 def _yielding(ctx) -> bool:
@@ -558,10 +680,14 @@ def _chevron_block(ctx) -> Optional[str]:
         return None if running and _glitch(ctx, cfg) else 'not_gameplay'
     signals = _signals(ctx)
     if not _finite(signals.get('hp')):
+        if running and cfg['survive'] is not None:
+            hp_ok = _state(ctx).get('hp_ok_ns')
+            if _finite(hp_ok) and 0 <= (ctx.now_ns - hp_ok) / 1e6 <= cfg['survive']['glitch_ms']:
+                return None  # bridge 1-frame HP OCR flicker without dropping an active kill streak (firing still checks live hp)
         return 'hp_unread'
     if signals.get('enemy_seen') is True:
         return 'skull_seen'
-    if not _recent_hit(ctx):
+    if not _chevron_hit_ok(ctx, cfg, running):
         return 'hit_old'
     if _yielding(ctx):
         return 'yield'
@@ -585,9 +711,13 @@ def enemy_engageable(ctx) -> bool:
 
 def pitch_restore_pending(ctx) -> bool:
     """교전이 못 되돌린 세로 회전이 남았고, 지금 되돌려도 된다(설정이 다 있고, 게임 화면, forbidden 아님, 프레임 신선, 입력 거절 쉼 아님,
-    이동 잎이 도는 중이 아님: 늦게 온 거절로 생긴 몫이 돌파·물러나기·자리 옮기기를 끊지 않게 이동 뒤에 되돌린다)."""
-    return (_config(ctx) is not None and _pending(ctx) != 0 and _can_steer(ctx) and not _input_rest(ctx)
-            and not _move_running(ctx))
+    이동 잎이 도는 중이 아님: 늦게 온 거절로 생긴 몫이 돌파·물러나기·자리 옮기기를 끊지 않게 이동 뒤에 되돌린다).
+    keep_pitch_in_combat이 켜진 경우 combat_pitch_units는 전투가 끝난 뒤(combat is not True)에만 되돌린다."""
+    cfg = _config(ctx)
+    if cfg is None or not _can_steer(ctx) or _input_rest(ctx) or _move_running(ctx):
+        return False
+    need = _pending(ctx) != 0 or (_signals(ctx).get('combat') is not True and _combat_pitch(ctx) != 0)
+    return need
 
 
 def _move_running(ctx) -> bool:
@@ -604,70 +734,399 @@ def _move_running(ctx) -> bool:
 def restore_pitch(ctx) -> Status:
     """남은 세로 회전의 반대 방향을 MAX_MOVE 크기씩 보내 되돌린다. 발사는 하지 않는다.
     다 보내면 SUCCESS, 보내기가 거절되면 남은 만큼을 두고 FAILURE. 되돌릴 게 없거나 되돌려도 되는 상황이 아니어도 FAILURE."""
-    left = _pending(ctx)
-    if left == 0 or _config(ctx) is None or not _can_steer(ctx) or _input_rest(ctx):
+    if _config(ctx) is None or not _can_steer(ctx) or _input_rest(ctx):
+        return FAILURE
+    out_of_combat = _signals(ctx).get('combat') is not True
+    raw_cp = _combat_pitch(ctx) if out_of_combat else 0
+    svcs = getattr(ctx, 'services', None)
+    use_sg = isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
+    raw_total = _pending(ctx) + raw_cp
+    left = max(-RESTORE_DOWN_MAX_UNITS, min(RESTORE_UP_MAX_UNITS, raw_total)) if (use_sg and out_of_combat and raw_total != 0) else raw_total
+    if left == 0:
+        if use_sg and out_of_combat and raw_total != 0:
+            _set_pending(ctx, 0, clear_combat=True)
+            return SUCCESS
         return FAILURE
     while left != 0:
         step = max(-MAX_MOVE, min(MAX_MOVE, -left))
         if not _send_look(ctx, 0, step):
-            _set_pending(ctx, left)
+            _set_pending(ctx, left, clear_combat=out_of_combat)
             return FAILURE
         _note_pitch(ctx, step)
         left += step
-    _set_pending(ctx, 0)
+    _set_pending(ctx, 0, clear_combat=out_of_combat)
     return SUCCESS
 
 
-def _cover_yaw(ctx) -> Optional[float]:
-    """돌 마름모의 yaw. 교전할 수 없고(enemy_engageable 거짓) 마름모가 보이고 새 관측이고 시점 이동이 가라앉았고 돌 만큼 벗어났을
-    때만(전투 중, 게임 화면, 프레임 신선, 체력 0 아님). 아니면 None."""
+def _turn_to_cover_rb(signals: dict) -> Optional[float]:
+    if signals.get('route_visible') is not True:
+        return None
+    rb = signals.get('route_bearing')
+    return float(rb) if _finite(rb) else None
+
+
+def _rb_diff_deg(a: float, b: float) -> float:
+    return abs(((a - b) + 180.0) % 360.0 - 180.0)
+
+
+def _cover_stuck_blocked(ctx, bb, last: Any, yaw_f: float, signals: Mapping[str, Any], src: str) -> bool:
+    """True when ``yaw_f`` matches an active stuck-HUD cooldown or trips a new one after verified rotation."""
+    if not isinstance(last, dict):
+        return False
+    cool = last.get('cool_until_ns')
+    cool_yaw = last.get('cool_yaw') if _finite(last.get('cool_yaw')) else last.get('yaw')
+    if _finite(cool) and ctx.now_ns < cool and _finite(cool_yaw) and abs(yaw_f - float(cool_yaw)) <= COVER_STUCK_DELTA_DEG:
+        return True  # v5.32 P1-2 / v5.33 P2: compare against preserved cool_yaw (never clobbered by other turns)
+    same_n = last.get('same_n', 0)
+    prev_yaw = last.get('yaw')
+    prev_t = last.get('t_ns')
+    prev_rb = last.get('rb')
+    prev_src = last.get('src', 'diamond')
+    cur_rb = _turn_to_cover_rb(signals)
+    rotated = cur_rb is not None and _finite(prev_rb) and _rb_diff_deg(cur_rb, float(prev_rb)) >= COVER_STUCK_MIN_RB_DELTA
+    if (
+        prev_src == src
+        and rotated
+        and _finite(same_n) and same_n >= COVER_STUCK_STREAK
+        and _finite(prev_yaw) and abs(float(prev_yaw)) >= COVER_STUCK_MIN_YAW
+        and _finite(prev_t) and 0 <= (ctx.now_ns - prev_t) / 1e6 <= COVER_STUCK_WINDOW_MS
+        and abs(yaw_f - float(prev_yaw)) <= COVER_STUCK_DELTA_DEG
+    ):
+        if bb is not None:
+            bb.set('combat_cover_turn', dict(
+                last,
+                cool_until_ns=ctx.now_ns + int(COVER_STUCK_COOLDOWN_MS * 1e6),
+                cool_yaw=float(prev_yaw),
+            ))
+        return True
+    return False
+
+
+def _cover_target(ctx) -> Optional[tuple[float, float, str]]:
+    """Return ``(yaw_deg, pitch_deg, src)`` for aim-only cover/turret orientation, or None.
+
+    Legacy mode stays yaw-only (``enemy_cover`` with ``|yaw| > COVER_ALIGN_DEG``, ``pitch=0``).
+    Subgoal mode (v5.31 C8) adds elevated ``enemy_cover_pitch``, one bounded upward probe (``-5 deg``)
+    when aligned on a non-red pedestal diamond (e.g. turret), and streak-2 ``enemy_hpbar`` fallback.
+    """
     cfg = _config(ctx)
     if cfg is None or not _can_fire(ctx) or not _can_steer(ctx) or enemy_engageable(ctx) or _hp_dead(ctx):
         return None
     if _relocating(ctx) and _cyan_blocked(ctx, cfg):  # 옮기는 중에는 청록 엄폐물 쪽으로 다시 돌지 않는다(U5)
         return None
-    signals = _signals(ctx)
-    yaw = signals.get('enemy_cover_yaw')
-    if signals.get('enemy_cover') is not True or not _finite(yaw) or abs(yaw) <= COVER_ALIGN_DEG:
-        return None
     obs = ctx.snap.get('obs')
-    last = ctx.bb.get('combat_cover_turn') if getattr(ctx, 'bb', None) is not None else None
+    bb = getattr(ctx, 'bb', None)
+    last = bb.get('combat_cover_turn') if bb is not None else None
     if obs is None or (isinstance(last, dict) and last.get('frame_id') == obs.frame_id):
         return None
     if EngageEnemy._before_last_look(ctx, obs):
         return None
-    return float(yaw)
+    signals = _signals(ctx)
+    use_sg = _is_subgoal_mode(ctx)
+    if use_sg and signals.get('reticle_state') == 'red':
+        return None  # v5.32 P1-3: never pull aim off a live red reticle (let RETICLE_STREAK reach 2)
+    yaw = signals.get('enemy_cover_yaw')
+    if signals.get('enemy_cover') is True and _finite(yaw):
+        if use_sg and bb is not None:
+            tr_c = bb.get('_hpbar_track')
+            if isinstance(tr_c, dict) and tr_c.get('n', 0) != 0:
+                bb.set('_hpbar_track', {'fid': obs.frame_id, 'n': 0, 't_ns': ctx.now_ns, 'ep': bb.get('combat_since_ns')})
+        yaw_f = float(yaw)
+        raw_pitch = signals.get('enemy_cover_pitch')
+        pitch_f = float(raw_pitch) if (use_sg and _finite(raw_pitch)) else 0.0
+        probe_ns = last.get('probe_ns') if isinstance(last, dict) else None
+        probe_holding = (
+            use_sg and _finite(probe_ns) and 0 <= (ctx.now_ns - float(probe_ns)) / 1e6 < COVER_PROBE_HOLD_MS
+        )
+        need_yaw = abs(yaw_f) > COVER_ALIGN_DEG
+        need_pitch = use_sg and abs(pitch_f) > COVER_ALIGN_DEG and not _input_rest(ctx)
+        # v5.32 P1-3: hold upward probe pitch during COVER_PROBE_HOLD_MS instead of pulling right back down to pedestal
+        if probe_holding and 0.0 < pitch_f <= COVER_ALIGN_DEG + abs(COVER_PROBE_PITCH_DEG) + 1.0:
+            need_pitch = False
+            pitch_f = 0.0
+        if not need_yaw and not need_pitch:
+            if use_sg and not _move_running(ctx) and not _input_rest(ctx):
+                if not (_finite(probe_ns) and 0 <= (ctx.now_ns - float(probe_ns)) / 1e6 < COVER_PROBE_COOLDOWN_MS):
+                    return 0.0, COVER_PROBE_PITCH_DEG, 'diamond_probe'
+            return None
+        if need_yaw and _cover_stuck_blocked(ctx, bb, last, yaw_f, signals, 'diamond'):
+            return None
+        return yaw_f, (pitch_f if use_sg else 0.0), 'diamond'
+    if use_sg and bb is not None and not _move_running(ctx) and signals.get('enemy_hpbar') is True:
+        hy, hp = signals.get('enemy_hpbar_yaw'), signals.get('enemy_hpbar_pitch')
+        if _finite(hy) and _finite(hp):
+            hy_f, hp_f = float(hy), float(hp)
+            need_hy = abs(hy_f) > COVER_ALIGN_DEG
+            need_hp = abs(hp_f) > COVER_ALIGN_DEG and not _input_rest(ctx)
+            tr = bb.get('_hpbar_track')
+            fid = obs.frame_id
+            ep_cur = bb.get('combat_since_ns')
+            fresh_tr = (
+                isinstance(tr, dict)
+                and tr.get('ep') == ep_cur
+                and _finite(tr.get('t_ns'))
+                and 0 <= (ctx.now_ns - float(tr['t_ns'])) / 1e6 <= HPBAR_TRACK_TTL_MS
+            )
+            if fresh_tr and tr.get('fid') == fid:
+                hn = int(tr.get('n', 1))
+            else:
+                hn = (int(tr.get('n', 0)) + 1) if fresh_tr else 1
+                bb.set('_hpbar_track', {'fid': fid, 'n': hn, 't_ns': ctx.now_ns, 'ep': ep_cur})
+            if hn >= HPBAR_STREAK and (need_hy or need_hp):
+                if need_hy and _cover_stuck_blocked(ctx, bb, last, hy_f, signals, 'hpbar'):
+                    return None
+                return hy_f, hp_f, 'hpbar'
+    elif use_sg and bb is not None and 'enemy_hpbar' in signals:
+        tr = bb.get('_hpbar_track')
+        if isinstance(tr, dict) and tr.get('n', 0) != 0:
+            bb.set('_hpbar_track', {'fid': obs.frame_id, 'n': 0, 't_ns': ctx.now_ns, 'ep': bb.get('combat_since_ns')})
+    return None
+
+
+def _cover_yaw(ctx) -> Optional[float]:
+    """돌 마름모의 yaw(호환 래퍼)."""
+    got = _cover_target(ctx)
+    return None if got is None else got[0]
 
 
 def cover_turn_ready(ctx) -> bool:
-    """엄폐물 뒤 적 표시(enemy_cover) 쪽으로 돌 때다(_cover_yaw)."""
-    return _cover_yaw(ctx) is not None
+    """엄폐물 뒤 적 표시(enemy_cover) 쪽으로 돌 때다(_cover_target)."""
+    return _cover_target(ctx) is not None
 
 
 def turn_to_cover(ctx) -> Status:
-    """마름모 쪽으로 yaw x turn_gain만큼 가로로 돈다(move만, 발사 없음). 이 관측에서는 다시 돌지 않는다. 거절되면 FAILURE."""
-    yaw = _cover_yaw(ctx)
-    if yaw is None:
+    """마름모/HP바 쪽으로 시점을 돌린다(move만, 발사 없음). 이 관측에서는 다시 돌지 않는다. 거절되면 FAILURE."""
+    got = _cover_target(ctx)
+    if got is None:
         return FAILURE
-    ctx.bb.set('combat_cover_turn', {'frame_id': ctx.snap.get('obs').frame_id})
-    if not _send_look(ctx, look_units(ctx.services.get('card'), yaw * _config(ctx)['turn_gain'])):
+    yaw, pitch, src = got
+    cfg = _config(ctx)
+    card = ctx.services.get('card')
+    use_sg = _is_subgoal_mode(ctx)
+    cur_rb = _turn_to_cover_rb(_signals(ctx))
+    bb = getattr(ctx, 'bb', None)
+    prev = bb.get('combat_cover_turn') if bb is not None else None
+    same_n = 1
+    if (
+        src in ('diamond', 'hpbar')
+        and isinstance(prev, dict)
+        and prev.get('src', 'diamond') == src
+        and cur_rb is not None and _finite(prev.get('rb'))
+        and _rb_diff_deg(cur_rb, float(prev['rb'])) >= COVER_STUCK_MIN_RB_DELTA
+        and _finite(prev.get('yaw')) and abs(float(prev['yaw'])) >= COVER_STUCK_MIN_YAW
+        and _finite(prev.get('t_ns')) and 0 <= (ctx.now_ns - prev['t_ns']) / 1e6 <= COVER_STUCK_WINDOW_MS
+        and abs(yaw - float(prev['yaw'])) <= COVER_STUCK_DELTA_DEG
+    ):
+        same_n = (int(prev['same_n']) if _finite(prev.get('same_n')) else 1) + 1
+    dx = look_units(card, yaw * cfg['turn_gain']) if yaw != 0.0 else 0
+    dy = 0
+    if use_sg and pitch != 0.0 and not _input_rest(ctx):
+        per_unit = look_units(card, 1.0) * cfg['pitch_scale']
+        cur_units = _combat_pitch(ctx) if cfg['keep_pitch_in_combat'] else _pending(ctx)
+        cur_deg = (cur_units / per_unit) if abs(per_unit) > 1e-6 else 0.0
+        gain = 1.0 if src == 'diamond_probe' else cfg['turn_gain']
+        limit = cfg['max_pitch_deg']
+        target_deg = max(-limit, min(limit, cur_deg + pitch * gain))
+        dy = int(round(look_units(card, target_deg - cur_deg) * cfg['pitch_scale']))
+        dy = max(-MAX_MOVE, min(MAX_MOVE, dy))
+    obs_cur = ctx.snap.get('obs')
+    rec = {
+        'frame_id': obs_cur.frame_id, 'yaw': yaw, 'src': src, 't_ns': ctx.now_ns, 'same_n': same_n, 'rb': cur_rb,
+        'probe_ns': ctx.now_ns if src == 'diamond_probe' else (prev.get('probe_ns') if isinstance(prev, dict) else None),
+    }
+    if isinstance(prev, dict) and _finite(prev.get('cool_until_ns')) and ctx.now_ns < prev['cool_until_ns']:
+        rec['cool_until_ns'] = prev['cool_until_ns']
+        prev_cy = prev.get('cool_yaw') if _finite(prev.get('cool_yaw')) else prev.get('yaw')
+        if _finite(prev_cy):
+            rec['cool_yaw'] = float(prev_cy)
+    if bb is not None:
+        bb.set('combat_cover_turn', rec)
+    if use_sg and dx == 0 and dy == 0:
         return FAILURE
-    ctx.emit('bt', 'cover_turn', {'yaw': yaw})
+    ok = _send_look(ctx, dx, dy) if dy != 0 else _send_look(ctx, dx)
+    if not ok:
+        return FAILURE
+    if src == 'hpbar' and bb is not None:
+        # v5.33: Require HPBAR_STREAK fresh post-turn settled frames before another hpbar snap.
+        bb.set('_hpbar_track', {'fid': obs_cur.frame_id, 'n': 0, 't_ns': ctx.now_ns, 'ep': bb.get('combat_since_ns')})
+    if dy != 0 and bb is not None:
+        _note_pitch(ctx, dy)
+        st = dict(_state(ctx))
+        if cfg['keep_pitch_in_combat']:
+            st['combat_pitch_units'] = _combat_pitch(ctx) + dy
+        else:
+            st['pitch_pending_units'] = _pending(ctx) + dy
+        bb.set('combat_engage', st)
+    ev: dict[str, Any] = {'yaw': yaw}
+    if use_sg and (dy != 0 or src != 'diamond'):
+        ev['pitch'] = round(pitch, 2)
+        ev['src'] = src
+    ctx.emit('bt', 'cover_turn', ev)
     return SUCCESS
+
+
+CYAN_WORLD_YAW_MS = 2500.0
+CYAN_ALT_MIN_SEP_DEG = 14.0
+ALT_CHEV_MATCH_DEG = 6.0
+ALT_CHEV_STREAK = 2
+
+
+def _current_body_yaw(ctx) -> Optional[float]:
+    act = getattr(ctx, 'actuator', None)
+    total = getattr(act, 'look_dx_total', None)
+    svcs = getattr(ctx, 'services', None)
+    card = svcs.get('card') if isinstance(svcs, Mapping) else None
+    upd = ((card.control('look') if card is not None and callable(getattr(card, 'control', None)) else None) or {}).get('units_per_degree')
+    if isinstance(total, int) and not isinstance(total, bool) and _finite(upd) and float(upd) > 0.0:
+        return total / float(upd)
+    return None
+
+
+def _fresh_cyan_world_yaws(ctx) -> list[dict]:
+    bb = getattr(ctx, 'bb', None)
+    raw = bb.get('combat_cyan_world_yaw') if bb is not None else None
+    if not isinstance(raw, list):
+        return []
+    since = bb.get('combat_since_ns')
+    min_t = float(since) if _finite(since) else 0.0
+    out: list[dict] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        ts, yw = item.get('t_ns'), item.get('yaw')
+        if _finite(ts) and _finite(yw) and float(ts) >= min_t and 0.0 <= (ctx.now_ns - float(ts)) / 1e6 <= CYAN_WORLD_YAW_MS:
+            out.append({'t_ns': int(ts), 'yaw': float(yw)})
+    return out[-3:]
+
+
+def _record_cyan_world_yaw(ctx) -> None:
+    bb = getattr(ctx, 'bb', None)
+    byaw = _current_body_yaw(ctx)
+    if bb is None or byaw is None:
+        return
+    entries = [e for e in _fresh_cyan_world_yaws(ctx) if _rb_diff_deg(byaw, e['yaw']) >= CYAN_ALT_MIN_SEP_DEG * 0.6]
+    entries.append({'t_ns': int(ctx.now_ns), 'yaw': float(byaw)})
+    bb.set('combat_cyan_world_yaw', entries[-3:])
+
+
+def _yaw_recently_cyan(ctx, rel_yaw: float) -> bool:
+    entries = _fresh_cyan_world_yaws(ctx)
+    byaw = _current_body_yaw(ctx)
+    if entries and byaw is not None:
+        wy = byaw + float(rel_yaw)
+        return any(_rb_diff_deg(wy, e['yaw']) < CYAN_ALT_MIN_SEP_DEG for e in entries)
+    return _cyan_now(ctx) and abs(float(rel_yaw)) <= 10.0
+
+
+def _distinct_from_cyan_yaws(ctx, rel_yaw: float) -> bool:
+    entries = _fresh_cyan_world_yaws(ctx)
+    byaw = _current_body_yaw(ctx)
+    if not entries or byaw is None:
+        return False
+    wy = byaw + float(rel_yaw)
+    return all(_rb_diff_deg(wy, e['yaw']) >= CYAN_ALT_MIN_SEP_DEG for e in entries)
+
+
+def _alt_chevron_target(ctx, signals: Mapping[str, Any], primary_yaw: float) -> Optional[tuple[float, float]]:
+    """Pick a consecutive-frame alternate lone chevron distinct from the occluded primary lane (subgoal, aim-only)."""
+    bb = getattr(ctx, 'bb', None)
+    obs = ctx.snap.get('obs')
+    alts = signals.get('enemy_chevron_alts')
+    if bb is None or obs is None or not isinstance(alts, (list, tuple)) or not alts:
+        if bb is not None and bb.get('_alt_chev_track') is not None:
+            bb.set('_alt_chev_track', None)
+        return None
+    cands: list[tuple[float, float]] = []
+    for item in alts:
+        if isinstance(item, (list, tuple)) and len(item) >= 2 and _finite(item[0]) and _finite(item[1]):
+            ay, ap = float(item[0]), float(item[1])
+            if abs(ay - primary_yaw) >= 10.0 and not _yaw_recently_cyan(ctx, ay):
+                cands.append((ay, ap))
+    if not cands:
+        bb.set('_alt_chev_track', None)
+        return None
+    hit_arc = recent_hit_arc_deg(ctx, signals)
+    byaw = _current_body_yaw(ctx)
+    since = bb.get('combat_since_ns')
+    episode = int(since) if _finite(since) else None
+    raw_prev = bb.get('_alt_chev_track')
+    prev: Optional[Mapping[str, Any]] = None
+    if (isinstance(raw_prev, Mapping) and raw_prev.get('episode') == episode
+            and _finite(raw_prev.get('t_ns'))
+            and 0.0 <= (ctx.now_ns - float(raw_prev['t_ns'])) / 1e6 <= 500.0):
+        prev = raw_prev
+    prev_exp_y: Optional[float] = None
+    if prev is not None and _finite(prev.get('yaw')):
+        pdy = (byaw - float(prev['body_yaw'])) if (byaw is not None and _finite(prev.get('body_yaw'))) else 0.0
+        prev_exp_y = float(prev['yaw']) - pdy
+
+    def _rank(pt: tuple[float, float]) -> tuple[int, float]:
+        ay, ap = pt
+        on_hit = 0 if (hit_arc is not None and _rb_diff_deg(ay, hit_arc) <= 35.0) else 1
+        hyst = -25.0 if (prev_exp_y is not None and abs(ay - prev_exp_y) <= ALT_CHEV_MATCH_DEG) else 0.0
+        return on_hit, ay * ay + ap * ap + hyst
+
+    best_ay, best_ap = min(cands, key=_rank)
+    fid = obs.frame_id
+    matched = (prev is not None and prev_exp_y is not None and _finite(prev.get('pitch'))
+               and abs(best_ay - prev_exp_y) <= ALT_CHEV_MATCH_DEG
+               and abs(best_ap - float(prev['pitch'])) <= ALT_CHEV_MATCH_DEG)
+    if prev is not None and prev.get('frame_id') == fid and matched:
+        n = int(prev.get('n', 0))
+    else:
+        n = (int(prev.get('n', 0)) + 1) if (matched and prev is not None and prev.get('frame_id') != fid) else 1
+        bb.set('_alt_chev_track', {'frame_id': fid, 't_ns': int(ctx.now_ns), 'episode': episode,
+                                   'n': n, 'yaw': best_ay, 'pitch': best_ap, 'body_yaw': byaw})
+    return (best_ay, best_ap) if n >= ALT_CHEV_STREAK else None
+
+
+def _in_recorded_cyan_yaws(ctx, rel_yaw: float) -> bool:
+    entries = _fresh_cyan_world_yaws(ctx)
+    byaw = _current_body_yaw(ctx)
+    if not entries or byaw is None:
+        return False
+    wy = byaw + float(rel_yaw)
+    return any(_rb_diff_deg(wy, e['yaw']) < CYAN_ALT_MIN_SEP_DEG for e in entries)
 
 
 def _chevron_target(ctx) -> Optional[tuple[float, float]]:
     """지금 관측의 고립 갈매기표 조준 (yaw, pitch). 같은 자리에서 CHEVRON_STREAK 관측 이어졌을 때만, 아니면 None."""
     signals = _signals(ctx)
+    bb = getattr(ctx, 'bb', None)
     yaw, pitch = signals.get('enemy_chevron_yaw'), signals.get('enemy_chevron_pitch')
     if signals.get('enemy_chevron') is not True or not _finite(yaw) or not _finite(pitch):
+        if bb is not None and bb.get('_alt_chev_track') is not None:
+            bb.set('_alt_chev_track', None)
         return None
-    track = ctx.bb.get('chevron_track') if getattr(ctx, 'bb', None) is not None else None
+    pyaw = float(yaw)
+    if _is_subgoal_mode(ctx):
+        recorded_cyan = _in_recorded_cyan_yaws(ctx, pyaw)
+        center_cyan = _cyan_now(ctx) and abs(pyaw) <= 10.0
+        svcs = getattr(ctx, 'services', None)
+        tracker = svcs.get('threat_tracker') if isinstance(svcs, Mapping) else None
+        byaw = _current_body_yaw(ctx)
+        has_alts = isinstance(signals.get('enemy_chevron_alts'), (list, tuple)) and bool(signals.get('enemy_chevron_alts'))
+        if (tracker is not None and byaw is not None and signals.get('reticle_state') != 'red'
+                and (has_alts or recorded_cyan or center_cyan)):
+            picked = tracker.best_visual_chevron(byaw, ctx.now_ns, exclude_occluded=True)
+            if (picked is not None and not _yaw_recently_cyan(ctx, picked[0])
+                    and not (_cyan_now(ctx) and abs(picked[0]) <= 10.0)
+                    and (not (center_cyan or recorded_cyan) or abs(picked[0] - pyaw) >= 10.0)):
+                return picked
+        if center_cyan or recorded_cyan:
+            alt = _alt_chevron_target(ctx, signals, pyaw)
+            if alt is not None:
+                return alt
+            if recorded_cyan:
+                return None
+        elif bb is not None and bb.get('_alt_chev_track') is not None:
+            bb.set('_alt_chev_track', None)
+    track = bb.get('chevron_track') if bb is not None else None
     obs = ctx.snap.get('obs')
     if (not isinstance(track, dict) or obs is None or track.get('frame_id') != obs.frame_id
             or not _finite(track.get('n')) or track['n'] < CHEVRON_STREAK):
         return None
-    return float(yaw), float(pitch)
+    return pyaw, float(pitch)
 
 
 def _hp_dead(ctx) -> bool:
@@ -679,19 +1138,83 @@ def _hp_dead(ctx) -> bool:
     return bb is not None and bb.get('hp_dead') is True
 
 
-def _recent_hit(ctx) -> bool:
-    """CHEVRON_HIT_MS 안에 피격(bb.hit_ns)."""
+def _recent_hit(ctx, window_ms: float = CHEVRON_HIT_MS) -> bool:
+    """window_ms 안에 피격(bb.hit_ns)."""
     hit = ctx.bb.get('hit_ns') if getattr(ctx, 'bb', None) is not None else None
-    return _finite(hit) and 0 <= (ctx.now_ns - hit) / 1e6 <= CHEVRON_HIT_MS
+    return _finite(hit) and 0 <= (ctx.now_ns - hit) / 1e6 <= window_ms
 
 
-def _chevron_armed(ctx) -> bool:
+def _chevron_hit_ok(ctx, cfg: Optional[dict], running: bool = False) -> bool:
+    """고립 갈매기표의 피격 문: 시작은 chevron_hit_ms 안 피격, 도는 중(survive)은 최근 사격(CHEVRON_HIT_MS)으로도 유지.
+    subgoal 모드 활성 전투(combat is True)에서는 18초 피격·사격 창, 피격 방향 호, 또는 미니맵 경보가 있으면 선제 교전을 허용한다."""
+    win = cfg['chevron_hit_ms'] if isinstance(cfg, dict) else CHEVRON_HIT_MS
+    if _recent_hit(ctx, win):
+        return True
+    bb = getattr(ctx, 'bb', None)
+    fire_ns = bb.get('combat_fire_ns') if bb is not None else None
+    if running and isinstance(cfg, dict) and cfg.get('survive') is not None:
+        if _finite(fire_ns) and 0 <= (ctx.now_ns - fire_ns) / 1e6 <= CHEVRON_HIT_MS:
+            return True
+    svcs = getattr(ctx, 'services', None)
+    sigs = _signals(ctx)
+    if isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None and sigs.get('combat') is True:
+        if _recent_hit(ctx, CHEVRON_PROACTIVE_MS):
+            return True
+        if _finite(fire_ns) and 0 <= (ctx.now_ns - fire_ns) / 1e6 <= CHEVRON_PROACTIVE_MS:
+            return True
+        if _finite(sigs.get('hit_direction_deg')) or _finite(sigs.get('threat_alert_dist')):
+            return True
+        since = bb.get('combat_since_ns') if bb is not None else None
+        if _finite(since) and (ctx.now_ns - float(since)) / 1e6 >= CHEVRON_STANDOFF_MS:
+            return True
+    return False
+
+
+def recent_hit_arc_deg(ctx, signals: Optional[Mapping[str, Any]] = None, max_age_ms: float = 1_500.0) -> Optional[float]:
+    """Return signed hit direction (deg, +right) using live hit_direction_deg or a yaw-compensated subgoal bb cache.
+
+    Invalidates cached arcs once combat_hit_turn rotates past the recorded timestamp so stale pre-turn arcs are not reused.
+    """
+    def _wrap(v: float) -> float:
+        return ((v + 180.0) % 360.0) - 180.0
+
+    sigs = _signals(ctx) if signals is None else signals
+    bb = getattr(ctx, 'bb', None)
+    act = getattr(ctx, 'actuator', None)
+    total = getattr(act, 'look_dx_total', None)
+    svcs = getattr(ctx, 'services', None)
+    card = svcs.get('card') if isinstance(svcs, Mapping) else None
+    upd = ((card.control('look') if card is not None and callable(getattr(card, 'control', None)) else None) or {}).get('units_per_degree')
+    cur_yaw = (total / float(upd)) if (isinstance(total, int) and not isinstance(total, bool) and _finite(upd) and float(upd) > 0.0) else None
+    raw = sigs.get('hit_direction_deg') if isinstance(sigs, Mapping) else None
+    if _finite(raw):
+        d = _wrap(float(raw))
+        if bb is not None:
+            bb.set('_last_hit_arc', {'t_ns': int(ctx.now_ns), 'deg': d, 'yaw': cur_yaw})
+        return d
+    arc = bb.get('_last_hit_arc') if bb is not None else None
+    if not isinstance(arc, Mapping):
+        return None
+    at, ad, ay = arc.get('t_ns'), arc.get('deg'), arc.get('yaw')
+    if not (_finite(at) and _finite(ad)) or not (0.0 <= (ctx.now_ns - float(at)) / 1e6 <= max_age_ms):
+        return None
+    ht = bb.get('combat_hit_turn')
+    ht_ns = ht.get('t_ns') if isinstance(ht, Mapping) else None
+    if _finite(ht_ns) and float(ht_ns) >= float(at):
+        return None
+    d = float(ad)
+    if _finite(ay) and cur_yaw is not None:
+        d = _wrap(d + (float(ay) - cur_yaw))
+    return _wrap(d)
+
+
+def _chevron_armed(ctx, cfg: Optional[dict] = None, running: bool = False) -> bool:
     """갈매기표 발사의 몸 쪽 문: 확정 체력 hp가 유한하고 체력으로 죽지 않았고(_hp_dead: hp 0 이하·bb.hp_dead), 해골이 보이지 않음,
-    CHEVRON_HIT_MS 안에 피격(bb.hit_ns)."""
+    chevron_hit_ms 안에 피격(또는 도는 survive 교전 중 최근 사격)."""
     signals = _signals(ctx)
     if not _finite(signals.get('hp')) or _hp_dead(ctx) or signals.get('enemy_seen') is True:
         return False
-    return _recent_hit(ctx)
+    return _chevron_hit_ok(ctx, cfg if cfg is not None else _config(ctx), running)
 
 
 def chevron_engageable(ctx) -> bool:
@@ -704,7 +1227,8 @@ def _reticle_red_n(ctx, cfg: Optional[dict]) -> int:
     """지금 조준선 빨강으로 쏠 수 있으면 빨강 연속 관측 수, 문 하나라도 어긋나면 0(모듈 설명 U5c)."""
     if cfg is None or cfg['reticle_streak'] is None:
         return 0
-    if not _can_fire(ctx) or _hp_dead(ctx) or _ammo_empty(ctx) or _ammo_reloading(ctx) or fire_block(ctx) is not None:
+    melee_fb = _melee_fallback_active(ctx)
+    if not _can_fire(ctx) or _hp_dead(ctx) or (_ammo_empty(ctx) and not (melee_fb and _melee_in_reach(ctx, MELEE_REACH_M, allow_unknown=True))) or _ammo_reloading(ctx) or fire_block(ctx) is not None:
         return 0
     if _signals(ctx).get('reticle_state') != 'red':
         return 0
@@ -756,7 +1280,8 @@ def fire_reticle_red(ctx) -> Status:
     hold = cfg['fire_hold']
     if hold is not None and pressing(ctx):
         return SUCCESS
-    if hold is not None and _hold_red(ctx):
+    melee_fb = _melee_fallback_active(ctx)
+    if not melee_fb and hold is not None and _hold_red(ctx):
         if not _hold_open(ctx, cfg):
             return SUCCESS
         if not start_hold(ctx, cfg['fire_key'], hold['ms'], None):
@@ -770,6 +1295,8 @@ def fire_reticle_red(ctx) -> Status:
         if hold is not None:
             note_tap(ctx, cfg['fire_ms'])
     ctx.bb.set('combat_fire_ns', ctx.now_ns)
+    ctx.bb.set('combat_cyan_end_ns', None)
+    ctx.bb.set('combat_cyan_world_yaw', None)
     ctx.emit('bt', 'fire_reticle_red', {'streak': n})
     return SUCCESS
 
@@ -822,6 +1349,200 @@ class EngageEnemy:
         self._cyan_seen_ns: Optional[int] = None      # 이 교전이 조준선 근처에서 청록(지금 또는 붙든)을 마지막으로 본 시각(U5e)
         self._turn_sent = False                       # 마지막 _turn이 move를 실제로 보냈다(U5d)
         self._cyan_n = 0                              # 빨강 없이 센 FINE 안 청록 관측 수(U8c)
+        self._cyan_align_n = 0                        # v5.23: align_deg 안 연속 청록 관측 수(무발사 6s 예산 낭비 방지)
+        self._cyan_align_since_ns: Optional[int] = None  # v5.31 C10: 18Hz 프레임 수 압축 방지용 경과 시각 기준
+        self._melee_cyan_swings = 0                   # v5.24: 유리·벽 너머 근접 헛스윙 연속 상한(P2-3)
+        self._head_peek_tried = False                 # v5.21: 엄폐물 뒤 머리 노림 1회 상향 미세 보정 시도 여부
+        self._head_peek_active = False                # v5.34: 실제 상향 보정이 나간 현재 표적에만 피치 유지 활성
+        self._prev_target_obs: Optional[tuple[int, float, float, int, Optional[int], int]] = None
+        self._kite_key: Optional[str] = None
+        self._kite_side: str = 'left'
+        self._kite_side_ns: Optional[int] = None
+        self._kite_back_ms: float = 0.0
+        self._kite_back_last_ns: Optional[int] = None
+        self._kite_back_cd_until_ns: int = 0
+
+    @staticmethod
+    def _kite_restricted_ok(ctx) -> bool:
+        """Strictly require live gameplay on both snap and bb.belief for watchdog-restricted keys ('s', 'r')."""
+        if not _in_gameplay(ctx):
+            return False
+        bb = getattr(ctx, 'bb', None)
+        bel = bb.get('belief') if bb is not None else None
+        if bel is not None and getattr(bel, 'state_class', None) != 'gameplay':
+            return False
+        return True
+
+    def _release_kite(self, ctx) -> None:
+        if self._kite_key is None:
+            return
+        k = self._kite_key
+        self._kite_key = None
+        self._kite_back_last_ns = None
+        bb = getattr(ctx, 'bb', None)
+        if bb is not None and bb.get('_combat_kite_owner') == id(self):
+            bb.set('_combat_kite_owner', None)
+            bb.set('_combat_kite_key', None)
+        # Release 'a'/'d' unconditionally so leaving gameplay never leaves a stuck strafe;
+        # watchdog forbids even release('s'/'r') outside verified gameplay.
+        if k.lower() not in ('s', 'r') or self._kite_restricted_ok(ctx):
+            ctx.actuator.send(Intent('release', key=k, tag='combat_kite'))
+
+    def _step_kite(self, ctx, signals: Mapping[str, Any]) -> None:
+        """v5.14–v5.16 active combat footwork (subgoal mode only):
+        - Backpedal-kite ('s') against point-blank melee rushers (<= 3.0 m), capped at 900 ms
+          before mixing in a 700 ms lateral strafe when a side is open (prevents endlessly backing down stairs).
+        - Gentle circle-strafe ('a'/'d') during un-scoped close/mid gunfights (<= 16 m), biased toward
+          open depth, offline RL combat_tactics, or walkable minimap route_bearing.
+        - Stand steady while ADS-sniping far targets or crouched behind cover.
+        - Yield 250 ms after a fresh dodge tap so kiting never cancels dodge's dash key.
+        """
+        svcs = getattr(ctx, 'services', None)
+        if not (isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None):
+            return
+        bb = getattr(ctx, 'bb', None)
+        if bb is None or not _can_fire(ctx) or _hp_dead(ctx) or signals.get('in_vehicle') is True:
+            self._release_kite(ctx)
+            return
+        melee_fb_kite = _melee_fallback_active(ctx)
+        if bb.get('crouched') is True or signals.get('stance') == 'crouch':
+            if melee_fb_kite and bb.get('crouched') is True:
+                # v5.31 C4: stand up before closing in during melee fallback instead of freezing behind cover
+                from agent.runtime.mission_crouch import stand_before_move
+                stand_before_move(ctx)
+                if bb.get('crouched') is True:
+                    self._release_kite(ctx)
+                    return
+            elif not melee_fb_kite:
+                self._release_kite(ctx)
+                return
+        sk = bb.get('combat_skill')
+        dodge_ns = sk.get('last', {}).get('dodge') if isinstance(sk, Mapping) and isinstance(sk.get('last'), Mapping) else None
+        if _finite(dodge_ns) and 0 <= (ctx.now_ns - int(dodge_ns)) < 250_000_000:
+            return
+        from agent.perception.depth import depth_cues, threat_cues
+        from agent.runtime.mission_ads import ads_active
+        tc = threat_cues(ctx.snap, ctx.now_ns)
+        dc = depth_cues(ctx.snap, ctx.now_ns)
+        sl, sr = dc.get('side_open_left'), dc.get('side_open_right')
+        band = tc.get('threat_dist_band')
+        dist_m = tc.get('threat_dist_m')
+        has_dist = _finite(dist_m)
+        hp_f = signals.get('hp_frac')
+        if not _finite(hp_f):
+            hp_raw = signals.get('hp')
+            hfn = getattr(ctx.services.get('card'), 'hp_number', None)
+            hspec = hfn() if callable(hfn) else None
+            mhp = hspec.get('max_hp') if isinstance(hspec, Mapping) else None
+            hp_f = (float(hp_raw) / float(mhp)) if (_finite(hp_raw) and _finite(mhp) and float(mhp) > 0) else None
+        reloading_now = _ammo_reloading(ctx) or (isinstance(signals.get('ammo_mag'), int) and not isinstance(signals.get('ammo_mag'), bool) and signals.get('ammo_mag') == 0)
+        low_hp_now = _finite(hp_f) and float(hp_f) <= 0.35
+        ec = signals.get('enemy_count')
+        multi_enemy = isinstance(ec, int) and not isinstance(ec, bool) and ec >= 2
+        flank_deg = self._flank_threat_deg(ctx, signals, multi_enemy)
+        if multi_enemy or (flank_deg is not None and 60.0 <= abs(flank_deg) <= 115.0):
+            back_range_m = 7.5 if (reloading_now or low_hp_now) else 5.5
+        else:
+            back_range_m = 5.5 if (reloading_now or low_hp_now) else 3.0
+        back_cap_ms = 1300.0 if (reloading_now or low_hp_now) else 900.0
+        point_blank = (float(dist_m) <= back_range_m) if has_dist else (band == 'near')
+        side_escape_ok = (_finite(sl) and float(sl) >= 0.55) or (_finite(sr) and float(sr) >= 0.55)
+        use_back = (not melee_fb_kite) and point_blank and (ctx.now_ns >= self._kite_back_cd_until_ns or not side_escape_ok)
+        if use_back:
+            if self._kite_back_last_ns is not None and ctx.now_ns >= self._kite_back_last_ns:
+                self._kite_back_ms += min((ctx.now_ns - self._kite_back_last_ns) / 1e6, 250.0)
+            self._kite_back_last_ns = ctx.now_ns
+            if self._kite_back_ms >= back_cap_ms and side_escape_ok:
+                self._kite_back_ms = 0.0
+                self._kite_back_last_ns = None
+                self._kite_back_cd_until_ns = ctx.now_ns + 700_000_000
+                use_back = False
+        else:
+            self._kite_back_ms = 0.0
+            self._kite_back_last_ns = None
+        desired_name: Optional[str] = None
+        if melee_fb_kite:
+            # v5.23/v5.24: When fighting with a fallback melee weapon (empty ranged ammo), close distance instead of backpedaling
+            front_blk = dc.get('front_blocked') is True
+            need_close = (has_dist and float(dist_m) > MELEE_STANDOFF_M) or (not has_dist and band != 'near')
+            if need_close and not front_blk:
+                desired_name = 'forward'
+        if desired_name is None and use_back:
+            desired_name = 'back'
+        elif desired_name is None and not ads_active(ctx) and ((has_dist and float(dist_m) <= 16.0) or band == 'near'):
+            side: Optional[str] = None
+            if flank_deg is not None:
+                away = 'left' if flank_deg > 0.0 else 'right'
+                away_open = sl if away == 'left' else sr
+                flank_open = sr if away == 'left' else sl
+                away_clear = (not _finite(away_open)) or float(away_open) >= 0.32
+                flank_far_wider = _finite(away_open) and _finite(flank_open) and (float(flank_open) - float(away_open) >= 0.40)
+                if away_clear and not flank_far_wider:
+                    side = away
+            if side is None and _finite(sl) and _finite(sr):
+                diff = round(float(sr) - float(sl), 3)
+                if diff >= 0.22:
+                    side = 'right'
+                elif -diff >= 0.22:
+                    side = 'left'
+            if side is None:
+                from agent.perception.combat_policy_v5 import select_strafe_side
+                rl = select_strafe_side(bb.get('combat_tactics'), ctx.now_ns, min_margin=0.12)
+                if rl in ('left', 'right'):
+                    side = rl
+            if side is None and bb.get('blocked') is not True and signals.get('route_visible') is True:
+                rb = signals.get('route_bearing')
+                if _finite(rb) and 20.0 <= abs(float(rb)) <= 110.0:
+                    cand = 'right' if float(rb) > 0.0 else 'left'
+                    open_v = sr if cand == 'right' else sl
+                    if not _finite(open_v) or float(open_v) >= 0.30:
+                        side = cand
+            if side is None:
+                age_ns = None if self._kite_side_ns is None else (ctx.now_ns - self._kite_side_ns)
+                if age_ns is None:
+                    self._kite_side_ns = ctx.now_ns
+                elif age_ns >= 1_100_000_000 or (bb.get('blocked') is True and age_ns >= 350_000_000):
+                    self._kite_side = 'right' if self._kite_side == 'left' else 'left'
+                    self._kite_side_ns = ctx.now_ns
+                side = self._kite_side
+            else:
+                self._kite_side = side
+                self._kite_side_ns = ctx.now_ns
+            desired_name = side
+        if desired_name is None:
+            self._release_kite(ctx)
+            return
+        dkey = _key(ctx, desired_name)
+        if dkey is None or (dkey.lower() in ('s', 'r') and not self._kite_restricted_ok(ctx)):
+            self._release_kite(ctx)
+            return
+        if self._kite_key is not None and self._kite_key != dkey:
+            self._release_kite(ctx)
+        if ctx.actuator.send(Intent('hold', key=dkey, ms=240, tag='combat_kite')):
+            self._kite_key = dkey
+            bb.set('_combat_kite_owner', id(self))
+            bb.set('_combat_kite_key', dkey)
+
+    @staticmethod
+    def _flank_threat_deg(ctx, signals: Mapping[str, Any], multi_enemy: bool) -> Optional[float]:
+        """Return signed relative angle (30..150 deg, +right) of a live/recent lateral threat during subgoal combat."""
+        d_hit = recent_hit_arc_deg(ctx, signals, max_age_ms=1_500.0)
+        if d_hit is not None and 30.0 <= abs(d_hit) <= 150.0:
+            return d_hit
+        ey = signals.get('enemy_yaw')
+        if multi_enemy or (signals.get('enemy_seen') is True and _finite(ey) and abs(float(ey)) <= 22.0):
+            rdeg = signals.get('threat_alert_bearing_deg')
+            rdist = signals.get('threat_alert_dist')
+            if _finite(rdeg) and (not _finite(rdist) or float(rdist) <= 48.0):
+                d = ((float(rdeg) + 180.0) % 360.0) - 180.0
+                if 45.0 <= abs(d) <= 145.0:
+                    return d
+        return None
+
+    def _sync_live_pitch(self, ctx) -> None:
+        bb = getattr(ctx, 'bb', None)
+        if bb is not None and self._cfg is not None and self._cfg['keep_pitch_in_combat']:
+            bb.set('combat_pitch_live', {'owner': id(self), 'units': int(self._pitch_units)})
 
     def start(self, ctx) -> None:
         self._reset()
@@ -831,7 +1552,21 @@ class EngageEnemy:
         self._cfg = cfg
         self._active = True
         self._t0 = ctx.now_ns
-        carried = _pending(ctx)                       # 앞 교전이 못 되돌린 세로 회전을 이어받는다(이 교전의 끝 되돌리기가 합쳐 되돌린다)
+        bb = getattr(ctx, 'bb', None)
+        live_claim = 0
+        if bb is not None:
+            stale_cl = bb.get('combat_pitch_claimed')
+            if isinstance(stale_cl, Mapping) and stale_cl.get('owner') == id(self):
+                bb.set('combat_pitch_claimed', None)
+        if bb is not None and cfg['keep_pitch_in_combat'] and _signals(ctx).get('combat') is True:
+            st_prev = _state(ctx)
+            live = bb.get('combat_pitch_live')
+            if (isinstance(live, Mapping) and live.get('owner') is not None and live.get('owner') != id(self)
+                    and st_prev.get('owner') == live.get('owner') and st_prev.get('reason') == ''
+                    and _finite(live.get('units')) and int(live['units']) != 0):
+                live_claim = int(live['units'])
+                bb.set('combat_pitch_claimed', {'owner': live['owner'], 'units': live_claim})
+        carried = _pending(ctx) + ((_combat_pitch(ctx) + live_claim) if cfg['keep_pitch_in_combat'] else 0)
         if carried:
             self._pitch_units = carried
             per_unit = look_units(ctx.services.get('card'), 1.0) * cfg['pitch_scale']
@@ -841,9 +1576,10 @@ class EngageEnemy:
         prior = _state(ctx).get(self.SEEN_KEY)
         target = self._target(ctx, signals)
         self._last_seen = ctx.now_ns if target is not None else (prior if _finite(prior) else ctx.now_ns)
-        self._publish(ctx, '', pending=0)
-        if getattr(ctx, 'bb', None) is not None:
-            ctx.bb.set('combat_pitch_owner', id(self))
+        self._publish(ctx, '', pending=0, combat_pitch=0 if cfg['keep_pitch_in_combat'] else None)
+        if bb is not None:
+            bb.set('combat_pitch_owner', id(self))
+            self._sync_live_pitch(ctx)
         if _can_fire(ctx):
             self._mark_ok(ctx)
         count = signals.get('enemy_count') if self.SEEN_KEY == 'last_seen_ns' else (1 if target is not None else 0)
@@ -877,9 +1613,20 @@ class EngageEnemy:
         if (ctx.now_ns - seen) / 1e6 > _held_lost_ms(cfg):
             return self._finish(ctx, 'lost', SUCCESS)
         if (cfg['survive'] is not None and self._target(ctx, _signals(ctx)) is None and _reticle_red_n(ctx, cfg) > 0
-                and not self._before_last_look(ctx, ctx.snap.get('obs'))
-                and fire_reticle_red(ctx) is not SUCCESS):  # 붙들고 있는 동안 뒤의 빨강 발사 가지를 대신한다(U8c)
-            return self._finish(ctx, 'refused', FAILURE)
+                and not self._before_last_look(ctx, ctx.snap.get('obs'))):
+            bb_f = getattr(ctx, 'bb', None)
+            prev_fire = bb_f.get('combat_fire_ns') if bb_f is not None else None
+            if fire_reticle_red(ctx) is not SUCCESS:  # 붙들고 있는 동안 뒤의 빨강 발사 가지를 대신한다(U8c)
+                return self._finish(ctx, 'refused', FAILURE)
+            new_fire = bb_f.get('combat_fire_ns') if bb_f is not None else None
+            if _finite(new_fire) and new_fire != prev_fire:
+                # v5.31 C6: count survive fire_reticle_red shots so zero_shot/CYAN_ALIGN_BAIL stay accurate
+                self._shots += 1
+                self._last_fire_ns = int(new_fire)
+                self._cyan_align_n = 0
+                self._cyan_align_since_ns = None
+                self._publish(ctx, '')
+        self._step_kite(ctx, _signals(ctx))
         return RUNNING
 
     def halt(self, ctx) -> None:
@@ -888,12 +1635,14 @@ class EngageEnemy:
 
     @staticmethod
     def _before_last_look(ctx, obs) -> bool:
-        """관측 프레임이 마지막 시점 이동 + LOOK_SETTLE_MS보다 앞이다. 마지막 시점 이동 시각을 모르면 거짓."""
+        """관측 프레임이 마지막 시점 이동 + LOOK_SETTLE_MS(subgoal: 60ms)보다 앞이다. 마지막 시점 이동 시각을 모르면 거짓."""
         looked = getattr(ctx.actuator, 'last_look_ns', None)
         t_ns = getattr(obs, 't_ns', None)
         if not isinstance(looked, (int, float)) or not isinstance(t_ns, (int, float)):
             return False
-        return t_ns <= looked + LOOK_SETTLE_MS * 1_000_000
+        svcs = getattr(ctx, 'services', None)
+        settle = SUBGOAL_LOOK_SETTLE_MS if (isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None) else LOOK_SETTLE_MS
+        return t_ns <= looked + settle * 1_000_000
 
     SEEN_KEY = 'last_seen_ns'                         # bb.combat_engage에 본 시각을 쓰는 자리
 
@@ -912,21 +1661,104 @@ class EngageEnemy:
         """조준할 표적이 없는 관측에서 부른다. 해골 잎은 아무것도 하지 않는다."""
 
     def _mark_ok(self, ctx) -> None:
-        """마지막으로 게임 화면에서 돈 시각(관측 부류 튐을 재는 기준, U8c). 붙들기 절이 없으면 쓰지 않는다."""
+        """마지막으로 게임 화면에서 돈 시각(관측 부류·HP OCR 튐을 재는 기준, U8c). 붙들기 절이 없으면 쓰지 않는다."""
         if self._cfg['survive'] is not None and getattr(ctx, 'bb', None) is not None:
-            ctx.bb.set('combat_engage', dict(_state(ctx), ok_ns=ctx.now_ns))
+            upd = dict(_state(ctx), ok_ns=ctx.now_ns)
+            if _finite(_signals(ctx).get('hp')):
+                upd['hp_ok_ns'] = ctx.now_ns
+            ctx.bb.set('combat_engage', upd)
 
     def _absorb_refund(self, ctx) -> None:
-        """도는 중에 거절이 알려진 세로 이동(bb.combat_pitch_refund)을 자기 누적에서 뺀다(U8c)."""
+        """도는 중에 거절이 알려진 세로 이동(bb.combat_pitch_refund)과 넘겨받은 combat_pitch_units를 자기 누적에 반영한다."""
         bb = getattr(ctx, 'bb', None)
-        units = bb.get('combat_pitch_refund') if bb is not None else None
+        if bb is None:
+            return
+        per_unit = look_units(ctx.services.get('card'), 1.0) * self._cfg['pitch_scale']
+        if self._cfg['keep_pitch_in_combat'] and bb.get('combat_pitch_owner') == id(self):
+            handed = _combat_pitch(ctx)
+            if handed:
+                self._pitch_units += handed
+                if per_unit:
+                    self._pitch_deg += handed / per_unit
+                bb.set('combat_engage', dict(_state(ctx), combat_pitch_units=0))
+        units = bb.get('combat_pitch_refund')
         if not _finite(units) or not units:
+            self._sync_live_pitch(ctx)
             return
         bb.set('combat_pitch_refund', 0)
         self._pitch_units += int(units)
-        per_unit = look_units(ctx.services.get('card'), 1.0) * self._cfg['pitch_scale']
         if per_unit:
             self._pitch_deg += units / per_unit
+        self._sync_live_pitch(ctx)
+
+    def _credit_recoil(self, ctx, yaw: float, pitch: float) -> None:
+        """Measure residual upward gun kick on the same target after firing and shift pitch baseline.
+
+        Keeps self._pitch_deg / self._pitch_units aligned with true world horizon so _turn does not
+        hit max_pitch_deg and post-combat restore_pitch does not fling the camera into the sky.
+        """
+        cfg = self._cfg
+        if not cfg or not cfg['keep_pitch_in_combat']:
+            return
+        if _melee_fallback_active(ctx):
+            # v5.31 C9: melee swings have no gun kick; skip recoil baseline shift (fixes downward pitch drift)
+            self._prev_target_obs = None
+            return
+        bb = getattr(ctx, 'bb', None)
+        raw_fire = bb.get('combat_fire_ns') if bb is not None else None
+        cur_fire = int(raw_fire) if _finite(raw_fire) else None
+        raw_dx = getattr(ctx.actuator, 'look_dx_total', 0)
+        cur_dx = int(raw_dx) if _finite(raw_dx) else 0
+        prev = self._prev_target_obs
+        if prev is not None and cur_fire is not None and (prev[4] is None or cur_fire > prev[4]):
+            p_ns, p_yaw, p_pitch, p_units, _, p_dx = prev
+            dt_ms = (ctx.now_ns - p_ns) / 1e6
+            card = ctx.services.get('card')
+            max_dx = abs(look_units(card, 12.0))
+            per_unit = look_units(card, 1.0) * cfg['pitch_scale']
+            if (
+                0 <= dt_ms <= RECOIL_OBS_MAX_MS
+                and abs(yaw - p_yaw) <= RECOIL_SAME_YAW_DEG
+                and (max_dx == 0 or abs(cur_dx - p_dx) <= max_dx)
+                and abs(per_unit) > 1e-6
+            ):
+                moved_deg = (self._pitch_units - p_units) / per_unit
+                kick_deg = (pitch - p_pitch) + moved_deg
+                if RECOIL_KICK_MIN_DEG <= kick_deg <= RECOIL_KICK_MAX_DEG:
+                    credit = min(kick_deg, RECOIL_CREDIT_CAP_DEG)
+                    new_deg = max(-cfg['max_pitch_deg'], self._pitch_deg - credit)
+                    applied = self._pitch_deg - new_deg
+                    if applied > 0.0:
+                        self._pitch_deg = new_deg
+                        self._pitch_units -= int(round(applied * per_unit))
+                        self._sync_live_pitch(ctx)
+                # v5.5: Bidirectional online per-slot recoil EMA (only after fire_hold bursts, bounded [0.5x, 1.5x] base)
+                if bb is not None and dt_ms >= 80.0 and -8.0 <= kick_deg <= RECOIL_KICK_MAX_DEG and abs(kick_deg) >= RECOIL_KICK_MIN_DEG:
+                    fh_st = bb.get('fire_hold')
+                    fh_end = fh_st.get('end_ns') if isinstance(fh_st, dict) else None
+                    from_burst = isinstance(fh_st, dict) and (
+                        fh_st.get('active') is True
+                        or (_finite(fh_end) and 0.0 <= (ctx.now_ns - float(fh_end)) / 1e6 <= RECOIL_OBS_MAX_MS and fh_st.get('ms', 0) >= 100)
+                    )
+                    base_rate = recoil_deg_per_s(
+                        (ctx.services.get('card').mission() or {}).get('combat')
+                        if ctx.services.get('card') is not None else None
+                    )
+                    if from_burst and base_rate > 0.0:
+                        wstate = bb.get('combat_weapon')
+                        mstate = bb.get('combat_weapon_melee')
+                        slot_src = wstate if isinstance(wstate, dict) else (mstate if isinstance(mstate, dict) else {})
+                        if isinstance(wstate, dict) and isinstance(mstate, dict):
+                            slot_src = mstate if (mstate.get('last_ns') or -1) > (wstate.get('last_ns') or -1) else wstate
+                        slot = str(slot_src.get('slot', '1'))
+                        lo_r = max(2.5, base_rate * 0.5)
+                        hi_r = min(18.0, base_rate * 1.5)
+                        ema_map = dict(bb.get('combat_recoil_ema') or {})
+                        prev_rate = float(ema_map.get(slot, base_rate))
+                        obs_rate = max(lo_r, min(hi_r, prev_rate + kick_deg * 0.35))
+                        ema_map[slot] = round(0.75 * prev_rate + 0.25 * obs_rate, 2)
+                        bb.set('combat_recoil_ema', ema_map)
+        self._prev_target_obs = (ctx.now_ns, yaw, pitch, self._pitch_units, cur_fire, cur_dx)
 
     def _judge(self, ctx, signals) -> bool:
         """새로 가라앉은 관측 하나로 쏘거나 돈다(둘 중 하나만). 입력이 거절되면 False."""
@@ -937,8 +1769,19 @@ class EngageEnemy:
         if unlocks:                                       # 이어진 빨강일 때만 청록 잠금이 풀린다(U5d, U5e)
             self._cyan_lock = False
             _set_cyan_lock(ctx, False)
+            if getattr(ctx, 'bb', None) is not None:
+                ctx.bb.set('combat_cyan_end_ns', None)
+                ctx.bb.set('combat_cyan_world_yaw', None)
         if unlocks:                                       # 튄 빨강 한 관측은 청록 수를 지우지 않는다
             self._cyan_n = 0
+            self._cyan_align_n = 0
+            self._cyan_align_since_ns = None
+            self._melee_cyan_swings = 0
+            self._head_peek_active = False
+        elif state == 'red':
+            self._cyan_align_n = 0
+            self._cyan_align_since_ns = None
+            self._melee_cyan_swings = 0
         target = self._target(ctx, signals)
         if target is None:
             self._last_aligned = False
@@ -947,46 +1790,117 @@ class EngageEnemy:
             return True
         yaw, pitch = target
         cfg = self._cfg
+        self._credit_recoil(ctx, yaw, pitch)
         self._last_seen = ctx.now_ns
         self._publish(ctx, '')
-        self._last_aligned = abs(yaw) <= cfg['align_deg'] and abs(pitch) <= cfg['align_deg']
+        svcs_j = getattr(ctx, 'services', None)
+        use_sg_j = isinstance(svcs_j, Mapping) and svcs_j.get('subgoal_monitor') is not None
+        if self._head_peek_active and (
+            abs(yaw) > cfg['align_deg'] + 3.0 or pitch < -0.5 or pitch > HEAD_PEEK_HOLD_MAX_DEG
+        ):
+            self._head_peek_active = False
+        peek_pitch_ok = use_sg_j and self._head_peek_active and 0.0 <= pitch <= HEAD_PEEK_HOLD_MAX_DEG
+        cyan_locked_j = not unlocks and (self._cyan_lock or _cyan_locked(ctx, cfg))
+        peek_align_pitch = peek_pitch_ok and (state == 'cyan' or (cyan_locked_j and state in ('unknown', 'red')))
+        self._last_aligned = abs(yaw) <= cfg['align_deg'] and (abs(pitch) <= cfg['align_deg'] or peek_align_pitch)
         self._last_fine = abs(yaw) <= _fine_deg(cfg) and abs(pitch) <= _fine_deg(cfg)
+        # v5.5: Opt-in ADS (mouse_right) engage for steady mid/far ranged locks (auto-released by ads_guard)
+        from agent.runtime.mission_ads import ads_engage
+        ads_engage(ctx, yaw_deg=yaw, aligned_ok=(abs(yaw) <= max(cfg['align_deg'] * 3.0, 16.0)))
         if not self._last_aligned:
-            return self._turn(ctx, yaw, pitch)
+            peek_hold_outer = (
+                peek_pitch_ok
+                and (state == 'cyan' or (cyan_locked_j and state == 'unknown'))
+                and abs(yaw) <= cfg['align_deg'] + 3.0
+            )
+            return self._turn(ctx, yaw, 0.0 if peek_hold_outer else pitch)
         if state == 'cyan' or (state != 'red' and _cyan_held(ctx)):   # 표적이 조준선 근처일 때 본 청록만 잠근다(먼 표적으로 돌기 전 배경 청록은 표적과 무관): 잎이 낸 회전으로는 안 풀린다
             self._cyan_lock = True
             self._cyan_seen_ns = ctx.now_ns
             _set_cyan_lock(ctx, True)                     # 다음 교전까지 CYAN_HOLD_MS 잇는다(리뷰 P1 교전 경계)
+        melee_fb = _melee_fallback_active(ctx) if use_sg_j else False
+        if melee_fb and _melee_in_reach(ctx, MELEE_CLOSE_M, allow_unknown=(state == 'red')):
+            if state == 'cyan' and self._melee_cyan_swings >= MELEE_CYAN_SWING_MAX:
+                self._cyan = True
+                return True  # v5.24 P2-3: avoid endlessly slashing thin glass/railing at <=3.8 m
+            prev_shots = self._shots
+            ok = self._fire(ctx, signals)
+            if ok and state == 'cyan' and self._shots > prev_shots:
+                self._melee_cyan_swings += 1
+            return ok
         if state == 'cyan':
-            if self._last_fine:                           # 겨눈 곳이 엄폐물: 쏘지 않고 끝낸다(U5). 붙들기면 연속을 채워서(U8c)
+            cyan_elapsed_ms = 0.0
+            if use_sg_j:
+                self._cyan_align_n += 1
+                if self._cyan_align_since_ns is None:
+                    self._cyan_align_since_ns = ctx.now_ns
+                cyan_elapsed_ms = max(0.0, (ctx.now_ns - self._cyan_align_since_ns) / 1e6)
+            if melee_fb:
+                if self._cyan_align_n >= MELEE_CYAN_APPROACH_N and cyan_elapsed_ms >= MELEE_CYAN_APPROACH_MIN_MS:
+                    self._cyan = True
+                    return True
+                return True if self._last_fine else self._turn(ctx, yaw, pitch)
+            head_peek_cover = peek_pitch_ok and abs(yaw) <= _fine_deg(cfg)
+            if self._last_fine or head_peek_cover:        # 겨눈 곳이 엄폐물: 쏘지 않고 끝낸다(U5). 붙들기면 연속을 채워서(U8c)
+                # v5.21 (subgoal mode): waist-high cover (planters/counters) hides chest at aim_dy_px=33
+                # while enemy head peeks ~15 px higher. Try ONE upward micro-nudge (-2.2 deg) before ending cyan;
+                # NEVER fires on cyan (keeps _cyan_lock=True until reticle actually turns red!).
+                if (use_sg_j and self._last_fine and not self._head_peek_tried and not _input_rest(ctx)):
+                    self._head_peek_tried = True
+                    if not self._turn(ctx, 0.0, -2.2):
+                        return False
+                    if self._turn_sent:
+                        self._head_peek_active = True
+                        return True
                 self._cyan_n += 1
                 self._cyan = cfg['survive'] is None or self._cyan_n >= cfg['survive']['cyan_streak']
                 return True
-            if not self._turn(ctx, yaw, pitch):           # 조준선에서 2~3도 비킨 표적: 쏘지 않고 미세 조준한다(U5d)
+            # v5.23/v5.27/v5.31 C10: Hybrid frame + elapsed-ms gates so 18 Hz loop never compresses bail windows.
+            if use_sg_j and self._shots == 0 and self._cyan_align_n >= CYAN_ALIGN_BAIL_N - 1:
+                peek_ok = abs(yaw) <= 2.5 or cyan_elapsed_ms >= CYAN_PEEK_MIN_MS
+                if peek_ok and not self._head_peek_tried and not _input_rest(ctx):
+                    self._head_peek_tried = True
+                    if not self._turn(ctx, 0.0, -2.2):
+                        return False
+                    if self._turn_sent:
+                        self._head_peek_active = True
+                        return True
+                if self._cyan_align_n >= CYAN_ALIGN_BAIL_N and cyan_elapsed_ms >= CYAN_BAIL_MIN_MS:
+                    self._cyan = True
+                    return True
+            # v5.33/v5.34/v5.36: Preserve upward head-peek elevation while refining horizontal yaw on the same target.
+            if not self._turn(ctx, yaw, 0.0 if peek_pitch_ok else pitch):  # 조준선에서 2~3도 비킨 표적: 쏘지 않고 미세 조준한다(U5d)
                 return False
             if not self._turn_sent and not _input_rest(ctx):  # 보낼 move가 없다(세로 상한 등): 더 맞출 수 없으니 cyan으로 끝낸다
                 self._cyan = True
             return True
         if not unlocks and (self._cyan_lock or _cyan_locked(ctx, cfg)):   # 모름·없음·아직 안 이어진 빨강: 잠긴 청록이면 쏘지 않는다. FINE 밖이면 미세 조준, 안이면 기다린다(끝내지 않는다)
-            return True if self._last_fine else self._turn(ctx, yaw, pitch)
+            if peek_pitch_ok and state == 'red' and abs(yaw) <= cfg['align_deg']:
+                return True                               # Hold steady on the peeking red head while streak reaches 2!
+            if self._last_fine or (peek_pitch_ok and abs(yaw) <= _fine_deg(cfg)):
+                return True
+            return self._turn(ctx, yaw, 0.0 if peek_pitch_ok else pitch)
         return self._fire(ctx, signals)
 
     def _fire(self, ctx, signals) -> bool:
         cfg = self._cfg
-        if _ammo_empty(ctx) or _ammo_reloading(ctx):       # 탄약 없음·재장전 대기: 누르지 않고 교전은 잇는다(U5 탄약)
+        melee_fb = _melee_fallback_active(ctx)
+        if (_ammo_empty(ctx) and not melee_fb) or _ammo_reloading(ctx):  # 탄약 없음·재장전 대기: 누르지 않고 교전은 잇는다(U5 탄약)
+            return True
+        if melee_fb and not _melee_in_reach(ctx, MELEE_REACH_M, allow_unknown=(signals.get('reticle_state') == 'red')):
             return True
         if fire_block(ctx) is not None:                    # 입력 안전 문(U12): 누르지 않고 교전은 잇는다
             return True
         hold = cfg['fire_hold']
         if hold is not None and pressing(ctx):             # 누르는 동안에는 탭도 새 hold도 보내지 않는다(U10)
             return True
-        if hold is not None and _hold_red(ctx):
+        if not melee_fb and hold is not None and _hold_red(ctx):
             if not _hold_open(ctx, cfg):
                 return True
             self._pressed = True
             if not start_hold(ctx, cfg['fire_key'], hold['ms'], id(self)):
                 return False
-            self._shot(ctx, signals)
+            self._shot(ctx, signals, melee_fb=melee_fb)
             return True
         last = self._last_fire_ns                          # 자기 마지막 발사와 bb.combat_fire_ns(다른 교전 잎·fire_reticle_red) 중 늦은 시각
         shared = ctx.bb.get('combat_fire_ns') if getattr(ctx, 'bb', None) is not None else None
@@ -999,25 +1913,34 @@ class EngageEnemy:
             return False
         if hold is not None:
             note_tap(ctx, cfg['fire_ms'])
-        self._shot(ctx, signals)
+        self._shot(ctx, signals, melee_fb=melee_fb)
         return True
 
-    def _shot(self, ctx, signals) -> None:
+    def _shot(self, ctx, signals, *, melee_fb: bool = False) -> None:
         """발사(탭 또는 누름 시작)를 하나 센다."""
         self._last_fire_ns = ctx.now_ns
         self._shots += 1
+        self._cyan_align_n = 0
+        self._cyan_align_since_ns = None
         self._publish(ctx, '')
-        if getattr(ctx, 'bb', None) is not None:
+        # v5.27 P2-B: melee fallback cyan whiff swings preserve cadence via _last_fire_ns but do not
+        # reset bb.combat_fire_ns, allowing relocate to take over cleanly after MELEE_CYAN_SWING_MAX.
+        cyan_whiff = melee_fb and signals.get('reticle_state') == 'cyan' and signals.get('hit_confirm') is not True
+        if getattr(ctx, 'bb', None) is not None and not cyan_whiff:
             ctx.bb.set('combat_fire_ns', ctx.now_ns)
+            ctx.bb.set('combat_cyan_end_ns', None)
+            ctx.bb.set('combat_cyan_world_yaw', None)
         self._on_fire(ctx, signals)
 
     def _turn(self, ctx, yaw: float, pitch: float) -> bool:
         """시점을 한 번 돌린다. 입력이 거절되면 False. 실제로 move를 보냈는지는 self._turn_sent에 둔다."""
         self._turn_sent = False
         cfg, card = self._cfg, ctx.services['card']
+        from agent.runtime.mission_ads import ads_look_scale
+        t_scale, p_scale = ads_look_scale(ctx)
         limit = cfg['max_pitch_deg']
-        target = max(-limit, min(limit, self._pitch_deg + pitch * cfg['turn_gain']))
-        dx = look_units(card, yaw * cfg['turn_gain'])
+        target = max(-limit, min(limit, self._pitch_deg + pitch * cfg['turn_gain'] * p_scale))
+        dx = look_units(card, yaw * cfg['turn_gain'] * t_scale)
         dy = int(round(look_units(card, target - self._pitch_deg) * cfg['pitch_scale']))
         dy = max(-MAX_MOVE, min(MAX_MOVE, dy))
         if _input_rest(ctx):                               # 입력 거절이 이어지면 세로 조준은 쉰다(U8c)
@@ -1029,12 +1952,17 @@ class EngageEnemy:
         _note_pitch(ctx, dy)
         self._pitch_deg = target
         self._pitch_units += dy
+        self._sync_live_pitch(ctx)
         self._turn_sent = True
         return True
 
     def _undo_pitch(self, ctx) -> int:
         """누적한 세로 회전을 되돌리고 못 되돌린 남은 단위를 돌려준다. 게임 화면이 아니거나 프레임이 낡았거나 입력 거절 쉼이면 보내지 않는다."""
         left = self._pitch_units
+        svcs = getattr(ctx, 'services', None)
+        use_sg = isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
+        if use_sg and self._cfg and self._cfg.get('keep_pitch_in_combat') and _signals(ctx).get('combat') is not True and left != 0:
+            left = max(-RESTORE_DOWN_MAX_UNITS, min(RESTORE_UP_MAX_UNITS, left))
         if left == 0 or not _can_steer(ctx) or _input_rest(ctx):
             return left
         while left != 0:
@@ -1056,10 +1984,29 @@ class EngageEnemy:
         self._result = status
         if not superseded:
             self._absorb_refund(ctx)
-        if getattr(ctx, 'bb', None) is not None and ctx.bb.get('combat_pitch_owner') == id(self):
-            ctx.bb.set('combat_pitch_owner', None)
+        bb_fin = getattr(ctx, 'bb', None)
+        if bb_fin is not None and bb_fin.get('combat_pitch_owner') == id(self):
+            bb_fin.set('combat_pitch_owner', None)
+        if bb_fin is not None:
+            live_f = bb_fin.get('combat_pitch_live')
+            if isinstance(live_f, Mapping) and live_f.get('owner') == id(self):
+                bb_fin.set('combat_pitch_live', None)
+        claimed_units = 0
+        if superseded and bb_fin is not None:
+            cl = bb_fin.get('combat_pitch_claimed')
+            if isinstance(cl, Mapping) and cl.get('owner') == id(self) and _finite(cl.get('units')):
+                claimed_units = int(cl['units'])
+                bb_fin.set('combat_pitch_claimed', None)
+        rem_pitch_units = self._pitch_units - claimed_units
         if not superseded and release_hold(ctx, 'engage_end'):  # 누르는 중이면 여기서 놓는다(U10)
             self._pressed = False
+        if not superseded:
+            self._release_kite(ctx)
+            from agent.runtime.mission_ads import ads_release
+            ads_release(ctx, reason)
+        elif (getattr(ctx, 'bb', None) is not None and self._kite_key is not None
+              and (ctx.bb.get('_combat_kite_owner') == id(self) or self._kite_key != ctx.bb.get('_combat_kite_key'))):
+            self._release_kite(ctx)
         if self._pressed and not superseded:
             ctx.actuator.send(Intent('release', key=cfg['fire_key'], tag='fire'))
         self._pressed = False
@@ -1069,15 +2016,50 @@ class EngageEnemy:
             fine = _fine_deg(cfg)
             cyan_halt = (self._last_fine if target is None
                          else abs(target[0]) <= fine and abs(target[1]) <= fine)
-        left = self._undo_pitch(ctx)
-        if superseded:
-            bb = getattr(ctx, 'bb', None)
-            if bb is not None and left:
-                bb.set('combat_engage', dict(_state(ctx), pitch_pending_units=_pending(ctx) + left))
-        else:                                         # 시작 때 0으로 썼으니 남은 값은 넘겨준 잎의 몫이다
-            self._publish(ctx, reason, yield_until_ns=ctx.now_ns + int(cfg['yield_ms'] * 1_000_000), pending=left + _pending(ctx))
+        hold_pitch = (
+            cfg['keep_pitch_in_combat']
+            and reason != 'combat_off'
+            and _signals(ctx).get('combat') is True
+            and not _hp_dead(ctx)
+        )
+        if hold_pitch:
+            if superseded:
+                if bb_fin is not None and rem_pitch_units:
+                    bb_fin.set('combat_engage', dict(_state(ctx), combat_pitch_units=_combat_pitch(ctx) + rem_pitch_units))
+            else:
+                self._publish(
+                    ctx, reason,
+                    yield_until_ns=ctx.now_ns + int(cfg['yield_ms'] * 1_000_000),
+                    pending=_pending(ctx),
+                    combat_pitch=_combat_pitch(ctx) + self._pitch_units,
+                )
+        else:
+            svcs_f = getattr(ctx, 'services', None)
+            use_sg_f = isinstance(svcs_f, Mapping) and svcs_f.get('subgoal_monitor') is not None
+            # v5.27 P2-A: single-path post-combat pitch clamp in restore_pitch (avoid _undo_pitch + restore_pitch double-clamp).
+            defer_post_combat = (
+                use_sg_f
+                and cfg['keep_pitch_in_combat']
+                and _signals(ctx).get('combat') is not True
+            )
+            if superseded:
+                if claimed_units:
+                    self._pitch_units = rem_pitch_units
+                left = self._pitch_units if defer_post_combat else self._undo_pitch(ctx)
+                if bb_fin is not None and left:
+                    bb_fin.set('combat_engage', dict(_state(ctx), pitch_pending_units=_pending(ctx) + left))
+            else:                                         # 시작 때 0으로 썼으니 남은 값은 넘겨준 잎의 몫이다
+                left = self._pitch_units if defer_post_combat else self._undo_pitch(ctx)
+                carried_combat = _combat_pitch(ctx) if cfg['keep_pitch_in_combat'] else 0
+                self._publish(
+                    ctx, reason,
+                    yield_until_ns=ctx.now_ns + int(cfg['yield_ms'] * 1_000_000),
+                    pending=left + _pending(ctx) + carried_combat,
+                    combat_pitch=0 if cfg['keep_pitch_in_combat'] else None,
+                )
         if (reason == 'cyan' or cyan_halt) and getattr(ctx, 'bb', None) is not None:
             ctx.bb.set('combat_cyan_end_ns', ctx.now_ns)  # _cyan_ended_recently(U5)
+            _record_cyan_world_yaw(ctx)
         if cyan_halt and cfg['cyan_unlock_streak'] > 1:
             _set_cyan_lock(ctx, True)                     # 가드가 먼저 닫힌 cyan 끝 뒤의 빨강 한 관측도 쏘지 않는다(U5e)
         data = {'ms': int((ctx.now_ns - self._t0) / 1e6), 'shots': self._shots, 'reason': reason}
@@ -1086,7 +2068,14 @@ class EngageEnemy:
         ctx.emit('bt', 'engage_end', data)
         return status
 
-    def _publish(self, ctx, reason: str, yield_until_ns: Optional[int] = None, pending: Optional[int] = None) -> None:
+    def _publish(
+        self,
+        ctx,
+        reason: str,
+        yield_until_ns: Optional[int] = None,
+        pending: Optional[int] = None,
+        combat_pitch: Optional[int] = None,
+    ) -> None:
         bb = getattr(ctx, 'bb', None)
         if bb is None:
             return
@@ -1096,6 +2085,10 @@ class EngageEnemy:
         state = {'last_seen_ns': self._last_seen, 'yield_until_ns': yield_until_ns,
                  'shots': self._shots, 'reason': reason, 'owner': id(self),
                  'pitch_pending_units': _pending(ctx) if pending is None else int(pending)}
+        if combat_pitch is not None:
+            state['combat_pitch_units'] = int(combat_pitch)
+        elif 'combat_pitch_units' in _state(ctx):
+            state['combat_pitch_units'] = _combat_pitch(ctx)
         if self.SEEN_KEY != 'last_seen_ns':               # 해골의 본 시각은 그대로 두고 자기 자리에 쓴다
             prior = _state(ctx).get('last_seen_ns')
             state['last_seen_ns'] = prior if _finite(prior) else None
@@ -1107,6 +2100,8 @@ class EngageEnemy:
         if self._cfg['survive'] is not None:              # 도는 교전 붙들기(U8c)
             state['running'] = self.SEEN_KEY if self._active else None
             state['ok_ns'] = _state(ctx).get('ok_ns')
+            if _finite(_state(ctx).get('hp_ok_ns')):
+                state['hp_ok_ns'] = _state(ctx)['hp_ok_ns']
         bb.set('combat_engage', state)
 
 
@@ -1117,7 +2112,7 @@ class EngageChevron(EngageEnemy):
     SEEN_KEY = 'chevron_seen_ns'
 
     def _target(self, ctx, signals) -> Optional[tuple[float, float]]:
-        return _chevron_target(ctx) if _chevron_armed(ctx) else None     # 가드가 늦어도 잎 혼자 피격·체력 문을 다시 본다
+        return _chevron_target(ctx) if _chevron_armed(ctx, self._cfg, running=self._active) else None
 
     def _block(self, ctx) -> Optional[str]:
         return _chevron_block(ctx)
@@ -1125,7 +2120,7 @@ class EngageChevron(EngageEnemy):
     def _sustain(self, ctx, signals) -> None:
         """붙들기(U8c): 연속이 끊겨 겨눌 수 없는 고립 갈매기표는 이 교전만 붙든다(몸 쪽 문은 그대로, 쏘지도 돌지도 않는다).
         본 시각(chevron_seen_ns)은 늘리지 않는다: 예산으로 끝난 교전이 붙든 표시만으로 다시 시작하지 않게."""
-        if self._cfg['survive'] is not None and signals.get('enemy_chevron') is True and _chevron_armed(ctx):
+        if self._cfg['survive'] is not None and signals.get('enemy_chevron') is True and _chevron_armed(ctx, self._cfg, running=self._active):
             self._held_ns = ctx.now_ns
             self._publish(ctx, '')
 
@@ -1136,6 +2131,148 @@ class EngageChevron(EngageEnemy):
             'ring': _deg(signals.get('enemy_chevron_ring')),
             'yaw': _deg(signals.get('enemy_chevron_yaw')), 'pitch': _deg(signals.get('enemy_chevron_pitch')),
             'reticle': signals.get('reticle_state') if isinstance(signals.get('reticle_state'), str) else 'none'})
+
+
+def _visual_aim_spec(ctx) -> Optional[dict]:
+    card = ctx.services.get('card') if isinstance(getattr(ctx, 'services', None), dict) else None
+    mission = card.mission() if (card is not None and callable(getattr(card, 'mission', None))) else None
+    combat = mission.get('combat') if isinstance(mission, dict) else None
+    raw = combat.get('visual_aim') if isinstance(combat, dict) else None
+    if not isinstance(raw, dict) or raw.get('enabled') is False:
+        return None
+    return {
+        'min_prob': float(_pos(raw, 'min_prob', 0.72)),
+        'streak': max(1, int(_pos(raw, 'streak', 2))),
+        'max_age_ms': float(_pos(raw, 'max_age_ms', 500.0)),
+        'bridge_ms': float(_pos(raw, 'bridge_ms', 1500.0)),
+        'max_yaw_deg': float(_pos(raw, 'max_yaw_deg', 48.0)),
+        'gain': max(0.1, min(1.0, float(_pos(raw, 'gain', 0.55)))),
+    }
+
+
+def visual_aim_ready(ctx) -> bool:
+    """v5.4 Tier-3 aim-only bridge: track visual_enemy_aim_v38 when HUD markers briefly drop in combat.
+
+    NEVER fires a shot; firing stays gated on live red reticle (fire_reticle_red / fire_hold).
+    """
+    spec = _visual_aim_spec(ctx)
+    cfg = _config(ctx)
+    if spec is None or cfg is None or not _can_steer(ctx) or _hp_dead(ctx) or (_ammo_empty(ctx) and not _melee_fallback_active(ctx)):
+        return False
+    signals = _signals(ctx)
+    if signals.get('combat') is not True or signals.get('in_vehicle') is True:
+        return False
+    if signals.get('enemy_seen') is True or signals.get('enemy_chevron') is True:
+        return False
+    from agent.runtime.mission_weapon import weapon_switch_settling
+    if weapon_switch_settling(ctx):
+        return False
+    bb = getattr(ctx, 'bb', None)
+    if bb is None:
+        return False
+    # v5.11: Never preempt an active combat movement leaf (relocate/retreat/breakaway) with an
+    # aim-only visual tracking tick (prevents 100 ms strafe micro-halts seen in Round A).
+    for mv_key in ('combat_relocate', 'combat_retreat', 'combat_breakaway'):
+        mv_st = bb.get(mv_key)
+        if isinstance(mv_st, dict) and mv_st.get('running') is True:
+            return False
+    # Only bridge right after verified enemy/fire/hit evidence (check real bb keys!)
+    recent_ok = False
+    eng = _state(ctx)
+    ts_cands = [
+        bb.get('combat_seen_ns'), bb.get('combat_target_ns'),
+        bb.get('combat_fire_ns'), bb.get('hit_ns'), bb.get('aim_good_ns'),
+        eng.get('last_seen_ns'), eng.get('chevron_seen_ns'),
+    ]
+    for ts in ts_cands:
+        if _finite(ts) and 0.0 <= (ctx.now_ns - float(ts)) / 1e6 <= spec['bridge_ms']:
+            recent_ok = True
+            break
+    if not recent_ok:
+        bb.set('_vis_aim_track', {'fid': None, 'n': 0})
+        return False
+    va = ctx.snap.get('visual_aim') if isinstance(ctx.snap, dict) else None
+    if not isinstance(va, dict):
+        va = bb.get('visual_aim')
+    if not isinstance(va, dict):
+        return False
+    vt = va.get('t_ns')
+    if not _finite(vt) or (ctx.now_ns - float(vt)) / 1e6 > spec['max_age_ms']:
+        return False
+    fid = va.get('frame_id')
+    # Prevent multi-tick spinning on the exact same 12 Hz visual_aim frame or before look settles
+    if fid is not None and bb.get('_vis_aim_last_fid') == fid:
+        return False
+    last_ns = bb.get('_vis_aim_last_ns')
+    if _finite(last_ns) and 0.0 <= (ctx.now_ns - float(last_ns)) / 1e6 < 90.0:
+        return False
+    prob = va.get('prob')
+    yaw = va.get('yaw_deg')
+    if not (_finite(prob) and _finite(yaw)) or float(prob) < spec['min_prob']:
+        bb.set('_vis_aim_track', {'fid': fid, 'n': 0})
+        return False
+    tr = bb.get('_vis_aim_track')
+    if isinstance(tr, dict) and tr.get('fid') == fid:
+        n = int(tr.get('n', 1))
+    else:
+        n = (int(tr.get('n', 0)) + 1) if isinstance(tr, dict) else 1
+        bb.set('_vis_aim_track', {'fid': fid, 'n': n})
+    if n < spec['streak']:
+        return False
+    return cfg['align_deg'] * 0.8 <= abs(float(yaw)) <= spec['max_yaw_deg']
+
+
+def track_visual_aim(ctx) -> Status:
+    """Instant aim-only tracking step toward Tier-3 visual enemy prediction (zero firing).
+
+    Deduplicated per ``frame_id`` with a 90 ms settle guard, clamped to ``max_pitch_deg``,
+    and recorded via ``_note_pitch`` so rejected vertical moves are refunded accurately.
+    """
+    spec = _visual_aim_spec(ctx)
+    cfg = _config(ctx)
+    if spec is None or cfg is None or not visual_aim_ready(ctx):
+        return FAILURE
+    bb = ctx.bb
+    va = (ctx.snap.get('visual_aim') if isinstance(ctx.snap, dict) else None) or bb.get('visual_aim')
+    if not isinstance(va, dict):
+        return FAILURE
+    yaw = float(va.get('yaw_deg', 0.0))
+    pitch = float(va.get('pitch_deg', 0.0)) if _finite(va.get('pitch_deg')) else 0.0
+    card = ctx.services['card']
+    dx = look_units(card, yaw * spec['gain'])
+    st = dict(_state(ctx))
+    per_unit = look_units(card, 1.0) * cfg['pitch_scale']
+    cur_units = int(st.get('combat_pitch_units') or 0) if cfg['keep_pitch_in_combat'] else int(st.get('pitch_pending_units') or 0)
+    max_units = int(round(abs(per_unit) * cfg['max_pitch_deg'])) if abs(per_unit) > 1e-6 else 0
+    dp_deg = max(-4.0, min(4.0, pitch * 0.35))
+    raw_dy = 0 if _input_rest(ctx) else int(round(look_units(card, dp_deg) * cfg['pitch_scale']))
+    if max_units > 0:
+        clamped_total = max(-max_units, min(max_units, cur_units + raw_dy))
+        dy = clamped_total - cur_units
+    else:
+        dy = 0
+    dy = max(-MAX_MOVE, min(MAX_MOVE, dy))
+    if dx == 0 and dy == 0:
+        return FAILURE
+    if not _send_look(ctx, dx, dy):
+        return FAILURE
+    bb.set('_vis_aim_last_fid', va.get('frame_id'))
+    bb.set('_vis_aim_last_ns', ctx.now_ns)
+    if dy != 0:
+        _note_pitch(ctx, dy)
+        if cfg['keep_pitch_in_combat']:
+            st['combat_pitch_units'] = cur_units + dy
+        else:
+            st['pitch_pending_units'] = cur_units + dy
+        bb.set('combat_engage', st)
+    ctx.emit('bt', 'visual_aim_track', {
+        'prob': round(float(va.get('prob', 0.0)), 3),
+        'yaw': round(yaw, 1),
+        'pitch': round(pitch, 1),
+        'dx': dx,
+        'dy': dy,
+    })
+    return SUCCESS
 
 
 def register_combat_leaves(registry: Registry) -> None:
@@ -1149,6 +2286,11 @@ def register_combat_leaves(registry: Registry) -> None:
     registry.register_action('turn_to_cover', turn_to_cover, instant=True)
     registry.register_condition('reticle_red_ready', reticle_red_ready)
     registry.register_action('fire_reticle_red', fire_reticle_red, instant=True)
+    registry.register_condition('visual_aim_ready', visual_aim_ready)
+    registry.register_action('track_visual_aim', track_visual_aim, instant=True)
+    from agent.runtime.mission_ads import ads_enabled, ads_guard
+    registry.register_condition('ads_enabled', ads_enabled)
+    registry.register_action('ads_guard', ads_guard, instant=True)
     register_firehold_leaves(registry)
     from agent.runtime.mission_retreat import register_retreat_leaves     # mission_retreat이 이 모듈을 가져오므로 늦게 가져온다
     register_retreat_leaves(registry)

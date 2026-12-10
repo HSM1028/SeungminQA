@@ -393,7 +393,7 @@ class RetreatAgentLoopTest(unittest.TestCase):
     def test_without_combat_the_route_runs_as_before(self):
         agent, per_tick = self.run_agent(False, 60)
         sent = [i for tick in per_tick for i in tick]
-        self.assertEqual([(i.key, i.tag) for i in sent if i.kind == 'tap'], [])   # 12-06 stealth deaths 2: 진 전투 없이는 은신이 꺼져 있다(웅크리기 탭 없음)
+        self.assertEqual([(i.key, i.tag) for i in sent if i.kind == 'tap'], [('c', 'crouch')])   # 12-05 stealth deaths 0: 첫 목숨 웅크리기만
         self.assertTrue(any(i.kind == 'hold' and i.key == 'w' and i.tag != 'retreat' for i in sent))
 
 
@@ -876,7 +876,7 @@ class ChevronAgentLoopTest(unittest.TestCase):
 
 class StealthAgentLoopTest(unittest.TestCase):
     """Agent.tick 전체로 돈다(전투 없음, 경로가 정면). 12-05 Head(H): 은신 중이면 목숨마다 C를 한 번 탭하고 달리기 없이 걷는다.
-    카드는 deaths 2(12-06, 0이면 첫 틱부터 실행 내내 은신)다. 은신 쪽 시험은 deaths를 0으로 돌려 첫 틱부터 켠다."""
+    카드는 deaths 0(첫 목숨부터)이다. 은신 없는 기준은 deaths를 2로 돌려 본다."""
 
     def run_agent(self, stealthy, ticks=60):
         def fake(image):
@@ -884,8 +884,8 @@ class StealthAgentLoopTest(unittest.TestCase):
                     'marker_seen': True, 'marker_bearing': 0.0, 'marker_edge': 'none', 'marker_x': 0.5, 'marker_y': 0.4}
         self.events = []
         agent = build_agent('cyberpunk2077', extra_signals=[fake], emit=lambda src, kind, data: self.events.append((src, kind, data)))
-        if stealthy:                                    # 카드는 deaths 2(12-06): 시험은 첫 틱부터 켜서 잎·입력 막기를 본다(켜는 규칙은 test_mission_stealth)
-            agent.stealth._need = 0
+        if not stealthy:                                # deaths 2였을 때: 진 전투 없이는 꺼져 있다(StealthMode 규칙은 test_mission_stealth)
+            agent.stealth._need = 2
         game, clock = agent.source, agent.clock
         sent = []
         for _ in range(ticks):
@@ -911,7 +911,7 @@ class StealthAgentLoopTest(unittest.TestCase):
         agent, sent = self.run_agent(True)
         self.assertEqual([(i.key, i.ms, i.tag) for i in sent if i.kind == 'tap'], [('c', 150, 'crouch')])
         self.assertEqual([(d['life'], d['reason']) for s, k, d in self.events if k == 'crouch_tap'], [(1, 'first')])
-        self.assertEqual([d['deaths'] for s, k, d in self.events if k == 'stealth_on'], [0])   # 시험이 deaths를 0으로 돌려 첫 틱에 켠다
+        self.assertEqual([d['deaths'] for s, k, d in self.events if k == 'stealth_on'], [0])   # 카드 deaths 0: 첫 틱에 켠다
         self.assertFalse(any(i.kind in ('hold', 'tap') and i.key == 'shift' for i in sent))
         self.assertTrue(any(i.kind == 'hold' and i.key == 'w' and i.tag == 'forward' for i in sent))   # 경로 따라가기는 그대로
         stats = agent.report()['stealth']

@@ -1,0 +1,255 @@
+{
+  "game": "l4d2",
+  "title": "Left 4 Dead 2 (Single-Player Offline)",
+  "verified": false,
+  "notes": [
+    "초안(실측 전, verified: false). 라이브 S0 확인과 프레임 수집 전이므로 좌표·탐지 임계값·시점 보정은 추정이다.",
+    "안전 범위: 싱글플레이 오프라인 전용. 반드시 `-insecure` 실행 인자를 붙여 VAC 서버 접속을 차단하고, 온라인 로비(online_lobby)와 종료 확인(quit_confirm)은 금지 상태(forbidden_states)로 잠근다.",
+    "금지 상태(online_lobby, quit_confirm)에서 나가는 전이는 두지 않는다. 진입 시 세션이 즉시 멈추며 사람이 확인한다.",
+    "detect에는 현재 RuleClassifier가 지원하는 키(dark_gt, default)만 사용한다. 메뉴·사망·금지 상태 템플릿은 S0 수집 뒤 추가한다.",
+    "코어 변경 없이 선언적 control.servo(fight + ally_exclusion)와 navigation.topo(미니맵 없는 3D 프론티어 + 아군 추종) 절을 포함한다."
+  ],
+  "build": {
+    "executable": "C:/Program Files (x86)/Steam/steamapps/common/Left 4 Dead 2/left4dead2.exe",
+    "process": "left4dead2.exe",
+    "window_title": "Left 4 Dead 2",
+    "window_title_match": "prefix",
+    "launch": null,
+    "launch_args": [
+      "-insecure",
+      "-novid",
+      "-windowed",
+      "-w",
+      "1280",
+      "-h",
+      "720"
+    ],
+    "build_id": null,
+    "note": "Steam 오프라인 싱글플레이 실행. `-insecure`를 필수로 포함해 VAC 보호 서버 연결을 비활성화한다. 창 1280x720 기준(추정)."
+  },
+  "capabilities": {
+    "pausable": true,
+    "jump": true,
+    "auto_respawn": false
+  },
+  "input": {
+    "modes": [
+      "os"
+    ],
+    "default": "os"
+  },
+  "controls": {
+    "forward": {
+      "key": "w"
+    },
+    "back": {
+      "key": "s"
+    },
+    "left": {
+      "key": "a"
+    },
+    "right": {
+      "key": "d"
+    },
+    "jump": {
+      "key": "space"
+    },
+    "crouch": {
+      "key": "ctrl"
+    },
+    "interact": {
+      "key": "e"
+    },
+    "reload": {
+      "key": "r"
+    },
+    "fire": {
+      "key": "mouse_left"
+    },
+    "shove": {
+      "key": "mouse_right"
+    },
+    "menu_back": {
+      "key": "escape"
+    },
+    "pause": {
+      "key": "escape"
+    },
+    "look": {
+      "units_per_degree": null,
+      "note": "마우스 시점(Source 엔진 raw input). S0 보정 전 코어 기본값 사용"
+    }
+  },
+  "states": {
+    "main_menu": {
+      "class": "menu",
+      "detect": []
+    },
+    "loading": {
+      "class": "loading",
+      "detect": [
+        {
+          "dark_gt": 0.96
+        }
+      ]
+    },
+    "gameplay": {
+      "class": "gameplay",
+      "detect": [
+        {
+          "default": true
+        }
+      ]
+    },
+    "pause_menu": {
+      "class": "menu",
+      "detect": []
+    },
+    "dead": {
+      "class": "dead",
+      "detect": []
+    },
+    "online_lobby": {
+      "class": "forbidden",
+      "detect": []
+    },
+    "quit_confirm": {
+      "class": "forbidden",
+      "detect": []
+    }
+  },
+  "transitions": [
+    {
+      "from": "loading",
+      "to": "gameplay",
+      "action": "wait_map_load",
+      "macro": [],
+      "expect_ms": 60000
+    },
+    {
+      "from": "gameplay",
+      "to": "pause_menu",
+      "action": "pause",
+      "macro": [
+        {
+          "tap": "escape",
+          "ms": 80
+        }
+      ],
+      "expect_ms": 2500
+    },
+    {
+      "from": "pause_menu",
+      "to": "gameplay",
+      "action": "resume",
+      "macro": [
+        {
+          "tap": "escape",
+          "ms": 80
+        }
+      ],
+      "expect_ms": 2500
+    },
+    {
+      "from": "dead",
+      "to": "gameplay",
+      "action": "wait_chapter_restart",
+      "macro": [],
+      "expect_ms": 45000
+    }
+  ],
+  "objective_types": {
+    "reach_saferoom": {
+      "description": "navigate campaign corridor with survivor bots to the chapter safe room",
+      "progress": [
+        "motion"
+      ]
+    }
+  },
+  "default_actions": {
+    "gameplay": "explore_roam",
+    "menu": "recover_menu",
+    "loading": "recover_loading",
+    "dead": "recover_dead",
+    "forbidden": "recover_forbidden",
+    "unknown": "recover_unknown"
+  },
+  "rules": {
+    "budgets_ms": {
+      "loading": 60000,
+      "cutscene": 60000,
+      "menu": 15000,
+      "dialog": 30000,
+      "dead": 60000,
+      "stuck": 60000,
+      "unknown": 30000
+    },
+    "forbidden_states": [
+      "online_lobby",
+      "quit_confirm"
+    ],
+    "not_bugs": [
+      "생존자 행동 불능(incapacitated)과 구조 대기(rescue closet) 및 챕터 재시작: 게임 규칙이다",
+      "특수 감염자(Hunter/Smoker/Charger/Jockey) 포박으로 인한 이동 불능과 아군 봇 구조: 게임 규칙이다",
+      "세이프룸 문 닫기 뒤 챕터 전환 로딩 화면: 의도된 진행 연출이다"
+    ],
+    "probe": {
+      "allowed": [
+        "wall_rub",
+        "corner_wedge",
+        "jump_spam",
+        "interact_spam"
+      ],
+      "session_ratio": 0.2,
+      "max_ms": 15000,
+      "cooldown_ms": 120000
+    }
+  },
+  "control": {
+    "servo": {
+      "enabled": false,
+      "policy": "fight",
+      "fire_key": "mouse_left",
+      "hz": 30.0,
+      "kp_yaw": 0.65,
+      "deadzone_deg": 1.5,
+      "max_step_deg": 25.0,
+      "ally_margin": 0.06,
+      "strafe_enabled": true
+    },
+    "ally_exclusion": {
+      "enabled": true,
+      "ally_margin": 0.06,
+      "outline_colors": [
+        "blue",
+        "cyan",
+        "yellow"
+      ],
+      "note": "생존자 아군 외곽선 및 이름표 영역은 오사(friendly fire) 방지를 위해 조준·발사 대상에서 제외한다"
+    }
+  },
+  "navigation": {
+    "topo": {
+      "mode": "frontier_3d",
+      "minimap": false,
+      "merge_cosine": 0.9,
+      "sector_deg": 45.0,
+      "loop_window": 20,
+      "vertical_bias_weight": 0.35,
+      "min_open_depth": 0.35,
+      "hfov_deg": 90.0,
+      "ally_follow": {
+        "enabled": true,
+        "prefer_bot_lead": true,
+        "max_separation_s": 8.0,
+        "rejoin_bias": 0.7
+      },
+      "frontier": {
+        "depth_strips": 16,
+        "revisit_penalty": 0.5,
+        "door_seek": true
+      },
+      "note": "미니맵이 없는 3D 선형 캠페인 맵에서 깊이 기반 프론티어 탐색과 아군 봇 추종을 결합한다"
+    }
+  }
+}

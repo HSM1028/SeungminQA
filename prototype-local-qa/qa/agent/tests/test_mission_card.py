@@ -147,7 +147,6 @@ class MissionCardTest(unittest.TestCase):
             ('stable_reads float', {'stable_reads': 1.5}, 'quest.stable_reads'),
             ('min_change zero', {'min_change': 0}, 'quest.min_change'),
             ('min_change over 1', {'min_change': 1.5}, 'quest.min_change'),
-            ('blocked_ms zero', {'blocked_ms': 0}, 'quest.blocked_ms'),
             ('min_chars zero', {'min_chars': 0}, 'quest.min_chars'),
         ]
         for label, change, text in cases:
@@ -710,12 +709,12 @@ class MarkerDistCardTest(unittest.TestCase):
                     sec[key] = bad
                 self.assertProblem(card(None, stance=sec), f'perception.stance.{key}')
 
-    def test_cyberpunk_card_crouches_after_two_lost_fights_and_reads_the_stance_icon(self):
+    def test_cyberpunk_card_crouches_from_the_first_life_and_reads_the_stance_icon(self):
         c = GameCard.load(GAMES / 'cyberpunk2077' / 'gamecard.json')
         st = dict(c.mission()['stealth'])
         st.pop('note')
-        self.assertEqual(st, {'key': 'c', 'deaths': 2, 'tap_ms': 150, 'settle_ms': 1000, 'block': ['sprint'],
-                              'restore_ms': 3000, 'cooldown_ms': 10000, 'max_taps': 5})   # 12-06: 연속 2번 진 뒤 다음 목숨부터(0이면 첫 틱부터 실행 내내 은신)
+        self.assertEqual(st, {'key': 'c', 'deaths': 0, 'tap_ms': 150, 'settle_ms': 1000, 'block': ['sprint'],
+                              'restore_ms': 3000, 'cooldown_ms': 10000, 'max_taps': 5})   # 12-05 Head: 첫 목숨부터, 웅크림 유지
         self.assertEqual(c.control('crouch')['key'], 'c')                       # HUD 'Crouch [C]'와 같은 키
         stance = dict(c.stance())
         stance.pop('note')

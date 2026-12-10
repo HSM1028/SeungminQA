@@ -70,6 +70,7 @@ bb['breakthrough'](다른 잎과 합의한 모양, 루트 stuck 가지도 읽는
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping, Optional
 
 from agent.contracts import Emit, Intent, Status
@@ -215,7 +216,24 @@ def _values(section: Any) -> dict:
 def _config_values(ctx) -> Optional[dict]:
     spec = _spec(ctx)
     section = spec.get('breakaway') if spec is not None else None
-    return _values(section) if isinstance(section, dict) else None
+    if not isinstance(section, dict):
+        return None
+    out = _values(section)
+    card = ctx.services.get('card') if isinstance(getattr(ctx, 'services', None), Mapping) else None
+    mission_fn = getattr(card, 'mission', None)
+    mission = mission_fn() if callable(mission_fn) else None
+    combat = mission.get('combat') if isinstance(mission, dict) else None
+    svcs = getattr(ctx, 'services', None)
+    use_rfx = isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
+    rfx = combat.get('reflex') if (use_rfx and isinstance(combat, dict) and isinstance(combat.get('reflex'), dict)) else None
+    if rfx is not None:
+        if _finite(rfx.get('breakaway_run_ms')) and float(rfx['breakaway_run_ms']) > 0:
+            out['run_ms'] = float(rfx['breakaway_run_ms'])
+        if _is_int(rfx.get('breakaway_hp_hits')) and rfx['breakaway_hp_hits'] >= 1:
+            out['hp_hits'] = int(rfx['breakaway_hp_hits'])
+        if _is_int(rfx.get('breakaway_stall_max')) and rfx['breakaway_stall_max'] >= 1:
+            out['stall_max'] = int(rfx['breakaway_stall_max'])
+    return out
 
 
 def _state(ctx, episode: int) -> dict:
@@ -230,6 +248,35 @@ def _state(ctx, episode: int) -> dict:
         state.update(stored)
     elif end is not None and (ctx.now_ns - end) / 1e6 < _config_values(ctx)['gap_ms']:
         state.update({k: stored[k] for k in ('close_count', 'close_strafes', 'close_side') if k in stored})
+    # v5.19/v5.20 (subgoal mode): reset close-approach budget when confirmed objective advances mid-combat
+    # P1-2 fix: do NOT overwrite _breakaway_obj_key while running=True or the transition is lost before reset!
+    svcs = getattr(ctx, 'services', None)
+    if isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None:
+        obj_key, obj_txt = _objective(ctx)
+        if isinstance(obj_txt, str) and obj_txt.strip() and obj_key:
+            prev_obj = ctx.bb.get('_breakaway_obj_key')
+            if prev_obj is None:
+                ctx.bb.set('_breakaway_obj_key', obj_key)
+            elif prev_obj != obj_key and not state.get('running'):
+                state['close_count'] = 0
+                state['close_strafes'] = 0
+                state['close_side'] = None
+                ctx.bb.set('_breakaway_obj_key', obj_key)
+        # v5.27: Latch clear-enemy objective across 2-line quest HUD swaps within the same combat episode
+        # (and across <=2.5s combat signal flickers), clearing only when a confirmed post-clear action verb arrives.
+        prev_clear = ctx.bb.get('_clear_enemy_ep')
+        if prev_clear is not None and prev_clear != episode:
+            prev_end_ns = ctx.bb.get('_combat_end_ns')
+            prev_end_ep = ctx.bb.get('_combat_end_ep')
+            same_prev_ep = (prev_end_ep == prev_clear)
+            if same_prev_ep and _finite(prev_end_ns) and 0.0 <= (episode - float(prev_end_ns)) / 1e6 <= 2500.0:
+                ctx.bb.set('_clear_enemy_ep', episode)
+            else:
+                ctx.bb.set('_clear_enemy_ep', None)
+        if _is_clear_enemy_objective(obj_txt):
+            ctx.bb.set('_clear_enemy_ep', episode)
+        elif _is_post_clear_objective(obj_txt) and ctx.bb.get('_clear_enemy_ep') == episode:
+            ctx.bb.set('_clear_enemy_ep', None)
     return state
 
 
@@ -256,23 +303,102 @@ def _track(ctx, state: dict, cfg: dict) -> None:
     state['chevron_ns'], state['chevron_last_ns'] = start, last
 
 
+_CLEAR_OBJ_RE = re.compile(
+    r'\b(?:deal with|defeat|neutralize|eliminate|kill|clear the|take out|take down|subdue|destroy)\b'
+)
+_CLEAR_NEG_RE = re.compile(
+    r"\b(?:don'?t|do not|avoid|without)\s+(?:kill|killing|defeat|neutralize|eliminate|destroy|alert)\b"
+)
+_POST_CLEAR_OBJ_RE = re.compile(
+    r'\b(?:connect|jack in|plug in|talk|speak|meet|leave|exit|escape|follow|ride|drive|get in|'
+    r'open|enter|hack|breach|scan|loot|pick up|collect|grab|return|call|wait|sit|use|activate|'
+    r'install|upload|download)\b'
+)
+
+
+def _is_clear_enemy_objective(text: Any) -> bool:
+    if not isinstance(text, str) or not text.strip():
+        return False
+    low = ' '.join(text.lower().split())
+    return bool(_CLEAR_OBJ_RE.search(low)) and not bool(_CLEAR_NEG_RE.search(low))
+
+
+def _is_post_clear_objective(text: Any) -> bool:
+    if not isinstance(text, str) or not text.strip() or _is_clear_enemy_objective(text):
+        return False
+    low = ' '.join(text.lower().split())
+    return bool(_POST_CLEAR_OBJ_RE.search(low))
+
+
 def _why(ctx, state: dict, cfg: dict) -> Optional[str]:
     """지금 새로 돌파할 까닭 'close'|'hp'|'death'|'chevron'. 까닭이 없거나 그 까닭의 상한·간격에 걸리면 None. close는 close_max·
     close_gap_ms, 나머지는 max_per_combat·gap_ms를 따른다(간격은 어느 돌파든 마지막 끝부터)."""
+    svcs = getattr(ctx, 'services', None)
+    use_sg = isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
+    # v5.20/v5.21/v5.27 (subgoal mode): never run non-shooting breakaway sprints on combat-clear objectives;
+    # suppress 'close' breakaway when a clear-enemy line was already latched in this combat episode (2-line HUD swap).
+    obj_txt_w = _objective(ctx)[1]
+    if use_sg and _is_clear_enemy_objective(obj_txt_w):
+        ctx.bb.set('_clear_enemy_ep', state['episode'])
+        return None
+    clear_latched = use_sg and ctx.bb.get('_clear_enemy_ep') == state['episode']
     end = state['end_ns']
     since_ms = float('inf') if end is None else (ctx.now_ns - end) / 1e6
-    bearing = _route_bearing(_signals(ctx))
-    if (_within_close(_near_dist(ctx, cfg), cfg) and bearing is not None and abs(bearing) <= cfg['close_deg']
+    sigs = _signals(ctx)
+    fire_ns = ctx.bb.get('combat_fire_ns')
+    aim_ns = ctx.bb.get('aim_good_ns')
+    actively_hitting = (
+        sigs.get('reticle_state') == 'red'
+        and _finite(fire_ns)
+        and 0 <= (ctx.now_ns - float(fire_ns)) / 1e6 <= 1000.0
+    )
+    if use_sg and actively_hitting:
+        return None  # v5.34: never interrupt an active red-reticle burst via close or death/hp fall-through
+    bearing = _route_bearing(sigs)
+    if (not clear_latched
+            and _within_close(_near_dist(ctx, cfg), cfg) and bearing is not None
+            and abs(bearing) <= cfg['close_deg']
             and state['close_count'] < cfg['close_max'] and since_ms >= cfg['close_gap_ms']):
         return 'close'
     if state['count'] >= cfg['max_per_combat'] or since_ms < cfg['gap_ms']:
         return None
+    # P1-11 fix: Unknown HP (OCR failure) is treated conservatively (False), and thresholds use max_hp ratio
+    hp_frac_raw = sigs.get('hp_frac')
+    hp_val = sigs.get('hp')
+    hp_ratio: Optional[float] = None
+    if _finite(hp_frac_raw) and 0.0 <= float(hp_frac_raw) <= 1.2:
+        hp_ratio = float(hp_frac_raw)
+    elif _finite(hp_val):
+        card_hp = svcs.get('card') if isinstance(svcs, Mapping) else None
+        hp_fn = getattr(card_hp, 'hp_number', None)
+        hp_spec = hp_fn() if callable(hp_fn) else None
+        max_hp = float(hp_spec['max_hp']) if (isinstance(hp_spec, Mapping) and _finite(hp_spec.get('max_hp')) and float(hp_spec['max_hp']) > 0) else 200.0
+        hp_ratio = float(hp_val) / max_hp
+    hp_healthy = hp_ratio is not None and hp_ratio >= 0.425
+    recent_fight = any(_finite(ts) and 0 <= (ctx.now_ns - float(ts)) / 1e6 <= 2000.0 for ts in (fire_ns, aim_ns))
     if len(state['hits']) >= cfg['hp_hits']:
-        return 'hp'
+        # Never turn back on an enemy while actively landing shots on a live red reticle (v5.9)
+        if not actively_hitting and not (use_sg and recent_fight and hp_healthy):
+            return 'hp'
     flag = ctx.bb.get('breakaway')
     deaths = flag.get('objective_deaths') if isinstance(flag, dict) else None
     if _is_int(deaths) and deaths >= cfg['min_deaths']:
-        return 'death'
+        # v5.13/v5.15/v5.20/v5.22/v5.36: Don't sprint backwards/wide-flank (>=95 deg) or suicide-rush at t<10s while confirmed healthy;
+        # wait up to 1.2s at combat start with 0 hits for auto-hidden full-HP HUD bar to fade in before treating hp=None as critical.
+        backwards_turn = bearing is not None and abs(bearing) >= 95.0
+        hp_ok_death = hp_ratio is not None and hp_ratio >= 0.475
+        elapsed_ep_ms = (ctx.now_ns - state['episode']) / 1e6
+        early_combat = 0.0 <= elapsed_ep_ms < 10_000.0
+        prev_end_ns = ctx.bb.get('_combat_end_ns')
+        combat_flicker = (_finite(prev_end_ns)
+                          and 0.0 <= (state['episode'] - float(prev_end_ns)) / 1e6 <= 2500.0)
+        hud_fadein = (hp_ratio is None and not state['hits']
+                      and not _finite(sigs.get('hit_direction_deg'))
+                      and not combat_flicker
+                      and 0.0 <= elapsed_ep_ms < 1200.0)
+        if not (use_sg and ((recent_fight and hp_healthy) or (backwards_turn and hp_ok_death)
+                            or (early_combat and hp_ok_death) or hud_fadein)):
+            return 'death'
     start = state['chevron_ns']
     if start is not None and (ctx.now_ns - start) / 1e6 >= cfg['chevron_ms']:
         return 'chevron'
@@ -383,6 +509,12 @@ class CombatBreakaway:
         self._jump_next = True                            # 다음 막힘은 점프(점프 키가 있을 때)
         self._free_ref: Optional[int] = None              # 재무장 뒤 안 막힘(False)이 끊김 없이 이어지기 시작한 시각
         self._last_side: Optional[str] = None
+        self._why: Optional[str] = why
+        hp0 = _signals(ctx).get('hp')
+        self._start_hp: Optional[float] = float(hp0) if _finite(hp0) else None
+        h0 = ctx.bb.get('hit_ns')
+        self._last_hit_ns: Optional[float] = float(h0) if _finite(h0) else None
+        self._hits_during = 0
         self._active = True
         ctx.bb.set('breakthrough', {'active': True, 'until_ns': int(ctx.now_ns) + int((cfg['run_ms'] + 1000) * 1e6)})
         ctx.emit('bt', 'breakaway_start', {'n': state['n'], 'why': why, 'bearing': _route_bearing(_signals(ctx)),
@@ -406,6 +538,29 @@ class CombatBreakaway:
         left_ms = self._cfg['run_ms'] - (ctx.now_ns - self._t0) / 1e6
         if left_ms <= 0:
             return self._finish(ctx, 'done', SUCCESS)
+        # v5.9: Track fresh hits taken during breakaway; abort early if wedged while taking fire
+        # so hit_turn / dodge / engage can fight back instead of staring into a wall getting shot!
+        cur_hit = ctx.bb.get('hit_ns')
+        if _finite(cur_hit) and (self._last_hit_ns is None or float(cur_hit) > self._last_hit_ns):
+            self._last_hit_ns = float(cur_hit)
+            if float(cur_hit) > self._t0:
+                self._hits_during += 1
+        elapsed_ms = (ctx.now_ns - self._t0) / 1e6
+        if self._why != 'close' and elapsed_ms >= 1500.0 and self._hits_during >= 1:
+            sv = ctx.snap.get('stuck_v5')
+            if isinstance(sv, Mapping):
+                st_t = sv.get('t_ns')
+                ps = sv.get('p_stuck')
+                pf = sv.get('p_false_freeze', 0.0)
+                st_ms = sv.get('streak_ms', 0.0)
+                if (_finite(st_t) and _finite(ps) and _finite(pf) and _finite(st_ms)
+                        and 0.0 <= (ctx.now_ns - float(st_t)) / 1e6 <= 1000.0
+                        and float(ps) >= 0.70 and float(st_ms) >= 1500.0 and float(pf) < 0.50):
+                    return self._finish(ctx, 'stalled', FAILURE)
+            cur_hp = _signals(ctx).get('hp')
+            hp_lost = (self._start_hp - float(cur_hp)) if (self._start_hp is not None and _finite(cur_hp)) else 0.0
+            if (self._strafes + self._jumps) >= 2 and (self._hits_during >= 2 or hp_lost >= 25.0):
+                return self._finish(ctx, 'stalled', FAILURE)
         reason = self._follow(ctx) or self._move(ctx, left_ms)
         if reason is not None:
             return self._finish(ctx, reason, FAILURE)
@@ -414,6 +569,65 @@ class CombatBreakaway:
     def halt(self, ctx) -> None:
         if self._active:
             self._finish(ctx, 'halted', FAILURE)
+
+    @staticmethod
+    def _steer_around_obstacle(ctx, bearing: float) -> float:
+        """v5.16 (subgoal mode): bend breakaway bearing into an open aisle/doorway within +-55 deg
+        whenever the forward center is blocked by a shelf, counter, or door jamb."""
+        svcs = getattr(ctx, 'services', None)
+        if not (isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None):
+            return bearing
+        if abs(bearing) > 55.0:
+            return bearing
+        now = ctx.now_ns
+        dc = depth_cues(ctx.snap, now)
+        aff = ctx.snap.get('affordance')
+        probs = getattr(aff, 'probs', None) if aff is not None else None
+        aff_t = getattr(aff, 't_ns', None) if aff is not None else None
+        use_aff = (probs is not None and getattr(probs, 'shape', None) == (16, 4)
+                   and _finite(aff_t) and 0.0 <= (now - float(aff_t)) / 1e6 <= 1000.0)
+        center_blocked = dc.get('front_blocked') is True
+        if use_aff and not center_blocked:
+            cw = [float(probs[c, 0]) for c in range(6, 10)]
+            ct = [float(probs[c, 2]) for c in range(6, 10)]
+            if (all(_finite(v) for v in cw) and sum(cw) / 4.0 < 0.45) or (all(_finite(v) for v in ct) and sum(ct) / 4.0 >= 0.55):
+                center_blocked = True
+        if not center_blocked:
+            return bearing
+        raw_fov = getattr(aff, 'hfov_deg', 80.0) if use_aff else 80.0
+        hfov = float(raw_fov) if (_finite(raw_fov) and 20.0 <= float(raw_fov) <= 140.0) else 80.0
+        best_score = -1e9
+        best_yaw: Optional[float] = None
+        if use_aff:
+            for c in range(16):
+                wv, tv, hv = float(probs[c, 0]), float(probs[c, 2]), float(probs[c, 3])
+                if not (_finite(wv) and _finite(tv) and _finite(hv)):
+                    continue
+                if wv < 0.55 or tv >= 0.45 or hv >= 0.65:
+                    continue
+                cyaw = ((c + 0.5) / 16.0 - 0.5) * hfov
+                delta = abs(((cyaw - bearing + 180.0) % 360.0) - 180.0)
+                if delta > 55.0:
+                    continue
+                sc = wv - 0.40 * tv - 0.30 * hv - 0.004 * delta
+                if sc > best_score:
+                    best_score, best_yaw = sc, cyaw
+        else:
+            view = ctx.snap.get('view')
+            strips = view.get('strips') if (isinstance(view, Mapping) and _finite(view.get('t_ns'))
+                                            and 0.0 <= (now - float(view['t_ns'])) / 1e6 <= 1000.0) else None
+            if isinstance(strips, (list, tuple)) and len(strips) == 16:
+                for c in range(16):
+                    if not _finite(strips[c]) or float(strips[c]) < 0.55:
+                        continue
+                    cyaw = ((c + 0.5) / 16.0 - 0.5) * hfov
+                    delta = abs(((cyaw - bearing + 180.0) % 360.0) - 180.0)
+                    if delta > 55.0:
+                        continue
+                    sc = float(strips[c]) - 0.004 * delta
+                    if sc > best_score:
+                        best_score, best_yaw = sc, cyaw
+        return best_yaw if best_yaw is not None else bearing
 
     def _follow(self, ctx) -> Optional[str]:
         """새 관측이면 경로 쪽으로 돌고 걷기를 정한다. 끝낼 까닭('route_lost'|'refused')이 있으면 돌려준다."""
@@ -426,12 +640,22 @@ class CombatBreakaway:
         if bearing is None:                                # 돌지 않고 마지막 걷기를 이어간다
             return 'route_lost' if (ctx.now_ns - self._seen_ns) / 1e6 > self._cfg['lost_ms'] else None
         self._seen_ns = ctx.now_ns
+        # P1-3 fix: advance RouteSteer on raw bearing+branches first so multi-branch tracking stays clean
+        # and 35..55 deg obstacle bends are NOT rejected by JUMP_DEG=35.0 or overwritten by _match_set().
         steer = self._steer.step(bearing, obs.t_ns, _branches(signals.get('route_branches')))
         if steer is None:                                  # 튀는 판독
             return None
-        if steer.turn_deg and not _send_look(ctx, look_units(ctx.services.get('card'), steer.turn_deg)):
+        aim_bearing = self._steer_around_obstacle(ctx, bearing)
+        if abs(aim_bearing - bearing) > 1e-3:
+            dz = float(getattr(self._steer, 'deadzone_deg', TURN_DEADZONE_DEG))
+            turn_deg = max(-35.0, min(35.0, aim_bearing * 0.7)) if abs(aim_bearing) > dz else 0.0
+            fwd = abs(aim_bearing) < 60.0
+        else:
+            turn_deg = steer.turn_deg
+            fwd = steer.forward
+        if turn_deg and not _send_look(ctx, look_units(ctx.services.get('card'), turn_deg)):
             return 'refused'
-        self._walking = steer.forward
+        self._walking = fwd
         return None
 
     def _move(self, ctx, left_ms: float) -> Optional[str]:

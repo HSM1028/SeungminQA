@@ -154,7 +154,22 @@ def _ammo(card: Any, shared: dict) -> Optional[Callable]:
     spec = _spec(card, 'ammo')
     if spec is None:
         return None
-    signals = _mod('ammo_hud').make_signals(spec, card.base_dir)
+    from agent.perception.fast import _HSV_TLS
+    raw_signals = _mod('ammo_hud').make_signals(spec, card.base_dir)
+    cache_key = ('ammo', id(raw_signals))
+
+    def signals(image: Any) -> dict:
+        # v5.31 L1 / v5.32 P2: deduplicate ammo_hud strictly inside hsv_frame_scope (no dangling frame ref!)
+        entry = getattr(_HSV_TLS, 'entry', None)
+        if entry is not None and entry[0] is image and len(entry) >= 3:
+            memo = entry[2]
+            if cache_key in memo:
+                return dict(memo[cache_key])
+            res = raw_signals(image)
+            memo[cache_key] = res
+            return dict(res)
+        return raw_signals(image)
+
     shared['ammo_present'] = lambda image: signals(image)['ammo_mag'] is not None   # 무기 판독이 쓴다
     return signals
 
@@ -164,12 +179,50 @@ def _weapon(card: Any, shared: dict) -> Optional[Callable]:
     return None if spec is None else _mod('weapon_hud').make_signals(spec, card.base_dir, shared.get('ammo_present'))
 
 
+def _combat_throttle(fn: Callable, stride: int) -> Callable:
+    """Inside FastPerception hsv_frame_scope during active combat, reuse output for (stride - 1) frames."""
+    from agent.perception.fast import _HSV_TLS, frame_combat_active
+    cache: list = [None, None, 0]
+
+    def signals(image: Any) -> dict:
+        if getattr(_HSV_TLS, 'entry', None) is None:
+            cache[1] = None
+            return dict(fn(image))
+        shape = getattr(image, 'shape', None)
+        if frame_combat_active() and cache[1] is not None and cache[0] == shape and cache[2] + 1 < stride:
+            cache[2] += 1
+            return dict(cache[1])
+        out = fn(image)
+        cache[0], cache[1], cache[2] = shape, out, 0
+        return dict(out)
+
+    return signals
+
+
+def _enemy_marker(card: Any, shared: dict) -> Optional[Callable]:
+    spec = _spec(card, 'enemy_marker')
+    return None if spec is None else _mod('enemy_marker').make_signals(spec, include_alt_chevron=True)
+
+
+def _minimap_route(card: Any, shared: dict) -> Optional[Callable]:
+    spec = _spec(card, 'minimap_route')
+    if spec is None:
+        return None
+    fn = _mod('minimap_route').make_signals(spec, include_reach=True, include_alerts_all=True)
+    return _combat_throttle(fn, 2)
+
+
+def _quest_marker(card: Any, shared: dict) -> Optional[Callable]:
+    spec = _spec(card, 'quest_marker')
+    return None if spec is None else _combat_throttle(_mod('quest_marker').make_signals(spec), 3)
+
+
 FAST: tuple = (
     # (평평한 자리, 만드는 함수). 이 순서로 만들고, 신호는 거꾸로 적용한다(뒤에 만든 것이 먼저 돈다).
-    ('minimap_route', _plain('minimap_route', 'minimap_route')),
-    ('quest_marker', _plain('quest_marker', 'quest_marker')),
+    ('minimap_route', _minimap_route),
+    ('quest_marker', _quest_marker),
     ('combat', _combat),
-    ('enemy_marker', _plain('enemy_marker', 'enemy_marker')),
+    ('enemy_marker', _enemy_marker),
     ('prompt_cue', _plain('prompt_cue', 'prompt_cue', with_dir=True)),
     ('talk_sub', _plain('talk_sub', 'combat_hud', name='talk_sub')),
     ('talk_cue', _plain('talk_cue', 'prompt_cue', with_dir=True, name='talk_cue')),
@@ -179,7 +232,10 @@ FAST: tuple = (
     ('stance', _plain('stance', 'stance')),
     ('hit_direction', _plain('hit_direction', 'hit_direction')),
     ('ammo', _ammo),
-    ('prompts', _plain('prompt_hud', 'prompt_hud', with_dir=True)),
+    ('prompts', lambda card, shared: (
+        None if _spec(card, 'prompt_hud') is None
+        else _combat_throttle(_mod('prompt_hud').make_signals(_spec(card, 'prompt_hud'), card.base_dir), 2)
+    )),
     ('skill', _plain('skill_hud', 'skill_hud')),
     ('weapon', _weapon),
 )
@@ -209,30 +265,3 @@ def _rtdetr_check(spec: dict) -> list[str]:
 
 
 register('rtdetr', ('enemy',), _rtdetr, _rtdetr_check)      # 사람 탐지기(main-perceive-d60). 조준 전용
-
-
-def _openings(spec: dict, card: Any) -> Callable:
-    return _mod('minimap_openings').build(spec, card)
-
-
-_OPENINGS_KEYS = ('wall_s_max', 'wall_v_lo', 'wall_v_hi', 'margin_px', 'arrow_clear_px', 'wall_min_extent_px',
-                  'dash_link_px', 'dash_min_pieces', 'gap_min_px', 'gap_max_px', 'align_deg', 'merge_px', 'max_openings',
-                  'icon_min_px', 'icon_fill', 'door_box_px', 'door_min_area', 'door_fill', 'icon_clear_px', 'max_pieces',
-                  'icon_hsv_lo', 'icon_hsv_hi', 'route_near_px')
-_OPENINGS_LENGTHS = {'margin_px': 4, 'door_box_px': 2, 'icon_hsv_lo': 3, 'icon_hsv_hi': 3}
-
-
-def _openings_check(spec: dict) -> list[str]:
-    """값이 있는지와 목록 길이·수 형식을 본다(프레임마다 터지지 않게). 표준 라이브러리만 쓴다(cv2를 올리지 않는다)."""
-    out = [f'{k}: 필요함' for k in _OPENINGS_KEYS if k not in spec]
-    for k, n in _OPENINGS_LENGTHS.items():
-        v = spec.get(k)
-        if k in spec and not (isinstance(v, (list, tuple)) and len(v) == n and all(isinstance(x, (int, float)) for x in v)):
-            out.append(f'{k}: 수 {n}개 목록이어야 함')
-    for k in _OPENINGS_KEYS:
-        if k in spec and k not in _OPENINGS_LENGTHS and (isinstance(spec[k], bool) or not isinstance(spec[k], (int, float))):
-            out.append(f'{k}: 수여야 함')
-    return out
-
-
-register('minimap_openings', ('route',), _openings, _openings_check)    # 미니맵 문 틈 방향. 신호만(행동 안 바꿈)

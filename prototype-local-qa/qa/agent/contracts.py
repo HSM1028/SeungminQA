@@ -77,17 +77,21 @@ EVENT_KINDS = frozenset({
     'route_bias_set', 'loop_heading_set', 'loop_heading_result', 'loop_heading_retry', 'loop_heading_seek', 'loop_heading_unseen',
     'loop_heading_exhausted', 'loop_heading_rearm', 'loop_heading_stall',
     # 위층 목표 맴돌이 벗어나기(UpperEscape)
-    'upper_escape_start', 'upper_escape_seg', 'upper_escape_end', 'upper_unstick', 'route_loop_start', 'floor_explore_start', 'floor_explore_switch',
+    'upper_escape_start', 'upper_escape_seg', 'upper_escape_end', 'upper_unstick', 'route_loop_start',
     # 사망 뒤 전략 전환(agent.runtime.mission_strategy)
     'strategy_choice', 'strategy_reset',
     # 위협 대응 제어기(agent.runtime.threat_leaves, 코어 agent.control.threat)
     'ctrl_start', 'ctrl_end', 'ctrl_fire', 'ctrl_track', 'ctrl_seek',
-    # 길 찾기 선택기(agent.runtime.navigator)
-    'nav_start', 'nav_end',
-    # 길 찾기 자가 학습: 수직 이동 시도(QA_VERTICAL=1)와 실행 사이 탐색 기억
-    'vault_try', 'vertical_result', 'explore_memory_save', 'explore_memory_load',
-    # 세이브 불러오기 사전 단계(agent.runtime.load_save)
-    'load_save_step', 'load_save_end',
+    # 고주파 범용 위협 서보(agent.control.servo, agent.runtime.servo_leaves)
+    'servo_start', 'servo_end',
+    # 범용 시각 위상 프론티어 탐색(agent.world.topo_nav, agent.runtime.topo_leaves)
+    'topo_node_new', 'topo_loop_enter', 'topo_loop_exit',
+    # 계층적 시각 서브목표 커밋(agent.world.subgoal_memory, agent.runtime.subgoal_leaves)
+    'subgoal_start', 'subgoal_end', 'subgoal_vlm_plan',
+    'affordance_hint', 'headroom_backstep', 'turn_search_backstep', 'mission_phase',
+    # v5 공용 시각 버스·보조 조준·ADS·상호작용·끼임 판정·레이더 선제 회전
+    'vision_bus_ready', 'visual_aim_track', 'ads_start', 'ads_end', 'prompt_locked_skip', 'stuck_v5_alert',
+    'radar_turn',
     # 컷신 건너뛰기 효과 없음: 분류 의심(gameplay 행동 트리에 제어를 넘긴다)
     'cutscene_skip_ineffective',
     # 타임라인 자체
@@ -124,7 +128,7 @@ EVENT_DATA = {
     'recovery_end': 'class, ok, ms',
     'objective_start': 'id, type, text',
     'objective_done': 'id, ok, ms',
-    'objective_blocked': 'id, reason, drought_ms',
+    'objective_blocked': 'id, reason',
     'progress': 'signal, value',                           # 진행 사건
     'route': 'visible, angle, dist_px',                     # 미니맵 경로 관측(1초에 한 번)
     'route_stuck': 'count, still_ms, angle',
@@ -164,20 +168,18 @@ EVENT_DATA = {
     'ctrl_fire': 'mode, why, streak, yaw, pitch',          # 제어기의 발사 의도. mode hold|tap, why는 발사 근거, streak은 조준선 빨강 연속 관측 수. yaw·pitch는 조준 오차, 없으면 null
     'ctrl_track': 'id, kind, src, hostile, world_yaw',     # 지금 표적의 변화. kind new|switch|drop|reacquire, src는 표적을 낸 신호, hostile은 게임 적대 신호를 받았는지, world_yaw는 감지 않은 누적 방위
     'ctrl_seek': 'to, deg',                                # 화면 밖 찾기 회전을 시작했다. to memory|hit|occluded, deg는 돌 각도
-    'nav_start': 'seq, choice, key, why, score, n, mean, since_fail_ms',  # Navigator가 길 찾기 선택지 약속을 시작했다. choice는 follow_route|go_to_marker|find_way_up|explore_unvisited|turn_back|wait, key는 상황 키, why untried(안 해 본 것을 사전값 평균 순으로)|score(평균 + 탐색 보너스)|forced(모두 금지 중이라 금지 무시), score는 untried면 None, n·mean은 고를 때 유효 시도 수·평균(n이 0이면 mean None), since_fail_ms는 이 키에서 이 선택지가 마지막으로 실패한 뒤 시간(없으면 None)
-    'nav_end': 'seq, choice, key, reason, ms, own_ms, preempt_ms, reward, goal_delta, floor_delta, stuck, recorded',  # 약속이 끝났다. reason은 timeout|done|stuck|inapplicable|leaf_failed|objective_done(기록 사유), combat|not_gameplay|halt(외부 사유), preempted:*(선점). ms는 전체 시간, own_ms는 선점 구간을 뺀 이 선택지 시간, preempt_ms는 선점 시간, reward·goal_delta·floor_delta·stuck은 결과 값(모르면 None), recorded는 저장소에 실제로 남겼는가
-    'vault_try': 'why, jumps, moved',                      # 막혀서 앞으로 점프를 시도했다(QA_VERTICAL=1일 때만). why는 시도 이유, jumps는 점프 수, moved는 시도 뒤 움직임
-    'vertical_result': 'action, moved, floor',             # 수직 이동 시도의 결과. action은 시도한 동작, moved는 움직였는지, floor는 층 판단
-    'explore_memory_save': 'cells, frontiers, path',       # 실행 사이 탐색 기억을 저장했다. cells·frontiers는 칸·경계 수, path는 파일 경로
-    'explore_memory_load': 'cells, frontiers, path',       # 이전 실행의 탐색 기억을 불러왔다(키는 save와 같다)
-    'load_save_step': 'phase, action, detail',             # 세이브 불러오기 사전 단계의 한 걸음. action begin이 입력 감시기의 허용 창을 연다
-    'load_save_end': 'result, reason, phase, matched, counts, elapsed_ms',  # 사전 단계가 끝났다. result loaded|verified|failed|stopped. 입력 감시기의 허용 창을 닫는다
+    'servo_start': 'policy, hz',                           # 고주파 위협 서보(src bt)가 단일 소유권으로 진입했다
+    'servo_end': 'policy, reason, ms, steps, fire_holds, suppressed',  # 고주파 위협 서보가 종료·해제됐다
+    'topo_node_new': 'node_id, nodes, yaw_deg',            # 시각 위상 그래프(src topo)에 새 장소 노드가 추가됐다
+    'topo_loop_enter': 'node_id, novelty, nodes, target_yaw',  # 시각 위상 그래프가 반복 맴돌이(낮은 신기함)를 감지했다
+    'topo_loop_exit': 'node_id, novelty, nodes',           # 시각 위상 그래프가 새 장소 진입으로 맴돌이에서 벗어났다
+    'subgoal_start': 'id, kind, yaw, commit_s, source, reason, climb_taps, crouch, overhead',  # v4 시각 서브목표 커밋 시작(src subgoal)
+    'subgoal_end': 'id, kind, result, ms, room_shifted, desc_shift',  # v4 시각 서브목표 커밋 종료(src subgoal)
+    'subgoal_vlm_plan': 'kind, target_x, yaw, commit_s, climb_taps, crouch, ms, reason',  # v4 VLM 시각 서브목표 응답 수신(src subgoal)
     'upper_escape_start': 'n, stalled_ms, m, close',  # UpperEscape(src mission)가 벗어나기를 켰다. m은 정체 동안의 최저 확정 거리(못 읽었으면 null), close는 고리 아이콘 근거가 있었는지
     'upper_escape_seg': 'n, seg, offset',  # 벗어나기의 새 방향 구간. offset은 그때 시점 기준 각도(오른쪽 +)
-    'upper_escape_end': 'n, reason',  # 벗어나기 끝(reason timeout|reset: 죽음·로딩|floor_changed: ^가 사라짐|objective_changed: 목표 id 바뀜)
+    'upper_escape_end': 'n, reason',  # 벗어나기 끝(reason timeout|reset: 죽음·로딩)
     'route_loop_start': 'ends, window_ms, m',  # 등 뒤 경로 고리(경로 끝이 짧은 시간에 되풀이)로 벗어나기를 켰다(QA_FLOOR_EXPLORE=1일 때만). m은 신선한 확정 거리(없으면 null)
-    'floor_explore_start': 'why, m',  # objective_floor 'up'이 오래 이어져(why floor_up) 층 탐색 벗어나기를 켰다(QA_FLOOR_EXPLORE=1일 때만). m은 확정 거리(없으면 null)
-    'floor_explore_switch': 'reason, from, to',  # 상한(240초)이지만 ^가 떠 있어 route로 돌아가지 않고 탐색 손을 바꿨다(reason cap_up, from·to는 +1 오른쪽·-1 왼쪽)
     'upper_unstick': 'seg',  # 벗어나기 구간의 빠져나오기 걸음을 끝냈다
     'loop_heading_set': 'id, deg, offset, marker_bearing, m, start_m',  # LoopHeading(src mission)이 heading 편향을 보냈다(ack 전). deg는 마커 방위+offset, m은 확정 거리, start_m은 고리의 첫 끝 거리
     'loop_heading_result': 'id, ok, reason, m',            # ok True면 reason closer(에피소드 최저보다 step_m 작아짐). False면 end|farther|timeout|unacked(max_resend번 보내도 route 잎이 받아들이지 않음)|interrupted(max_interrupts번 넘게 중단)
@@ -199,7 +201,7 @@ EVENT_DATA = {
     'breakaway_end': 'reason, ms, strafes, jumps',         # 돌파가 끝났다. reason done|combat_off|dead|objective|route_lost|stalled(막힘 대응 stall_max번 뒤 또 막힘)|refused|halted, strafes는 막혀서 한 옆걸음 수, jumps는 막혀서 한 점프 수
     'stealth_on': 'deaths, objective',                     # StealthMode(src mission): 같은 목표에서 진 전투가 deaths번 이어져 다음 목숨부터 bb.stealth를 켰다(deaths 0이면 첫 틱)
     'stealth_off': 'reason, lives',                        # 은신을 풀었다. reason objective(목표 바뀜, objective_done과 함께, deaths 0이면 없음). lives는 은신 중 목숨 수
-    'crouch_tap': 'life, ms, objective, reason, stance',   # tap_crouch(src bt)가 mission.stealth.key를 탭했다. reason first(목숨의 첫 탭)|restore(서기가 이어져 복구)|stand(은신이 꺼진 채 웅크림으로 시작해 서기, 이어진 gameplay에 한 번), stance는 그때 확정 자세. life는 은신 중 몇 번째 목숨, ms는 그 목숨 gameplay 시작부터
+    'crouch_tap': 'life, ms, objective, reason, stance',   # tap_crouch(src bt)가 mission.stealth.key를 탭했다. reason first(목숨의 첫 탭)|restore(서기가 이어져 복구), stance는 그때 확정 자세. life는 은신 중 몇 번째 목숨, ms는 그 목숨 gameplay 시작부터
     'fire_chevron': 'x, y, w, h, ring, yaw, pitch, reticle',       # engage_chevron(src bt)이 고립 갈매기표를 보고 쐈다. x·y 0..1, w·h px, ring 고리 빨강 비율, reticle 발사 틱의 조준선 색(없으면 'none')
     'fire_reticle_red': 'streak',                          # fire_reticle_red(src bt)가 조준선 빨강 연속 streak관측으로 쐈다(해골·갈매기표 없이도, 청록이면 쏘지 않는다). streak은 그때 빨강 연속 관측 수
     'fire_hold': 'ms, reason',                             # 발사 키 누르고 있기(mission.combat.fire_hold)를 놓았다(src bt). ms는 실제 누른 시간, reason combat_off|not_gameplay|dead|ammo_empty|in_vehicle|holstered|cyan|unknown|lost|max|engage_end|breakaway(경로 쪽 돌파 시작)
@@ -208,7 +210,7 @@ EVENT_DATA = {
     'reload': 'mag, reserve',                              # tap_reload(src bt)가 탄창 0·예비 > 0이고 게임 자동 재장전 대기가 지난 gameplay에서 mission.weapon.reload.key(r)를 탭했다. mag·reserve는 그때 확정 탄약
     'hit_turn': 'deg, units, behind, gain',                # turn_to_hit(src bt)가 피격 방향 호 쪽으로 가로로 돌았다(쏘지 않는다). deg는 호 각(정면 0, 시계 방향 +), units는 보낸 가로 마우스 단위 합, behind는 바로 뒤(최근 streak관측이 모두 |각| > behind_deg, 곧 behind_n >= streak) 큰 돌기였는지(bool), gain은 쓴 배율(behind면 behind_gain)
     'cover_turn': 'yaw',                                   # turn_to_cover(src bt)가 갈매기표 없는 마름모(엄폐물 뒤 적) 쪽으로 돌았다. 쏘지 않는다
-    'relocate_start': 'n, kind, key, bearing, src, side_l, side_r, front_blocked',  # combat_relocate(src bt)가 전투 중 진척 없이 stall_ms가 지나 자리를 옮기기 시작했다. kind strafe|advance, bearing은 마커 쪽으로 돈 각(안 돌았으면 0.0), src depth|alt(깊이가 방향·전진을 바꿨나), side_l·side_r·front_blocked는 그때 읽은 깊이 신호(없으면 None)
+    'relocate_start': 'n, kind, key, bearing, src, side_l, side_r, front_blocked',  # combat_relocate(src bt)가 전투 중 진척 없이 stall_ms가 지나 자리를 옮기기 시작했다. kind strafe|advance|back, bearing은 마커 쪽으로 돈 각(안 돌았으면 0.0), src depth|alt(깊이가 방향·전진을 바꿨나), side_l·side_r·front_blocked는 그때 읽은 깊이 신호(없으면 None)
     'relocate_end': 'reason, ms, flipped',                 # 자리 옮기기가 끝났다. reason done|combat_off|refused|halted, flipped는 옆걸음이 막혀 반대쪽으로 바꿨다
     'crouch_on': 'reason, hp',                             # combat_posture(src bt)가 전투 중 앞이 가까이 막힌 곳에서 mission.crouch.key(c)를 탭해 웅크렸다(U8a). reason reload|low_hp|hit
     'crouch_off': 'reason',                                # 웅크림을 풀었다. reason move(자리 옮기기·물러나기 직전)|combat_end(교전 끝 창 안)|route(전투 유지 상한 뒤 경로 걷기)|uncovered(엄폐 아님이 이어짐)는 c를 탭했고, dead(죽음, 키 없음)
@@ -251,6 +253,17 @@ EVENT_DATA = {
     'door_seen': 'node, bearing, width',               # 탐색(D1)이 문을 봤다. bearing은 정면 기준 도, width는 화면 폭 비율(0..1)
     'text_read': 'roi, text, ms',                          # OCR이 읽은 글자. 바뀔 때만 낸다
     'objective_dist': 'm, raw, t_ns',                      # 목표 마커 아래 거리 글자가 같은 값으로 두 번 읽혀 확정값이 바뀌었다(src perception). m은 미터, t_ns는 확정한 프레임 시각. 바뀔 때만 낸다
+    'affordance_hint': 'conf, walk, climb, trap, head',    # v5.1 16열 공간 어포던스 요약(1 Hz 이하)
+    'headroom_backstep': 'ceil',                           # v5.0 저천장 끼임 회피 후진 시작
+    'turn_search_backstep': 'center_open',                 # v5.27 벽 밀착 turn_search 1회 후진 시작
+    'mission_phase': 'objective_id, reason',               # v5.7 목표 전환에 따른 탐색 상태 초기화
+    'vision_bus_ready': 'adapter, heads, hz',              # v5.0 공용 DINOv2+LoRA 워커 준비 완료
+    'visual_aim_track': 'prob, yaw, pitch, dx, dy',        # v5.4 Tier-3 보조 시각 추적(aim-only)
+    'ads_start': 'yaw, dist_m, band',                      # v5.5 전투 ADS(mouse_right) 시작
+    'ads_end': 'reason, ms',                               # v5.5 전투 ADS(mouse_right) 해제
+    'prompt_locked_skip': 'text, reason',                  # v5.3 잠긴/차단된 상호작용 안내 블랙리스트
+    'stuck_v5_alert': 'p_stuck, p_false_freeze, streak_ms',# v5.6 2초 시계열 물리 끼임 경보
+    'radar_turn': 'deg, dist, units',                      # v5.10 전투 중 근접 미니맵 위협 아이콘 쪽 선제 회전(aim-only)
     'drop': 'subscriber, count',
 }
 
@@ -531,15 +544,6 @@ CARD_KEYS = {
         'special은 near나 near_m 이하이고 표적이 align_deg 안(조준선 청록 아님)일 때 q, gadget은 신호 gadget_ready이고 대역 mid이고 거리(m)를 알고 '
         'dist_m 안이고 표적 조건이 같을 때 mouse_middle. 대기 시간은 스킬마다 실행 전체이고 거절돼도 건다(combat_skill, 사건 gadget_throw·dodge·special_q). '
         '하위 절을 지우면 그 스킬만, skill을 지우면 모두 꺼진다. 키는 controls에 두지 않는다 (mission())',
-    'mission.nav':
-        '{"commit_ms"?: {"<선택지>": 100..600000}, "commit_min_ms"?: 0..600000, "preempt_max_ms"?: 0..60000, "tabu_ms"?: 0..600000, "ucb_c"?: 0..5, '
-        '"fail_reward"?: -1..0, "motion_ok"?: 0..1, "move_min_frac"?: 0..1, "move_min_samples"?: 1..100 정수, "cross"?: {"weight"?: 0..10, "cap"?: 0..10}, '
-        '"reward"?: {"goal"?: 0..5, "floor"?: 0..5, "new_place"?: 0..5, "stuck"?: 0..5}, '
-        '"priors"?: {"<선택지>": {"n": 0..5 가짜 시도 수, "mean": -1..1 평균}}, "key"?: {"top_y"?, "low_y"?, "dist_bins_m"?, "stale_ms"?, "fields"?}(상황 키, agent.world.situation_key.KeyParams), "note"?: 근거 글} '
-        '길 찾기 선택기(Navigator, agent.runtime.navigator). 선택지 이름은 follow_route·go_to_marker·find_way_up·explore_unvisited·turn_back·wait만이다. '
-        '적지 않은 값은 NavParams 기본값이고 값 검사는 NavParams.check가 한다(commit_ms·priors 안의 선택지가 아닌 이름, 범위 밖 값, 틀린 key는 검증 오류. 모르는 최상위 키는 걸러지지 않는다). 절이 있고 환경 변수 QA_NAV=1이면 켠다(둘 중 하나라도 없으면 꺼짐). '
-        '앞으로 가는 선택지가 있으니 controls에 forward가 있어야 한다. 몸통이 쓰는 지각(미니맵 경로·마커)이 없으면 그 선택지는 noop으로 떨어진다. '
-        '사건 nav_start·nav_end (mission())',
     'perception.skill':
         '{"rect": 비율 사각형, "cyan"?: [G 하한, B 하한, G-R 하한] 기본 [110, 110, 40], "ready_gt"?: 0 이상 1 미만 기본 0.06} 전투 장비 칸(사이버펑크 '
         '왼쪽 아래 마우스 휠 가젯)의 청록 화소 비율이 ready_gt보다 크면 신호 gadget_ready True, 아니면 None(없음과 대기 중을 못 가르므로 False는 '
@@ -658,7 +662,6 @@ class Observation:
                route_bearing(도, 왼쪽 음수. 경로가 안 보이면 0.0), route_remaining(0..1), prompt(str),
                route_arrow(bool, route_visible과 같은 조건. 미니맵에서 플레이어 화살표를 찾았다 = 미니맵 HUD가 보인다),
                route_branches(list[도], 카드에 branch_ring_px가 있을 때만. 첫 원소가 route_bearing, 안 보이면 []),
-               objective_floor('up'|'down'|'same'|'unknown', 카드에 minimap_route.floor가 있을 때만. 미니맵 목표 아이콘 위(아래)의 갈매기표로 읽은 목표 층. 최근 window개 읽기 다수결)·objective_floor_raw(같은 값의 한 프레임 읽기). 신호만 낸다(행동 연결 없음),
                route_thumb(str, 카드에 minimap_route.stall이 있을 때만. 미니맵 16x16 4비트 축소 그림, 16진 256자. 경로가 안 보여도 낸다),
                threat_icon_bearing_deg(도, 정면 0·오른쪽 +, 아이콘이 없으면 None)·threat_icon_dist(미니맵 ROI px, 없으면 None)  카드에
                perception.minimap_route.threat가 있을 때만. 미니맵의 위협 아이콘 중 가까운 것. follow_minimap_route가 앞쪽 front_deg 안 hold_px 안이면 멈춰 서서 아이콘을 향한다,

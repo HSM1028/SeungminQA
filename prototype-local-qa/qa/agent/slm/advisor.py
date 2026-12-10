@@ -97,6 +97,10 @@ class Advisor:
         if dropped is not None:
             self._reject(dropped, 'stopped')
         self._thread.join(timeout=1.0)
+        if not self._thread.is_alive():
+            close_fn = getattr(self._client, 'close', None)
+            if callable(close_fn):
+                close_fn()
 
     # ------------------------------------------------------------ 작업 스레드
 
@@ -119,7 +123,8 @@ class Advisor:
         self._emit('slm_request', {'id': job.ticket, 'kind': job.kind, 'belief_version': job.belief_version})
         t0 = self._clock()
         try:
-            data = self._client.ask(job.system, job.text, job.schema, image=job.image)
+            img_arg = job.image() if callable(job.image) else job.image
+            data = self._client.ask(job.system, job.text, job.schema, image=img_arg)
         except Exception as ex:
             ms = (self._clock() - t0) / 1e6
             self._fail(job, f'error: {type(ex).__name__}: {ex}'[:200], ms)

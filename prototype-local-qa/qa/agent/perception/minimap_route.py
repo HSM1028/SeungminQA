@@ -46,6 +46,15 @@ import numpy as np
 
 THUMB_N = 16              # route_thumb 축소 그림의 한 변(칸)
 INNER_BEHIND_DEG = 90.0   # 바깥 원의 유일한 갈래가 이보다 더 뒤(|각도|)를 향할 때만 안쪽 원 갈래를 더한다
+CORNER_MIN_STEP_PX = 4    # 급커브·헤어핀 코너 정점 최소 인덱스(ROI 픽셀)
+CORNER_MAX_DEV_PX = 3.0   # 시작점→조준점 현(chord)에서 허용할 최대 수직 편차(벽 가로지르기 방지)
+CORNER_CHORD_GAP_PX = 3   # 현이 경로 마스크 밖 빈 공간으로 이 반경(픽셀) 초과 이탈할 때 벽 가로지르기로 판정
+CORNER_MIN_BEND_COS = 0.25  # 마스크가 없을 때 폴백 꺾임 문턱(약 75도)
+ARROW_ANCHOR_BEND_COS = 0.50  # 짧은 실내 경로에서 화살표→시드→끝 꺾임 정지 문턱(약 60도)
+SHORT_ROUTE_LOOK_MIN_PX = 6   # 짧은 경로(reach < look_px * HAIRPIN_REACH_MULT) 최소 룩어헤드(ROI 픽셀)
+SHORT_ROUTE_LOOK_FRAC = 0.45  # 짧은 경로에서 끝점까지 한 번에 단축하지 않도록 path 길이의 이 비율만 앞을 본다
+HAIRPIN_REACH_MULT = 1.5  # 유클리드 도달 거리가 look_px * 이 배수 미만이고 경로가 접혀 있으면 BFS 측지 끝점 사용
+HAIRPIN_EXTRA_PX = 4.0
 
 @dataclass(frozen=True)
 class RouteParams:
@@ -76,6 +85,9 @@ class RouteParams:
     branch_ring_px: int = 0
     """화살표 중심에서 이 반지름(ROI 픽셀)의 원과 만나는 경로 갈래를 낸다(RouteObs.branches, 겨눌 점이 같은 갈래는 하나).
     0이면 내지 않는다."""
+    route_max_radius_px: float = 0.0
+    """경로 선 두께보다 굵은 원형 퀘스트 아이콘 덩어리를 거리변환(dt > max_radius_px)으로 분리해 시드·끝점 끌림을 막는다.
+    0 이하이면 비활성."""
 
     @classmethod
     def from_spec(cls, spec: Mapping) -> "RouteParams":
@@ -94,6 +106,7 @@ class RouteParams:
             seed_slack_px=float(spec['seed_slack_px']),
             route_close_px=int(route.get('close_px') or 0),
             branch_ring_px=int(spec.get('branch_ring_px') or 0),
+            route_max_radius_px=float(route.get('max_radius_px') or 0.0),
         )
 
 
@@ -105,6 +118,7 @@ class RouteObs:
     dist_px: float = 0.0                   # 화살표에서 가장 가까운 경로까지(ROI 픽셀)
     path_px: int = 0                       # 되짚은 길의 길이
     branches: tuple[float, ...] = ()       # 화살표 둘레 원과 만나는 갈래들의 방향(도). 비어 있지 않으면 첫 원소가 angle_deg
+    reach_px: float = 0.0                  # 화살표에서 주 경로 성분 최원점까지 직선 거리(ROI 픽셀)
 
 
 def _in_range(a: np.ndarray, lo: int, hi: int) -> np.ndarray:
@@ -112,8 +126,16 @@ def _in_range(a: np.ndarray, lo: int, hi: int) -> np.ndarray:
 
 
 def _in_hsv(hsv: np.ndarray, lo: Sequence[int], hi: Sequence[int]) -> np.ndarray:
-    return (_in_range(hsv[..., 0], lo[0], hi[0]) & _in_range(hsv[..., 1], lo[1], hi[1])
-            & _in_range(hsv[..., 2], lo[2], hi[2]))
+    return cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8)) != 0
+
+
+def _hsv_roi(rgb: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> np.ndarray:
+    """Reuse thread-local full-frame HSV inside FastPerception, or convert only the minimap ROI standalone."""
+    from agent.perception.fast import _HSV_TLS
+    entry = getattr(_HSV_TLS, 'entry', None)
+    if entry is not None and entry[0] is rgb and entry[1] is not None:
+        return entry[1][y0:y1, x0:x1]
+    return cv2.cvtColor(np.ascontiguousarray(rgb[y0:y1, x0:x1, :3]), cv2.COLOR_RGB2HSV)
 
 
 def _find_arrow(mask: np.ndarray, area: tuple[int, int]) -> Optional[tuple[float, float]]:
@@ -138,6 +160,18 @@ def _keep_route(mask: np.ndarray, min_extent: int, min_area: int) -> np.ndarray:
     return keep
 
 
+def _strip_thick_blobs(mask: np.ndarray, max_radius_px: float) -> np.ndarray:
+    """선로 반폭(max_radius_px)을 초과하는 둥근 아이콘 코어(dt > max_radius_px)에서 반경 round(2 * max_radius_px)(테두리·후광 포함)을 덜어낸다."""
+    u8 = mask.astype(np.uint8)
+    dt = cv2.distanceTransform(u8, cv2.DIST_L2, 5)
+    core = (dt > float(max_radius_px)).astype(np.uint8)
+    if not core.any():
+        return u8
+    k = max(3, int(round(float(max_radius_px) * 2.0)) * 2 + 1)
+    dil = cv2.dilate(core, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    return np.where(dil > 0, 0, u8).astype(np.uint8)
+
+
 def _bfs(mask: np.ndarray, start: tuple[int, int]):
     h, w = mask.shape
     dist = np.full(mask.shape, -1, np.int32)
@@ -157,22 +191,87 @@ def _bfs(mask: np.ndarray, start: tuple[int, int]):
     return dist, prev
 
 
-def _aim(path: Sequence[tuple[int, int]], dstart: float, look_px: int) -> tuple[int, int]:
-    """시작점 -> 끝 순서의 길에서 겨눌 픽셀(y, x). 시작점에서 look_px칸 앞, 시작점이 look_px보다 멀면 시작점."""
-    if dstart > look_px:
+def _chord_leaves_mask(mask: np.ndarray, p0: tuple[int, int], p1: tuple[int, int], gap: int) -> bool:
+    """두 점을 잇는 직선 현이 경로 마스크에서 체비쇼프 반경 gap 픽셀을 초과해 벗어나는지 검사한다."""
+    y0, x0 = float(p0[0]), float(p0[1])
+    y1, x1 = float(p1[0]), float(p1[1])
+    steps = max(int(np.hypot(y1 - y0, x1 - x0)), 1)
+    h, w = mask.shape
+    for s in range(1, steps):
+        t = s / steps
+        cy = int(round(y0 + (y1 - y0) * t))
+        cx = int(round(x0 + (x1 - x0) * t))
+        if not mask[max(0, cy - gap):min(h, cy + gap + 1), max(0, cx - gap):min(w, cx + gap + 1)].any():
+            return True
+    return False
+
+
+def _aim(path: Sequence[tuple[int, int]], dstart: float, look_px: int,
+         mask: Optional[np.ndarray] = None,
+         anchor: Optional[tuple[float, float]] = None,
+         short_route: bool = False) -> tuple[int, int]:
+    """시작점 -> 끝 순서의 길에서 겨눌 픽셀(y, x). 직선·완만한 길은 look_px 앞, 짧은 실내 경로는 초반 비율로 줄이고 급커브는 코너 정점에서 멈춘다."""
+    if dstart > look_px or len(path) <= 1:
         return path[0]
-    return path[min(look_px, len(path) - 1)]
+    eff_look = min(look_px, max(SHORT_ROUTE_LOOK_MIN_PX, int(len(path) * SHORT_ROUTE_LOOK_FRAC))) if short_route else look_px
+    end = min(eff_look, len(path) - 1)
+    # 짧은 경로라도 선로 자체가 직선인 옆 오프셋 토막(f56/f87 등)은 화살표 수선으로 접지 않고 선로를 따라 겨눈다.
+    use_anchor = False
+    if short_route and anchor is not None and end > CORNER_MIN_STEP_PX:
+        p0y, p0x = float(path[0][0]), float(path[0][1])
+        pey, pex = float(path[end][0]), float(path[end][1])
+        pdy, pdx = pey - p0y, pex - p0x
+        pseg = float(np.hypot(pdy, pdx))
+        if pseg >= 1e-3:
+            path_dev = max(abs((py - p0y) * pdx - (px - p0x) * pdy) / pseg for py, px in path[1:end])
+            use_anchor = path_dev >= 2.0
+    y0, x0 = (float(anchor[0]), float(anchor[1])) if use_anchor else (float(path[0][0]), float(path[0][1]))
+    min_apex = 0 if use_anchor else CORNER_MIN_STEP_PX
+    for _ in range(2):
+        if end <= min_apex:
+            break
+        ey, ex = float(path[end][0]), float(path[end][1])
+        dy, dx = ey - y0, ex - x0
+        seg = float(np.hypot(dy, dx))
+        apex_i = -1
+        max_dev = 0.0
+        start_i = 0 if use_anchor else 1
+        for i in range(start_i, end):
+            py, px = float(path[i][0]), float(path[i][1])
+            dev = float(np.hypot(py - y0, px - x0)) if seg < 1e-3 else abs((py - y0) * dx - (px - x0) * dy) / seg
+            if dev > max_dev:
+                max_dev = dev
+                apex_i = i
+        if apex_i < min_apex or max_dev <= CORNER_MAX_DEV_PX:
+            break
+        if use_anchor:
+            v1y, v1x = float(path[apex_i][0]) - y0, float(path[apex_i][1]) - x0
+            v2y, v2x = ey - float(path[apex_i][0]), ex - float(path[apex_i][1])
+            n1, n2 = float(np.hypot(v1y, v1x)), float(np.hypot(v2y, v2x))
+            void_cut = bool(mask is not None and apex_i >= CORNER_MIN_STEP_PX and _chord_leaves_mask(mask, path[0], path[end], CORNER_CHORD_GAP_PX))
+            if not void_cut and (n1 < 4.0 or n2 < 4.0 or (v1y * v2y + v1x * v2x) / (n1 * n2) > ARROW_ANCHOR_BEND_COS):
+                break
+        elif mask is not None:
+            if not _chord_leaves_mask(mask, path[0], path[end], CORNER_CHORD_GAP_PX):
+                break
+        else:
+            v1y, v1x = float(path[apex_i][0]) - y0, float(path[apex_i][1]) - x0
+            v2y, v2x = ey - float(path[apex_i][0]), ex - float(path[apex_i][1])
+            n1, n2 = float(np.hypot(v1y, v1x)), float(np.hypot(v2y, v2x))
+            if n1 < 4.0 or n2 < 4.0 or (v1y * v2y + v1x * v2x) / (n1 * n2) > CORNER_MIN_BEND_COS:
+                break
+        end = apex_i
+    return path[end]
 
 
 def detect_route(rgb: np.ndarray, roi: Sequence[float], *, params: RouteParams) -> RouteObs:
     """rgb: HxWx3 uint8 RGB 프레임 전체. roi: (x0, y0, x1, y1) 프레임 비율. params: 카드의 색·픽셀 값."""
     h, w = rgb.shape[:2]
     x0, y0, x1, y1 = int(roi[0] * w), int(roi[1] * h), int(roi[2] * w), int(roi[3] * h)
-    crop = np.ascontiguousarray(rgb[y0:y1, x0:x1, :3])
-    if crop.size == 0:
+    if y1 <= y0 or x1 <= x0:
         return RouteObs(arrow=None, visible=False)
-    hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)
-    cut = int(crop.shape[0] * (1.0 - params.bottom_band))
+    hsv = _hsv_roi(rgb, x0, y0, x1, y1)
+    cut = int(hsv.shape[0] * (1.0 - params.bottom_band))
 
     arrow_mask = _in_hsv(hsv, params.arrow_lo, params.arrow_hi).astype(np.uint8)
     arrow_mask[cut:] = 0
@@ -182,7 +281,14 @@ def detect_route(rgb: np.ndarray, roi: Sequence[float], *, params: RouteParams) 
 
     route_mask = _in_hsv(hsv, params.route_lo, params.route_hi).astype(np.uint8)
     route_mask[cut:] = 0
-    keep = _keep_route(route_mask, params.route_min_extent, params.route_min_area)
+    raw = _keep_route(route_mask, params.route_min_extent, params.route_min_area)
+    if params.route_max_radius_px > 0.0 and raw.any():
+        stripped = _strip_thick_blobs(raw, params.route_max_radius_px)
+        keep = _keep_route(stripped, max(8, params.route_min_extent // 2), max(12, params.route_min_area // 2))
+        if not keep.any():
+            keep = raw
+    else:
+        keep = raw
     if params.route_close_px > 1:
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (params.route_close_px, params.route_close_px))
         keep = cv2.morphologyEx(keep.astype(np.uint8), cv2.MORPH_CLOSE, kernel).astype(bool)
@@ -213,14 +319,18 @@ def detect_route(rgb: np.ndarray, roi: Sequence[float], *, params: RouteParams) 
         cy, cx, cd = ys[sel], xs[sel], d[sel]
         j = int(np.argmin(cd))
         cstart = (int(cy[j]), int(cx[j]))
-        cdist, cprev = _bfs(labels == c, cstart)
+        comp = labels == c
+        cdist, cprev = _bfs(comp, cstart)
         ry, rx = np.nonzero(cdist >= 0)
         k = int(np.argmax(np.hypot(rx - ax, ry - ay)))
         reach = float(np.hypot(rx[k] - ax, ry[k] - ay))
+        kg = int(np.argmax(cdist[ry, rx]))
+        geo_len = float(cdist[ry[kg], rx[kg]])
+        end_k = kg if (reach < params.look_px * HAIRPIN_REACH_MULT and geo_len > reach + HAIRPIN_EXTRA_PX) else k
         if best is None or reach > best[0]:
-            best = (reach, cstart, (int(ry[k]), int(rx[k])), cprev, float(cd[j]), c)
+            best = (reach, cstart, (int(ry[end_k]), int(rx[end_k])), cprev, float(cd[j]), c, comp)
         if ring_px > 0:
-            pieces.append((c, cstart, cdist, cprev, float(cd[j])))
+            pieces.append((c, cstart, cdist, cprev, float(cd[j]), comp))
             # 원과 만나는 픽셀을 8-연결 호로 나누고, 호마다 시작점에 가장 가까운(BFS 거리) 픽셀까지 길을 되짚는다.
             na, arcs = cv2.connectedComponents(((cdist >= 0) & ring_mask).astype(np.uint8), connectivity=8)
             for a in range(1, na):
@@ -230,13 +340,14 @@ def detect_route(rgb: np.ndarray, roi: Sequence[float], *, params: RouteParams) 
                 while arc_path[-1] != cstart:
                     arc_path.append(cprev[arc_path[-1]])
                 arc_path.reverse()                       # 시작점 -> 호의 픽셀
-                aims.append((_aim(arc_path, float(cd[j]), params.look_px), c, set(zip(py.tolist(), px.tolist()))))
-    _, start, far, prev, dstart, best_c = best
+                aims.append((_aim(arc_path, float(cd[j]), params.look_px, comp), c, set(zip(py.tolist(), px.tolist()))))
+    best_reach, start, far, prev, dstart, best_c, best_comp = best
     path = [far]
     while path[-1] != start:
         path.append(prev[path[-1]])
     path.reverse()                                   # 시작점 -> 가장 먼 픽셀
-    main = _aim(path, dstart, params.look_px)         # 경로가 멀면 가장 가까운 점부터 간다
+    short_main = best_reach < params.look_px * HAIRPIN_REACH_MULT
+    main = _aim(path, dstart, params.look_px, best_comp, anchor=(ay, ax), short_route=short_main)  # 경로가 멀면 가장 가까운 점부터 간다
 
     def bearing(t: tuple[int, int]) -> float:
         return float(np.degrees(np.arctan2(t[1] - ax, -(t[0] - ay))))
@@ -261,7 +372,7 @@ def detect_route(rgb: np.ndarray, roi: Sequence[float], *, params: RouteParams) 
             # 고리는 주 덩어리와 따로 떨어진 덩어리가 된다(실제 프레임). 그래서 따로 떨어진 덩어리도 보며, 이때 화살표 옆
             # 구역 테두리도 갈래로 낄 수 있다(받아들인 대가. 첫 원소는 그대로 주 판독이다).
             inner_mask = np.abs(ring_r - params.look_px) <= 1.0
-            for c, cstart, cdist, cprev, cd0 in pieces:
+            for c, cstart, cdist, cprev, cd0, comp in pieces:
                 ni, inner = cv2.connectedComponents(((cdist >= 0) & inner_mask).astype(np.uint8), connectivity=8)
                 for a in range(1, ni):
                     py, px = np.nonzero(inner == a)
@@ -272,12 +383,12 @@ def detect_route(rgb: np.ndarray, roi: Sequence[float], *, params: RouteParams) 
                     while arc_path[-1] != cstart:
                         arc_path.append(cprev[arc_path[-1]])
                     arc_path.reverse()                   # 시작점 -> 호의 픽셀
-                    t = _aim(arc_path, cd0, params.look_px)
+                    t = _aim(arc_path, cd0, params.look_px, comp)
                     if t not in seen:
                         seen.add(t)
                         out.append(bearing(t))
         branches = tuple(out)
-    return RouteObs(arrow=arrow, visible=True, angle_deg=angle, dist_px=dmin, path_px=len(path), branches=branches)
+    return RouteObs(arrow=arrow, visible=True, angle_deg=angle, dist_px=dmin, path_px=len(path), branches=branches, reach_px=float(best_reach))
 
 
 def route_thumb(rgb: np.ndarray, roi: Sequence[float], arrow: Optional[tuple[float, float]], *,
@@ -314,11 +425,11 @@ def threat_icons(rgb: np.ndarray, roi: Sequence[float], arrow: Optional[tuple[fl
         return None
     h, w = rgb.shape[:2]
     x0, y0, x1, y1 = int(roi[0] * w), int(roi[1] * h), int(roi[2] * w), int(roi[3] * h)
-    crop = np.ascontiguousarray(rgb[y0:y1, x0:x1, :3])
-    if crop.size == 0:
+    if y1 <= y0 or x1 <= x0:
         return None
-    ch = crop.shape[0]
-    mask = _in_hsv(cv2.cvtColor(crop, cv2.COLOR_RGB2HSV), hsv_lo, hsv_hi).astype(np.uint8)
+    hsv = _hsv_roi(rgb, x0, y0, x1, y1)
+    ch = hsv.shape[0]
+    mask = cv2.inRange(hsv, np.array(hsv_lo, np.uint8), np.array(hsv_hi, np.uint8))
     mask[:int(top_band * ch)] = 0
     mask[int((1.0 - bottom_band) * ch):] = 0
     n, _, stats, cent = cv2.connectedComponentsWithStats(mask, connectivity=8)
@@ -338,31 +449,27 @@ def threat_icons(rgb: np.ndarray, roi: Sequence[float], arrow: Optional[tuple[fl
     return float(np.degrees(np.arctan2(best[1], -best[2]))), best[0]
 
 
-def threat_alerts(rgb: np.ndarray, roi: Sequence[float], arrow: Optional[tuple[float, float]], *,
-                  hsv_ranges: Sequence[Sequence[Sequence[int]]], area_px: Sequence[int], max_side_px: int,
-                  min_dist_px: float, top_band: float, bottom_band: float) -> Optional[tuple[float, float]]:
-    """미니맵에서 가장 가까운 경보(빨간 표시)의 (방향 도, 거리 ROI 픽셀). 없으면 None. threat_icons와 같은 꼴이다.
-    마스크는 hsv_ranges([[lo, hi], ...]. 빨강은 H가 0과 180 양쪽 끝에 걸쳐 두 범위)의 합집합이고 top_band·bottom_band 행을 뺀다.
-    넓이가 area_px 안이고 가로·세로 중 긴 쪽이 max_side_px 이하인 연결 성분만 본다(전투 중 미니맵 테두리의 빨간 띠는 5x115 px쯤이라 긴 쪽 상한이 거른다).
-    중심이 화살표에서 min_dist_px 이상 떨어진 것 중 가장 가까운 것을 낸다. 방향은 threat_icons와 같다."""
-    if arrow is None:
-        return None
+def threat_alerts_all(rgb: np.ndarray, roi: Sequence[float], arrow: Optional[tuple[float, float]], *,
+                      hsv_ranges: Sequence[Sequence[Sequence[int]]], area_px: Sequence[int], max_side_px: int,
+                      min_dist_px: float, top_band: float, bottom_band: float,
+                      limit: int = 8) -> list[tuple[float, float]]:
+    """미니맵의 모든 경보(빨간 표시)를 가까운 순으로 최대 ``limit``개의 ``(방향 도, 거리 ROI 픽셀)`` 목록으로 반환."""
+    if arrow is None or limit <= 0:
+        return []
     h, w = rgb.shape[:2]
     x0, y0, x1, y1 = int(roi[0] * w), int(roi[1] * h), int(roi[2] * w), int(roi[3] * h)
-    crop = np.ascontiguousarray(rgb[y0:y1, x0:x1, :3])
-    if crop.size == 0:
-        return None
-    ch = crop.shape[0]
-    hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV)
-    on = np.zeros(hsv.shape[:2], dtype=bool)
+    if y1 <= y0 or x1 <= x0:
+        return []
+    hsv = _hsv_roi(rgb, x0, y0, x1, y1)
+    ch = hsv.shape[0]
+    mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
     for lo, hi in hsv_ranges:
-        on |= _in_hsv(hsv, lo, hi)
-    mask = on.astype(np.uint8)
+        mask |= cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8))
     mask[:int(top_band * ch)] = 0
     mask[int((1.0 - bottom_band) * ch):] = 0
     n, _, stats, cent = cv2.connectedComponentsWithStats(mask, connectivity=8)
     ax, ay = arrow
-    best = None
+    found: list[tuple[float, float, float]] = []
     for i in range(1, n):
         if not area_px[0] <= stats[i, cv2.CC_STAT_AREA] <= area_px[1]:
             continue
@@ -372,91 +479,22 @@ def threat_alerts(rgb: np.ndarray, roi: Sequence[float], arrow: Optional[tuple[f
         dist = float(np.hypot(dx, dy))
         if dist < min_dist_px:
             continue
-        if best is None or dist < best[0]:
-            best = (dist, dx, dy)
-    if best is None:
-        return None
-    return float(np.degrees(np.arctan2(best[1], -best[2]))), best[0]
+        found.append((dist, float(np.degrees(np.arctan2(dx, -dy))), dist))
+    found.sort(key=lambda item: item[0])
+    return [(b, d) for _, b, d in found[:limit]]
 
 
-FLOORS = ('up', 'down', 'same', 'unknown')
-TICK_SIDE = 4      # 갈매기표 띠 양옆으로 이만큼(px) 더 본다. 바깥에 화소가 있으면 갈매기표가 아니라 가로선 등이다
-NECK_TOL = 8       # 붙은 갈매기표의 가는 윗부분이 아이콘 몸통 가운데 x에서 벗어나도 되는 폭(px). 3이면 고리형 ^를 놓친다(저장 프레임 재측정)
-MERGED_EXTRA = 3   # 붙은 갈매기표의 가는 윗부분은 tick_rows 높이 + 이만큼(행)까지만(그보다 길면 경로선)
+def threat_alerts(rgb: np.ndarray, roi: Sequence[float], arrow: Optional[tuple[float, float]], *,
+                  hsv_ranges: Sequence[Sequence[Sequence[int]]], area_px: Sequence[int], max_side_px: int,
+                  min_dist_px: float, top_band: float, bottom_band: float) -> Optional[tuple[float, float]]:
+    """미니맵에서 가장 가까운 경보(빨간 표시)의 (방향 도, 거리 ROI 픽셀). 없으면 None."""
+    items = threat_alerts_all(rgb, roi, arrow, hsv_ranges=hsv_ranges, area_px=area_px, max_side_px=max_side_px,
+                              min_dist_px=min_dist_px, top_band=top_band, bottom_band=bottom_band, limit=1)
+    return items[0] if items else None
 
 
-def objective_floor(rgb: np.ndarray, roi: Sequence[float], *, hsv_lo: Sequence[int], hsv_hi: Sequence[int],
-                    icon_px: Sequence[int], narrow_w: int, merged_rows: int, tick_rows: Sequence[int],
-                    tick_mass: Sequence[int], gap_mass: int, far_rows: int, far_mass: int, dx_px: float,
-                    top_band: float, bottom_band: float) -> str:
-    """미니맵 목표 아이콘이 지금 층과 같은 층인지: 'up'(위층) / 'down'(아래층) / 'same' / 'unknown'.
-    게임은 다른 층의 목표 아이콘 바로 위(또는 아래)에 작은 갈매기표(^ / v)를 붙인다(실제 프레임: 12-06 실행 165319·073716·063535의
-    미니맵, 채운 '!' 아이콘과 고리 아이콘 모두 아이콘 위에 ^. 같은 층이면 갈매기표 없는 채운 '!' 아이콘: 034730 60~151초).
-    갈매기표는 미니맵이 돌아도 화면 위가 위다.
-    HSV [hsv_lo, hsv_hi] 마스크에서 위 top_band(시계·테두리)·아래 bottom_band(AREA 띠) 행을 빼고 연결 성분을 본다.
-    아이콘 성분: 가로·세로가 icon_px = (w_min, w_max, h_min, h_max) 안인 성분. 그 위에서
-    - 떨어진 갈매기표: 성분 위 tick_rows = (gap, 높이) 행 가운데 gap행은 비고(화소 gap_mass 이하; 아이콘 둥근 윗머리와 갈매기표를 가른다),
-      높이 행(성분 가운데 x에서 dx_px 안)에 화소가 tick_mass = (min, max)개, 그 위 far_rows행은 far_mass개 이하(길게 이어진 경로선을 거른다).
-    - 붙은 갈매기표: 성분의 맨 윗부분 행이 merged_rows행 넘고 (tick_rows 높이 + MERGED_EXTRA)행 이하로 narrow_w 이하로 가늘다
-      (아이콘 둥근 윗머리는 1~2행, 경로선은 더 길다). 그 가는 부분이 아이콘 몸통 가운데 x에서 NECK_TOL 안에 있어야 한다(비스듬히 붙은 경로선 제외).
-    둘 중 하나면 'up'. 성분 아래쪽에서 같은 모양(떨어진 것만)이면 'down'. 둘 다 없고 아이콘 성분이 있으면 'same', 없으면 'unknown'
-    (아이콘이 경로에 먹혔거나 미니맵 밖). 갈매기표 모양(쐐기)은 확인하지 않는다(덩어리 크기·위치·양옆이 빈 것만 본다).
-    한계: 경로선이 몸통 바로 위에서 짧게(merged_rows 초과 ~ tick 높이 + 3행) 곧게 붙으면 갈매기표로 읽힌다."""
-    h, w = rgb.shape[:2]
-    x0, y0, x1, y1 = int(roi[0] * w), int(roi[1] * h), int(roi[2] * w), int(roi[3] * h)
-    crop = np.ascontiguousarray(rgb[y0:y1, x0:x1, :3])
-    if crop.size == 0:
-        return 'unknown'
-    ch = crop.shape[0]
-    mask = _in_hsv(cv2.cvtColor(crop, cv2.COLOR_RGB2HSV), hsv_lo, hsv_hi).astype(np.uint8)
-    mask[:int(top_band * ch)] = 0
-    mask[int((1.0 - bottom_band) * ch):] = 0
-    n, lab, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
-    imin_w, imax_w, imin_h, imax_h = icon_px
-    gap, tall = tick_rows
-    lo, hi = tick_mass
-    H = mask.shape[0]
-    found = False
-    down = False
-
-    def band(r0: int, r1: int, xa: int, xb: int) -> int:
-        r0, r1 = max(0, r0), min(H, r1)
-        return int(mask[r0:r1, xa:xb].sum()) if r1 > r0 else 0
-
-    for i in range(1, n):
-        sx, sy, sw, sh = (int(stats[i, k]) for k in (cv2.CC_STAT_LEFT, cv2.CC_STAT_TOP, cv2.CC_STAT_WIDTH, cv2.CC_STAT_HEIGHT))
-        if not (imin_w <= sw <= imax_w and imin_h <= sh <= imax_h):
-            continue
-        found = True
-        widths = (lab[sy:sy + sh, sx:sx + sw] == i).sum(axis=1)
-        lead = 0
-        while lead < len(widths) and widths[lead] <= narrow_w:
-            lead += 1
-        cx = sx + sw // 2
-        if merged_rows < lead <= tall + MERGED_EXTRA and lead < len(widths):
-            body = np.nonzero((lab[sy + lead:sy + sh, sx:sx + sw] == i).any(axis=0))[0]
-            neck = np.nonzero((lab[sy:sy + lead, sx:sx + sw] == i).any(axis=0))[0]
-            bc = sx + (int(body[0]) + int(body[-1]) + 1) / 2.0
-            if sx + int(neck[0]) >= bc - NECK_TOL and sx + int(neck[-1]) + 1 <= bc + NECK_TOL:
-                return 'up'
-        xa, xb = max(0, int(cx - dx_px)), int(cx + dx_px) + 1
-        bot = sy + sh
-        wa, wb = max(0, xa - TICK_SIDE), xb + TICK_SIDE
-        up_rows, dn_rows = (sy - gap - tall, sy - gap), (bot + gap, bot + gap + tall)
-        if (band(sy - gap, sy, xa, xb) <= gap_mass and lo <= band(*up_rows, xa, xb) <= hi
-                and band(up_rows[0] - far_rows, up_rows[0], xa, xb) <= far_mass
-                and band(*up_rows, wa, wb) - band(*up_rows, xa, xb) <= far_mass):
-            return 'up'
-        if (band(bot, bot + gap, xa, xb) <= gap_mass and lo <= band(*dn_rows, xa, xb) <= hi
-                and band(dn_rows[1], dn_rows[1] + far_rows, xa, xb) <= far_mass
-                and band(*dn_rows, wa, wb) - band(*dn_rows, xa, xb) <= far_mass):
-            down = True
-    if down:
-        return 'down'
-    return 'same' if found else 'unknown'
-
-
-def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
+def make_signals(spec: Mapping, *, include_reach: bool = False,
+                 include_alerts_all: bool = False) -> Callable[[np.ndarray], dict]:
     """카드 perception.minimap_route spec(GameCard.minimap_route())로 프레임 -> 신호 dict 함수를 만든다.
 
     반환 키: route_visible(bool), route_bearing(float 도. 0 정면, + 오른쪽. 경로가 안 보이면 0.0),
@@ -466,23 +504,11 @@ def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
     카드에 threat가 있을 때만 threat_icon_bearing_deg(float 도 또는 None)·threat_icon_dist(float ROI 픽셀 또는 None)를 더한다
     (threat_icons 참고. 화살표를 못 찾았거나 아이콘이 없으면 둘 다 None. 화살표는 detect_route가 찾은 것을 그대로 쓴다).
     카드에 threat.alert가 있을 때만 threat_alert_bearing_deg·threat_alert_dist(가장 가까운 빨간 경보 표시. threat_alerts 참고. 없으면 둘 다 None)를 더한다.
-    카드에 floor가 있을 때만 objective_floor_raw(이 프레임의 'up'/'down'/'same'/'unknown', objective_floor 참고)와
-    objective_floor(최근 window개 읽기 가운데 unknown을 뺀 다수결: 한 값이 나머지보다 엄격히 많고 min_known개 이상이면 그 값, 아니면 'unknown')를 더한다.
-    objective_floor만 상태(읽기 기록)를 가진다.
     """
     roi = tuple(float(v) for v in spec['roi'])
     params = RouteParams.from_spec(spec)
     stall = spec.get('stall')
     threat = spec.get('threat')
-    floor = spec.get('floor')
-    if floor:
-        floor_args = dict(
-            hsv_lo=floor['hsv_lo'], hsv_hi=floor['hsv_hi'], icon_px=floor['icon_px'], narrow_w=int(floor['narrow_w']),
-            merged_rows=int(floor['merged_rows']), tick_rows=floor['tick_rows'], tick_mass=floor['tick_mass'],
-            gap_mass=int(floor['gap_mass']), far_rows=int(floor['far_rows']), far_mass=int(floor['far_mass']),
-            dx_px=float(floor['dx_px']), top_band=float(floor['top_band']), bottom_band=params.bottom_band)
-        floor_reads: deque = deque(maxlen=int(floor['window']))
-        floor_min_known = int(floor['min_known'])
 
     def signals(image: np.ndarray) -> dict:
         obs = detect_route(image, roi, params=params)
@@ -491,6 +517,8 @@ def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
             'route_bearing': float(obs.angle_deg) if obs.visible else 0.0,
             'route_arrow': obs.arrow is not None,
         }
+        if include_reach:
+            out['route_reach_px'] = float(obs.reach_px) if obs.visible else 0.0
         if params.branch_ring_px > 0:
             out['route_branches'] = list(obs.branches) if obs.visible else []
         if stall:
@@ -504,18 +532,17 @@ def make_signals(spec: Mapping) -> Callable[[np.ndarray], dict]:
             out['threat_icon_dist'] = None if hit is None else float(hit[1])
             alert = threat.get('alert')
             if alert:
-                red = threat_alerts(image, roi, obs.arrow, hsv_ranges=alert['hsv_ranges'], area_px=alert['area_px'],
-                                    max_side_px=int(alert['max_side_px']), min_dist_px=float(threat['min_dist_px']),
-                                    top_band=float(threat['top_band']), bottom_band=params.bottom_band)
+                all_red = threat_alerts_all(
+                    image, roi, obs.arrow, hsv_ranges=alert['hsv_ranges'], area_px=alert['area_px'],
+                    max_side_px=int(alert['max_side_px']), min_dist_px=float(threat['min_dist_px']),
+                    top_band=float(threat['top_band']), bottom_band=params.bottom_band,
+                    limit=8 if include_alerts_all else 1,
+                )
+                red = all_red[0] if all_red else None
                 out['threat_alert_bearing_deg'] = None if red is None else float(red[0])
                 out['threat_alert_dist'] = None if red is None else float(red[1])
-        if floor:
-            raw = objective_floor(image, roi, **floor_args)
-            floor_reads.append(raw)
-            counts = sorted(((floor_reads.count(f), f) for f in ('up', 'down', 'same')), reverse=True)
-            known = counts[0][0]
-            out['objective_floor_raw'] = raw
-            out['objective_floor'] = counts[0][1] if known >= floor_min_known and known > counts[1][0] else 'unknown'
+                if include_alerts_all:
+                    out['threat_alerts'] = tuple((round(float(b), 1), round(float(d), 1)) for b, d in all_red)
         return out
 
     return signals

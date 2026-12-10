@@ -215,14 +215,17 @@ class MarkerDistReader:
         return abs(m - self._stable_m) > allow
 
     def _shrunk(self, m: int, t_ns: int, edge: str) -> bool:
-        """stable_m의 shrink_frac(1/5) 이하로 줄었고(30 -> 3, 50 -> 5: '0'이 빠진 오독 꼴), 마커가 화면 끝(left·right·behind)에
-        있거나 stable_t_ns부터 walk_mps로 걸어서는 못 줄 만큼 줄었다."""
+        """stable_m의 shrink_frac(1/5) 이하로 줄었거나, 화면 끝(left·right·behind) 마커에서
+        짧은 시간에 절반 이하·12M 이상 급락(예: 햇빛 배경 35M→10M→4M)한 읽기는 jump_reads번 확인한다."""
         s, p = self._stable_m, self._params
-        if s is None or m >= s or m > s * p.shrink_frac:
+        if s is None or self._stable_t_ns is None or m >= s:
             return False
-        if edge != 'none':
-            return True
-        return s - m > p.walk_mps * max(0.0, (t_ns - self._stable_t_ns) / 1e9)
+        dt_s = max(0.0, (t_ns - self._stable_t_ns) / 1e9)
+        if m <= s * p.shrink_frac:
+            return True if edge != 'none' else (s - m > p.walk_mps * dt_s)
+        if edge != 'none' and s >= 15 and m <= s * 0.5 and (s - m) >= 12:
+            return (s - m) > 4.0 * dt_s
+        return False
 
     def _suspect_read(self, m: int) -> bool:
         """확정값과 jump_m보다 크게 다르면서 0이거나 자리가 빠진 꼴이다(500 -> 0·00·50). 확정에 쓰지 않는다."""
@@ -254,7 +257,23 @@ class MarkerDistReader:
             self._last_frame_id = frame.frame_id
             try:
                 image = np.asarray(frame.image)
-                obs = detect_marker(image, self._marker)
+                bb_obs = self._bb.get('obs')
+                bb_sigs = getattr(bb_obs, 'signals', None) if bb_obs is not None else None
+                if (
+                    bb_obs is not None
+                    and getattr(bb_obs, 'frame_id', None) == frame.frame_id
+                    and isinstance(bb_sigs, dict)
+                    and 'marker_seen' in bb_sigs
+                ):
+                    obs = MarkerObs(
+                        seen=bool(bb_sigs['marker_seen']),
+                        x=float(bb_sigs.get('marker_x', -1.0)),
+                        y=float(bb_sigs.get('marker_y', -1.0)),
+                        bearing_deg=float(bb_sigs.get('marker_bearing', 0.0)),
+                        edge=str(bb_sigs.get('marker_edge', 'none')),
+                    )
+                else:
+                    obs = detect_marker(image, self._marker)
                 crop = label_crop(image, obs, self._params)
                 binary = binarize(crop, self._params) if crop is not None else None
             except Exception as ex:
@@ -333,6 +352,10 @@ class MarkerDistReader:
         t = self._thread
         if t is not None and t is not threading.current_thread():
             t.join(timeout)
+        if t is None or not t.is_alive():
+            close_fn = getattr(self._ocr, 'close', None)
+            if callable(close_fn):
+                close_fn()
 
     def _run(self) -> None:
         while not self._stop.is_set() and self._available:

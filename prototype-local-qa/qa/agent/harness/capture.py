@@ -160,6 +160,20 @@ class DxcamBackend:
         self._cam.release()
 
 
+def _bgra_to_rgb(raw):
+    """WGC 콜백이 복사한 raw BGRA/BGR 슬라이스를 연속 RGB uint8 배열로 바꾼다."""
+    import numpy as np
+    arr = np.asarray(raw)
+    if arr.ndim == 3 and arr.shape[2] in (3, 4):
+        try:
+            import cv2
+            code = cv2.COLOR_BGRA2RGB if arr.shape[2] == 4 else cv2.COLOR_BGR2RGB
+            return cv2.cvtColor(arr, code)
+        except Exception:
+            pass
+    return np.ascontiguousarray(arr[:, :, 2::-1])
+
+
 class WgcBackend:
     """windows-capture(Windows Graphics Capture). 콜백이 최신 프레임을 보관하고 grab()이 돌려준다.
 
@@ -167,14 +181,19 @@ class WgcBackend:
     hwnd를 주면 창 전체(제목 표시줄 포함)에서 클라이언트 영역만 잘라낸다(crop_client).
     """
     name = 'wgc'
+    CROP_CACHE_NS = 1_000_000_000
 
     def __init__(self, hwnd: Optional[int] = None, window_name: Optional[str] = None,
-                 *, crop_client: bool = True) -> None:
+                 *, crop_client: bool = True, clock: Clock = default_clock) -> None:
         from windows_capture import WindowsCapture  # 지연 import
         self._hwnd = hwnd
         self._crop_client = crop_client and hwnd is not None
+        self._clock = clock
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._latest = None
+        self._latest_t_ns: Optional[int] = None
+        self._crop_cache: Optional[tuple[int, int, int, tuple[int, int, int, int]]] = None
         self._seq = 0
         self._served = 0
         self._error: Optional[BaseException] = None
@@ -188,16 +207,21 @@ class WgcBackend:
 
         @self._cap.event
         def on_closed():
-            with self._lock:
+            with self._cond:
                 self._closed = True
+                self._cond.notify_all()
 
         self._control = self._cap.start_free_threaded()
 
-    def _crop_box(self, width: int, height: int):
-        """프레임 안에서 클라이언트 영역의 (x0, y0, x1, y1). 못 구하면 전체."""
+    def _crop_box(self, width: int, height: int, now_ns: Optional[int] = None):
+        """프레임 안에서 클라이언트 영역의 (x0, y0, x1, y1). 못 구하면 전체. 1초 캐시."""
         full = (0, 0, width, height)
         if not self._crop_client:
             return full
+        ts = self._clock() if now_ns is None else now_ns
+        cached = self._crop_cache
+        if cached is not None and cached[0] == width and cached[1] == height and 0 <= ts - cached[2] < self.CROP_CACHE_NS:
+            return cached[3]
         try:
             import ctypes
             from ctypes import wintypes
@@ -211,39 +235,63 @@ class WgcBackend:
                 cl, ct, cr, cb = client_rect_of(self._hwnd)
             x0, y0 = max(0, cl - frame.left), max(0, ct - frame.top)
             x1, y1 = min(width, cr - frame.left), min(height, cb - frame.top)
-            return (x0, y0, x1, y1) if x1 > x0 and y1 > y0 else full
+            box = (x0, y0, x1, y1) if x1 > x0 and y1 > y0 else full
+            self._crop_cache = (width, height, ts, box)
+            return box
         except Exception:
             return full
 
     def _on_frame(self, frame) -> None:
-        """콜백 스레드. 버퍼는 콜백이 끝나면 무효이므로 안에서 BGRA를 RGB로 복사한다."""
+        """콜백 스레드. 버퍼는 콜백이 끝나면 무효이므로 raw 슬라이스만 복사하고 RGB 변환은 grab()으로 미룬다."""
         import numpy as np
+        arrived_ns = self._clock()
         try:
             buf = frame.frame_buffer
-            x0, y0, x1, y1 = self._crop_box(buf.shape[1], buf.shape[0])
-            rgb = np.ascontiguousarray(buf[y0:y1, x0:x1, 2::-1])
-            with self._lock:
-                self._latest = rgb
+            x0, y0, x1, y1 = self._crop_box(buf.shape[1], buf.shape[0], arrived_ns)
+            raw = np.array(buf[y0:y1, x0:x1], copy=True)
+            with self._cond:
+                self._latest = raw
+                self._latest_t_ns = arrived_ns
                 self._seq += 1
+                self._cond.notify_all()
         except Exception as exc:
-            with self._lock:
+            with self._cond:
                 self._error = exc
+                self._cond.notify_all()
 
-    def grab(self):
-        with self._lock:
+    def grab_stamped(self) -> tuple[Any, Optional[int]]:
+        with self._cond:
             if self._error is not None:
                 exc, self._error = self._error, None
                 raise exc
             if self._seq != self._served:
                 self._served = self._seq
-                return self._latest
-            if self._closed:
+                raw = self._latest
+                t_ns = self._latest_t_ns
+            elif self._closed:
                 raise RuntimeError('WGC 캡처가 닫혔다(창이 닫혔거나 중단됨)')
-            return None
+            else:
+                return None, None
+        return (_bgra_to_rgb(raw) if raw is not None else None), t_ns
+
+    def grab(self):
+        image, _ = self.grab_stamped()
+        return image
+
+    def wait_for_frame(self, timeout_s: float) -> bool:
+        """새 콜백 프레임(또는 종료·오류)이 올 때까지 최대 timeout_s초 기다린다."""
+        with self._cond:
+            if self._seq != self._served or self._closed or self._error is not None:
+                return True
+            if timeout_s <= 0:
+                return False
+            self._cond.wait(timeout_s)
+            return self._seq != self._served or self._closed or self._error is not None
 
     def close(self) -> None:
-        with self._lock:
+        with self._cond:
             self._closed = True
+            self._cond.notify_all()
         try:
             self._control.stop()
         except Exception:
@@ -325,6 +373,7 @@ class CaptureThread:
         # 확인하면 False로 바꾼다. 그러면 프레임이 낡아 에이전트가 눈먼 상태로 간다(불변식 I7)
         self.reissue = True
         self._lock = threading.Lock()
+        self._frame_cond = threading.Condition(self._lock)
         self._ring: deque[Frame] = deque(maxlen=max(1, ring))
         self._frame_id = 0
         self._last_image = None
@@ -348,8 +397,13 @@ class CaptureThread:
         t0 = self._clock()
         if self._start_ns is None:
             self._start_ns = t0
+        stamped_ns: Optional[int] = None
         try:
-            image = self._backend.grab()
+            grab_stamped = getattr(self._backend, 'grab_stamped', None)
+            if callable(grab_stamped):
+                image, stamped_ns = grab_stamped()
+            else:
+                image = self._backend.grab()
         except Exception as exc:
             now = self._clock()
             self._on_error(exc, now)
@@ -357,6 +411,12 @@ class CaptureThread:
             return None
         now = self._clock()
         grab_ms = (now - t0) / 1e6
+        use_stamped = (
+            image is not None
+            and isinstance(stamped_ns, int)
+            and 0 <= now - stamped_ns < 5_000_000_000
+        )
+        frame_t_ns = stamped_ns if use_stamped else now
         frame = None
         with self._lock:
             if image is not None:
@@ -370,12 +430,15 @@ class CaptureThread:
             else:
                 self._unchanged += 1
             if self._last_image is not None and (image is not None or self.reissue):
+                if self._last_t is not None and frame_t_ns < self._last_t:
+                    frame_t_ns = self._last_t
                 self._frame_id += 1
-                frame = Frame(self._frame_id, now, self._last_image)
+                frame = Frame(self._frame_id, frame_t_ns, self._last_image)
                 self._ring.append(frame)
                 if self._first_t is None:
-                    self._first_t = now
-                self._last_t = now
+                    self._first_t = frame_t_ns
+                self._last_t = frame_t_ns
+                self._frame_cond.notify_all()
         if frame is not None:
             self._stale_sent = False
             self._err_emit_ns = None
@@ -414,6 +477,8 @@ class CaptureThread:
 
     def stop(self, timeout: float = 2.0) -> None:
         self._stop.set()
+        with self._lock:
+            self._frame_cond.notify_all()
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout)
@@ -421,10 +486,15 @@ class CaptureThread:
 
     def _run(self) -> None:
         timer = _timer_resolution(1)  # Windows 기본 타이머 해상도(약 15 ms)로는 30 Hz가 안 나온다
+        wait_backend = getattr(self._backend, 'wait_for_frame', None)
         try:
             deadline = self._clock()
             while not self._stop.is_set():
+                grabbed_before = self._grabbed
+                errs_before = self._errors
                 self.step()
+                got_new = self._grabbed != grabbed_before
+                had_err = self._errors != errs_before
                 deadline += self._period_ns
                 now = self._clock()
                 if deadline - now > self._period_ns:   # 시계가 뒤로 갔거나 크게 어긋남
@@ -433,11 +503,30 @@ class CaptureThread:
                     deadline = now
                 wait = (deadline - now) / 1e9
                 if wait > 0:
-                    self._stop.wait(wait)
+                    if not had_err and callable(wait_backend):
+                        if got_new:
+                            min_wait = (deadline - int(self._period_ns * 0.05) - now) / 1e9
+                            if min_wait > 0:
+                                self._stop.wait(min(wait, min_wait))
+                        rem = (deadline - self._clock()) / 1e9
+                        if not self._stop.is_set() and rem > 0 and wait_backend(min(rem, 0.05)):
+                            deadline = self._clock()
+                    else:
+                        self._stop.wait(wait)
         finally:
             timer.close()
 
     # ---- 읽기
+
+    def wait_next(self, after_frame_id: Optional[int], timeout_s: float) -> Optional[Frame]:
+        """after_frame_id보다 새로운 프레임(또는 정지 신호)이 올 때까지 기다려 최신 프레임을 돌려준다."""
+        with self._lock:
+            latest = self._ring[-1] if self._ring else None
+            if (latest is not None and latest.frame_id != after_frame_id) or self._stop.is_set():
+                return latest
+            if timeout_s > 0:
+                self._frame_cond.wait(timeout_s)
+            return self._ring[-1] if self._ring else None
 
     def latest(self) -> Optional[Frame]:
         with self._lock:

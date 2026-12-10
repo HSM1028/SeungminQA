@@ -108,47 +108,6 @@ class L3CardTest(unittest.TestCase):
                     self.assertFalse(any(t['from'] == name for t in data['transitions']),
                                      f'금지 상태 {name}에서 나가는 전이를 두지 않는다(세션을 멈춘다)')
 
-    def test_save_load_section_leaves_forbidden_rules_alone(self):
-        """save_load 절(세이브 불러오기 사전 단계)은 금지 상태·전이를 건드리지 않는다. 불러오기 목록은 여전히 금지 상태다."""
-        found = [(g, d) for g, d in self.cards() if d.get('save_load') is not None]
-        if not found:
-            self.skipTest('save_load 절이 있는 카드가 없다')
-        for game, data in found:
-            with self.subTest(game=game):
-                card = GameCard.from_dict(data)
-                spec = card.save_load()
-                forbidden = set(data['rules'].get('forbidden_states', []))
-                self.assertTrue({'new_game', 'load_list', 'quit_confirm'} <= forbidden)
-                self.assertEqual(card.state_class('load_list'), 'forbidden')
-                self.assertTrue(card.is_forbidden('load_list'))
-                for name in forbidden:      # 금지 상태에서 나가는 전이 0(위 시험)에 더해, 들어가는 전이도 없다
-                    self.assertFalse(any(t['to'] == name for t in data['transitions']), name)
-                for state in spec['start_states'] + spec['after_click_states']:
-                    self.assertFalse(card.is_forbidden(state), state)
-                    self.assertNotIn(state, ('death', 'dying', 'gameplay', 'load_list'))
-                mh = spec['menu_highlight']          # 메뉴 칸 호버 확인(노란색)은 필수: 없으면 사전 단계가 칸을 확인하지 못한다
-                self.assertTrue(all(lo <= hi for lo, hi in zip(mh['hsv_lo'], mh['hsv_hi'])))
-                self.assertTrue(0 < mh['min_frac'] <= 1)
-                self.assertEqual(spec['max_down'], 30, '사용자 12-07 허용: load_list 안·사전 단계 안의 down만, 30회 상한')
-                # U3b 안전 강화 키: 클릭 직전 재확인·표본 나이·칸 위치·해상도·성공 판정이 카드에 있어야 한다
-                self.assertTrue(0 < spec['limits_ms']['sample_age'] <= 1000, '표본 나이 상한이 길면 낡은 프레임으로 클릭한다')
-                self.assertTrue(0 < spec['entry_y_tol'] <= 0.03)
-                self.assertTrue(0 < spec['row_diff_max'] <= 0.3, '행 클릭 직전 줄 내용 비교 상한')
-                self.assertTrue(spec['row_diff_max'] <= 0.026, '실측 이웃 줄 띠 차이 최소(0.026)보다 작아야 띠 비교가 이웃을 가른다')
-                self.assertLess(spec['y_tol'], spec['list']['row_h'] / 12, '재확인이 커서에서 2*y_tol까지 받으니 줄 높이의 1/12 미만')
-                self.assertTrue(0 < spec['title_diff_min'] <= 0.5, '성공 판정에서 제목이 사라졌다고 보는 제목 영역 차이 하한')
-                for state, rects in spec['neighbor_rects'].items():       # entry_y_tol은 그 상태 칸 간격의 1/4 미만(반 칸 밀림 차단)
-                    py = spec['entries'][state]['point'][1]
-                    pitch = min(abs((r[1] + r[3]) / 2 - py) for r in rects)
-                    self.assertLess(spec['entry_y_tol'], pitch / 4, state)
-                self.assertEqual(set(spec['neighbor_rects']), set(spec['entries']))
-                self.assertTrue(0 < spec['highlight']['margin'] <= 1)
-                self.assertGreaterEqual(spec['after_click_reads'], 2)
-                self.assertEqual(sorted(spec['frame_size']), ['h', 'tol', 'w'])
-                self.assertTrue(set(spec['keys']) <= {'mouse_left', 'down', 'escape'})
-                self.assertNotIn('down', _keys_used(data), '사전 단계 밖의 전이·조작에는 쓰지 않는다')
-                self.assertNotIn('enter', spec['keys'])
-
     def test_gta_specifics(self):
         data = _load('gta5')
         if data is None:

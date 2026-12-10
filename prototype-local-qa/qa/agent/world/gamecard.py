@@ -365,10 +365,6 @@ def _check_perception(spec: Any, out: list[str], screen: Any = None, states: Any
         for concept, section in (spec.get('concepts') or {}).items():
             if any(e.get('detector') == 'rtdetr' and e.get('link') is True for e in section['detectors']):
                 out.append(f'perception.concepts.{concept}: rtdetr의 link는 enemy_marker가 필요함')
-    if spec.get('minimap_route') is None:       # minimap_openings는 화살표·경로 색·ROI를 minimap_route에서 가져온다
-        for concept, section in (spec.get('concepts') or {}).items():
-            if any(e.get('detector') == 'minimap_openings' for e in section['detectors']):
-                out.append(f'perception.concepts.{concept}: minimap_openings는 minimap_route가 필요함')
     if spec.get('prompt_cue') is not None:
         _check_prompt_cue(spec['prompt_cue'], out)
     if spec.get('talk_cue') is not None:
@@ -511,6 +507,9 @@ def _check_minimap_route(spec: Any, out: list[str], screen: Any = None, controls
     if isinstance(route, dict) and route.get('close_px') is not None:
         if not _int(route['close_px']) or not 0 <= route['close_px'] <= 31:
             out.append(f'{w}.route.close_px: 0..31 정수여야 함')
+    if isinstance(route, dict) and route.get('max_radius_px') is not None:
+        if not _num(route['max_radius_px']) or not 0 <= route['max_radius_px'] <= 30:
+            out.append(f'{w}.route.max_radius_px: 0..30 숫자여야 함')
     if spec.get('branch_ring_px') is not None:
         if not _int(spec['branch_ring_px']) or not 0 <= spec['branch_ring_px'] <= 200:
             out.append(f'{w}.branch_ring_px: 0..200 정수여야 함')
@@ -634,8 +633,6 @@ def _check_minimap_route(spec: Any, out: list[str], screen: Any = None, controls
                     for c in ('forward', 'back', 'left', 'right'):
                         if not isinstance(ctl.get(c), dict) or 'key' not in ctl[c]:
                             out.append(f'{ww}: controls.{c}.key가 있어야 함(w·a·s·d로 걷는다)')
-    if spec.get('floor') is not None:
-        _check_floor(spec['floor'], out, f'{w}.floor')
     if spec.get('scan') is not None:
         wsc = f'{w}.scan'
         sc = spec['scan']
@@ -673,42 +670,6 @@ def _check_minimap_route(spec: Any, out: list[str], screen: Any = None, controls
         rois = screen.get('hud_rois') if isinstance(screen, dict) else None
         if not isinstance(rois, dict) or not _rect(rois.get('minimap')):
             out.append(f'{w}.roi: 없으면 screen.hud_rois.minimap(비율 사각형)이 필요함')
-
-
-def _check_floor(fl: Any, out: list[str], w: str) -> None:
-    """perception.minimap_route.floor: 미니맵 목표 아이콘의 층(갈매기표 ^/v)을 읽는 값. 모든 키가 필수다(코어 기본값 없음)."""
-    if not isinstance(fl, dict):
-        out.append(f'{w}: 객체여야 함')
-        return
-    ok = True
-    for k in ('hsv_lo', 'hsv_hi'):
-        v = fl.get(k)
-        if not (isinstance(v, (list, tuple)) and len(v) == 3 and all(_int(c) for c in v)
-                and all(0 <= c <= m for c, m in zip(v, (179, 255, 255)))):
-            ok = False
-            out.append(f'{w}.{k}: [H 0..179, S 0..255, V 0..255] 정수 세 개여야 함(필수)')
-    if ok and any(lo > hi for lo, hi in zip(fl['hsv_lo'], fl['hsv_hi'])):
-        out.append(f'{w}: hsv_lo가 hsv_hi보다 큰 채널이 있음')
-
-    v = fl.get('tick_rows')     # (gap, 높이): 순서 조건 없음. 높이 0이면 갈매기표 띠가 비어 늘 up이므로 1 이상
-    if not (isinstance(v, (list, tuple)) and len(v) == 2 and _int(v[0]) and v[0] >= 0 and _int(v[1]) and v[1] >= 1):
-        out.append(f'{w}.tick_rows: (gap 0 이상, 높이 1 이상) 정수 두 개여야 함(필수)')
-    v = fl.get('tick_mass')     # (최소, 최대): 최소 0이면 빈 띠도 갈매기표라 1 이상
-    if not (isinstance(v, (list, tuple)) and len(v) == 2 and all(_int(c) for c in v) and 1 <= v[0] <= v[1]):
-        out.append(f'{w}.tick_mass: 1 <= 최소 <= 최대인 정수 두 개여야 함(필수)')
-    v = fl.get('icon_px')
-    if not (isinstance(v, (list, tuple)) and len(v) == 4 and all(_int(c) and c > 0 for c in v) and v[0] <= v[1] and v[2] <= v[3]):
-        out.append(f'{w}.icon_px: (w_min, w_max, h_min, h_max) 양의 정수 네 개여야 함(필수)')
-    for k, lo, hi in (('narrow_w', 1, 30), ('merged_rows', 1, 30), ('gap_mass', 0, 30), ('far_rows', 0, 30), ('far_mass', 0, 200),
-                      ('window', 1, 200), ('min_known', 1, 200)):
-        if not _int(fl.get(k)) or not lo <= fl[k] <= hi:
-            out.append(f'{w}.{k}: {lo}..{hi} 정수여야 함(필수)')
-    if _int(fl.get('window')) and _int(fl.get('min_known')) and fl['min_known'] > fl['window']:
-        out.append(f'{w}.min_known: window 이하여야 함(더 크면 늘 unknown)')
-    if not _num(fl.get('dx_px')) or not 0 <= fl['dx_px'] <= 30:
-        out.append(f'{w}.dx_px: 0..30 숫자여야 함(필수)')
-    if not _num(fl.get('top_band')) or not 0 <= fl['top_band'] < 1:
-        out.append(f'{w}.top_band: 0 이상 1 미만 숫자여야 함(필수)')
 
 
 DEFAULT_QUEST_MARKER = {'ref_width': 1280, 'aspect': [0.75, 1.33], 'min_fill': 0.6, 'min_hole': 0.0, 'exclude': [],
@@ -785,7 +746,6 @@ DEFAULT_MISSION = {
     'safety_gate': {'after_combat_ms': 10000, 'threat_ms': 2000, 'confirm': 2, 'stale_ms': 5000, 'unknown_rest_ms': 3000},
     'skill': {},
     'upper_escape': {},                           # 위층 목표 맴돌이 벗어나기. 기본값은 agent.runtime.mission_upper가 갖는다
-    'nav': {},                                    # 길 찾기 선택기(Navigator). 기본값과 검사는 agent.runtime.navigator가 갖는다
 }
 """mission 절에서 적지 않은 값. 절이 카드에 있을 때만 채운다."""
 
@@ -1346,17 +1306,6 @@ def _check_threat(sec: dict, out: list[str]) -> None:
             out.append(f'mission.threat: 검사할 수 없음({type(e).__name__}: {e})')
 
 
-def _check_nav(sec: dict, ctl: dict, out: list[str]) -> None:
-    """mission.nav: 값 검사(key 절 포함)는 Navigator 모듈의 NavParams.check에 맡긴다. 앞으로 가는 선택지가 있으니 controls.forward가 있어야 한다."""
-    try:
-        from agent.runtime.navigator import NavParams
-        out.extend(NavParams.check(sec))
-    except Exception as e:                  # 카드 검증은 어떤 입력에도 예외를 내지 않는다
-        out.append(f'mission.nav: 검사할 수 없음({type(e).__name__}: {e})')
-    if not isinstance(ctl.get('forward'), dict) or not _text(ctl['forward'].get('key')):
-        out.append('mission.nav: controls.forward.key가 있어야 함')
-
-
 def _check_strategy(sec: dict, mission: dict, out: list[str]) -> None:
     """mission.strategy: 검사는 agent.slm.strategy의 check(section, mission)에 맡긴다(덮어쓰기 허용 목록 포함). 그 모듈이
     없으면 enabled의 꼴만 보고, 모듈 없이 켠 카드는 거부한다."""
@@ -1409,8 +1358,10 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                     out.append(f'{w}.prompt.{k}: 비어 있지 않은 문자열의 목록이어야 함')
             for k in ('min_chars', 'tries'):
                 pos(name, sec, k, True)
-            for k in ('fresh_ms', 'retry_ms', 'block_ms', 'cue_m'):
+            for k in ('fresh_ms', 'retry_ms', 'block_ms', 'cue_m', 'locked_block_ms'):
                 pos(name, sec, k, False)
+            if 'semantic' in sec and not isinstance(sec['semantic'], bool):
+                out.append(f'{w}.prompt.semantic: 불리언이어야 함')
             if sec.get('cue_m') is not None and (not isinstance(perception, dict) or perception.get('prompt_cue') is None):
                 out.append(f'{w}.prompt.cue_m: perception.prompt_cue가 필요함')
             cx = sec.get('cue_x')
@@ -1422,7 +1373,6 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                 pos(name, sec, k, True)
             if 'min_change' in sec and (not _num(sec['min_change']) or not 0 < sec['min_change'] <= 1):
                 out.append(f'{w}.quest.min_change: 0 초과 1 이하여야 함')
-            pos(name, sec, 'blocked_ms', False)
         elif name == 'choice':
             pos(name, sec, 'repeat_max', True)
             pos(name, sec, 'cooldown_ms', False)
@@ -1435,8 +1385,10 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
             if 'fire_ms' in sec and (not _num(sec['fire_ms']) or not 20 <= sec['fire_ms'] <= 6000):
                 out.append(f'{w}.combat.fire_ms: 20..6000이어야 함')
             for k in ('fire_interval_ms', 'align_deg', 'turn_gain', 'max_pitch_deg', 'engage_ms', 'yield_ms', 'lost_ms',
-                      'cyan_grace_ms'):
+                      'cyan_grace_ms', 'chevron_hit_ms', 'retreat_delay_ms'):
                 pos(name, sec, k, False)
+            if 'keep_pitch_in_combat' in sec and not isinstance(sec['keep_pitch_in_combat'], bool):
+                out.append(f'{w}.combat.keep_pitch_in_combat: 불리언이어야 함')
             pos(name, sec, 'cyan_unlock_streak', True)
             if 'pitch_scale' in sec and (not _num(sec['pitch_scale']) or sec['pitch_scale'] == 0):
                 out.append(f'{w}.combat.pitch_scale: 0이 아닌 숫자여야 함(음수면 세로가 뒤집힘)')
@@ -1454,6 +1406,56 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                     pos('combat.fire_hold', fh, 'gap_ms', False)
                     if 'ms' in fh and (not _num(fh['ms']) or not 100 <= fh['ms'] <= 280):
                         out.append(f'{w}.combat.fire_hold.ms: 100..280이어야 함')
+                    if 'recoil_deg_per_s' in fh and (not _num(fh['recoil_deg_per_s']) or not 0 < fh['recoil_deg_per_s'] <= 40):
+                        out.append(f'{w}.combat.fire_hold.recoil_deg_per_s: 0 초과 40 이하 숫자여야 함')
+            ads = sec.get('ads')
+            if ads is not None:
+                if not isinstance(ads, dict):
+                    out.append(f'{w}.combat.ads: 객체여야 함')
+                else:
+                    if 'enabled' in ads and not isinstance(ads['enabled'], bool):
+                        out.append(f'{w}.combat.ads.enabled: 불리언이어야 함')
+                    if 'key' in ads and ads['key'] != 'mouse_right':
+                        out.append(f'{w}.combat.ads.key: "mouse_right"만 가능함')
+                    if 'lease_ms' in ads and (not _num(ads['lease_ms']) or not 100 <= ads['lease_ms'] <= 280):
+                        out.append(f'{w}.combat.ads.lease_ms: 100..280이어야 함(감시기 500ms 한도 여유)')
+                    for k in ('min_dist_m', 'release_dist_m', 'align_deg', 'lost_release_ms', 'turn_scale', 'pitch_scale'):
+                        pos('combat.ads', ads, k, False)
+            tr = sec.get('tactical_reload')
+            if tr is not None:
+                if not isinstance(tr, dict):
+                    out.append(f'{w}.combat.tactical_reload: 객체여야 함')
+                else:
+                    if 'frac' in tr and (not _num(tr['frac']) or not 0 < tr['frac'] <= 0.8):
+                        out.append(f'{w}.combat.tactical_reload.frac: 0 초과 0.8 이하 숫자여야 함')
+                    pos('combat.tactical_reload', tr, 'idle_ms', False)
+            rfx = sec.get('reflex')
+            if rfx is not None:
+                if not isinstance(rfx, dict):
+                    out.append(f'{w}.combat.reflex: 객체여야 함')
+                else:
+                    for k in ('hit_min_deg', 'hit_gap_ms', 'hit_hold_ms', 'hit_target_ms', 'breakaway_run_ms',
+                              'radar_min_deg', 'radar_max_dist', 'radar_gap_ms', 'radar_gain', 'radar_target_ms',
+                              'heal_min_gap_ms'):
+                        pos('combat.reflex', rfx, k, False)
+                    for k in ('breakaway_hp_hits', 'breakaway_stall_max', 'heal_max_taps'):
+                        pos('combat.reflex', rfx, k, True)
+                    if 'heal_hp_frac' in rfx and (not _num(rfx['heal_hp_frac']) or not 0 < rfx['heal_hp_frac'] < 1):
+                        out.append(f'{w}.combat.reflex.heal_hp_frac: 0 초과 1 미만 숫자여야 함')
+                    if 'radar_turn' in rfx and not isinstance(rfx['radar_turn'], bool):
+                        out.append(f'{w}.combat.reflex.radar_turn: 불리언이어야 함')
+            va = sec.get('visual_aim')
+            if va is not None:
+                if not isinstance(va, dict):
+                    out.append(f'{w}.combat.visual_aim: 객체여야 함')
+                else:
+                    if 'enabled' in va and not isinstance(va['enabled'], bool):
+                        out.append(f'{w}.combat.visual_aim.enabled: 불리언이어야 함')
+                    if 'min_prob' in va and (not _num(va['min_prob']) or not 0 < va['min_prob'] <= 1):
+                        out.append(f'{w}.combat.visual_aim.min_prob: 0 초과 1 이하 숫자여야 함')
+                    pos('combat.visual_aim', va, 'streak', True)
+                    for k in ('max_age_ms', 'bridge_ms', 'max_yaw_deg', 'gain'):
+                        pos('combat.visual_aim', va, k, False)
             sv = sec.get('survive')
             if sv is not None:                                  # 도는 교전 붙들기(U8c): 절이 있으면 켠다
                 if not isinstance(sv, dict):
@@ -1576,8 +1578,6 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
             _check_threat(sec, out)
         elif name == 'strategy':
             _check_strategy(sec, spec, out)
-        elif name == 'nav':
-            _check_nav(sec, ctl, out)
         elif name == 'safety_gate':                             # 입력 안전 문(U12): 절이 있으면 켠다
             for k in ('after_combat_ms', 'threat_ms', 'stale_ms', 'unknown_rest_ms'):
                 pos(name, sec, k, False)
@@ -1601,8 +1601,10 @@ def _check_mission(spec: Any, controls: Any, screen: Any, perception: Any, out: 
                 else:
                     if 'key' in rl and rl['key'] != 'r':
                         out.append(f'{w}.weapon.reload.key: "r"만 가능함')
-                    for k in ('gap_ms', 'tap_ms'):
+                    for k in ('gap_ms', 'tap_ms', 'tactical_idle_ms'):
                         pos('weapon.reload', rl, k, False)
+                    if 'tactical_frac' in rl and (not _num(rl['tactical_frac']) or not 0 < rl['tactical_frac'] <= 0.8):
+                        out.append(f'{w}.weapon.reload.tactical_frac: 0 초과 0.8 이하 숫자여야 함')
                     if 'mag_max' in rl and (not _int(rl['mag_max']) or rl['mag_max'] < 0):
                         out.append(f'{w}.weapon.reload.mag_max: 0 이상 정수여야 함')
         elif name == 'upper_escape':
@@ -1802,212 +1804,7 @@ def _check_map(spec: Any, controls: Any, out: list[str]) -> None:
             out.append('map.pose_source: odometry에는 controls.forward.key가 필요함')
 
 
-SAVE_LOAD_START_STATES = ('pause_menu', 'main_menu')
-"""save_load.start_states로 쓸 수 있는 상태. 사망·게임 화면·불러오기 목록 등은 시작점이 될 수 없다."""
-
-SAVE_LOAD_KEYS = ('mouse_left', 'down', 'escape')
-"""save_load.keys로 쓸 수 있는 키의 닫힌 목록. Enter·x·3·9·0·F5·mouse_right 등은 쓸 수 없다."""
-
-SAVE_LOAD_LIMITS = ('p0', 'p1', 'p2', 'p3', 'p4', 'p5', 'total', 'list_dwell', 'frame_age', 'verify_escape', 'sample_age')
-"""save_load.limits_ms에 있어야 하는 이름."""
-
-
-def _point(v: Any) -> bool:
-    """비율 좌표 [x, y]: 0..1."""
-    return isinstance(v, (list, tuple)) and len(v) == 2 and all(_num(c) and 0 <= c <= 1 for c in v)
-
-
-def _check_save_load(spec: Any, states: Any, out: list[str]) -> None:
-    """save_load 절(세이브 불러오기 사전 단계). 필수 키를 모두 본다(note만 선택). 값 의미는 계약 문서 save_load_contract.md U3."""
-    w = 'save_load'
-    if not isinstance(spec, dict):
-        out.append(f'{w}: 객체가 아님')
-        return
-    names = states if isinstance(states, dict) else {}
-    for k in ('name_pattern', 'time_regex'):
-        v = spec.get(k)
-        if not _text(v):
-            out.append(f'{w}.{k}: 비어 있지 않은 문자열이어야 함(필수)')
-            continue
-        try:
-            re.compile(v)
-        except Exception as e:          # re.error 밖의 재귀·크기 오류도 카드 문제로 보고 예외를 내지 않는다
-            out.append(f'{w}.{k}: 정규식을 컴파일할 수 없음({e})')
-    starts = spec.get('start_states')
-    if not isinstance(starts, list) or not starts or not all(isinstance(s, str) for s in starts):
-        out.append(f'{w}.start_states: 비어 있지 않은 문자열 목록이어야 함(필수)')
-        starts = []
-    else:
-        for s in starts:
-            if s not in SAVE_LOAD_START_STATES:
-                out.append(f'{w}.start_states: {s!r}은 시작 상태가 될 수 없음({list(SAVE_LOAD_START_STATES)}만)')
-            elif s not in names:
-                out.append(f'{w}.start_states: {s!r}은 states에 없음')
-    mc = spec.get('start_min_conf')
-    if not _num(mc) or not 0 < mc <= 1:
-        out.append(f'{w}.start_min_conf: 0 초과 1 이하 숫자여야 함(필수)')
-    for k in ('start_stable_reads', 'stable_reads'):
-        if not _int(spec.get(k)) or spec[k] < 1:
-            out.append(f'{w}.{k}: 1 이상 정수여야 함(필수)')
-    entries = spec.get('entries')
-    if not isinstance(entries, dict):
-        out.append(f'{w}.entries: 객체여야 함(필수)')
-    else:
-        for s in starts:
-            if s not in entries:
-                out.append(f'{w}.entries: 시작 상태 {s!r}의 칸이 없음')
-        for name, e in entries.items():
-            we = f'{w}.entries.{name}'
-            if name not in SAVE_LOAD_START_STATES:
-                out.append(f'{we}: 시작 상태가 될 수 없는 이름({list(SAVE_LOAD_START_STATES)}만)')
-            if not isinstance(e, dict):
-                out.append(f'{we}: 객체가 아님')
-                continue
-            if not _point(e.get('point')):
-                out.append(f'{we}.point: 0..1 범위의 [x, y]여야 함(필수)')
-            if not _rect(e.get('rect')):
-                out.append(f'{we}.rect: 0..1 범위의 비율 사각형 [x0, y0, x1, y1]이어야 함(필수)')
-            if not _text(e.get('text')):
-                out.append(f'{we}.text: 비어 있지 않은 문자열이어야 함(필수)')
-            nb = e.get('neighbors')
-            if not isinstance(nb, list) or not all(_text(n) for n in nb):
-                out.append(f'{we}.neighbors: 문자열 목록이어야 함(필수)')
-    hl = spec.get('highlight')
-    if not isinstance(hl, dict):
-        out.append(f'{w}.highlight: 객체여야 함(필수)')
-    else:
-        ok = True
-        for k in ('hsv_lo', 'hsv_hi'):
-            if not _hsv(hl.get(k)):
-                ok = False
-                out.append(f'{w}.highlight.{k}: [H 0..179, S 0..255, V 0..255] 숫자 세 개여야 함(필수)')
-        if ok and any(lo > hi for lo, hi in zip(hl['hsv_lo'], hl['hsv_hi'])):
-            out.append(f'{w}.highlight: hsv_lo가 hsv_hi보다 큰 채널이 있음')
-        if not _num(hl.get('min_frac')) or not 0 < hl['min_frac'] <= 1:
-            out.append(f'{w}.highlight.min_frac: 0 초과 1 이하 숫자여야 함(필수)')
-        if not _num(hl.get('margin')) or not 0 < hl['margin'] <= 1:
-            out.append(f'{w}.highlight.margin: 0 초과 1 이하 숫자여야 함(필수, 대상 행 점수와 2등 줄 점수가 이 비율 이상 벌어져야 강조로 인정)')
-        if 'y_offset' in hl and (not _num(hl['y_offset']) or not -0.5 <= hl['y_offset'] <= 0.5):
-            out.append(f'{w}.highlight.y_offset: -0.5..0.5 숫자여야 함(행 줄 y에서 행 상자 중심까지, 선택)')
-    mh = spec.get('menu_highlight')
-    if not isinstance(mh, dict):
-        out.append(f'{w}.menu_highlight: 객체여야 함(필수, 메뉴 칸 강조의 노란 HSV 범위와 최소 비율)')
-    else:
-        ok = True
-        for k in ('hsv_lo', 'hsv_hi'):
-            if not _hsv(mh.get(k)):
-                ok = False
-                out.append(f'{w}.menu_highlight.{k}: [H 0..179, S 0..255, V 0..255] 숫자 세 개여야 함(필수)')
-        if ok and any(lo > hi for lo, hi in zip(mh['hsv_lo'], mh['hsv_hi'])):
-            out.append(f'{w}.menu_highlight: hsv_lo가 hsv_hi보다 큰 채널이 있음')
-        if not _num(mh.get('min_frac')) or not 0 < mh['min_frac'] <= 1:
-            out.append(f'{w}.menu_highlight.min_frac: 0 초과 1 이하 숫자여야 함(필수)')
-    title = spec.get('title')
-    if not isinstance(title, dict):
-        out.append(f'{w}.title: 객체여야 함(필수)')
-    else:
-        if not _rect(title.get('rect')):
-            out.append(f'{w}.title.rect: 0..1 범위의 비율 사각형 [x0, y0, x1, y1]이어야 함(필수)')
-        if not _text(title.get('text')):
-            out.append(f'{w}.title.text: 비어 있지 않은 문자열이어야 함(필수)')
-        forbid = title.get('forbid')
-        if not isinstance(forbid, list) or not all(_text(f) for f in forbid):
-            out.append(f'{w}.title.forbid: 문자열 목록이어야 함(필수)')
-    lst = spec.get('list')
-    if not isinstance(lst, dict):
-        out.append(f'{w}.list: 객체여야 함(필수)')
-    else:
-        if not _rect(lst.get('rect')):
-            out.append(f'{w}.list.rect: 0..1 범위의 비율 사각형 [x0, y0, x1, y1]이어야 함(필수)')
-        if not _num(lst.get('row_h')) or not 0 < lst['row_h'] <= 1:
-            out.append(f'{w}.list.row_h: 0 초과 1 이하 숫자여야 함(필수)')
-        if not _num(lst.get('click_x')) or not 0 <= lst['click_x'] <= 1:
-            out.append(f'{w}.list.click_x: 0..1 숫자여야 함(필수)')
-        if not _point(lst.get('neutral_point')):
-            out.append(f'{w}.list.neutral_point: 0..1 범위의 [x, y]여야 함(필수)')
-    if not _num(spec.get('stable_gap_ms')) or spec['stable_gap_ms'] <= 0:
-        out.append(f'{w}.stable_gap_ms: 양수여야 함(필수)')
-    if not _num(spec.get('y_tol')) or not 0 < spec['y_tol'] <= 1:
-        out.append(f'{w}.y_tol: 0 초과 1 이하 숫자여야 함(필수)')
-    elif isinstance(lst, dict) and _num(lst.get('row_h')) and lst['row_h'] > 0 and spec['y_tol'] >= lst['row_h'] / 12:
-        out.append(f'{w}.y_tol: list.row_h({lst["row_h"]})의 1/12({lst["row_h"] / 12:.4f}) 미만이어야 함'
-                   '(행 클릭 직전 글자 재확인은 커서에서 2*y_tol까지 받으니 그 이상이면 이웃 줄에 가까운 어긋남이 통과한다)')
-    if not _num(spec.get('min_conf')) or not 0 < spec['min_conf'] <= 100:
-        out.append(f'{w}.min_conf: 0 초과 100 이하 숫자여야 함(필수, Tesseract 신뢰도)')
-    if not _int(spec.get('max_down')) or not 0 <= spec['max_down'] <= 30:
-        out.append(f'{w}.max_down: 0..30 정수여야 함(필수)')
-    kv = spec.get('keys')
-    if not isinstance(kv, list) or not kv or not all(isinstance(k, str) for k in kv):
-        out.append(f'{w}.keys: 비어 있지 않은 문자열 목록이어야 함(필수)')
-    else:
-        for k in kv:
-            if k not in SAVE_LOAD_KEYS:
-                out.append(f'{w}.keys: {k!r}은 쓸 수 없는 키({list(SAVE_LOAD_KEYS)}만)')
-    for k, hi in (('max_mouse_left', 2), ('max_escape', 1)):
-        if not _int(spec.get(k)) or not 0 <= spec[k] <= hi:
-            out.append(f'{w}.{k}: 0..{hi} 정수여야 함(필수)')
-    limits = spec.get('limits_ms')
-    if not isinstance(limits, dict):
-        out.append(f'{w}.limits_ms: 객체여야 함(필수)')
-    else:
-        for k in SAVE_LOAD_LIMITS:
-            if k not in limits:
-                out.append(f'{w}.limits_ms.{k}: 없음(필수)')
-        for k, v in limits.items():
-            if not _num(v) or v <= 0:
-                out.append(f'{w}.limits_ms.{k}: 양수여야 함')
-    eyt = spec.get('entry_y_tol')
-    if not _num(eyt) or not 0 < eyt <= 0.03:
-        out.append(f'{w}.entry_y_tol: 0 초과 0.03 이하 숫자여야 함(필수, 칸 안 노란 화소의 세로 중심이 point.y·칸 사각형 중심과 맞아야 하는 허용 오차)')
-    rdm = spec.get('row_diff_max')
-    if not _num(rdm) or not 0 < rdm <= 0.3:
-        out.append(f'{w}.row_diff_max: 0 초과 0.3 이하 숫자여야 함(필수, 행 클릭 직전 줄 띠의 평균 절대 화소 차이 상한 0~1)')
-    tdm = spec.get('title_diff_min')
-    if not _num(tdm) or not 0 < tdm <= 0.5:
-        out.append(f'{w}.title_diff_min: 0 초과 0.5 이하 숫자여야 함(필수, 성공 판정에서 제목이 사라졌다고 보는 제목 영역 평균 절대 화소 차이 하한 0~1)')
-    nbr = spec.get('neighbor_rects')
-    if not isinstance(nbr, dict):
-        out.append(f'{w}.neighbor_rects: 객체여야 함(필수, 상태별 이웃(위·아래) 칸 사각형 목록)')
-    else:
-        for name in (entries if isinstance(entries, dict) else {}):
-            wn = f'{w}.neighbor_rects.{name}'
-            rects = nbr.get(name)
-            if not isinstance(rects, list) or not rects or not all(_rect(r) for r in rects):
-                out.append(f'{wn}: 0..1 범위 비율 사각형의 비어 있지 않은 목록이어야 함(필수)')
-                continue
-            own = entries[name].get('rect') if isinstance(entries[name], dict) else None
-            if _rect(own) and any(own[0] < r[2] and r[0] < own[2] and own[1] < r[3] and r[1] < own[3] for r in rects):
-                out.append(f'{wn}: 칸 자신의 rect와 겹치면 안 됨(이웃 칸만 가리켜야 함)')
-            pt = entries[name].get('point') if isinstance(entries[name], dict) else None
-            if _num(eyt) and isinstance(pt, list) and len(pt) == 2 and _num(pt[1]):
-                pitch = min(abs((r[1] + r[3]) / 2 - pt[1]) for r in rects)      # point.y와 이웃 칸 중심 사이 최소 거리(칸 간격)
-                if eyt >= pitch / 4:
-                    out.append(f'{w}.entry_y_tol: {name}의 칸 간격({pitch:.4f})의 1/4({pitch / 4:.4f}) 미만이어야 함'
-                               '(그 이상이면 반 칸 밀린 강조도 통과한다)')
-        for name in nbr:
-            if not isinstance(entries, dict) or name not in entries:
-                out.append(f'{w}.neighbor_rects.{name}: entries에 없는 상태')
-    fs = spec.get('frame_size')
-    if not isinstance(fs, dict):
-        out.append(f'{w}.frame_size: 객체 {{w, h, tol}}여야 함(필수, 카드 좌표를 잡은 기준 해상도)')
-    else:
-        for k in ('w', 'h'):
-            if not _int(fs.get(k)) or fs[k] <= 0:
-                out.append(f'{w}.frame_size.{k}: 양의 정수여야 함(필수)')
-        if not _num(fs.get('tol')) or not 0 < fs['tol'] <= 0.1:
-            out.append(f'{w}.frame_size.tol: 0 초과 0.1 이하 숫자여야 함(필수, 가로·세로 비율 허용 오차)')
-    if not _int(spec.get('after_click_reads')) or not 2 <= spec['after_click_reads'] <= 20:
-        out.append(f'{w}.after_click_reads: 2..20 정수여야 함(필수, loading 확인 뒤 제목이 안 보이는 연속 표본 수)')
-    after = spec.get('after_click_states')
-    if not isinstance(after, list) or not after or not all(isinstance(s, str) for s in after):
-        out.append(f'{w}.after_click_states: 비어 있지 않은 문자열 목록이어야 함(필수)')
-    else:
-        for s in after:
-            if s not in names:
-                out.append(f'{w}.after_click_states: {s!r}은 states에 없음')
-
-
-def validate_card(data: Any) -> list[str]:
+def validate_card(data: Any, *, plugin_registry: Any = None) -> list[str]:
     """카드의 문제 목록. 비어 있으면 올바른 카드다. 어떤 입력에도 예외를 던지지 않는다."""
     if not isinstance(data, dict):
         return ['카드가 객체(dict)가 아님']
@@ -2044,14 +1841,49 @@ def validate_card(data: Any) -> list[str]:
         _check_perception(data['perception'], out, data.get('screen'), data.get('states'), data.get('controls'))
     if data.get('mission') is not None:
         _check_mission(data['mission'], data.get('controls'), data.get('screen'), data.get('perception'), out)
-    if data.get('save_load') is not None:        # 없거나 null이면 사전 단계가 없는 카드다
-        _check_save_load(data['save_load'], data.get('states'), out)
     if 'states' in data:
         _check_states(data['states'], out)
     if 'transitions' in data:
         _check_transitions(data['transitions'], data.get('states'), out)
     if 'rules' in data:
         _check_rules(data['rules'], data.get('states'), out)
+    if 'control' in data and data['control'] is not None:
+        ctrl = data['control']
+        if not isinstance(ctrl, dict):
+            out.append('control: 객체가 아님')
+        elif ctrl.get('servo') is not None:
+            from agent.control.servo import ServoConfig
+            for p in ServoConfig.check(ctrl['servo']):
+                out.append(f'control.servo: {p}')
+    if 'navigation' in data and data['navigation'] is not None:
+        nav = data['navigation']
+        if not isinstance(nav, dict):
+            out.append('navigation: 객체가 아님')
+        elif nav.get('topo') is not None:
+            topo = nav['topo']
+            if not isinstance(topo, dict):
+                out.append('navigation.topo: 객체가 아님')
+            else:
+                from agent.world.topo_nav import TopoConfig
+                import dataclasses as _dc
+                _topo_fields = {f.name for f in _dc.fields(TopoConfig)}
+                _kw = {}
+                for k, v in topo.items():
+                    if k not in _topo_fields:
+                        continue
+                    if isinstance(v, bool) or not isinstance(v, (int, float)):
+                        out.append(f'navigation.topo.{k}: 숫자여야 함')
+                    else:
+                        _kw[k] = v
+                if _kw:
+                    try:
+                        TopoConfig(**_kw)
+                    except (TypeError, ValueError) as exc:
+                        out.append(f'navigation.topo: {exc}')
+    from agent.plugins import default_plugin_registry
+    preg = plugin_registry if plugin_registry is not None else default_plugin_registry()
+    if 'plugins' in data or preg.names():
+        out.extend(preg.validate_card(data))
     if 'default_actions' in data:
         da = data['default_actions']
         if not isinstance(da, dict):
@@ -2083,22 +1915,22 @@ class GameCard:
     base_dir: Optional[Path] = None
 
     @classmethod
-    def from_dict(cls, d: Any, base_dir: Any = None) -> 'GameCard':
+    def from_dict(cls, d: Any, base_dir: Any = None, *, plugin_registry: Any = None) -> 'GameCard':
         """dict로 카드를 만든다. 다른 카드를 고쳐 다시 만들 때는 상대 경로가 풀리도록 base_dir=card.base_dir를 넘긴다."""
-        problems = validate_card(d)
+        problems = validate_card(d, plugin_registry=plugin_registry)
         if problems:
             raise CardError(problems)
         return cls(copy.deepcopy(flatten(d)[0]), Path(base_dir) if base_dir is not None else None)
 
     @classmethod
-    def load(cls, path: Any) -> 'GameCard':
+    def load(cls, path: Any, *, plugin_registry: Any = None) -> 'GameCard':
         """JSON 파일을 읽어 카드를 만든다. 읽기·해석 실패도 CardError."""
         try:
             with open(Path(path), encoding='utf-8') as f:
                 d = json.load(f)
         except (OSError, ValueError) as e:
             raise CardError([f'카드를 읽을 수 없음: {e}']) from e
-        return cls.from_dict(d, Path(path).resolve().parent)
+        return cls.from_dict(d, Path(path).resolve().parent, plugin_registry=plugin_registry)
 
     def resolve_path(self, p: Any) -> Path:
         """카드에 적힌 경로. 절대 경로는 그대로, 상대 경로는 base_dir 기준(없으면 현재 폴더 기준)."""
@@ -2167,11 +1999,6 @@ class GameCard:
                 sec.update(copy.deepcopy(spec[name]))
                 out[name] = sec
         return out
-
-    def save_load(self) -> Optional[dict]:
-        """세이브 불러오기 사전 단계 설정(save_load 절)의 깊은 사본. 없거나 null이면 None(이 카드로는 --load-save를 할 수 없다)."""
-        spec = self.data.get('save_load')
-        return copy.deepcopy(spec) if spec is not None else None
 
     def quest_marker(self) -> Optional[dict]:
         """목표 마커 지각 설정. 카드의 perception.quest_marker 깊은 사본에 적지 않은 값을 DEFAULT_QUEST_MARKER로 채운다.
@@ -2457,3 +2284,22 @@ class GameCard:
         p = copy.deepcopy(DEFAULT_PROBE)
         p.update(copy.deepcopy(self.data['rules'].get('probe', {})))
         return p
+
+    def servo(self) -> Optional[dict]:
+        """범용 고주파 위협 서보 설정(control.servo). 없으면 None."""
+        ctrl = self.data.get('control')
+        if not isinstance(ctrl, dict) or not isinstance(ctrl.get('servo'), dict):
+            return None
+        return copy.deepcopy(ctrl['servo'])
+
+    def topo_nav(self) -> Optional[dict]:
+        """범용 시각 위상 프론티어 탐색 설정(navigation.topo). 없으면 None."""
+        nav = self.data.get('navigation')
+        if not isinstance(nav, dict) or not isinstance(nav.get('topo'), dict):
+            return None
+        return copy.deepcopy(nav['topo'])
+
+    def plugins(self) -> tuple[str, ...]:
+        """카드가 명시한 게임 확장 플러그인 이름 목록."""
+        raw = self.data.get('plugins')
+        return tuple(raw) if isinstance(raw, list) else ()

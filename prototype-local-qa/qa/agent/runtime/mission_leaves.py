@@ -27,6 +27,7 @@ prompt_block이 이유를 내는 동안(전투·전투 직후·적 표시·차�
 """
 from __future__ import annotations
 
+import math
 import re
 from typing import Any, Optional
 
@@ -119,10 +120,10 @@ def _tap_ms(ctx, name: str) -> int:
     return int(ms) if isinstance(ms, (int, float)) and not isinstance(ms, bool) else DEFAULT_TAP_MS
 
 
-def _tap(ctx, name: str, key: str) -> bool:
-    """대화 키(안내·선택)를 탭한다. 보냈으면 bb.talk_pressed_ns에 지금 시각을 쓴다(TalkHold가 대화 유지를 시작한다)."""
+def _tap(ctx, name: str, key: str, *, start_talk_hold: bool = True) -> bool:
+    """안내·선택 키를 탭한다. 대화 선택지/레거시 안내일 때만 bb.talk_pressed_ns를 써 TalkHold(10s 대기)를 켠다."""
     ok = bool(ctx.actuator.send(Intent('tap', key=key, ms=_tap_ms(ctx, name), tag=name)))
-    if ok:
+    if ok and start_talk_hold:
         ctx.bb.set('talk_pressed_ns', ctx.now_ns)
     return ok
 
@@ -149,18 +150,159 @@ def _is_blocked(ctx, norm: str) -> bool:
     return (until is not None and ctx.now_ns < until) or _talk_blocked(ctx, norm)
 
 
+def _locked_memory(ctx):
+    mem = ctx.bb.get('_locked_prompt_mem') if getattr(ctx, 'bb', None) is not None else None
+    if mem is None:
+        from agent.perception.prompt_classifier import LockedPromptMemory
+        mem = LockedPromptMemory()
+        if getattr(ctx, 'bb', None) is not None:
+            ctx.bb.set('_locked_prompt_mem', mem)
+    return mem
+
+
 def _usable_text(ctx, cfg: dict, entry: Optional[dict]) -> Optional[str]:
-    """누를 만한 안내면 그 정규화 글자, 아니면 None(길이·deny·allow·차단을 본다)."""
+    """누를 만한 안내면 그 정규화 글자, 아니면 None(길이·deny·allow·차단·opt-in 의미 분류를 본다)."""
     if entry is None:
         return None
-    norm = _norm(entry.get('text', ''))
-    if (_chars(norm) < _num(cfg, 'min_chars', MIN_CHARS) or _denied(norm, cfg)
-            or not _allowed(norm, cfg) or _is_blocked(ctx, norm)):
+    raw_text = str(entry.get('text', ''))
+    norm = _norm(raw_text)
+    if _chars(norm) < _num(cfg, 'min_chars', MIN_CHARS) or _denied(norm, cfg) or _is_blocked(ctx, norm):
+        return None
+    if cfg.get('semantic') is True:
+        from agent.perception.prompt_classifier import classify_prompt
+        obj = ctx.snap.get('objective') if isinstance(ctx.snap, dict) else None
+        qtext = str(obj.get('text') or '') if isinstance(obj, dict) else ''
+        if not qtext and isinstance(ctx.snap.get('text'), dict):
+            qentry = ctx.snap['text'].get('quest')
+            qtext = str(qentry.get('text') if isinstance(qentry, dict) else (qentry or ''))
+        verdict = classify_prompt(
+            raw_text,
+            quest_text=qtext,
+            extra_allow=cfg.get('allow') or (),
+            extra_deny=cfg.get('deny') or (),
+        )
+        card = ctx.services.get('card') if isinstance(ctx.services, dict) else None
+        upd = float(((card.control('look') or {}).get('units_per_degree') if card else None) or 18.95)
+        yaw = (float(getattr(ctx.actuator, 'look_dx_total', 0) or 0.0) / max(1.0, upd)) % 360.0
+        vis = ctx.snap.get('vision') if isinstance(ctx.snap, dict) else None
+        cvec = getattr(vis, 'cls_vec', None)
+        mem = _locked_memory(ctx)
+        if verdict.category == 'locked_or_blocked':
+            ttl = _num(cfg, 'locked_block_ms', 120_000.0)
+            added = mem.mark_locked(yaw, ctx.now_ns, label=verdict.matched_term, cls_vec=cvec, ttl_ms=ttl)
+            bb = getattr(ctx, 'bb', None)
+            prev_ld = bb.get('locked_door_event') if bb is not None else None
+            suppressed = False
+            if isinstance(prev_ld, dict):
+                py = prev_ld.get('yaw')
+                pt = prev_ld.get('t_ns')
+                if (isinstance(py, (int, float)) and isinstance(pt, (int, float))
+                        and not isinstance(py, bool) and not isinstance(pt, bool)):
+                    dyaw = abs(((yaw - float(py) + 180.0) % 360.0) - 180.0)
+                    suppressed = dyaw <= 35.0 and 0.0 <= (ctx.now_ns - float(pt)) / 1e6 < 2_500.0
+            if bb is not None and not suppressed:
+                trigger_bypass = verdict.matched_term != 'skill_check'
+                if not trigger_bypass:
+                    m_sc = re.search(r'\b(\d{1,2})\s*/\s*(\d{1,2})\b', raw_text)
+                    trigger_bypass = bool(
+                        m_sc is not None
+                        and int(m_sc.group(1)) < int(m_sc.group(2)) <= 30
+                        and re.search(r'(?:open|pen|lock|hack|force|breach|body|tech|int|cool|reflex|requires)', raw_text, re.I)
+                    )
+                if trigger_bypass:
+                    bb.set('locked_door_event', {'t_ns': ctx.now_ns, 'yaw': round(yaw, 2), 'label': verdict.matched_term})
+            if added and not suppressed:
+                ctx.emit('bt', 'prompt_locked_skip', {'text': norm[:48], 'reason': verdict.reason})
+            return None
+        if not verdict.allow_press:
+            return None
+        if mem.is_locked(yaw, ctx.now_ns, cls_vec=cvec):
+            return None
+        if getattr(ctx, 'bb', None) is not None:
+            ctx.bb.set('_last_prompt_category', verdict.category)
+        return norm
+    if not _allowed(norm, cfg):
         return None
     return norm
 
 
 # ---------------------------------------------------------------- 조건
+
+COMBAT_INTERACT_TERMS = frozenset({
+    'jack in', 'connect', 'plug in', 'breach', 'hack', 'override', 'access',
+    'open', 'activate', 'unlock', 'call', 'elevator', 'install', 'upload',
+    'download', 'detach', 'deposit', 'place',
+})
+COMBAT_PROMPT_GAP_MS = 3500.0
+COMBAT_PROMPT_MAX_TRIES = 4
+COMBAT_PROMPT_MAX_DIST_M = 20
+
+
+def _subgoal_prompt_mode(ctx) -> bool:
+    svcs = getattr(ctx, 'services', None)
+    return isinstance(svcs, dict) and svcs.get('subgoal_monitor') is not None
+
+
+def _near_objective_for_prompt(ctx, max_m: int = COMBAT_PROMPT_MAX_DIST_M) -> bool:
+    dist = ctx.snap.get('objective_dist') if isinstance(ctx.snap, dict) else None
+    if not isinstance(dist, dict):
+        return False
+    m = dist.get('stable_m')
+    t_ns = dist.get('stable_t_ns')
+    if not isinstance(m, int) or isinstance(m, bool) or m > max_m:
+        return False
+    if not (isinstance(t_ns, (int, float)) and not isinstance(t_ns, bool)):
+        return False
+    dead_ns = ctx.snap.get('death_seen_ns') if isinstance(ctx.snap, dict) else None
+    if isinstance(dead_ns, (int, float)) and not isinstance(dead_ns, bool) and float(t_ns) <= float(dead_ns):
+        return False
+    age_ms = (ctx.now_ns - float(t_ns)) / 1e6
+    if 0.0 <= age_ms <= 30_000.0:
+        return True
+    sigs = getattr(ctx.snap.get('obs'), 'signals', None) or {}
+    obj = ctx.snap.get('objective') if isinstance(ctx.snap, dict) else None
+    obj_ns = obj.get('t_ns') if isinstance(obj, dict) else None
+    same_obj = not (isinstance(obj_ns, (int, float)) and not isinstance(obj_ns, bool) and float(t_ns) < float(obj_ns))
+    unlabeled_close = (
+        m <= 12
+        and same_obj
+        and sigs.get('marker_seen') is True
+        and sigs.get('marker_dist_m') is None
+        and sigs.get('route_visible') is not True
+    )
+    return unlabeled_close and 0.0 <= age_ms <= 180_000.0
+
+
+def _prompt_blocked_effective(ctx, cfg: dict, signals: dict) -> bool:
+    """Shared safety-gate check for prompt_usable() and PressPrompt._press() (fixes P1-1 after_combat mismatch)."""
+    blk = prompt_block(ctx)
+    if blk is None:
+        return False
+    if (blk in ('after_combat', 'threat') and _subgoal_prompt_mode(ctx)
+            and signals.get('combat') is not True
+            and signals.get('in_vehicle') is not True and _near_objective_for_prompt(ctx)):
+        return _explicit_mission_interact(ctx, cfg) is None
+    return True
+
+
+def _explicit_mission_interact(ctx, cfg: dict) -> Optional[str]:
+    """Return normalized OCR prompt text ONLY for an explicit high-priority mission_interact verb
+    (never loot, dialogue, vehicle_trap, locked, or textless cue)."""
+    if cfg.get('semantic') is not True:
+        return None
+    entry = _prompt_entry(ctx, cfg)
+    norm = _usable_text(ctx, cfg, entry)
+    if norm is None or entry is None:
+        return None
+    from agent.perception.prompt_classifier import classify_prompt
+    obj = ctx.snap.get('objective') if isinstance(ctx.snap, dict) else None
+    qtext = str(obj.get('text') or '') if isinstance(obj, dict) else ''
+    verdict = classify_prompt(str(entry.get('text', '')), quest_text=qtext,
+                              extra_allow=cfg.get('allow') or (), extra_deny=cfg.get('deny') or ())
+    if verdict.category != 'mission_interact' or verdict.matched_term not in COMBAT_INTERACT_TERMS:
+        return None
+    return norm
+
 
 def prompt_usable(ctx) -> bool:
     """눌러도 되는 안내가 지금 신선하게 보인다. gameplay이고 전투 중이 아니어야 한다."""
@@ -170,9 +312,66 @@ def prompt_usable(ctx) -> bool:
     if resolve(ctx.snap, 'belief.state_class') != 'gameplay':
         return False
     signals = getattr(ctx.snap.get('obs'), 'signals', None) or {}
-    if signals.get('combat') or prompt_block(ctx) is not None:
+    if signals.get('combat') or _prompt_blocked_effective(ctx, cfg, signals):
         return False
     return _usable_text(ctx, cfg, _prompt_entry(ctx, cfg)) is not None
+
+
+def combat_prompt_usable(ctx) -> bool:
+    """v5.19/v5.20 (subgoal mode): allow instant [F] tap on explicit objective-device OCR prompts
+    (e.g. 'Jack in', 'Connect', 'Open') during lingering distant combat when near the objective."""
+    if not _subgoal_prompt_mode(ctx):
+        return False
+    cfg = _section(ctx, 'prompt')
+    if cfg is None or resolve(ctx.snap, 'belief.state_class') != 'gameplay':
+        return False
+    from agent.runtime.mission_combat import _frame_fresh, _hp_dead
+    if not _frame_fresh(ctx) or _hp_dead(ctx):
+        return False
+    bb = getattr(ctx, 'bb', None)
+    bel = bb.get('belief') if bb is not None else None
+    if bel is not None and getattr(bel, 'state_class', None) != 'gameplay':
+        return False
+    signals = getattr(ctx.snap.get('obs'), 'signals', None) or {}
+    if signals.get('combat') is not True or signals.get('in_vehicle') is True:
+        return False
+    if signals.get('reticle_state') == 'red' or prompt_block(ctx) == 'in_vehicle':
+        return False
+    if not _near_objective_for_prompt(ctx):
+        return False
+    norm = _explicit_mission_interact(ctx, cfg)
+    if norm is None:
+        return False
+    st = bb.get('_combat_prompt') if bb is not None else None
+    obj = ctx.snap.get('objective') if isinstance(ctx.snap, dict) else None
+    okey = (obj.get('id') or obj.get('text')) if isinstance(obj, dict) else None
+    if isinstance(st, dict) and st.get('obj') == okey:
+        if int(st.get('tries', 0)) >= COMBAT_PROMPT_MAX_TRIES:
+            return False
+        last_ns = st.get('last_ns')
+        if isinstance(last_ns, (int, float)) and (ctx.now_ns - float(last_ns)) / 1e6 < COMBAT_PROMPT_GAP_MS:
+            return False
+    return True
+
+
+def tap_combat_prompt(ctx) -> Status:
+    """Non-blocking instant side-tap for verified in-combat mission_interact OCR prompt (always returns FAILURE)."""
+    if not combat_prompt_usable(ctx):
+        return FAILURE
+    cfg = _section(ctx, 'prompt')
+    name = cfg.get('control')
+    key = _control_key(ctx, name)
+    norm = _explicit_mission_interact(ctx, cfg)
+    if key is None or norm is None:
+        return FAILURE
+    obj = ctx.snap.get('objective') if isinstance(ctx.snap, dict) else None
+    okey = (obj.get('id') or obj.get('text')) if isinstance(obj, dict) else None
+    prev = ctx.bb.get('_combat_prompt')
+    tries = (int(prev.get('tries', 0)) + 1) if (isinstance(prev, dict) and prev.get('obj') == okey) else 1
+    ctx.bb.set('_combat_prompt', {'obj': okey, 'text': norm, 'tries': tries, 'last_ns': ctx.now_ns})
+    if _tap(ctx, name, key, start_talk_hold=False):
+        ctx.emit('bt', 'prompt_pressed', {'text': norm, 'tries': tries, 'in_combat': True})
+    return FAILURE
 
 
 CUE = '(cue)'
@@ -209,6 +408,24 @@ def prompt_cue_near(ctx) -> bool:
     m = dist.get('stable_m') if isinstance(dist, dict) else None
     if not isinstance(m, int) or isinstance(m, bool) or m > cue_m:
         return False
+    # v5.3: If semantic mode is on and fresh OCR text says this prompt is locked/vehicle_trap, block cue bypass!
+    if cfg.get('semantic') is True:
+        entry = _prompt_entry(ctx, cfg)
+        if entry is not None:
+            raw_t = str(entry.get('text', ''))
+            if _chars(_norm(raw_t)) >= _num(cfg, 'min_chars', MIN_CHARS):
+                from agent.perception.prompt_classifier import classify_prompt
+                obj = ctx.snap.get('objective') if isinstance(ctx.snap, dict) else None
+                qtext = str(obj.get('text') or '') if isinstance(obj, dict) else ''
+                v = classify_prompt(raw_t, quest_text=qtext, extra_allow=cfg.get('allow') or (), extra_deny=cfg.get('deny') or ())
+                if v.category in ('locked_or_blocked', 'vehicle_trap'):
+                    return False
+        card = ctx.services.get('card') if isinstance(ctx.services, dict) else None
+        upd = float(((card.control('look') or {}).get('units_per_degree') if card else None) or 18.95)
+        yaw = (float(getattr(ctx.actuator, 'look_dx_total', 0) or 0.0) / max(1.0, upd)) % 360.0
+        vis = ctx.snap.get('vision') if isinstance(ctx.snap, dict) else None
+        if _locked_memory(ctx).is_locked(yaw, ctx.now_ns, cls_vec=getattr(vis, 'cls_vec', None)):
+            return False
     return not _is_blocked(ctx, _cue_key(cfg, obs))
 
 
@@ -271,6 +488,7 @@ class PressPrompt:
     """
 
     def __init__(self) -> None:
+        self._last_consumed_t_ns: int = -1  # v5.32 P1 / v5.33 P2: int avoids >2^53 ns float precision loss
         self._reset()
 
     def _reset(self) -> None:
@@ -305,7 +523,7 @@ class PressPrompt:
     def halt(self, ctx) -> None:
         self._release(ctx)
 
-    def _after(self, ctx, floor_ns: float) -> Optional[dict]:
+    def _after(self, ctx, floor_ns: int | float) -> Optional[dict]:
         """floor_ns와 마지막 시점 회전보다 뒤에 읽은 신선한 글자 기록."""
         entry = _prompt_entry(ctx, self._cfg)
         if entry is None or not entry['t_ns'] > floor_ns:
@@ -316,10 +534,17 @@ class PressPrompt:
         return entry
 
     def _wait_read(self, ctx) -> Status:
-        entry = self._after(ctx, self._t0)
+        svcs = getattr(ctx, 'services', None)
+        use_sg = isinstance(svcs, dict) and svcs.get('subgoal_monitor') is not None
+        # v5.31 I1 / v5.32 P1 (subgoal mode): reuse triggering OCR entry when after last_look_ns,
+        # <=600ms fresh, and strictly newer than any previously consumed OCR entry (no halt->start double-tap).
+        floor_ns = max(self._t0 - 600_000_000, self._last_consumed_t_ns) if use_sg else self._t0
+        entry = self._after(ctx, floor_ns)
+        if use_sg and entry is not None and (ctx.now_ns - entry['t_ns']) / 1e6 > 600.0:
+            entry = None
         norm = _usable_text(ctx, self._cfg, entry)
         if norm is not None:
-            return self._press(ctx, norm)
+            return self._press(ctx, norm, entry_t_ns=entry['t_ns'] if entry is not None else None)
         if (ctx.now_ns - self._t0) / 1e6 >= _num(self._cfg, 'fresh_ms', FRESH_MS):
             return self._end(FAILURE)
         return RUNNING
@@ -336,18 +561,31 @@ class PressPrompt:
             return self._end(SUCCESS)
         if self._tries >= _num(self._cfg, 'tries', TRIES):
             return self._block(ctx)
-        return self._press(ctx, self._text)
+        return self._press(ctx, self._text, entry_t_ns=entry['t_ns'])
 
-    def _press(self, ctx, norm: str) -> Status:
-        if prompt_block(ctx) is not None or not _tap(ctx, self._name, self._key):
+    def _press(self, ctx, norm: str, *, entry_t_ns: Optional[int | float] = None) -> Status:
+        # In semantic mode, ONLY dialogue prompts trigger TalkHold's 10s stand-still confirmation;
+        # world interacts (Open / Jack In / Pick Up / Elevator) execute without 10s freezes or 60-300s bans.
+        is_talk = True
+        if isinstance(self._cfg, dict) and self._cfg.get('semantic') is True:
+            cat = ctx.bb.get('_last_prompt_category') if getattr(ctx, 'bb', None) is not None else None
+            if cat == 'mission_interact':
+                is_talk = False
+        sigs_p = getattr(ctx.snap.get('obs'), 'signals', None) or {}
+        if _prompt_blocked_effective(ctx, self._cfg, sigs_p) or not _tap(ctx, self._name, self._key, start_talk_hold=is_talk):
             return self._end(FAILURE)
         self._pressed = True
+        if isinstance(entry_t_ns, int) and not isinstance(entry_t_ns, bool):
+            self._last_consumed_t_ns = max(self._last_consumed_t_ns, entry_t_ns)
+        elif isinstance(entry_t_ns, float) and math.isfinite(entry_t_ns):
+            self._last_consumed_t_ns = max(self._last_consumed_t_ns, int(math.ceil(entry_t_ns)))
         self._text = norm
         self._tries += 1
         self._tapped_ns = ctx.now_ns
         state = ctx.bb.get('mission_prompt')
         blocked = dict(state.get('blocked') or {}) if isinstance(state, dict) else {}
         ctx.bb.set('mission_prompt', {'text': norm, 'tries': self._tries, 'blocked': blocked})
+        ctx.bb.set('prompt_active_ns', ctx.now_ns)
         ctx.emit('bt', 'prompt_pressed', {'text': norm, 'tries': self._tries})
         return RUNNING
 
@@ -447,12 +685,15 @@ class PressPromptCue:
         state = ctx.bb.get('mission_prompt')
         blocked = dict(state.get('blocked') or {}) if isinstance(state, dict) else {}
         ctx.bb.set('mission_prompt', {'text': self._text, 'tries': self._tries, 'blocked': blocked})
+        ctx.bb.set('prompt_active_ns', ctx.now_ns)
         ctx.emit('bt', 'prompt_pressed', {'text': self._text, 'tries': self._tries})
         return RUNNING
 
 
 def register_mission_leaves(registry: Registry) -> None:
     registry.register_condition('prompt_usable', prompt_usable)
+    registry.register_condition('combat_prompt_usable', combat_prompt_usable)
+    registry.register_action('tap_combat_prompt', tap_combat_prompt, instant=True)
     registry.register_condition('prompt_cue_near', prompt_cue_near)
     registry.register_action('press_prompt_cue', PressPromptCue)
     registry.register_condition('dialog_text_denied', dialog_text_denied)

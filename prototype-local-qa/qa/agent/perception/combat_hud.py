@@ -31,6 +31,8 @@ import numpy as np
 DEFAULT_ON_FRAMES = 3
 DEFAULT_OFF_FRAMES = 10
 BANNER_KINDS = ('hostile', 'combat')
+HOSTILE_HOLD_MIN_SCORE = 0.72                     # 이미 잡은 hostile 띠에서 반투명 배경 붉은 빛이 hostile_max_frac를 넘겨도 강한 글자 일치는 유지
+HOSTILE_HOLD_MIN_MARGIN = 0.20
 
 
 def combat_ratio(image_rgb: np.ndarray, rect: Sequence[float], ranges: Sequence[Sequence[Sequence[int]]]) -> float:
@@ -73,11 +75,15 @@ def load_banner(spec: Mapping, base_dir: Any = None) -> dict:
 
 def banner_scores(image_rgb: np.ndarray, banner: Mapping) -> dict:
     """RGB 프레임의 띠 글자 검색 영역과 각 템플릿의 최대 상관(-1..1). banner는 load_banner의 결과. 유한하지 않은 값은 0.0."""
-    gray = cv2.cvtColor(np.ascontiguousarray(image_rgb[:, :, :3]), cv2.COLOR_RGB2GRAY)
-    if (gray.shape[1], gray.shape[0]) != banner['ref_size']:
-        gray = cv2.resize(gray, banner['ref_size'], interpolation=cv2.INTER_AREA)
     x0, y0, x1, y1 = banner['search_px']
-    crop = gray[y0:y1, x0:x1]
+    h_img, w_img = image_rgb.shape[:2]
+    if (w_img, h_img) == banner['ref_size']:
+        # v5.31 L1: crop search_px ROI before RGB2GRAY at native ref_size (~50x fewer pixels)
+        crop = cv2.cvtColor(np.ascontiguousarray(image_rgb[y0:y1, x0:x1, :3]), cv2.COLOR_RGB2GRAY)
+    else:
+        gray = cv2.cvtColor(np.ascontiguousarray(image_rgb[:, :, :3]), cv2.COLOR_RGB2GRAY)
+        gray = cv2.resize(gray, banner['ref_size'], interpolation=cv2.INTER_AREA)
+        crop = gray[y0:y1, x0:x1]
     out = {}
     for kind, t in banner['templates'].items():
         score = float(cv2.matchTemplate(crop, t, cv2.TM_CCOEFF_NORMED).max())
@@ -112,9 +118,15 @@ def make_signals(spec: Mapping, name: str = 'combat', base_dir: Any = None) -> C
         raw = all(f > gt for f, (_, _, gt) in zip(fracs, checks))
         kind = None
         if banner is not None:
-            kind = banner_kind(banner_scores(image, banner), banner['match_min'], banner['margin'])
+            scores = banner_scores(image, banner)
+            kind = banner_kind(scores, banner['match_min'], banner['margin'])
             dim = fracs[0] < banner['hostile_max_frac']
-            if kind == 'hostile' and not dim:     # 글자는 hostile 같아도 띠 색이 전투만큼 진하면 못 읽은 것으로 친다
+            strong_hostile = (
+                state['hostile'] and kind == 'hostile'
+                and scores['hostile'] >= max(banner['match_min'], HOSTILE_HOLD_MIN_SCORE)
+                and (scores['hostile'] - scores['combat']) >= max(banner['margin'], HOSTILE_HOLD_MIN_MARGIN)
+            )
+            if kind == 'hostile' and not dim and not strong_hostile:
                 kind = None
             if kind == 'hostile':
                 state['hostile'] = True

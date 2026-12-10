@@ -46,6 +46,7 @@ hold, F)는 쓰지 않는다. 두 잎 모두 탭을 보낸 뒤에도 늘 FAILURE
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, Optional
 
 from agent.contracts import Intent, Status
@@ -54,6 +55,20 @@ from agent.runtime.mission_combat import _can_fire, _finite, _frame_fresh, _hp_d
 SUCCESS, FAILURE = Status.SUCCESS, Status.FAILURE
 
 SWITCH_KEYS = ('1', '2', '3')
+NON_RANGED_CLASSES = frozenset({'melee', 'knife', 'blade', 'blunt', 'fists', 'unarmed'})
+MELEE_BB_KEY = 'combat_weapon_melee'
+EMPTY_MELEE_BB_KEY = '_weapon_empty_melee'
+EMPTY_NO_HUD_SETTLE_MS = 400.0
+MELEE_NO_HUD_MS = 2500.0
+MELEE_AMMO_RECENT_MS = 5000.0
+MELEE_RETRY_GAP_MS = 4000.0
+MELEE_NONE_GRACE_MS = 1200.0
+MELEE_NO_HUD_STREAK = 4
+MELEE_RANGED_MEMORY_MS = 15000.0
+MELEE_MAX_CYCLES = 2
+EMPTY_RETRY_GAP_MS = 15000.0
+EMPTY_EXTRA_RETRIES = 3
+SWITCH_SETTLE_MS = 600.0
 DEFAULT_WAIT_MS = 1500.0
 DEFAULT_TAP_MS = 80.0
 RELOAD_KEY = 'r'
@@ -89,9 +104,23 @@ def _reload_spec(ctx) -> Optional[dict]:
     if not isinstance(clause, dict):
         return None
     mag_max = clause.get('mag_max', DEFAULT_MAG_MAX)
+    tac_raw = clause.get('tactical_frac')
+    tac_idle = _pos(clause, 'tactical_idle_ms', 1500.0)
+    # Also read opt-in mission.combat.tactical_reload so mission.weapon.reload keeps its exact 4-key contract
+    if tac_raw is None:
+        card = ctx.services.get('card') if isinstance(getattr(ctx, 'services', None), dict) else None
+        mission = card.mission() if (card is not None and callable(getattr(card, 'mission', None))) else None
+        csec = mission.get('combat') if isinstance(mission, dict) else None
+        tsec = csec.get('tactical_reload') if isinstance(csec, dict) else None
+        if isinstance(tsec, dict):
+            tac_raw = tsec.get('frac')
+            tac_idle = _pos(tsec, 'idle_ms', tac_idle)
+    tac_frac = float(tac_raw) if _finite(tac_raw) and 0.0 < float(tac_raw) <= 0.8 else 0.0
     return {'key': RELOAD_KEY, 'gap_ms': _pos(clause, 'gap_ms', DEFAULT_RELOAD_GAP_MS),
             'tap_ms': int(_pos(clause, 'tap_ms', DEFAULT_TAP_MS)),
-            'mag_max': mag_max if _finite(mag_max) and mag_max >= 0 else DEFAULT_MAG_MAX}
+            'mag_max': mag_max if _finite(mag_max) and mag_max >= 0 else DEFAULT_MAG_MAX,
+            'tactical_frac': tac_frac,
+            'tactical_idle_ms': tac_idle}
 
 
 def _episode(ctx) -> Optional[int]:
@@ -107,11 +136,39 @@ def _confirmed(ctx) -> Optional[dict]:
     return None
 
 
+def _norm_weapon_class(val: Any) -> Optional[str]:
+    if not isinstance(val, str):
+        return None
+    s = val.strip().lower()
+    return s or None
+
+
+def _is_ranged_equipped(signals: Any, pair: Optional[tuple]) -> bool:
+    """True when the current slot is a usable ranged weapon (non-empty ammo HUD or confirmed ranged class)."""
+    if pair is not None and _both_int(pair):
+        return not (pair[0] == 0 and pair[1] == 0)
+    wcls = _norm_weapon_class(signals.get('weapon_class') if isinstance(signals, Mapping) else None)
+    return wcls is not None and wcls not in NON_RANGED_CLASSES and wcls != 'unknown'
+
+
+def _melee_state(ctx, spec: dict, episode: int) -> dict:
+    """Track non-ranged combat weapon cycling separately so bb['combat_weapon'] schema stays exact.
+    Initializes slot to keys[-1] so the first switch tries keys[0] ('1', primary ranged slot)."""
+    state = ctx.bb.get(MELEE_BB_KEY)
+    if not isinstance(state, dict) or state.get('episode') != episode:
+        return {'episode': episode, 'slot': spec['keys'][-1], 'tries': 0, 'last_ns': None}
+    return dict(state)
+
+
 def _state(ctx, spec: dict, episode: int) -> dict:
     """지금 전투의 바꾸기 기록. 다른 전투의 기록이면 새로 시작한다(슬롯은 keys[0]을 들고 있다고 본다)."""
     state = ctx.bb.get('combat_weapon')
     if not isinstance(state, dict) or state.get('episode') != episode:
-        return {'episode': episode, 'slot': spec['keys'][0], 'tries': 0, 'last_ns': None}
+        start_slot = spec['keys'][0]
+        mstate = ctx.bb.get(MELEE_BB_KEY)
+        if isinstance(mstate, dict) and mstate.get('episode') == episode and mstate.get('slot') in spec['keys']:
+            start_slot = mstate['slot']
+        return {'episode': episode, 'slot': start_slot, 'tries': 0, 'last_ns': None}
     return dict(state)
 
 
@@ -138,56 +195,358 @@ def _new_empty_read(ctx, last_ns: Any, conf: dict) -> bool:
     return pair is not None
 
 
-def weapon_switch_ready(ctx) -> bool:
-    """카드에 mission.weapon.switch가 있고, 탄약 없음 확정 + 전투 신호 True인 게임 화면 + 체력 0 아님이고, 이 전투에서 keys 수만큼 안 눌렀고,
-    앞 바꾸기가 없었으면 신선한 프레임의 지금 신호가 (0, 0)이고, 있었으면 wait_ms가 지나 새 읽기가 여전히 쏠 수 없음이다."""
-    spec, episode = _switch_spec(ctx), _episode(ctx)
-    if spec is None or episode is None or ctx.bb.get('ammo_empty') is not True:
+def _is_melee_slot(signals: Any, pair: Optional[tuple]) -> bool:
+    """True when a confirmed melee/non-ranged weapon is currently drawn without an ammo counter."""
+    if not isinstance(signals, Mapping) or signals.get('weapon_drawn') is not True:
         return False
-    if not _can_fire(ctx) or _hp_dead(ctx):
+    if pair is not None and _both_int(pair):
+        return False
+    wcls = _norm_weapon_class(signals.get('weapon_class'))
+    return wcls in NON_RANGED_CLASSES
+
+
+def _is_no_hud_drawn(signals: Any, pair: Optional[tuple]) -> bool:
+    """True when a weapon is drawn with neither a matched class nor an ammo counter (e.g. untemplated melee)."""
+    if not isinstance(signals, Mapping) or signals.get('weapon_drawn') is not True:
+        return False
+    if pair is None or pair[0] is not None or pair[1] is not None:
+        return False
+    return _norm_weapon_class(signals.get('weapon_class')) is None
+
+
+def _remember_empty_melee(ctx, episode: int, slot: str, confirmed: bool) -> None:
+    prev = ctx.bb.get(EMPTY_MELEE_BB_KEY)
+    if (isinstance(prev, Mapping) and prev.get('episode') == episode
+            and prev.get('confirmed') is True and not confirmed):
+        return
+    ctx.bb.set(EMPTY_MELEE_BB_KEY, {'episode': episode, 'slot': slot, 'confirmed': bool(confirmed)})
+
+
+def _saved_empty_melee_slot(ctx, episode: int, keys: list[str]) -> Optional[str]:
+    prev = ctx.bb.get(EMPTY_MELEE_BB_KEY)
+    if isinstance(prev, Mapping) and prev.get('episode') == episode:
+        s = prev.get('slot')
+        if isinstance(s, str) and s in keys:
+            return s
+    return None
+
+
+def _holding_remembered_melee(
+    ctx, episode: int, slot: str, signals: Any, pair: Optional[tuple], *, require_confirmed: bool = False,
+) -> bool:
+    """True when slot was already observed as melee this episode and current frame is NOT confirmed empty ranged.
+
+    Blocks 1-frame heal/dodge/stagger flickers (weapon_drawn!=True, weapon_class=None/'unknown', partial OCR)
+    from dropping a live melee fallback slot back onto an empty pistol (v5.24 reviewer P1 fix).
+    """
+    prev = ctx.bb.get(EMPTY_MELEE_BB_KEY)
+    if not (isinstance(prev, Mapping) and prev.get('episode') == episode and prev.get('slot') == slot):
+        return False
+    if pair is not None and _both_int(pair):
+        return False  # Explicit ammo digits visible -> ranged weapon (e.g. swallowed switch tap)
+    wcls = _norm_weapon_class(signals.get('weapon_class') if isinstance(signals, Mapping) else None)
+    if wcls is not None and wcls not in NON_RANGED_CLASSES and wcls != 'unknown':
+        return False  # Confirmed ranged weapon icon visible
+    if prev.get('confirmed') is True:
+        return True
+    return (not require_confirmed) and pair is not None and pair[0] is None and pair[1] is None
+
+
+def _empty_switch_ready(ctx, spec: dict, episode: int) -> bool:
+    if ctx.bb.get('ammo_empty') is not True:
         return False
     state = _state(ctx, spec, episode)
-    if state['tries'] >= len(spec['keys']):
-        return False
+    n_keys = len(spec['keys'])
     last = state.get('last_ns')
+    use_sg = _subgoal_mode(ctx)
+    if state['tries'] >= n_keys:
+        # v5.18/v5.23/v5.24 (subgoal mode): stay on a confirmed melee weapon once all ranged slots are empty;
+        # ignore 1-frame heal/dodge HUD flickers while holding remembered melee slot; otherwise 15s re-check.
+        if not use_sg or state['tries'] >= n_keys + EMPTY_EXTRA_RETRIES:
+            return False
+        if not (_finite(last) and (ctx.now_ns - last) / 1e6 >= EMPTY_RETRY_GAP_MS):
+            return False
+        pair = _fresh_pair(ctx)
+        if pair is None:
+            return False
+        sigs = _signals(ctx)
+        if _is_melee_slot(sigs, pair):
+            _remember_empty_melee(ctx, episode, state['slot'], True)
+            return False
+        if _holding_remembered_melee(ctx, episode, state['slot'], sigs, pair, require_confirmed=True):
+            return False
+        # P2-1 fix: do NOT switch off a newly reloaded/non-empty slot during the 1-frame pre-confirm window
+        return not (_both_int(pair) and (pair[0] > 0 or pair[1] > 0))
     if not _finite(last):
         pair = _fresh_pair(ctx)
         return pair is not None and _both_int(pair) and pair[0] == 0 and pair[1] == 0
+    elapsed_ms = (ctx.now_ns - last) / 1e6
     conf = _confirmed(ctx)
-    return (conf is not None and (ctx.now_ns - last) / 1e6 >= spec['wait_ms'] and _new_empty_read(ctx, last, conf))
+    if conf is None or elapsed_ms < spec['wait_ms']:
+        return False
+    if use_sg:
+        pair = _fresh_pair(ctx)
+        sigs = _signals(ctx)
+        if pair is not None:
+            is_conf_melee = _is_melee_slot(sigs, pair)
+            is_untemp_melee = _is_no_hud_drawn(sigs, pair)
+            if is_conf_melee:
+                _remember_empty_melee(ctx, episode, state['slot'], True)
+                if state['tries'] == n_keys - 1:
+                    return False  # All slots checked and no ranged ammo found: keep melee equipped!
+            elif is_untemp_melee:
+                if elapsed_ms < spec['wait_ms'] + EMPTY_NO_HUD_SETTLE_MS:
+                    return False  # Allow draw/template settle before classifying as untemplated melee
+                _remember_empty_melee(ctx, episode, state['slot'], False)
+                if state['tries'] == n_keys - 1:
+                    return False
+            elif state['tries'] == n_keys - 1 and _holding_remembered_melee(ctx, episode, state['slot'], sigs, pair):
+                return False  # P1 fix: keep melee through brief heal/dodge/stagger HUD flicker
+    return _new_empty_read(ctx, last, conf)
+
+
+def _subgoal_mode(ctx) -> bool:
+    svcs = getattr(ctx, 'services', None)
+    return isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
+
+
+def _no_hud_confirmed(ctx, episode: int) -> bool:
+    """Require MELEE_NO_HUD_STREAK distinct frames without ranged/ammo HUD (blocks 1-frame ADS/muzzle flicker)."""
+    from agent.runtime.mission_ads import ads_active
+    if ads_active(ctx):
+        return False
+    ranged_ns = ctx.bb.get('_weapon_ranged_ns')
+    if _finite(ranged_ns) and float(ranged_ns) >= episode and (ctx.now_ns - float(ranged_ns)) / 1e6 < MELEE_RANGED_MEMORY_MS:
+        return False
+    fid = getattr(ctx.snap.get('obs'), 'frame_id', None)
+    if fid is None:
+        return False
+    tr = ctx.bb.get('_weapon_no_hud')
+    prev_t = tr.get('t_ns') if isinstance(tr, dict) else None
+    gap_stale = not (_finite(prev_t) and 0.0 <= (ctx.now_ns - float(prev_t)) / 1e6 <= 2500.0)
+    if not isinstance(tr, dict) or tr.get('episode') != episode or gap_stale:
+        n = 1
+    elif tr.get('fid') == fid:
+        n = int(tr.get('n', 1))
+    else:
+        n = int(tr.get('n', 0)) + 1
+    ctx.bb.set('_weapon_no_hud', {'episode': episode, 'fid': fid, 'n': n, 't_ns': ctx.now_ns})
+    return n >= MELEE_NO_HUD_STREAK
+
+
+def _melee_switch_ready(ctx, spec: dict, episode: int) -> bool:
+    """Switch off a melee/no-ammo weapon in active combat until a ranged slot with ammo is equipped."""
+    if ctx.bb.get('ammo_empty') is True:
+        return False
+    pair = _fresh_pair(ctx)
+    if pair is None:
+        return False
+    signals = _signals(ctx)
+    use_sg = _subgoal_mode(ctx)
+    if _is_ranged_equipped(signals, pair):
+        if use_sg:
+            ctx.bb.set('_weapon_ranged_ns', ctx.now_ns)
+            ctx.bb.set('_weapon_no_hud', {'episode': episode, 'fid': None, 'n': 0})
+        return False
+    state = _melee_state(ctx, spec, episode)
+    n_keys = len(spec['keys'])
+    if state['tries'] >= n_keys * MELEE_MAX_CYCLES:
+        return False
+    wcls = _norm_weapon_class(signals.get('weapon_class'))
+    is_non_ranged = wcls in NON_RANGED_CLASSES
+    last = state.get('last_ns')
+    if not _finite(last):
+        if _both_int(pair):
+            return False
+        if is_non_ranged:
+            return True
+        if signals.get('weapon_drawn') is True and wcls is None and pair[0] is None and pair[1] is None:
+            if (ctx.now_ns - episode) / 1e6 < MELEE_NO_HUD_MS:
+                return False
+            conf = _confirmed(ctx)
+            if conf is not None and _finite(conf.get('t_ns')) and (ctx.now_ns - conf['t_ns']) / 1e6 < MELEE_AMMO_RECENT_MS:
+                return False
+            if use_sg:
+                if conf is not None and (conf['mag'] > 0 or conf['reserve'] > 0) and _finite(conf.get('t_ns')) and float(conf['t_ns']) >= episode:
+                    if (ctx.now_ns - float(conf['t_ns'])) / 1e6 < MELEE_RANGED_MEMORY_MS:
+                        return False
+                if not _no_hud_confirmed(ctx, episode):
+                    return False
+            return True
+        return False
+    need_wait = max(spec['wait_ms'], MELEE_RETRY_GAP_MS) if state['tries'] == n_keys else spec['wait_ms']
+    elapsed_ms = (ctx.now_ns - last) / 1e6
+    if elapsed_ms < need_wait:
+        return False
+    if is_non_ranged:
+        return True
+    if _both_int(pair):
+        return pair[0] == 0 and pair[1] == 0
+    # Guard against 1-frame weapon_class=None flicker long after a ranged weapon was already equipped:
+    # bare wcls=None only continues cycling inside the immediate post-switch verification window.
+    if not (wcls is None and elapsed_ms <= need_wait + MELEE_NONE_GRACE_MS):
+        return False
+    return _no_hud_confirmed(ctx, episode) if use_sg else True
+
+
+def weapon_switch_settling(ctx, window_ms: float = SWITCH_SETTLE_MS) -> bool:
+    """True shortly after a weapon-switch key tap so skills do not interrupt the equip animation."""
+    bb = getattr(ctx, 'bb', None)
+    if bb is None:
+        return False
+    for key in ('combat_weapon', MELEE_BB_KEY):
+        state = bb.get(key)
+        if isinstance(state, dict) and _finite(state.get('last_ns')):
+            elapsed = (ctx.now_ns - state['last_ns']) / 1e6
+            if 0.0 <= elapsed < window_ms:
+                return True
+    return False
+
+
+def weapon_switch_ready(ctx) -> bool:
+    """카드에 mission.weapon.switch가 있고, 전투 신호 True인 게임 화면 + 체력 0 아님이며:
+    (a) 탄약 없음 확정(ammo_empty) 상태에서 keys 수만큼 아직 안 눌렀거나,
+    (b) 근접/비원거리 무기(weapon_class in NON_RANGED_CLASSES) 또는 탄약 HUD 없는 무기 지속 장착 상태다."""
+    spec, episode = _switch_spec(ctx), _episode(ctx)
+    if spec is None or episode is None:
+        return False
+    if not _can_fire(ctx) or _hp_dead(ctx):
+        return False
+    if _subgoal_mode(ctx) and (
+        (isinstance(getattr(ctx, 'snap', None), Mapping) and ctx.snap.get('input_rest') is True)
+        or (getattr(ctx, 'bb', None) is not None and ctx.bb.get('input_rest') is True)
+    ):
+        return False
+    return _empty_switch_ready(ctx, spec, episode) or _melee_switch_ready(ctx, spec, episode)
 
 
 def switch_weapon(ctx) -> Status:
     """다음 슬롯 키를 탭한다(문은 weapon_switch_ready와 같다). 수·시각을 먼저 기록해 거절돼도 되풀이하지 않는다.
     사건 weapon_switch{from, to, mag, reserve}. 탭을 보낸 뒤에도 늘 FAILURE다(곁가지: 뒤 가지의 지속형 잎을 끊지 않는다)."""
-    if not weapon_switch_ready(ctx):
-        return FAILURE
     spec, episode = _switch_spec(ctx), _episode(ctx)
-    state = _state(ctx, spec, episode)
+    if spec is None or episode is None or not _can_fire(ctx) or _hp_dead(ctx):
+        return FAILURE
+    use_sg = _subgoal_mode(ctx)
+    if use_sg and (
+        (isinstance(getattr(ctx, 'snap', None), Mapping) and ctx.snap.get('input_rest') is True)
+        or (getattr(ctx, 'bb', None) is not None and ctx.bb.get('input_rest') is True)
+    ):
+        return FAILURE
+    if _empty_switch_ready(ctx, spec, episode):
+        bb_key = 'combat_weapon'
+        state = _state(ctx, spec, episode)
+    elif _melee_switch_ready(ctx, spec, episode):
+        bb_key = MELEE_BB_KEY
+        state = _melee_state(ctx, spec, episode)
+    else:
+        return FAILURE
     keys = spec['keys']
     slot = state['slot']
-    target = keys[(keys.index(slot) + 1) % len(keys)] if slot in keys else keys[0]
+    saved_melee = _saved_empty_melee_slot(ctx, episode, keys) if (use_sg and bb_key == 'combat_weapon') else None
+    if bb_key == 'combat_weapon' and state['tries'] >= len(keys):
+        pair = _fresh_pair(ctx)
+        is_zero_pair = pair is not None and _both_int(pair) and pair[0] == 0 and pair[1] == 0
+        if saved_melee is not None and (saved_melee != slot or is_zero_pair):
+            target = saved_melee  # Also re-press saved_melee immediately if prior return tap was swallowed
+        elif is_zero_pair and slot in keys and len(keys) > 1:
+            target = keys[(keys.index(slot) + 1) % len(keys)]  # Full round-robin across all slots (P2-1)
+        else:
+            target = keys[0]
+    elif bb_key == 'combat_weapon' and use_sg and state['tries'] == len(keys) - 1 and saved_melee is not None and saved_melee != slot:
+        target = saved_melee  # Return to remembered melee slot after final ranged slot proved empty
+    else:
+        target = keys[(keys.index(slot) + 1) % len(keys)] if slot in keys else keys[0]
     state.update(slot=target, tries=state['tries'] + 1, last_ns=ctx.now_ns)
-    ctx.bb.set('combat_weapon', state)
+    ctx.bb.set(bb_key, state)
+    if bb_key == MELEE_BB_KEY:
+        ctx.bb.set('_weapon_no_hud', {'episode': episode, 'fid': None, 'n': 0, 't_ns': ctx.now_ns})
     conf = _confirmed(ctx) or {}
     if ctx.actuator.send(Intent('tap', key=target, ms=spec['tap_ms'], tag='weapon')):
         ctx.emit('bt', 'weapon_switch', {'from': slot, 'to': target, 'mag': conf.get('mag'), 'reserve': conf.get('reserve')})
     return FAILURE
 
 
+def _safe_reload_gameplay(ctx) -> bool:
+    """Require live gameplay on both snap and bb.belief before emitting watchdog-restricted 'r'."""
+    if not _in_gameplay(ctx):
+        return False
+    bb = getattr(ctx, 'bb', None)
+    bel = bb.get('belief') if bb is not None else None
+    if bel is not None and getattr(bel, 'state_class', None) != 'gameplay':
+        return False
+    return True
+
+
 def reload_ready(ctx) -> bool:
     """카드에 mission.weapon.reload가 있고, 신선한 게임 화면에서 체력 0이 아니고, 확정 탄창이 mag_max 이하·예비 > 0이고, 게임 자동 재장전 대기가
     지났고, 지금 신호가 확정과 같고, 이 확정(t_ns)에 아직 r을 안 눌렀고, 마지막 r 뒤 gap_ms가 지났다."""
     spec = _reload_spec(ctx)
-    if spec is None or not _in_gameplay(ctx) or _hp_dead(ctx) or not _frame_fresh(ctx):
+    if spec is None or not _safe_reload_gameplay(ctx) or _hp_dead(ctx) or not _frame_fresh(ctx):
         return False
     conf = _confirmed(ctx)
-    if conf is None or conf['mag'] > spec['mag_max'] or conf['reserve'] <= 0:
+    if conf is None or conf['reserve'] <= 0:
+        return False
+    signals = _signals(ctx)
+    svcs = getattr(ctx, 'services', None)
+    use_sg = isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
+    # Track highest observed magazine size per weapon slot for opt-in tactical reloads (v5.5/v5.16)
+    need_reload = conf['mag'] <= spec['mag_max']
+    if not need_reload and spec['tactical_frac'] > 0.0 and conf['mag'] > 0:
+        wstate = ctx.bb.get('combat_weapon')
+        mstate = ctx.bb.get(MELEE_BB_KEY)
+        slot_src = wstate if isinstance(wstate, dict) else (mstate if isinstance(mstate, dict) else {})
+        if isinstance(wstate, dict) and isinstance(mstate, dict):
+            slot_src = mstate if (mstate.get('last_ns') or -1) > (wstate.get('last_ns') or -1) else wstate
+        slot = str(slot_src.get('slot', '1'))
+        ep = _episode(ctx)
+        snap = ctx.snap if isinstance(ctx.snap, dict) else {}
+        dead_ns = snap.get('death_seen_ns')
+        peaks_box = ctx.bb.get('weapon_mag_peaks')
+        # v5.16/v5.20: Preserve magazine peak across combat_end (ep -> None), reset on death/respawn (P2-2)
+        if isinstance(peaks_box, dict) and peaks_box.get('_dead') == dead_ns:
+            prev_ep = peaks_box.get('_ep')
+            if ep is not None and prev_ep is not None and prev_ep != ep and not use_sg:
+                peaks: dict[str, Any] = {'_ep': ep, '_dead': dead_ns}
+            else:
+                peaks = dict(peaks_box)
+                if ep is not None:
+                    peaks['_ep'] = ep
+        else:
+            peaks = {'_ep': ep, '_dead': dead_ns}
+        prev_peak = int(peaks.get(slot, 0) or 0)
+        cur_mag = int(conf['mag'])
+        if cur_mag > prev_peak and cur_mag <= 200:
+            peaks[slot] = cur_mag
+            ctx.bb.set('weapon_mag_peaks', peaks)
+            prev_peak = cur_mag
+        if prev_peak >= 4:
+            in_combat = signals.get('combat') is True
+            if use_sg:
+                from agent.perception.depth import cover_cues, depth_cues
+                at_cover = cover_cues(snap, ctx.now_ns).get('at_cover') is True
+                front_blk = depth_cues(snap, ctx.now_ns).get('front_blocked') is True
+            else:
+                at_cover = (snap.get('at_cover') is True) or (ctx.bb.get('at_cover') is True)
+                front_blk = (snap.get('front_blocked') is True) or (ctx.bb.get('front_blocked') is True)
+            last_fire = ctx.bb.get('combat_fire_ns')
+            idle_ok = (not _finite(last_fire)) or ((ctx.now_ns - float(last_fire)) / 1e6 >= spec['tactical_idle_ms'])
+            ret = signals.get('reticle_state')
+            fh = ctx.bb.get('fire_hold')
+            firing_now = isinstance(fh, Mapping) and fh.get('active') is True
+            oob_frac = max(spec['tactical_frac'], 0.60) if use_sg else spec['tactical_frac']
+            if not in_combat and idle_ok and cur_mag <= max(2, int(prev_peak * oob_frac)):
+                need_reload = True
+            elif in_combat and idle_ok and not firing_now and ret != 'red':
+                if at_cover and cur_mag <= max(2, int(prev_peak * spec['tactical_frac'])):
+                    need_reload = True
+                elif (use_sg and (front_blk or (ret == 'cyan' and signals.get('enemy_seen') is not True))
+                      and cur_mag <= max(2, int(prev_peak * 0.28))):
+                    need_reload = True
+    if not need_reload:
         return False
     until = ctx.bb.get('ammo_reload_until_ns')
     if _finite(until) and ctx.now_ns < until:
         return False
-    signals = _signals(ctx)
     if signals.get('ammo_mag') != conf['mag'] or signals.get('ammo_reserve') != conf['reserve']:
         return False
     last = ctx.bb.get('ammo_reload')

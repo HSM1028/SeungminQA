@@ -12,12 +12,13 @@ from __future__ import annotations
 
 import math
 from collections import deque
+from collections.abc import Mapping, Sequence
 from numbers import Real
 from typing import NamedTuple, Optional
 
 from agent.bt.registry import HOLD_LEASE_MS, Registry
 from agent.contracts import MAX_MOVE, Intent, Status
-from agent.perception.depth import FRONT_OPEN, depth_cues
+from agent.perception.depth import CUE_MAX_AGE_MS, FRONT_OPEN, _fresh_view, depth_cues
 from agent.runtime.leaves import DEFAULT_LOOK, DEFAULT_TAP_MS, _key, look_units
 
 SUCCESS, FAILURE, RUNNING = Status.SUCCESS, Status.FAILURE, Status.RUNNING
@@ -35,6 +36,8 @@ WATCH_MAX_TURN_DEG = 60.0
 """지켜보기에서 한 틱에 돌리는 최대 각도(WATCH_TURN_GAIN 참고)."""
 WATCH_GONE_MS = 1500.0
 """지켜보는 중 대상(베이지 아이콘·빨간 경보)이 처음 안 보인 때부터 이보다 오래 안 보이면 사라진 것으로 보고 끝낸다(reason gone)."""
+SUBGOAL_THREAT_HOLD_MAX_MS = 2200.0
+"""v5.33 (subgoal): unalerted guard threat-hold cap (prevents 8s statue freeze & false S2 freeze incidents)."""
 WATCH_STALL_MAX = 3
 """지켜보는 중 막힘(썸네일 StallWatch)이 이 횟수째가 되면 지켜보기를 끝내고(reason stall) 평소 돌아가기로 넘긴다. 그 전에는 옆걸음으로 이어간다(R7c).
 55차(20261205-220303)에서 지켜보기 4번이 모두 막힘으로 14.0/13.6/4.8/3.8초 만에 끝났다. 경로와 위협이 둘 다 정면이라 부서진 차·콘크리트 벽에 w를 누른 채 섰다."""
@@ -113,6 +116,102 @@ SCAN_BLOCKED_MIN_MS = 500.0
 """벽 훑기 걸음에서 깊이 front_blocked로 일찍 끝내려면 이만큼은 걸어야 한다."""
 SCAN_COOLDOWN_MS = 30000.0
 """벽 훑기 세션이 max·exhausted로 끝난 뒤 이 시간(관측 시각) 동안은 새 세션을 열지 않고 평소 돌아가기를 한다."""
+DEPTH_STEER_MAX_BASE_DEG = 45.0
+"""연속 깊이 회피 조향(v5.62, subgoal)을 적용할 최대 전방 경로 방위 절댓값(도)."""
+DEPTH_STEER_CLEAR_MIN = 0.55
+"""경로 방위의 어깨 폭 3-tap 평활 트임 최솟값이 이 미만일 때만 인접 트인 열로 부드럽게 비켜 간다(grid 몸통 띠 우선, strips 폴백)."""
+DEPTH_STEER_CLEAR_FLOOR = 0.35
+DEPTH_STEER_WINDOW_DEG = 42.0
+DEPTH_STEER_MAX_COL_DEG = 44.0
+DEPTH_STEER_GAIN_MIN = 0.14
+DEPTH_STEER_ANGLE_WEIGHT = 0.20
+DEPTH_STEER_HYST_BONUS = 0.03
+DEPTH_STEER_MAX_OFFSET_DEG = 34.0
+DEPTH_STEER_SHOULDER_COLS = 0.65
+DEPTH_STEER_DEADZONE_DEG = 4.0
+
+
+def torso_open_from_grid(grid) -> Optional[list[float]]:
+    """Derive per-column torso-band openness (0..1, larger = farther/open) from ``view['grid']`` ignoring sky and floor."""
+    if not isinstance(grid, Sequence) or isinstance(grid, (str, bytes)) or len(grid) < 3:
+        return None
+    rows = len(grid)
+    r0, r1 = rows // 3, max(rows // 3 + 1, (2 * rows) // 3)
+    band = grid[r0:r1]
+    if not all(isinstance(r, Sequence) and not isinstance(r, (str, bytes)) and len(r) >= 6 for r in band):
+        return None
+    cols = len(band[0])
+    if any(len(r) != cols for r in band):
+        return None
+    out: list[float] = []
+    for c in range(cols):
+        peak = 0.0
+        for r in band:
+            v = r[c]
+            if isinstance(v, bool) or not isinstance(v, Real) or not math.isfinite(v):
+                return None
+            if float(v) > peak:
+                peak = float(v)
+        out.append(max(0.0, min(1.0, 1.0 - peak)))
+    return out
+
+
+def blend_depth_steering(base_bearing_deg: float, strips: Sequence[float], hfov_deg: float = 80.0,
+                         prev_sign: int = 0) -> Optional[float]:
+    """Return a softly deflected forward bearing (deg, +right) toward clearer depth columns when ``base_bearing_deg`` is narrowed.
+
+    Uses the minimum 3-tap smoothed clearance across the player's shoulder footprint (``±DEPTH_STEER_SHOULDER_COLS``)
+    so grazing the edge of a wall or container deflects cleanly before contact.
+    """
+    if (isinstance(base_bearing_deg, bool) or not isinstance(base_bearing_deg, Real)
+            or not math.isfinite(base_bearing_deg) or abs(float(base_bearing_deg)) > DEPTH_STEER_MAX_BASE_DEG):
+        return None
+    if not isinstance(strips, Sequence) or isinstance(strips, (str, bytes)) or len(strips) < 6:
+        return None
+    vals: list[float] = []
+    for x in strips:
+        if isinstance(x, bool) or not isinstance(x, Real) or not math.isfinite(x):
+            return None
+        vals.append(max(0.0, min(1.0, float(x))))
+    if isinstance(hfov_deg, bool) or not isinstance(hfov_deg, Real) or not math.isfinite(hfov_deg):
+        hfov = 80.0
+    else:
+        hfov = max(40.0, min(130.0, float(hfov_deg)))
+    n = len(vals)
+    clear = [0.25 * vals[max(0, i - 1)] + 0.50 * vals[i] + 0.25 * vals[min(n - 1, i + 1)] for i in range(n)]
+    base = float(base_bearing_deg)
+    pos = max(0.0, min(float(n - 1), (base / hfov + 0.5) * n - 0.5))
+    scale_sh = DEPTH_STEER_SHOULDER_COLS * (n / 16.0)
+    body_lo = max(0, int(math.floor(pos - scale_sh)))
+    body_hi = min(n - 1, int(math.ceil(pos + scale_sh)))
+    direct_clear = min(clear[body_lo:body_hi + 1])
+    if direct_clear >= DEPTH_STEER_CLEAR_MIN:
+        return None
+    best_deg: Optional[float] = None
+    best_score = -1e9
+    for i, cval in enumerate(clear):
+        l_v = vals[max(0, i - 1)]
+        r_v = vals[min(n - 1, i + 1)]
+        safe_c = 0.50 * cval + 0.50 * min(l_v, vals[i], r_v)
+        if safe_c < direct_clear + DEPTH_STEER_GAIN_MIN:
+            continue
+        col_deg = ((i + 0.5) / n - 0.5) * hfov
+        delta = col_deg - base
+        if abs(delta) > DEPTH_STEER_WINDOW_DEG or abs(col_deg) > DEPTH_STEER_MAX_COL_DEG:
+            continue
+        side_sign = 1 if delta > 0.0 else (-1 if delta < 0.0 else 0)
+        hyst = DEPTH_STEER_HYST_BONUS if (prev_sign and side_sign == prev_sign) else 0.0
+        score = safe_c - DEPTH_STEER_ANGLE_WEIGHT * (abs(delta) / DEPTH_STEER_WINDOW_DEG) + hyst
+        if score > best_score:
+            best_score, best_deg = score, col_deg
+    if best_deg is None:
+        return None
+    span = max(1e-6, DEPTH_STEER_CLEAR_MIN - DEPTH_STEER_CLEAR_FLOOR)
+    alpha = max(0.0, min(1.0, (DEPTH_STEER_CLEAR_MIN - direct_clear) / span))
+    off = max(-DEPTH_STEER_MAX_OFFSET_DEG, min(DEPTH_STEER_MAX_OFFSET_DEG, alpha * (best_deg - base)))
+    if abs(off) < 1.0:
+        return None
+    return base + off
 
 
 def _diff(a: float, b: float) -> float:
@@ -706,6 +805,12 @@ class FollowMinimapRoute:
         self._sprint: Optional[str] = None
         self._pressed = False                         # 누른 키가 있을 수 있다(release할 때만 지운다)
         self._walk: Optional[tuple[bool, bool]] = None   # 마지막으로 받아들인 조향의 (전진, 달리기)
+        self._ds_view_t: Optional[int] = None            # 마지막으로 연속 깊이 조향을 계산한 view.t_ns
+        self._ds_world_yaw: Optional[float] = None       # 5 Hz 깊이 갱신 사이에 유지할 월드 회피 방위
+        self._ds_off_deg = 0.0
+        self._ds_sign = 0
+        self._nav_strafe_bias = 0.0
+        self._nav_look_used = False
         self._t0 = 0
 
     def start(self, ctx) -> None:
@@ -726,6 +831,7 @@ class FollowMinimapRoute:
         self._sw_on = bool(stall) and self._dt_on
         self._sw.reset()
         self._fs_reset()
+        self._ds_reset()
         self._stall = False
         if self._sw_on:
             self._sw.configure(*(stall[k] for k in ('lag_ms', 'still_max', 'stall_ms')))
@@ -762,6 +868,10 @@ class FollowMinimapRoute:
         return status
 
     def _tick(self, ctx, yaw_total: Optional[int]) -> Status:
+        bb = getattr(ctx, 'bb', None)
+        if (bb is not None and bb.get('input_rest') is True) or ctx.snap.get('input_rest') is True:
+            self._stop(ctx)
+            return self._running(ctx)
         obs = ctx.snap.get('obs')
         signals = getattr(obs, 'signals', None) or {}
         bearing = signals.get('route_bearing')
@@ -852,6 +962,7 @@ class FollowMinimapRoute:
         ok = self._detour_tick(ctx, new_frame) if self._dt_on else None     # 조향은 버리고 돌아가는 걸음을 한다
         if ok is None and steer is not None:
             _bump(stats, 'accepted')
+            steer = self._apply_depth_steer(ctx, steer)
             if signals.get('combat') is True and steer.forward:
                 steer = steer._replace(sprint=True)        # 전투 중에는 걷는 동안 달려서 지나간다(각도와 무관)
             self._walk = (steer.forward, steer.sprint)
@@ -868,6 +979,7 @@ class FollowMinimapRoute:
     def halt(self, ctx) -> None:
         self._sw.reset()
         self._fs_reset()
+        self._ds_reset()
         self._fs_fires.clear()
         self._detour_end(ctx, 'halted')
         self._scan_pause()
@@ -1080,7 +1192,10 @@ class FollowMinimapRoute:
             if combat:
                 self._threat_end(ctx, 'combat', t)
                 return True
-            if not 0 <= (t - hold['t0_ns']) / 1e6 < th['hold_ms']:
+            svcs = getattr(ctx, 'services', None)
+            use_sg = isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None
+            hold_ms = min(float(th['hold_ms']), SUBGOAL_THREAT_HOLD_MAX_MS) if use_sg else float(th['hold_ms'])
+            if not 0 <= (t - hold['t0_ns']) / 1e6 < hold_ms:
                 self._threat_end(ctx, 'timeout', t)
                 if self._th_watch is not None:                 # 시간이 다 차서 끝났으면 위협 쪽을 보며 경로를 따라 걷는다(R7b)
                     self._watch_start(ctx, t, signals)
@@ -1097,6 +1212,7 @@ class FollowMinimapRoute:
         self._th_hold = {'t0_ns': t}
         self._sw.reset()
         self._fs_reset()
+        self._ds_reset()
         self._stall = False
         self._release(ctx)                                     # 전진·달리기를 떼고 선다
         ctx.emit('bt', 'route_threat_hold', {'bearing': round(bearing, 1), 'dist': round(dist, 1)})
@@ -1309,6 +1425,13 @@ class FollowMinimapRoute:
         for tag, key in self._wt_keys.items():
             ctx.actuator.send(Intent('release', key=key, tag=tag))
         self._wt_keys.clear()
+        svcs = getattr(ctx, 'services', None)
+        chan = svcs.get('channel_controller') if isinstance(svcs, Mapping) else None
+        if chan is not None:
+            chan.nav_move.release_all(ctx)
+            chan.look.reset('nav')
+        self._nav_strafe_bias = 0.0
+        self._nav_look_used = False
         self._pressed = False
         self._walk = None
 
@@ -1485,6 +1608,13 @@ class FollowMinimapRoute:
             self._write_bb(ctx, 'route_scan_active', True)
             self._write_bb(ctx, 'route_scan_until_ns', obs.t_ns + int(cfg['max_ms'] * 1e6))
             if not self._look_settled(ctx):                         # 시작 화면이 아직 안 돌았다: 마커 yaw가 어긋났을 수 있으니 안정된 화면을 기다린다
+                svcs = getattr(ctx, 'services', None)
+                chan = svcs.get('channel_controller') if isinstance(svcs, Mapping) else None
+                if chan is not None:
+                    chan.nav_move.release_all(ctx)
+                    chan.look.reset('nav')
+                self._nav_strafe_bias = 0.0
+                self._nav_look_used = False
                 self._sc_phase, self._sc_look_t0 = 'settle', ctx.now_ns
                 return True
         return self._scan_next(ctx, new_frame)
@@ -1619,6 +1749,111 @@ class FollowMinimapRoute:
     def _fs_reset(self) -> None:
         self._fs_first = self._fs_last = None
 
+    def _ds_reset(self) -> None:
+        self._ds_view_t = None
+        self._ds_world_yaw = None
+        self._ds_off_deg = 0.0
+        self._ds_sign = 0
+        self._nav_strafe_bias = 0.0
+        self._nav_look_used = False
+
+    def _apply_depth_steer(self, ctx, steer: Steer) -> Steer:
+        """In subgoal non-combat forward walking, plan via 2D local costmap (A*+DWA) with smooth look & diagonal slide,
+        falling back to single-frame torso-grid steering when no local costmap service is attached."""
+        self._nav_look_used = False
+        svcs = getattr(ctx, 'services', None)
+        if not (isinstance(svcs, Mapping) and svcs.get('subgoal_monitor') is not None):
+            return steer
+        if not steer.forward or not self._depth_on(ctx):
+            self._ds_reset()
+            return steer
+        base = self._steer._prev
+        if base is None:
+            self._ds_reset()
+            return steer
+        cur_yaw = self._scan_yaw(ctx)
+        costmap = svcs.get('local_costmap')
+        chan = svcs.get('channel_controller')
+        if costmap is not None and cur_yaw is not None:
+            stable_m = self._scan_stable_m(ctx)
+            g_dist = float(stable_m) if stable_m is not None else 5.2
+            plan = costmap.plan_steering(base, cur_yaw, goal_dist_m=g_dist)
+            if plan is not None:
+                self._nav_strafe_bias = float(plan.strafe_bias)
+                blended = float(plan.steer_bearing_deg)
+                is_clear = plan.source == 'clear'
+                dz = self._steer.deadzone_deg if is_clear else min(self._steer.deadzone_deg, DEPTH_STEER_DEADZONE_DEG)
+                if chan is not None:
+                    turn = chan.look.step_deg(
+                        'nav', blended, int(ctx.now_ns), ctx.actuator,
+                        max_vel_deg=MAX_TURN_DEG,
+                        max_accel_deg=14.0 if is_clear else 16.0,
+                        gain=TURN_GAIN if is_clear else 0.58,
+                        deadband_deg=dz,
+                    )
+                    self._nav_look_used = True
+                else:
+                    g = TURN_GAIN if is_clear else 0.58
+                    turn = max(-MAX_TURN_DEG, min(MAX_TURN_DEG, blended * g)) if abs(blended) > dz else 0.0
+                self._steer._track = _wrap(base - turn)
+                sprint = steer.sprint and plan.speed_scale >= 0.70 and ctx.snap.get('front_blocked') is not True
+                return Steer(turn, True, sprint)
+        self._nav_strafe_bias = 0.0
+        if abs(base) > DEPTH_STEER_MAX_BASE_DEG:
+            self._ds_reset()
+            return steer
+        view = _fresh_view(ctx.snap, ctx.now_ns, CUE_MAX_AGE_MS)
+        if view is None:
+            self._ds_reset()
+            return steer
+        vt = view['t_ns']
+        if vt != self._ds_view_t:
+            self._ds_view_t = vt
+            hfov = view.get('hfov_deg')
+            if isinstance(hfov, bool) or not isinstance(hfov, Real) or not math.isfinite(hfov):
+                card = svcs.get('card')
+                cam = card.camera() if card is not None and callable(getattr(card, 'camera', None)) else None
+                hfov = cam.get('hfov_deg', 80.0) if isinstance(cam, Mapping) else 80.0
+            dyaw = ctx.snap.get('depth_yaw_deg')
+            if cur_yaw is not None and isinstance(dyaw, Real) and not isinstance(dyaw, bool) and math.isfinite(dyaw):
+                view_yaw: Optional[float] = float(dyaw)
+                base_in_view = _wrap(base + cur_yaw - view_yaw)
+            else:
+                view_yaw = cur_yaw
+                base_in_view = base
+            profile = torso_open_from_grid(view.get('grid'))
+            if profile is None:
+                profile = view.get('strips')
+            blended_new = blend_depth_steering(base_in_view, profile, hfov, self._ds_sign)
+            if blended_new is None:
+                self._ds_world_yaw = None
+                self._ds_off_deg = 0.0
+                self._ds_sign = 0
+                return steer
+            off = blended_new - base_in_view
+            self._ds_off_deg = off
+            self._ds_sign = 1 if off > 1.0 else (-1 if off < -1.0 else self._ds_sign)
+            self._ds_world_yaw = (view_yaw + blended_new) if view_yaw is not None else None
+        if self._ds_world_yaw is not None and cur_yaw is not None:
+            raw_off = _wrap(_wrap(self._ds_world_yaw - cur_yaw) - base)
+            off_now = max(-DEPTH_STEER_MAX_OFFSET_DEG, min(DEPTH_STEER_MAX_OFFSET_DEG, raw_off))
+            blended = base + off_now
+        elif abs(self._ds_off_deg) > 1e-6:
+            off_now = self._ds_off_deg
+            blended = base + off_now
+        else:
+            return steer
+        dz = min(self._steer.deadzone_deg, DEPTH_STEER_DEADZONE_DEG) if abs(off_now) >= DEPTH_STEER_DEADZONE_DEG else self._steer.deadzone_deg
+        turn = max(-MAX_TURN_DEG, min(MAX_TURN_DEG, blended * TURN_GAIN)) if abs(blended) > dz else 0.0
+        self._steer._track = _wrap(base - turn)
+        if self._ds_world_yaw is None:
+            delta_turn = turn - steer.turn_deg
+            if delta_turn:
+                rem = max(-DEPTH_STEER_MAX_OFFSET_DEG, min(DEPTH_STEER_MAX_OFFSET_DEG, self._ds_off_deg - delta_turn))
+                self._ds_off_deg = rem if rem * self._ds_off_deg > 0.0 else 0.0
+        sprint = steer.sprint and ctx.snap.get('front_blocked') is not True and abs(off_now) < 12.0
+        return Steer(turn, True, sprint)
+
     def _front_stall(self, ctx) -> None:
         """(a) 빠른 막힘. 걷는 중 새 관측마다 신선한 front_blocked view가 FRONT_STALL_MS 이어지는지 본다."""
         walking = self._walk is not None and self._walk[0] and self._dt_phase is None and self._sc_phase is None
@@ -1728,11 +1963,15 @@ class FollowMinimapRoute:
     def _detour_begin(self, ctx, new_frame: bool) -> bool:
         self._sw.reset()
         self._fs_reset()
+        self._ds_reset()
         side, turn = self._dt.begin(ctx.now_ns, self._detour_track(ctx), self._jump is not None, self._depth_side(ctx))
         if self._dt.bouts != self._still_bout:
             self._still_bout, self._still_n = self._dt.bouts, 0
         self._dt_t0 = ctx.now_ns
         bout = self._dt.bouts
+        svcs = getattr(ctx, 'services', None)
+        if svcs is not None and callable(getattr(svcs, 'get', None)) and svcs.get('subgoal_monitor') is not None:
+            self._write_bb(ctx, 'route_detour_state', {'bout': int(bout), 'step': int(self._dt.k), 't_ns': int(ctx.now_ns)})
         if not turn:                                  # 점프 걸음(새 묶음의 첫 걸음, R18의 다시·방향 바꿈): 앞을 누른 채 점프하고 걷는다
             why = {'why': self._dt.jump_why} if self._dt.jump_why else {}
             ctx.emit('bt', 'route_detour', {'kind': 'jump', 'bout': bout, 'step': 0, **why})
@@ -1781,10 +2020,19 @@ class FollowMinimapRoute:
 
     def _send(self, ctx, steer: Steer, stats) -> bool:
         card = ctx.services['card']
+        nav_used = self._nav_look_used
+        self._nav_look_used = False
         if steer.turn_deg:
             dx = max(-MAX_MOVE, min(MAX_MOVE, look_units(card, steer.turn_deg)))
             if not ctx.actuator.send(Intent('move', dx=dx, tag='route')):
                 return False
+            svcs = getattr(ctx, 'services', None)
+            chan = svcs.get('channel_controller') if isinstance(svcs, Mapping) else None
+            if chan is not None:
+                if nav_used:
+                    chan.look.note_sent(ctx.actuator)
+                else:
+                    chan.look.reset('nav')
             _bump(stats, 'moves')
         return self._walk_inputs(ctx, steer.forward, steer.sprint, True)
 
@@ -1808,6 +2056,13 @@ class FollowMinimapRoute:
                     return False
             elif releases:
                 ctx.actuator.send(Intent('release', key=key, tag=tag))
+        svcs = getattr(ctx, 'services', None)
+        chan = svcs.get('channel_controller') if isinstance(svcs, Mapping) else None
+        if chan is not None:
+            if forward and self._dt_phase is None and self._sc_phase is None and self._wt is None and self._depth_on(ctx):
+                chan.nav_move.apply_side(ctx, self._nav_strafe_bias, lease_ms=HOLD_LEASE_MS)
+            else:
+                chan.nav_move.release_all(ctx)
         return True
 
     def _fail(self, ctx) -> Status:
@@ -1818,6 +2073,7 @@ class FollowMinimapRoute:
         """누르고 있던 키가 있으면 떼고 걷기 상태 기억을 지운다. 돌아가는 걸음이 있으면 끝낸다."""
         self._sw.reset()
         self._fs_reset()
+        self._ds_reset()
         self._detour_end(ctx, 'aborted')
         self._scan_pause()
         self._threat_end(ctx, 'halted', ctx.now_ns)
@@ -1834,6 +2090,13 @@ class FollowMinimapRoute:
             if tag != 'forward':
                 ctx.actuator.send(Intent('release', key=key, tag=tag))
         self._wt_keys.clear()
+        svcs = getattr(ctx, 'services', None)
+        chan = svcs.get('channel_controller') if isinstance(svcs, Mapping) else None
+        if chan is not None:
+            chan.nav_move.release_all(ctx)
+            chan.look.reset('nav')
+        self._nav_strafe_bias = 0.0
+        self._nav_look_used = False
         self._pressed = False
         self._walk = None
 

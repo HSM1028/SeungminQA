@@ -68,14 +68,15 @@ def _look_units(card, degrees: float) -> int:
 
 
 def _unstuck(card) -> dict:
-    """막힘 사다리: 뒤로+회전 → 앞으로 → 점프 → 옆걸음 → 반대 방향."""
+    """막힘 사다리: 짧은 뒤로+회전 → 점프+앞으로 → 옆걸음 → 반대 방향."""
     steps = [
-        act('hold_control', name='back', ms=700),
-        act('look', dx=_look_units(card, 60)),
-        act('hold_control', name='forward', ms=1200),
+        act('hold_control', name='back', ms=250),
+        act('look', dx=_look_units(card, 75)),  # 75+180=255 deg: gcd(255,360)=15 (24 headings vs 3-cycle at 60)
     ]
     if card.control('jump'):
-        steps += [act('control', name='jump'), act('hold_control', name='forward', ms=800)]
+        steps += [act('control', name='jump'), act('hold_control', name='forward', ms=1000)]
+    else:
+        steps += [act('hold_control', name='forward', ms=1200)]
     if card.control('left') and card.control('right'):
         steps += [
             act('hold_control', name='left', ms=700),
@@ -188,8 +189,22 @@ def core_library(card) -> dict[str, dict]:
             'explore_map', act('explore_visual' if card.explorer() == 'visual' else 'explore_unvisited', ms=15_000),
             subtree('explore_roam'))),
         'follow_route': _follow_route(card),
+        'explore_frontier': _explore_frontier(card),
+        'subgoal_commit': _subgoal_commit(card),
         'wait_idle': act('noop'),
     }
+
+
+def _explore_frontier(card) -> dict:
+    """범용 시각 위상 프론티어 탐색 서브트리(agent.runtime.topo_leaves)."""
+    from agent.runtime.topo_leaves import topo_subtree
+    return topo_subtree(card)
+
+
+def _subgoal_commit(card) -> dict:
+    """범용 v4 시각 서브목표 커밋 서브트리(agent.runtime.subgoal_leaves)."""
+    from agent.runtime.subgoal_leaves import subgoal_subtree
+    return subgoal_subtree(card)
 
 
 # ---------------------------------------------------------------- 루트
@@ -215,10 +230,10 @@ def missing_defaults(card, library: Mapping[str, dict]) -> list[str]:
 
 
 def build_root(card, library: Mapping[str, dict], probe_branch: Optional[dict] = None,
-               task_subtrees: Optional[Mapping[str, str]] = None, nav_branch: Optional[dict] = None) -> dict:
+               task_subtrees: Optional[Mapping[str, str]] = None,
+               subgoal: Optional[bool] = None) -> dict:
     """루트 트리 스펙. task_subtrees는 세션 목표(bb.goal.type) → 서브트리 이름.
-    카드에 mission.retreat.breakaway가 있으면 stuck 가지는 돌파가 켜져 있는 동안 서지 않는다(mission_breakaway.stuck_outside_breakaway).
-    nav_branch(mission_trees.nav_branch)가 있으면 task_* 가지들 뒤·route 앞에 둔다(route·기본 진행은 안전망으로 남는다). None이면 넣지 않는다."""
+    카드에 mission.retreat.breakaway가 있으면 stuck 가지는 돌파가 켜져 있는 동안 서지 않는다(mission_breakaway.stuck_outside_breakaway)."""
     from agent.runtime.mission_breakaway import breakaway_enabled   # mission_breakaway의 가져오기 사슬이 크다: 늦게 가져온다
     stuck = cond('stuck_outside_breakaway') if breakaway_enabled(card) else cond('bb_true', path='stuck')
     children = [
@@ -226,10 +241,16 @@ def build_root(card, library: Mapping[str, dict], probe_branch: Optional[dict] =
         guard('blind', cond('frame_stale', ms=200), act('release_all')),
         guard('forbidden', cond('bb_true', path='forbidden'), subtree('recover_forbidden')),
     ]
+    from agent.runtime.subgoal_leaves import subgoal_enabled
+    use_subgoal = subgoal_enabled() if subgoal is None else bool(subgoal)
     for cls in RECOVER_CLASSES:
         children.append(guard(f'recover_{cls}_branch', cond('state_class_is', cls=cls),
-                              _recover_body(card, cls, library)))
+                              _recover_body(card, cls, library, use_subgoal=use_subgoal)))
     children.append(guard('stuck', stuck, subtree('unstuck')))
+    from agent.runtime.servo_leaves import servo_branch
+    s_branch = servo_branch(card)
+    if s_branch is not None:
+        children.append(s_branch)
     if probe_branch is not None:
         children.append(probe_branch)
     children.append(guard('plan', cond('bb_true', path='plan'), timeout(PLAN_TIMEOUT_MS, act('run_plan'))))
@@ -237,15 +258,19 @@ def build_root(card, library: Mapping[str, dict], probe_branch: Optional[dict] =
         children.append(guard(f'task_{objective_type}',
                               cond('bb_equals', path='goal.type', value=objective_type),
                               subtree(name)))
-    if nav_branch is not None:
-        children.append(nav_branch)
+    if use_subgoal and 'subgoal_commit' in library:
+        children.append(guard('subgoal_commit', cond('subgoal_active'), subtree('subgoal_commit')))
+    else:
+        topo_fn = getattr(card, 'topo_nav', None)
+        if callable(topo_fn) and topo_fn() is not None and 'explore_frontier' in library:
+            children.append(guard('topo_loop_escape', cond('topo_looping'), subtree('explore_frontier')))
     if card.minimap_route() is not None:
         children.append(guard('route', cond('bb_true', path='obs.signals.route_visible'), subtree('follow_route')))
     children.append(subtree(default_subtree(card, 'gameplay', library)))
     return {'type': 'ReactiveFallback', 'name': 'root', 'children': children}
 
 
-def _recover_body(card, cls: str, library: Mapping[str, dict]) -> dict:
+def _recover_body(card, cls: str, library: Mapping[str, dict], *, use_subgoal: bool = False) -> dict:
     """부류의 복귀 가지 몸통. cutscene이고 기본 행동이 recover_cutscene이며 카드에 skip 조작(키가 있는)이 있으면 안전망을 둔다:
     skip을 CUTSCENE_SKIP_TRIES번 눌러도 믿음이 cutscene이면(가지가 halt되지 않았으면) cutscene_skip_ineffective를 내고
     CUTSCENE_HANDOVER_MS 동안 explore_forward(시간마다 ±35° 시점 돌리기)와 unstuck(뒤로·60°·점프·옆걸음·180°)을 번갈아 돈다.
@@ -253,6 +278,17 @@ def _recover_body(card, cls: str, library: Mapping[str, dict]) -> dict:
     route_visible이 거짓이라(카드 cutscene 규칙) 넘김 동안 앞으로만 걸어 벽을 밀었다. 시간이 다 되면 가지가 실패하고
     다음 틱에 건너뛰기부터 다시 한다. 믿음이 바뀌면 가지가 halt되어 처음부터다. 다른 부류(메뉴·금지 포함)는 그대로다."""
     name = default_subtree(card, cls, library)
+    if cls == 'dialog' and use_subgoal:
+        return fallback(
+            'dialog_or_disengage',
+            guard('dialog_away_route', cond('bb_true', path='talk_hold.disengage'),
+                  fallback('dialog_disengage_hold',
+                           cooldown(600, timeout(2000, seq('dialog_turn_out',
+                                                           act('turn_away', min_deg=135, max_deg=180),
+                                                           act('hold_control', name='back', ms=400)))),
+                           act('noop'))),
+            subtree(name),
+        )
     skip = card.control('skip')
     if cls != 'cutscene' or name != 'recover_cutscene' or not (skip and skip.get('key')):
         return subtree(name)

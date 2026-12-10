@@ -103,9 +103,7 @@ class MarkerObs:
 
 
 def _in_hsv(hsv: np.ndarray, lo: Sequence[int], hi: Sequence[int]) -> np.ndarray:
-    return ((hsv[..., 0] >= lo[0]) & (hsv[..., 0] <= hi[0])
-            & (hsv[..., 1] >= lo[1]) & (hsv[..., 1] <= hi[1])
-            & (hsv[..., 2] >= lo[2]) & (hsv[..., 2] <= hi[2]))
+    return cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8)) != 0
 
 
 def _hole(mask: np.ndarray, x: int, y: int, w: int, h: int) -> float:
@@ -127,9 +125,9 @@ def _place(x: float, y: float, p: MarkerParams) -> MarkerObs:
 
 
 def _mask(hsv: np.ndarray, lo: Sequence[int], hi: Sequence[int], params: MarkerParams) -> np.ndarray:
-    """색 범위 마스크(0/1). exclude 사각형은 0."""
+    """색 범위 마스크(0/255 uint8). exclude 사각형은 0."""
     h_img, w_img = hsv.shape[:2]
-    mask = _in_hsv(hsv, lo, hi).astype(np.uint8)
+    mask = cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8))
     for x0, y0, x1, y1 in params.exclude:
         mask[int(y0 * h_img):int(np.ceil(y1 * h_img)), int(x0 * w_img):int(np.ceil(x1 * w_img))] = 0
     return mask
@@ -146,24 +144,31 @@ def _find_ring(rgb: np.ndarray, hsv: np.ndarray, params: MarkerParams) -> Option
     th, tw = tmpl.shape
     pad = max(1, round(RING_PAD * scale))
     mask = _mask(hsv, ring.hsv_lo, ring.hsv_hi, params)
-    n, _, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(mask, np.ones((3, 3), np.uint8)), connectivity=8)
-    gray = None
+    bx, by, bw, bh = cv2.boundingRect(mask)
+    if bw == 0 or bh == 0:
+        return None
+    rx0, ry0 = max(0, bx - 1), max(0, by - 1)
+    rx1, ry1 = min(mask.shape[1], bx + bw + 1), min(mask.shape[0], by + bh + 1)
+    sub = cv2.dilate(mask[ry0:ry1, rx0:rx1], np.ones((3, 3), np.uint8))
+    n, _, stats, _ = cv2.connectedComponentsWithStats(sub, connectivity=8)
     best: Optional[tuple[float, float, float]] = None   # (score, cx, cy)
     for i in range(1, n):
-        x, y = int(stats[i, cv2.CC_STAT_LEFT]), int(stats[i, cv2.CC_STAT_TOP])
+        x = rx0 + int(stats[i, cv2.CC_STAT_LEFT])
+        y = ry0 + int(stats[i, cv2.CC_STAT_TOP])
         w, h = int(stats[i, cv2.CC_STAT_WIDTH]), int(stats[i, cv2.CC_STAT_HEIGHT])
         if not (0.3 * tw <= w <= 1.8 * tw and 0.4 * th <= h <= 1.8 * th):
             continue
         x0, y0 = max(0, x - pad), max(0, y - pad)
-        if gray is None:
-            gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-        win = gray[y0:y + h + pad, x0:x + w + pad]
-        if win.shape[0] < th or win.shape[1] < tw:
+        win_rgb = rgb[y0:y + h + pad, x0:x + w + pad]
+        if win_rgb.shape[0] < th or win_rgb.shape[1] < tw:
             continue
+        # v5.31 L1: convert only candidate bounding box instead of full 1280x720 RGB2GRAY
+        win = cv2.cvtColor(np.ascontiguousarray(win_rgb), cv2.COLOR_RGB2GRAY)
         _, score, _, (lx, ly) = cv2.minMaxLoc(cv2.matchTemplate(win, tmpl, cv2.TM_CCOEFF_NORMED))
         if not score > ring.gt or (best is not None and score <= best[0]):
             continue
-        if mask[y0 + ly:y0 + ly + th, x0 + lx:x0 + lx + tw].mean() < RING_MIN_FRAC:
+        patch = mask[y0 + ly:y0 + ly + th, x0 + lx:x0 + lx + tw]
+        if np.count_nonzero(patch) < RING_MIN_FRAC * patch.size:
             continue
         best = (score, x0 + lx + tw / 2.0, y0 + ly + th / 2.0)
     return None if best is None else best[1:]
@@ -171,19 +176,25 @@ def _find_ring(rgb: np.ndarray, hsv: np.ndarray, params: MarkerParams) -> Option
 
 def detect_marker(image_rgb: np.ndarray, params: MarkerParams) -> MarkerObs:
     """image_rgb: HxWx3 uint8 RGB 프레임 전체. 마커를 못 찾으면 MarkerObs(seen=False)."""
+    from agent.perception.fast import rgb_to_hsv_cached
     h_img, w_img = image_rgb.shape[:2]
     if h_img == 0 or w_img == 0:
         return MarkerObs(False)
-    rgb = np.ascontiguousarray(image_rgb[..., :3])
-    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    hsv = rgb_to_hsv_cached(image_rgb)
+    rgb = image_rgb[..., :3]
     mask = _mask(hsv, params.hsv_lo, params.hsv_hi, params)
 
     scale = w_img / params.ref_width
     size_lo, size_hi = params.size_px[0] * scale, params.size_px[1] * scale
-    n, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    bx, by, bw, bh = cv2.boundingRect(mask)
+    if bw == 0 or bh == 0:
+        n, stats = 1, None
+    else:
+        n, _, stats, _ = cv2.connectedComponentsWithStats(mask[by:by + bh, bx:bx + bw], connectivity=8)
     best: Optional[tuple[float, int, float, float]] = None   # (hole, area, cx, cy)
     for i in range(1, n):
-        x, y = int(stats[i, cv2.CC_STAT_LEFT]), int(stats[i, cv2.CC_STAT_TOP])
+        x = bx + int(stats[i, cv2.CC_STAT_LEFT])
+        y = by + int(stats[i, cv2.CC_STAT_TOP])
         w, h = int(stats[i, cv2.CC_STAT_WIDTH]), int(stats[i, cv2.CC_STAT_HEIGHT])
         area = int(stats[i, cv2.CC_STAT_AREA])
         if not (size_lo <= w <= size_hi and size_lo <= h <= size_hi):

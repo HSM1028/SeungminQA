@@ -20,8 +20,8 @@ CARD = GameCard.load(GAME / 'gamecard.json')
 SPEC = CARD.weapon_hud()
 RED, BG = (230, 60, 55), (25, 25, 30)
 X0, Y0 = 1070, 642                              # 1280x720에서 영역 왼쪽 위
-PLACE = {'kongou+dying_night': (20, 12), 'dying_night': (40, 10), 'nehan': (35, 22)}      # 영역 안 붙일 자리
-CLASSES = {'kongou+dying_night': 'pistol', 'dying_night': 'pistol', 'nehan': 'melee'}
+PLACE = {'kongou+dying_night': (20, 12), 'dying_night': (40, 10), 'nehan': (35, 22), 'satori': (10, 24)}      # 영역 안 붙일 자리
+CLASSES = {'kongou+dying_night': 'pistol', 'dying_night': 'pistol', 'nehan': 'melee', 'satori': 'melee'}
 NONE = {'weapon_name': None, 'weapon_class': None, 'weapon_slot': None}
 UNKNOWN = {'weapon_name': None, 'weapon_class': 'unknown', 'weapon_slot': None}
 
@@ -125,7 +125,8 @@ class CardTest(unittest.TestCase):
             'templates': [
                 {'name': 'kongou+dying_night', 'class': 'pistol', 'template': 'templates/weapon_akimbo_kongou_dying_night.png'},
                 {'name': 'dying_night', 'class': 'pistol', 'template': 'templates/weapon_dying_night.png'},
-                {'name': 'nehan', 'class': 'melee', 'template': 'templates/weapon_nehan.png'}]})
+                {'name': 'nehan', 'class': 'melee', 'template': 'templates/weapon_nehan.png'},
+                {'name': 'satori', 'class': 'melee', 'template': 'templates/weapon_satori.png'}]})
         self.assertEqual(validate_card(CARD.data), [])
 
     def test_without_the_section_it_is_off(self):

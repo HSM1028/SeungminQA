@@ -55,12 +55,16 @@ def load_templates(spec: Mapping, base_dir: Optional[Path] = None) -> list[tuple
     return out
 
 
+RED_GB_MAX = 0.55    # v5.31 C1: cap G/R and B/R to reject sunlit forearm skin (e.g. 199,119,78) while keeping HUD red
+
+
 def match_weapon(crop: np.ndarray, templates: list, spec: Mapping) -> Optional[tuple[str, str]]:
     """(name, class) 또는 None."""
     z = np.asarray(crop).astype(np.int16)
     r, g, b = z[..., 0], z[..., 1], z[..., 2]
     c = spec['red']
-    mask = (r > c[0]) & (r - g > c[1]) & (r - b > c[2])
+    gb_max = float(spec.get('red_gb_max', RED_GB_MAX))
+    mask = (r > c[0]) & (r - g > c[1]) & (r - b > c[2]) & (g <= gb_max * r) & (b <= gb_max * r)
     if np.count_nonzero(mask) < spec['min_pixels']:
         return None
     soft = _blur(mask)

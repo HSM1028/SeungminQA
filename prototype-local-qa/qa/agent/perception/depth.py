@@ -550,17 +550,17 @@ def _pack(groups: list) -> tuple:
 
 
 def _rows_quantile(d, group: tuple, q: float):
-    """d(1차원 float64 텐서)에서 묶음마다 q 분위수를 정렬 한 번으로 구한다. 정의는 np.median(q=0.5)·np.quantile(선형 보간)과 같다."""
+    """d(1차원 float32/float64 텐서)에서 묶음마다 q 분위수를 정렬 한 번으로 구한다."""
     ix, mask, cnt = group
     v = d[ix].masked_fill(mask, float('inf')).sort(dim=1).values
-    pos = (cnt - 1).double() * q                    # numpy 선형 방식의 가상 색인 (n - 1) * q와 같은 식·같은 연산 순서
+    pos = (cnt - 1).to(d.dtype) * q
     lo = pos.floor().long()
     hi = pos.ceil().long()
     a = v.gather(1, lo[:, None])[:, 0]
     b = v.gather(1, hi[:, None])[:, 0]
     if q == 0.5:
         return (a + b) * 0.5
-    gamma = pos - lo.double()
+    gamma = pos - lo.to(d.dtype)
     diff = b - a
     import torch
     return torch.where(gamma < 0.5, a + diff * gamma, b - diff * (1.0 - gamma))
@@ -570,7 +570,7 @@ class ViewPost:
     """strips_from_disparity + grid_from_disparity를 텐서 위에서(GPU면 GPU에서) 한 번에 하는 후처리.
 
     (h, w) 2차원 텐서를 받아 (strips, grid)를 낸다. 두 CPU 함수와 같은 정의다(띠·칸 경계, 낮은 5 % 분위수, ref 중앙값 + _EPS,
-    NaN·inf는 0, float64 계산, grid는 _EPS 아래로 내린 ref로 나눠 0..GRID_MAX로 자르고 소수 셋째 자리까지 반올림, strips는 0..1).
+    NaN·inf는 0, float32 계산, grid는 _EPS 아래로 내린 ref로 나눠 0..GRID_MAX로 자르고 소수 셋째 자리까지 반올림, strips는 0..1).
     칸·띠·ref의 색인은 만들 때 한 번 정하고, 텐서를 처음 받은 장치에 한 번 올린다. CPU로 돌아오는 것은 strips + rows*cols개의 수뿐이다.
     torch는 호출할 때 가져온다.
     """
@@ -611,7 +611,7 @@ class ViewPost:
         if tuple(disp.shape) != (self.h, self.w):
             raise ValueError(f'ViewPost는 {(self.h, self.w)} 텐서용이다: {tuple(disp.shape)}')
         g = self._groups(disp.device)
-        d = torch.nan_to_num(disp.reshape(-1).double(), nan=0.0, posinf=0.0, neginf=0.0)
+        d = torch.nan_to_num(disp.reshape(-1).float(), nan=0.0, posinf=0.0, neginf=0.0)
         ref = _rows_quantile(d, g['ref'], 0.5)[0] + _EPS
         grid = (_rows_quantile(d, g['cells'], 0.5) / torch.clamp(ref, min=_EPS)).clamp(0.0, GRID_MAX)
         strips = (1.0 - _rows_quantile(d, g['strips'], 0.05) / ref).clamp(0.0, 1.0)
@@ -648,6 +648,8 @@ class DepthModel:
         self._static_in: Any = None
         self._static_out: Any = None
         self._posts: dict = {}
+        self._pin_buf: Any = None
+        self._pin_event: Any = None
         self._torch: Any = None
         self._mean: Any = None
         self._std: Any = None
@@ -700,10 +702,27 @@ class DepthModel:
             img = np.stack([img] * 3, axis=-1)
         elif img.shape[2] == 4:
             img = img[:, :, :3]
-        img = np.array(img, dtype=np.uint8, order='C')  # 쓰기 가능한 연속 복사(읽기 전용 배열에서 torch 경고를 막는다)
+        if not img.flags.c_contiguous:
+            img = np.ascontiguousarray(img, dtype=np.uint8)
         th, tw = input_size(img.shape[0], img.shape[1], self._short_side)
         with torch.inference_mode():
-            x = torch.from_numpy(img).cuda().permute(2, 0, 1).unsqueeze(0).float().div_(255.0)
+            if self._pin_event is not None:
+                self._pin_event.synchronize()
+            pin = self._pin_buf
+            if pin is None or tuple(pin.shape) != tuple(img.shape):
+                pin = torch.empty(img.shape, dtype=torch.uint8, pin_memory=True)
+                self._pin_buf = pin
+            import warnings
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore', UserWarning)
+                pin.copy_(torch.from_numpy(img))
+            x = pin.to('cuda', non_blocking=True)
+            ev = self._pin_event
+            if ev is None:
+                ev = torch.cuda.Event()
+                self._pin_event = ev
+            ev.record()
+            x = x.permute(2, 0, 1).unsqueeze(0).float().div_(255.0)
             x = torch.nn.functional.interpolate(x, size=(th, tw), mode='bicubic', align_corners=False, antialias=True)
             x = (x - self._mean) / self._std
             if self._fp16:

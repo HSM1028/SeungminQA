@@ -46,12 +46,27 @@
 """
 from __future__ import annotations
 
+import math
 from collections import Counter
 from typing import Any, Mapping, Optional
 
 from agent.contracts import Emit
 
 SRC = 'mission'
+AWAY_ROUTE_MIN_DEG = 95.0       # v6.8 (subgoal): active minimap route pointing behind the player indicates optional NPC chatter
+AWAY_ROUTE_DIALOG_TURNS = 2     # rising dialog edges on the same objective with an away route before disengaging
+AWAY_ROUTE_WINDOW_MS = 60_000.0
+AWAY_ROUTE_DISENGAGE_MS = 15_000.0
+
+
+def _away_route_dialog(signals: Mapping[str, Any]) -> bool:
+    if signals.get('route_visible') is not True:
+        return False
+    brg = signals.get('route_bearing')
+    if not isinstance(brg, (int, float)) or isinstance(brg, bool) or not math.isfinite(brg):
+        return False
+    wrapped = ((float(brg) + 180.0) % 360.0) - 180.0
+    return abs(wrapped) >= AWAY_ROUTE_MIN_DEG
 
 
 def talk_hold_enabled(card) -> bool:
@@ -65,9 +80,10 @@ def _int_ns(value: Any) -> Optional[int]:
 
 
 class TalkHold:
-    def __init__(self, card, emit: Emit) -> None:
+    def __init__(self, card, emit: Emit, *, subgoal: bool = False) -> None:
         self._p = dict(card.mission()['talk_hold'])
         self._emit = emit
+        self._subgoal = bool(subgoal)
         self._active = False
         self._since_ns = 0
         self._cause: Optional[str] = None
@@ -84,6 +100,10 @@ class TalkHold:
         self._fail_objective: Any = None
         self._starts = 0
         self._ends: Counter = Counter()
+        self._prev_dialog = False
+        self._away_turns = 0
+        self._away_last_ns: Optional[int] = None
+        self._disengage_until_ns: Optional[int] = None
 
     def update(self, snap: Mapping[str, Any], now_ns: int, bb) -> None:
         belief = snap.get('belief')
@@ -99,7 +119,29 @@ class TalkHold:
         if oid != self._fail_objective:
             self._fails.clear()
             self._fail_objective = oid
+            self._away_turns = 0
+            self._away_last_ns = None
+            self._disengage_until_ns = None
         dialog = cls == 'dialog'
+        dialog_rise = dialog and not self._prev_dialog
+        self._prev_dialog = dialog
+        if self._disengage_until_ns is not None and now_ns >= self._disengage_until_ns:
+            self._disengage_until_ns = None
+        if self._subgoal and dialog_rise:
+            if not combat and _away_route_dialog(signals):
+                if (self._away_last_ns is not None
+                        and 0.0 <= (now_ns - self._away_last_ns) / 1e6 <= AWAY_ROUTE_WINDOW_MS):
+                    self._away_turns += 1
+                else:
+                    self._away_turns = 1
+                self._away_last_ns = now_ns
+                if self._away_turns >= AWAY_ROUTE_DIALOG_TURNS:
+                    self._disengage_until_ns = now_ns + int(AWAY_ROUTE_DISENGAGE_MS * 1e6)
+                    self._away_turns = 0
+            else:
+                self._away_turns = 0
+                self._away_last_ns = None
+        disengaging = self._subgoal and self._disengage_until_ns is not None and now_ns < self._disengage_until_ns
         talk = dialog or signals.get('talk_cue') is True or signals.get('talk_sub') is True
         confirm = talk or cls == 'cutscene'          # 컷신은 대화 확인만 한다(idle 시계는 멈출 뿐 되돌리지 않는다)
         ended = False
@@ -109,6 +151,8 @@ class TalkHold:
                 reason = 'objective'
             elif combat:
                 reason = 'combat'
+            elif disengaging:
+                reason = 'away_route'
             elif (now_ns - self._since_ns) / 1e6 >= self._p['max_ms']:
                 reason = 'max'
             else:
@@ -132,6 +176,9 @@ class TalkHold:
             if reason is not None:
                 self._end(reason, now_ns)
                 ended = True
+                if reason == 'max' and self._subgoal:
+                    self._disengage_until_ns = now_ns + int(AWAY_ROUTE_DISENGAGE_MS * 1e6)
+                    disengaging = True
                 if reason == 'no_talk' and self._press_text:
                     self._fails[self._press_text] += 1
                     steps = self._p['block_ms']
@@ -139,7 +186,7 @@ class TalkHold:
                     self._block = {'text': self._press_text, 'until_ns': now_ns + int(block_ms * 1e6)}
                     self._emit(SRC, 'prompt_blocked', {'text': self._press_text, 'tries': self._presses,
                                                        'block_ms': block_ms})
-        if not self._active and not ended and not combat and (new_press or dialog):
+        if not self._active and not ended and not combat and not disengaging and (new_press or dialog):
             self._active = True
             self._since_ns = now_ns
             self._cause = 'press' if new_press else 'dialog'
@@ -158,9 +205,12 @@ class TalkHold:
             self._emit(SRC, 'talk_hold_start', {'cause': self._cause, 'objective': oid})
         if self._block is not None and now_ns >= self._block['until_ns']:
             self._block = None
-        bb.set('talk_hold', {'active': self._active, 'since_ns': self._since_ns if self._active else None,
-                             'cause': self._cause if self._active else None, 'idle_ms': round(self._idle_ms),
-                             'block': dict(self._block) if self._block is not None else None})
+        payload = {'active': self._active, 'since_ns': self._since_ns if self._active else None,
+                   'cause': self._cause if self._active else None, 'idle_ms': round(self._idle_ms),
+                   'block': dict(self._block) if self._block is not None else None}
+        if disengaging:
+            payload['disengage'] = True
+        bb.set('talk_hold', payload)
 
     def _end(self, reason: str, now_ns: int) -> None:
         self._active = False
