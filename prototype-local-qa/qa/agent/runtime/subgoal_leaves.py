@@ -107,6 +107,9 @@ OVERHEAD_HANDBACK_REACH_PX = 55.0
 LOCKED_DOOR_BYPASS_MS = 28_000.0
 LOCKED_DOOR_EVENT_FRESH_MS = 1_500.0
 LOCKED_DOOR_CLEAR_DROP_M = 12
+LOCKED_DOOR_AVOID_DEG = 55.0
+AFFORDANCE_BLOCKED_YAW_DEG = 25.0
+AFFORDANCE_BLOCKED_HOLD_MS = 12_000.0
 OPERATOR_RESUME_COOLDOWN_MS = 1_200.0
 RETREAT_ESCAPE_OPEN_MIN = 0.45
 FLAT_WALK_CLEAR_STREAK = 2
@@ -489,6 +492,8 @@ class SubgoalMonitor:
         self._locked_bypass_until_ns: int = 0
         self._locked_bypass_start_m: Optional[int] = None
         self._locked_bypass_yaw: Optional[float] = None
+        self._last_blocked_yaw: Optional[float] = None
+        self._last_blocked_ns: Optional[int] = None
         self._last_input_rest_ns: Optional[int] = None
         self._last_progress_ns: Optional[int] = None
         self._last_aff_emit_ns: Optional[int] = None
@@ -553,6 +558,8 @@ class SubgoalMonitor:
         self._locked_bypass_until_ns = 0
         self._locked_bypass_start_m = None
         self._locked_bypass_yaw = None
+        self._last_blocked_yaw = None
+        self._last_blocked_ns = None
         self._last_input_rest_ns = None
         self._last_progress_ns = None
         self._last_aff_emit_ns = None
@@ -893,6 +900,8 @@ class SubgoalMonitor:
             self._locked_bypass_until_ns = 0
             self._locked_bypass_start_m = None
             self._locked_bypass_yaw = None
+            self._last_blocked_yaw = None
+            self._last_blocked_ns = None
             if self.plan is not None:
                 self._finish_plan('objective_changed', now_ns, progressed=True)
             self._chev_hits.clear()
@@ -1537,7 +1546,10 @@ class SubgoalMonitor:
                             self.room_shifts += 1
                             self._turn_search_streak = 0
                             # v5.33: Never erase failed-heading memory while walking farther from the objective.
-                            if not (stable_m is not None and plan.start_dist_m is not None and stable_m > plan.start_dist_m):
+                            if (
+                                now_ns >= self._locked_bypass_until_ns
+                                and not (stable_m is not None and plan.start_dist_m is not None and stable_m > plan.start_dist_m)
+                            ):
                                 self.memory.clear()
                                 self._detour_events.clear()
                                 if (
@@ -1660,6 +1672,15 @@ class SubgoalMonitor:
             self._recent_blocked_streak = 0
             self._turn_search_streak = 0
             self._last_progress_ns = now_ns
+            self._last_blocked_yaw = None
+            self._last_blocked_ns = None
+        elif result == 'blocked' and plan.goal_kind != 'turn_search':
+            self._last_blocked_yaw = float(plan.target_world_yaw) % 360.0
+            self._last_blocked_ns = now_ns
+            if self._plan_room_shifted:
+                self._recent_blocked_streak = 0
+                self._turn_search_streak = 0
+                self._last_progress_ns = now_ns
         elif self._plan_room_shifted:
             self._recent_blocked_streak = 0
             self._turn_search_streak = 0
@@ -1856,7 +1877,18 @@ class SubgoalMonitor:
                     trap_reason == 'folded_overhead_route'
                     and self.ceil_ring.remembered(wyaw, now_ns) >= LOW_HEADROOM_CEIL_THRESH
                 )
-                if not self.memory.is_blocked(wyaw, now_ns) and not folded_low_ceil:
+                near_last_blocked = bool(
+                    self._last_blocked_yaw is not None
+                    and self._last_blocked_ns is not None
+                    and 0.0 <= (now_ns - self._last_blocked_ns) / 1e6 <= AFFORDANCE_BLOCKED_HOLD_MS
+                    and angle_diff_deg(wyaw, self._last_blocked_yaw) <= AFFORDANCE_BLOCKED_YAW_DEG
+                )
+                near_locked = bool(
+                    now_ns < self._locked_bypass_until_ns
+                    and self._locked_bypass_yaw is not None
+                    and angle_diff_deg(wyaw, self._locked_bypass_yaw) <= LOCKED_DOOR_AVOID_DEG
+                )
+                if not self.memory.is_blocked(wyaw, now_ns) and not folded_low_ceil and not near_last_blocked and not near_locked:
                     self.plans_affordance += 1
                     w_commit = (
                         min(self.cfg.default_commit_s, CLOSE_FALLBACK_COMMIT_S)

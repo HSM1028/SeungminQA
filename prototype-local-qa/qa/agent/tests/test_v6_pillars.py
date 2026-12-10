@@ -775,6 +775,42 @@ class CloseMarkerHomingTest(unittest.TestCase):
         mon.update(snap2, t0 + 5_000_000_000, bb, look_total=0, bumps=0)
         self.assertEqual(mon._locked_bypass_until_ns, 0)
 
+    def test_v610_locked_bypass_memory_and_affordance_cross_edge_guard(self):
+        from agent.runtime.subgoal_leaves import SubgoalMonitor, SubgoalPlan
+
+        mon = SubgoalMonitor(FakeCard())
+        t0 = 50_000_000_000
+        # 1. Blocked non-turn_search at 297.0 deg (sector 7) blocks an immediate affordance pick at 291.3 deg (sector 6).
+        mon.plan = SubgoalPlan(
+            subgoal_id=113, goal_kind='walk_through_exit', target_world_yaw=297.0,
+            created_ns=t0 - 5_000_000_000, commit_until_ns=t0 + 9_000_000_000,
+            climb_taps=0, crouch=False, source='affordance', reason='bump_loop:affordance_open_0.97',
+            start_dist_m=250, start_marker_y=0.5, overhead_mode=False,
+        )
+        mon._finish_plan('blocked', t0, progressed=False)
+        self.assertAlmostEqual(mon._last_blocked_yaw, 297.0, places=2)
+        aff = SimpleNamespace(t_ns=t0, best_walk_deg=-5.7, best_walk_score=0.89, best_climb_deg=None, best_climb_score=0.0)
+        snap = {'affordance': aff, 'obs': _obs(1, t0, combat=False, route_visible=True)}
+        mon._start_fallback_plan(
+            snap=snap, now_ns=t0, current_yaw=297.0, depth=None,
+            stable_m=250, marker_y=0.5, overhead_mode=False, trap_reason='bump_loop',
+        )
+        self.assertIsNotNone(mon.plan)
+        self.assertNotEqual(mon.plan.source, 'affordance')
+
+        # 2. Affordance walk heading within +-55 deg of active locked_door_bypass yaw is also skipped.
+        mon2 = SubgoalMonitor(FakeCard())
+        mon2._locked_bypass_yaw = 10.0
+        mon2._locked_bypass_until_ns = t0 + 20_000_000_000
+        aff2 = SimpleNamespace(t_ns=t0, best_walk_deg=45.0, best_walk_score=0.95, best_climb_deg=None, best_climb_score=0.0)
+        mon2._start_fallback_plan(
+            snap={'affordance': aff2, 'obs': _obs(2, t0, combat=False, route_visible=True)},
+            now_ns=t0, current_yaw=0.0, depth=None,
+            stable_m=45, marker_y=0.5, overhead_mode=False, trap_reason='locked_door_bypass',
+        )
+        self.assertIsNotNone(mon2.plan)
+        self.assertNotEqual(mon2.plan.source, 'affordance')
+
 
 if __name__ == '__main__':
     unittest.main()
