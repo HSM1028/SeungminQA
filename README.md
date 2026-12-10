@@ -35,7 +35,9 @@
 
 ### 1-2. UNLOAD — 4인 LAN 멀티플레이 동시 QA 및 버그 탐색 (구 SentinelQA 시기)
 
-이전 프로젝트명 **SentinelQA** 시절(개명 전후 초기 단계), 4인 협동 배송 게임 **UNLOAD**에 내장된 QA 봇(`driver: "inGameBot"`, `-ckg-qa-bot`, 설정: [cgw-4p-bot.json](prototype-local-qa/qa/parties/cgw-4p-bot.json))을 2×2 LAN 4개 창으로 동시 실행·배치·녹화하며 정상 플레이와 비정상 플레이(`chaos`)를 병행해 결함을 탐색한 영상입니다. *(이 단계에서는 창 오케스트레이션·녹화·로그 수집을 자동화했고, 이후 외부 상용 게임 범용 적용을 위해 아래의 블랙박스 화면+OS 입력 `agent/`로 전환했습니다.)*
+이전 프로젝트명 **SentinelQA** 시절(개명 전후 초기 단계), 4인 협동 배송 게임 **UNLOAD**에서 2×2 LAN 4개 창을 한 PC에서 동시에 실행·배치·녹화하며 정상 플레이와 비정상 플레이(`chaos`)를 병행해 결함을 탐색한 영상입니다.
+
+> **참고:** 여기서 사용된 `inGameBot` (`-ckg-qa-bot`, [cgw-4p-bot.json](prototype-local-qa/qa/parties/cgw-4p-bot.json))은 단일 PC의 Windows 전경 포커스 제약을 넘어 **동시 4개 클라이언트 오케스트레이션만을 위해 추가한 전용 컨트롤 옵션**입니다. 프로젝트의 핵심 QA 에이전트 아키텍처는 아니며, 외부 상용 게임 범용 적용을 위한 본체는 화면 캡처와 OS 입력만으로 동작하는 블랙박스 `agent/`입니다.
 
 - 로컬 보관 경로(자막본): `prototype-local-qa/artifacts/archive/videos/unload_4p_lan_bug_discovery_sub.mp4` (`00:07:13.23`, `394.94 MB`, `1920×1080`, `30 fps`, `H.264 High`, `yuv420p bt709`, `AAC 48 kHz` 오디오 포함)  
 - <!-- 394.94 MB이므로 GitHub 업로드 시 YouTube 또는 GitHub Releases 링크를 이 줄 아래에 연결하세요. -->
@@ -102,7 +104,7 @@ flowchart LR
 | 단계 | 핵심 전환 | 의도 |
 | --- | --- | --- |
 | **Studio Pilot (`0.2`)** | C# / Avalonia 데스크톱 도구 + JSON 시나리오 + 합성 Test Arena | 시나리오 검증, 다중 창 파티 실행, 증거 보고 골격 구축 |
-| **4P LAN 오케스트레이션 (`inGameBot`)** | UNLOAD 4창 2×2 LAN 동시 실행 ([cgw-4p-bot.json](prototype-local-qa/qa/parties/cgw-4p-bot.json)) | 정상(`loot`·`cargo` 협동) + 비정상(`chaos`) 병행 실행으로 투입구 끼임·가방 UI 고정 결함 자동 포착 |
+| **4P LAN 오케스트레이션 (`inGameBot`)** | 동시 4창 LAN 제어 전용 옵션 ([cgw-4p-bot.json](prototype-local-qa/qa/parties/cgw-4p-bot.json)) | 단일 PC 4클라이언트 동시 오케스트레이션만을 위해 추가한 컨트롤 옵션으로, 투입구 끼임·가방 UI 고정 결함을 자동 포착 |
 | **arch-v2 ~ v3** ([ADR 0007](research/decisions/0007-gemini-arch-v2-pivot.md)) | `plugins.py`, `c5_audit.py`, `topo_nav.py`, `servo.py` 도입 | 게임 특화 코드와 범용 코어 분리, 위상 프론티어 탐색 및 고주파 추적 서보 |
 | **arch-v4 ~ v5** | `subgoal_v4.py`, `subgoal_memory.py`, `subgoal_leaves.py`, `naturalness_score.py` | 저주파 비동기 VLM의 시각 서브목표를 고주파 BT 실행과 분리해 반응성 확보 |
 | **arch-v6.0 ~ v6.12** | `channel_controller.py`, `local_costmap.py`, `threat_tracker.py` + 실게임 결함 패치 12회 | 입력 채널 단일 소유권·키 짝(down/up) 정합, HUD 오인식·잠긴 문·반복 대화 루프 해소 |
@@ -144,7 +146,7 @@ SeungminQA/
 
 ## 6. 현재 한계 및 알려진 이슈
 
-- **다중 게임 실측 범위:** 블랙박스 `agent/`의 6개 `gamecard.json`은 모두 `verified: false` 상태이며, 장시간 블랙박스 자율 플레이 검증은 Cyberpunk 2077에 집중되어 있습니다. UNLOAD 4인 LAN 버그 탐색은 이전 단계의 게임 내 봇(`inGameBot`) 오케스트레이션 기록이며, 나머지 카드(`arena`, `gta5`, `l4d2`, `stardew`, `unload`)는 설계·초기 실험 수준입니다.
+- **다중 게임 실측 범위:** 블랙박스 `agent/`의 6개 `gamecard.json`은 모두 `verified: false` 상태이며, 장시간 블랙박스 자율 플레이 검증은 Cyberpunk 2077에 집중되어 있습니다. UNLOAD 4인 LAN 버그 탐색의 `inGameBot`은 동시 4개 오케스트레이션만을 위해 추가한 컨트롤 옵션이며, 블랙박스 `agent/`용 나머지 카드(`arena`, `gta5`, `l4d2`, `stardew`, `unload`)는 설계·초기 실험 수준입니다.
 - **레거시 미션 코드 잔존:** `c5_audit` 기준 프로덕션 SLOC의 `21.6%`(`30`파일, `12,271 SLOC`)가 `legacy_mission_bloat`로 분류되어 있으며, 점진적 이관 대상입니다.
 - **단위 테스트 기존 단언 불일치 2건:** `5,679`건 중 2건이 실패합니다.
   - `agent.tests.test_game_cards.L3CardTest.test_scope_promises` (`game='unload'`): 구 규칙(`probe.allowed == []`) 단언과 ADR `0007`에서 추가한 탐침 6종 간의 불일치
