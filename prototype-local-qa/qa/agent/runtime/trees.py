@@ -283,8 +283,9 @@ def _recover_body(card, cls: str, library: Mapping[str, dict], *, use_subgoal: b
             'dialog_or_disengage',
             guard('dialog_away_route', cond('bb_true', path='talk_hold.disengage'),
                   fallback('dialog_disengage_hold',
-                           cooldown(600, seq('dialog_turn_out', act('turn_away', min_deg=135, max_deg=180),
-                                             act('hold_control', name='back', ms=400))),
+                           cooldown(600, timeout(2000, seq('dialog_turn_out',
+                                                           act('turn_away', min_deg=135, max_deg=180),
+                                                           act('hold_control', name='back', ms=400)))),
                            act('noop'))),
             subtree(name),
         )

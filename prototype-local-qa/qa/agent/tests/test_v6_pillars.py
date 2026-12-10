@@ -719,6 +719,21 @@ class CloseMarkerHomingTest(unittest.TestCase):
         self.assertTrue(bb_l.get('talk_hold')['active'])
         self.assertNotIn('disengage', bb_l.get('talk_hold'))
 
+        # Verify build_root(..., subgoal=True) passes strict BT loader validation (including I3 Timeout invariant).
+        from pathlib import Path
+        from agent.bt import default_registry, load_tree
+        from agent.runtime import trees
+        from agent.runtime.leaves import register_runtime_leaves
+        from agent.world.gamecard import GameCard
+        cpath = Path(__file__).resolve().parents[2] / 'games' / 'cyberpunk2077' / 'gamecard.json'
+        gcard = GameCard.load(cpath)
+        reg = default_registry()
+        register_runtime_leaves(reg)
+        lib = dict(trees.core_library(gcard))
+        spec = trees.build_root(gcard, lib, subgoal=True)
+        dlg_branch = next(ch for ch in spec['children'] if ch.get('name') == 'recover_dialog_branch')
+        load_tree(dlg_branch, reg, lib)
+
 
 if __name__ == '__main__':
     unittest.main()
