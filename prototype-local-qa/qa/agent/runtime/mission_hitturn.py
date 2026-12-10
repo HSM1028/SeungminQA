@@ -95,7 +95,8 @@ SUBGOAL_FLANK_GAIN = 0.75
 CLOSE_RADAR_DIST_PX = 24.0                           # v5.59 (subgoal): alerted close flanker overrides relocate/stalled chevron
 POINT_BLANK_RADAR_DIST_PX = 16.0                     # v5.59 (subgoal): immediate threat touching player bypasses quiet grace
 CLOSE_RADAR_MIN_DEG = 30.0
-CLOSE_RADAR_GAP_MS = 900.0
+POINT_BLANK_RADAR_GAP_MS = 900.0
+CLOSE_RADAR_GAP_MS = 1600.0                          # v6.6: avoid 0.9s back-to-back spin on 16..24px contacts while settling
 CLOSE_RADAR_ACTIVE_MS = 850.0                        # protect live fire / red reticle lock from close radar preemption
 CLOSE_RADAR_CUE_STALL_MS = 1500.0                    # let an unblocked on-screen chevron fire before close radar pulls away
 CLOSE_RADAR_AFTER_HIT_MS = 700.0
@@ -366,11 +367,14 @@ def _radar_target(ctx, spec: Optional[dict]) -> Optional[tuple[float, float]]:
                 and abs(float(dec_r.rel_yaw_deg)) >= CLOSE_RADAR_MIN_DEG):
             close_alert = (float(dec_r.rel_yaw_deg), float(dec_r.radar_dist_px))
     close_override = False
+    hit_deg = sigs.get('hit_direction_deg')
+    front_hit = _finite(hit_deg) and abs(((float(hit_deg) + 180.0) % 360.0) - 180.0) < CLOSE_RADAR_MIN_DEG
     if close_alert is not None and not _actively_engaging_live(ctx, sigs, CLOSE_RADAR_ACTIVE_MS):
         point_blank = close_alert[1] <= POINT_BLANK_RADAR_DIST_PX
-        cue_blocked = (not has_weak_cue) or point_blank or relocating or sigs.get('reticle_state') == 'cyan' or not _actively_engaging_live(ctx, sigs, CLOSE_RADAR_CUE_STALL_MS)
-        if cue_blocked:
-            close_override = True
+        if point_blank or not (has_weak_cue and front_hit):
+            cue_blocked = (not has_weak_cue) or point_blank or relocating or sigs.get('reticle_state') == 'cyan' or not _actively_engaging_live(ctx, sigs, CLOSE_RADAR_CUE_STALL_MS)
+            if cue_blocked:
+                close_override = True
     if not close_override:
         if relocating:
             return None
@@ -416,7 +420,9 @@ def _radar_target(ctx, spec: Optional[dict]) -> Optional[tuple[float, float]]:
         return None
     if last_r_ns is not None:
         since_r_ms = (ctx.now_ns - float(last_r_ns)) / 1e6
-        base_gap = min(spec['gap_ms'], CLOSE_RADAR_GAP_MS) if close_override else spec['gap_ms']
+        point_blank = close_override and dist_f <= POINT_BLANK_RADAR_DIST_PX
+        close_gap = POINT_BLANK_RADAR_GAP_MS if point_blank else CLOSE_RADAR_GAP_MS
+        base_gap = min(spec['gap_ms'], close_gap) if close_override else spec['gap_ms']
         gap = spec['scan_gap_ms'] if _route_scanning(ctx) else base_gap
         if since_r_ms < gap:
             return None
@@ -424,7 +430,6 @@ def _radar_target(ctx, spec: Optional[dict]) -> Optional[tuple[float, float]]:
         # or ping-ponging opposite +-90..140 deg bearings between flanking markers without a fresh hit.
         hit = ctx.bb.get('hit_ns')
         fresh_hit = _finite(hit) and float(hit) > float(last_r_ns) + LOOK_SETTLE_MS * 1_000_000
-        point_blank = close_override and dist_f <= POINT_BLANK_RADAR_DIST_PX
         rep_win = CLOSE_RADAR_REPEAT_WINDOW_MS if point_blank else RADAR_REPEAT_WINDOW_MS
         flip_win = CLOSE_RADAR_FLIP_WINDOW_MS if point_blank else RADAR_FLIP_WINDOW_MS
         prev_deg = last_r.get('deg')

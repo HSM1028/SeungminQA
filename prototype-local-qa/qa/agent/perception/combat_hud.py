@@ -31,6 +31,8 @@ import numpy as np
 DEFAULT_ON_FRAMES = 3
 DEFAULT_OFF_FRAMES = 10
 BANNER_KINDS = ('hostile', 'combat')
+HOSTILE_HOLD_MIN_SCORE = 0.72                     # 이미 잡은 hostile 띠에서 반투명 배경 붉은 빛이 hostile_max_frac를 넘겨도 강한 글자 일치는 유지
+HOSTILE_HOLD_MIN_MARGIN = 0.20
 
 
 def combat_ratio(image_rgb: np.ndarray, rect: Sequence[float], ranges: Sequence[Sequence[Sequence[int]]]) -> float:
@@ -116,9 +118,15 @@ def make_signals(spec: Mapping, name: str = 'combat', base_dir: Any = None) -> C
         raw = all(f > gt for f, (_, _, gt) in zip(fracs, checks))
         kind = None
         if banner is not None:
-            kind = banner_kind(banner_scores(image, banner), banner['match_min'], banner['margin'])
+            scores = banner_scores(image, banner)
+            kind = banner_kind(scores, banner['match_min'], banner['margin'])
             dim = fracs[0] < banner['hostile_max_frac']
-            if kind == 'hostile' and not dim:     # 글자는 hostile 같아도 띠 색이 전투만큼 진하면 못 읽은 것으로 친다
+            strong_hostile = (
+                state['hostile'] and kind == 'hostile'
+                and scores['hostile'] >= max(banner['match_min'], HOSTILE_HOLD_MIN_SCORE)
+                and (scores['hostile'] - scores['combat']) >= max(banner['margin'], HOSTILE_HOLD_MIN_MARGIN)
+            )
+            if kind == 'hostile' and not dim and not strong_hostile:
                 kind = None
             if kind == 'hostile':
                 state['hostile'] = True

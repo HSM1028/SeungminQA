@@ -570,6 +570,76 @@ class CloseMarkerHomingTest(unittest.TestCase):
         self.assertTrue(classify_prompt('[F] Turn on power', quest_text='Connect to the van.').allow_press)
         self.assertTrue(classify_prompt('[F] Turn off reactor', quest_text='Connect to the van.').allow_press)
 
+    def test_v66_hostile_banner_hold_and_close_radar_guards(self):
+        from unittest import mock
+        import numpy as np
+        from agent.perception import combat_hud
+        from agent.runtime.mission_hitturn import turn_to_radar
+        from agent.tests.test_v559_track1 import FakeActuator, _radar_card
+
+        spec = {
+            'checks': [{'rect': [0.0, 0.0, 1.0, 1.0], 'ranges': [[[0, 120, 150], [10, 255, 255]]], 'gt': 0.3}],
+            'on_frames': 2,
+            'off_frames': 2,
+            'banner': {'ref_size': [16, 16], 'search_px': [0, 0, 16, 16], 'match_min': 0.55, 'margin': 0.10, 'hostile_max_frac': 0.62},
+        }
+        dummy = np.zeros((16, 16, 3), dtype=np.uint8)
+        fake_banner = dict(spec['banner'], templates={})
+        seq_frac = [0.56, 0.66, 0.66, 0.66, 0.74, 0.74]
+        seq_scores = [
+            {'hostile': 0.83, 'combat': 0.54},
+            {'hostile': 0.81, 'combat': 0.53},
+            {'hostile': 0.80, 'combat': 0.53},
+            {'hostile': 0.79, 'combat': 0.52},
+            {'hostile': 0.47, 'combat': 0.94},
+            {'hostile': 0.46, 'combat': 0.95},
+        ]
+        with mock.patch.object(combat_hud, 'load_banner', return_value=fake_banner), \
+             mock.patch.object(combat_hud, 'combat_ratio', side_effect=seq_frac), \
+             mock.patch.object(combat_hud, 'banner_scores', side_effect=seq_scores):
+            sig = combat_hud.make_signals(spec)
+            outs = [sig(dummy) for _ in range(len(seq_frac))]
+        self.assertEqual([o['combat'] for o in outs], [False, False, False, False, False, True])
+        self.assertEqual([o['area_hostile'] for o in outs[:4]], [True, True, True, True])
+        self.assertEqual([o['area_hostile'] for o in outs[4:]], [False, False])
+
+        # Cold-start without established hostile hold still enforces hostile_max_frac.
+        with mock.patch.object(combat_hud, 'load_banner', return_value=fake_banner), \
+             mock.patch.object(combat_hud, 'combat_ratio', return_value=0.66), \
+             mock.patch.object(combat_hud, 'banner_scores', return_value={'hostile': 0.83, 'combat': 0.53}):
+            sig_cold = combat_hud.make_signals(spec)
+            self.assertFalse(sig_cold(dummy)['combat'])
+            self.assertTrue(sig_cold(dummy)['combat'])
+
+        # Non-point-blank (16..24px) close radar turn waits CLOSE_RADAR_GAP_MS (1600ms) instead of 900ms.
+        card = _radar_card()
+        bb = Blackboard()
+        act = FakeActuator()
+        t0 = 10_000_000_000
+        bb.set('obs', _obs(1, t0, combat=True, hp=180, threat_alert_bearing_deg=170.0, threat_alert_dist=18.5))
+        self.assertIs(turn_to_radar(_ctx(card, bb, act, t0, subgoal=True)), Status.SUCCESS)
+        act.last_look_ns = t0
+        t1 = t0 + 1_100_000_000
+        bb.set('obs', _obs(2, t1, combat=True, hp=180, threat_alert_bearing_deg=70.0, threat_alert_dist=17.5))
+        self.assertFalse(radar_turn_ready(_ctx(card, bb, act, t1, subgoal=True)))
+        t2 = t0 + 1_700_000_000
+        bb.set('obs', _obs(3, t2, combat=True, hp=180, threat_alert_bearing_deg=70.0, threat_alert_dist=17.5))
+        self.assertTrue(radar_turn_ready(_ctx(card, bb, act, t2, subgoal=True)))
+
+        # Non-point-blank close radar yields to a frontal chevron actively hitting from ahead (<30 deg); point-blank still overrides.
+        bb2 = Blackboard()
+        act2 = FakeActuator()
+        bb2.set('obs', _obs(
+            10, t0, combat=True, hp=180, enemy_chevron=True, reticle_state='cyan',
+            hit_direction_deg=-15.0, threat_alert_bearing_deg=134.0, threat_alert_dist=17.1,
+        ))
+        self.assertFalse(radar_turn_ready(_ctx(card, bb2, act2, t0, subgoal=True)))
+        bb2.set('obs', _obs(
+            11, t0 + 200_000_000, combat=True, hp=180, enemy_chevron=True, reticle_state='cyan',
+            hit_direction_deg=-15.0, threat_alert_bearing_deg=134.0, threat_alert_dist=13.0,
+        ))
+        self.assertTrue(radar_turn_ready(_ctx(card, bb2, act2, t0 + 200_000_000, subgoal=True)))
+
 
 if __name__ == '__main__':
     unittest.main()
