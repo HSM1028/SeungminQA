@@ -241,9 +241,11 @@ def build_root(card, library: Mapping[str, dict], probe_branch: Optional[dict] =
         guard('blind', cond('frame_stale', ms=200), act('release_all')),
         guard('forbidden', cond('bb_true', path='forbidden'), subtree('recover_forbidden')),
     ]
+    from agent.runtime.subgoal_leaves import subgoal_enabled
+    use_subgoal = subgoal_enabled() if subgoal is None else bool(subgoal)
     for cls in RECOVER_CLASSES:
         children.append(guard(f'recover_{cls}_branch', cond('state_class_is', cls=cls),
-                              _recover_body(card, cls, library)))
+                              _recover_body(card, cls, library, use_subgoal=use_subgoal)))
     children.append(guard('stuck', stuck, subtree('unstuck')))
     from agent.runtime.servo_leaves import servo_branch
     s_branch = servo_branch(card)
@@ -256,8 +258,6 @@ def build_root(card, library: Mapping[str, dict], probe_branch: Optional[dict] =
         children.append(guard(f'task_{objective_type}',
                               cond('bb_equals', path='goal.type', value=objective_type),
                               subtree(name)))
-    from agent.runtime.subgoal_leaves import subgoal_enabled
-    use_subgoal = subgoal_enabled() if subgoal is None else bool(subgoal)
     if use_subgoal and 'subgoal_commit' in library:
         children.append(guard('subgoal_commit', cond('subgoal_active'), subtree('subgoal_commit')))
     else:
@@ -270,7 +270,7 @@ def build_root(card, library: Mapping[str, dict], probe_branch: Optional[dict] =
     return {'type': 'ReactiveFallback', 'name': 'root', 'children': children}
 
 
-def _recover_body(card, cls: str, library: Mapping[str, dict]) -> dict:
+def _recover_body(card, cls: str, library: Mapping[str, dict], *, use_subgoal: bool = False) -> dict:
     """부류의 복귀 가지 몸통. cutscene이고 기본 행동이 recover_cutscene이며 카드에 skip 조작(키가 있는)이 있으면 안전망을 둔다:
     skip을 CUTSCENE_SKIP_TRIES번 눌러도 믿음이 cutscene이면(가지가 halt되지 않았으면) cutscene_skip_ineffective를 내고
     CUTSCENE_HANDOVER_MS 동안 explore_forward(시간마다 ±35° 시점 돌리기)와 unstuck(뒤로·60°·점프·옆걸음·180°)을 번갈아 돈다.
@@ -278,6 +278,16 @@ def _recover_body(card, cls: str, library: Mapping[str, dict]) -> dict:
     route_visible이 거짓이라(카드 cutscene 규칙) 넘김 동안 앞으로만 걸어 벽을 밀었다. 시간이 다 되면 가지가 실패하고
     다음 틱에 건너뛰기부터 다시 한다. 믿음이 바뀌면 가지가 halt되어 처음부터다. 다른 부류(메뉴·금지 포함)는 그대로다."""
     name = default_subtree(card, cls, library)
+    if cls == 'dialog' and use_subgoal:
+        return fallback(
+            'dialog_or_disengage',
+            guard('dialog_away_route', cond('bb_true', path='talk_hold.disengage'),
+                  fallback('dialog_disengage_hold',
+                           cooldown(600, seq('dialog_turn_out', act('turn_away', min_deg=135, max_deg=180),
+                                             act('hold_control', name='back', ms=400))),
+                           act('noop'))),
+            subtree(name),
+        )
     skip = card.control('skip')
     if cls != 'cutscene' or name != 'recover_cutscene' or not (skip and skip.get('key')):
         return subtree(name)

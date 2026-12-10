@@ -664,6 +664,61 @@ class CloseMarkerHomingTest(unittest.TestCase):
             self.assertEqual(rc_dlg.predict(frame, {'combat': True})[0], UNKNOWN_STATE)
             self.assertEqual(rc_menu.predict(frame, {'combat': False})[0], UNKNOWN_STATE)
 
+    def test_v68_away_route_dialog_disengage(self):
+        from agent.runtime.mission_talk import TalkHold
+
+        class _TCard:
+            def mission(self):
+                return {'talk_hold': {'idle_ms': 20000, 'max_ms': 180000, 'confirm_ms': 10000, 'block_ms': [60000]}}
+
+        evts = []
+        th = TalkHold(_TCard(), lambda s, k, d: evts.append((k, d)), subgoal=True)
+        bb = Blackboard()
+        obj = {'id': 'quest:4', 'type': 'quest', 'text': 'Leave the building.'}
+        bb.set('objective', obj)
+        t0 = 1_000_000_000
+
+        def step(dt_ms: int, cls: str, **sigs):
+            now = t0 + dt_ms * 1_000_000
+            snap = {'belief': Belief(state=cls, state_class=cls, confidence=0.9, since_ns=now, version=1),
+                    'obs': _obs(dt_ms, now, state=cls, **sigs)}
+            th.update(snap, now, bb)
+            return bb.get('talk_hold')
+
+        # Mandatory dialog (route hidden) never disengages across repeated turns.
+        for i in range(4):
+            self.assertNotIn('disengage', step(i * 5000, 'dialog', route_visible=False, route_bearing=0.0))
+            step(i * 5000 + 200, 'gameplay', route_visible=False, talk_sub=True)
+        self.assertTrue(bb.get('talk_hold')['active'])
+
+        # Two dialog rises with an active exit route pointing behind (>=95 deg) disengage and clear talk_hold.
+        s1 = step(25_000, 'dialog', route_visible=True, route_bearing=173.7)
+        self.assertNotIn('disengage', s1)
+        step(25_200, 'gameplay', route_visible=True, route_bearing=173.7, talk_sub=True)
+        s2 = step(35_000, 'dialog', route_visible=True, route_bearing=173.9)
+        self.assertFalse(s2['active'])
+        self.assertTrue(s2.get('disengage'))
+        self.assertEqual(evts[-1], ('talk_hold_end', {'reason': 'away_route', 'ms': 35000.0}))
+
+        # Disengage holds for 15s, blocking TalkHold re-entry, then expires cleanly.
+        s3 = step(45_000, 'dialog', route_visible=True, route_bearing=174.0)
+        self.assertFalse(s3['active'])
+        self.assertTrue(s3.get('disengage'))
+        s4 = step(51_000, 'gameplay', route_visible=True, route_bearing=10.0)
+        self.assertNotIn('disengage', s4)
+
+        # Non-subgoal TalkHold stays unchanged.
+        th_leg = TalkHold(_TCard(), lambda *_: None, subgoal=False)
+        bb_l = Blackboard()
+        bb_l.set('objective', obj)
+        for i, dt in enumerate((0, 200, 10000)):
+            cls = 'gameplay' if i == 1 else 'dialog'
+            now = t0 + dt * 1_000_000
+            th_leg.update({'belief': Belief(state=cls, state_class=cls, confidence=0.9, since_ns=now, version=1),
+                           'obs': _obs(i, now, state=cls, route_visible=True, route_bearing=174.0)}, now, bb_l)
+        self.assertTrue(bb_l.get('talk_hold')['active'])
+        self.assertNotIn('disengage', bb_l.get('talk_hold'))
+
 
 if __name__ == '__main__':
     unittest.main()

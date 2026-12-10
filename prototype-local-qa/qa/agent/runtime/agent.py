@@ -236,7 +236,7 @@ class Agent:
         # 같은 목표의 사망이 쌓이면 사망·메뉴 화면에서 전략을 고른다(session이 카드 mission.strategy가 켜졌을 때만 만든다)
         self.strategy = strategy
         # 대화를 시작한 뒤(안내·선택 F, 대화 화면) 목표가 바뀌거나 대화 표시 없이 idle_ms가 지날 때까지 bb.talk_hold를 켠다. mission.talk_hold가 있을 때만
-        self.talk_hold = TalkHold(card, emit) if talk_hold_enabled(card) else None
+        self.talk_hold = TalkHold(card, emit, subgoal=self._subgoal_on) if talk_hold_enabled(card) else None
         # 전투가 아닌 gameplay에서 피해(화상 아이콘, 체력 막대 등장)를 입으면 잠깐 bb.damage_reflex를 켠다. mission.damage가 있을 때만
         self.damage_reflex = DamageReflex(card, emit) if damage_reflex_enabled(card) else None
         # 전투 뒤 사망을 세어 combat_death를 내고, mission.retreat.breakaway가 있으면 이어진 사망 뒤 bb.breakaway를 켠다. mission.retreat이 있을 때만
