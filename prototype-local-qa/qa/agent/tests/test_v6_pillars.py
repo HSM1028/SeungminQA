@@ -734,6 +734,47 @@ class CloseMarkerHomingTest(unittest.TestCase):
         dlg_branch = next(ch for ch in spec['children'] if ch.get('name') == 'recover_dialog_branch')
         load_tree(dlg_branch, reg, lib)
 
+    def test_v69_locked_door_bypass_and_overhead_handback(self):
+        from agent.runtime.subgoal_leaves import SubgoalMonitor, SubgoalPlan, ROUTE_RETURN_STREAK
+
+        mon = SubgoalMonitor(FakeCard())
+        events = []
+        mon._emit = lambda src, kind, data: events.append((src, kind, dict(data)))
+        t0 = 40_000_000_000
+        # 1. Plan spawned already far (>= 35m) at a detour loop must NOT self-cancel at ms=0 via overhead_escaped.
+        mon.plan = SubgoalPlan(
+            subgoal_id=59, goal_kind='walk_through_exit', target_world_yaw=12.0,
+            created_ns=t0, commit_until_ns=t0 + 8_000_000_000,
+            climb_taps=0, crouch=False, source='vlm_shifted', reason='prefer_flat_exit_over_climb',
+            start_dist_m=45, start_marker_y=0.45, overhead_mode=True,
+        )
+        mon._plan_root_trap = 'route_detour_loop'
+        mon._unfolded_route_streak = ROUTE_RETURN_STREAK
+        mon._check_active_plan({}, t0, 12.0, {'route_visible': True, 'route_reach_px': 80.0}, None, 45, 0.45)
+        self.assertIsNotNone(mon.plan)
+
+        # 2. Fresh locked_door_event blacklists +-40 deg arc, aborts aligned plan, latches bypass, and clears after >=12m drop.
+        bb = Blackboard()
+        bb.set('locked_door_event', {'t_ns': t0, 'yaw': 10.0, 'label': 'force open'})
+        snap = {
+            'belief': Belief(state='play', state_class='gameplay', confidence=0.9, since_ns=t0 - 10_000_000_000, version=1),
+            'obs': _obs(1, t0, combat=False, route_visible=True, route_reach_px=80.0),
+            'objective': {'id': 'quest:3', 'type': 'quest', 'text': 'Meet contacts.'},
+            'objective_dist': {'stable_m': 45, 'stable_t_ns': t0},
+        }
+        mon.update(snap, t0, bb, look_total=0, bumps=0)
+        self.assertEqual(mon._last_trap_reason, 'locked_door_bypass')
+        self.assertGreater(mon._locked_bypass_until_ns, t0)
+        self.assertTrue(any(k == 'subgoal_end' and d.get('id') == 59 and d.get('result') == 'blocked' for _, k, d in events))
+        self.assertTrue(mon.memory.is_blocked(10.0, t0 + 1_000_000_000))
+        self.assertTrue(mon.memory.is_blocked(50.0, t0 + 1_000_000_000))
+        self.assertTrue(mon.memory.is_blocked(330.0, t0 + 1_000_000_000))
+        # Distance dropping 45 -> 30 (drop 15 >= 12) clears the bypass latch early.
+        snap2 = dict(snap, obs=_obs(2, t0 + 5_000_000_000, combat=False, route_visible=True, route_reach_px=80.0),
+                     objective_dist={'stable_m': 30, 'stable_t_ns': t0 + 5_000_000_000})
+        mon.update(snap2, t0 + 5_000_000_000, bb, look_total=0, bumps=0)
+        self.assertEqual(mon._locked_bypass_until_ns, 0)
+
 
 if __name__ == '__main__':
     unittest.main()

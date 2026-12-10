@@ -104,6 +104,9 @@ FOLDED_OVERHEAD_REACH_PX = 32.0
 FOLDED_OVERHEAD_HOLD_MS = 1_500.0
 OVERHEAD_HANDBACK_MIN_M = 35
 OVERHEAD_HANDBACK_REACH_PX = 55.0
+LOCKED_DOOR_BYPASS_MS = 28_000.0
+LOCKED_DOOR_EVENT_FRESH_MS = 1_500.0
+LOCKED_DOOR_CLEAR_DROP_M = 12
 OPERATOR_RESUME_COOLDOWN_MS = 1_200.0
 RETREAT_ESCAPE_OPEN_MIN = 0.45
 FLAT_WALK_CLEAR_STREAK = 2
@@ -482,6 +485,10 @@ class SubgoalMonitor:
         self._route_streak_fid: Optional[int] = None
         self._folded_overhead_since_ns: Optional[int] = None
         self._plan_root_trap: str = ''
+        self._last_locked_door_ns: Optional[int] = None
+        self._locked_bypass_until_ns: int = 0
+        self._locked_bypass_start_m: Optional[int] = None
+        self._locked_bypass_yaw: Optional[float] = None
         self._last_input_rest_ns: Optional[int] = None
         self._last_progress_ns: Optional[int] = None
         self._last_aff_emit_ns: Optional[int] = None
@@ -542,6 +549,10 @@ class SubgoalMonitor:
         self._route_streak_fid = None
         self._folded_overhead_since_ns = None
         self._plan_root_trap = ''
+        self._last_locked_door_ns = None
+        self._locked_bypass_until_ns = 0
+        self._locked_bypass_start_m = None
+        self._locked_bypass_yaw = None
         self._last_input_rest_ns = None
         self._last_progress_ns = None
         self._last_aff_emit_ns = None
@@ -879,6 +890,9 @@ class SubgoalMonitor:
             self._folded_overhead_since_ns = None
             self._unfolded_route_streak = 0
             self._plan_root_trap = ''
+            self._locked_bypass_until_ns = 0
+            self._locked_bypass_start_m = None
+            self._locked_bypass_yaw = None
             if self.plan is not None:
                 self._finish_plan('objective_changed', now_ns, progressed=True)
             self._chev_hits.clear()
@@ -972,7 +986,38 @@ class SubgoalMonitor:
             self._detour_events.clear()
             is_trapped = True
             trap_reason = 'route_detour_loop'
-        overhead_mode = (trap_state.overhead_mode or elev_up) if trap_reason != 'route_detour_loop' else False
+        ld = bb.get('locked_door_event')
+        if isinstance(ld, Mapping):
+            ld_ns = ld.get('t_ns')
+            ld_yaw = ld.get('yaw')
+            if (isinstance(ld_ns, int) and not isinstance(ld_ns, bool)
+                    and ld_ns != self._last_locked_door_ns
+                    and 0.0 <= (now_ns - ld_ns) / 1e6 <= LOCKED_DOOR_EVENT_FRESH_MS
+                    and _is_finite(ld_yaw)):
+                self._last_locked_door_ns = ld_ns
+                ly = float(ld_yaw) % 360.0
+                self._locked_bypass_yaw = ly
+                self._locked_bypass_until_ns = now_ns + int(LOCKED_DOOR_BYPASS_MS * 1e6)
+                self._locked_bypass_start_m = trap_state.stable_m
+                for off in (0.0, -40.0, 40.0):
+                    self.memory.mark_failed((ly + off) % 360.0, now_ns)
+                if self._topo_mem_on:
+                    self.place_mem.record_failed_exit(ly, 'locked_door', now_ns)
+                if self.plan is not None and angle_diff_deg(self.plan.target_world_yaw, ly) <= 50.0:
+                    self._finish_plan('blocked', now_ns, progressed=False)
+        if (self._locked_bypass_until_ns > now_ns
+                and self._locked_bypass_start_m is not None
+                and trap_state.stable_m is not None
+                and trap_state.stable_m <= self._locked_bypass_start_m - LOCKED_DOOR_CLEAR_DROP_M):
+            self._locked_bypass_until_ns = 0
+            self._locked_bypass_start_m = None
+            self._locked_bypass_yaw = None
+        if now_ns < self._locked_bypass_until_ns:
+            if self._locked_bypass_start_m is None and trap_state.stable_m is not None:
+                self._locked_bypass_start_m = trap_state.stable_m
+            is_trapped = True
+            trap_reason = 'locked_door_bypass'
+        overhead_mode = (trap_state.overhead_mode or elev_up) if trap_reason not in ('route_detour_loop', 'locked_door_bypass') else False
         eye_level_direct = False
         if elev_up and not is_trapped:
             # v5.49/v5.50 Navigation-First: defer to follow_route while route_visible is present or only briefly
@@ -1278,6 +1323,7 @@ class SubgoalMonitor:
         )
         overhead_escaped = bool(
             plan.overhead_mode
+            and (plan.start_dist_m is None or plan.start_dist_m < OVERHEAD_HANDBACK_MIN_M)
             and stable_m is not None
             and stable_m >= OVERHEAD_HANDBACK_MIN_M
             and _is_finite(raw_reach_chk)
@@ -1300,6 +1346,7 @@ class SubgoalMonitor:
         )
         if (
             route_handback_ok
+            and now_ns >= self._locked_bypass_until_ns
             and not direct_probe_homing
             and signals.get('route_visible') is True
             and not (depth is not None and depth.front_blocked)

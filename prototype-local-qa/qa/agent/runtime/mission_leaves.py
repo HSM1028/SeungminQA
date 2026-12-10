@@ -190,7 +190,19 @@ def _usable_text(ctx, cfg: dict, entry: Optional[dict]) -> Optional[str]:
         if verdict.category == 'locked_or_blocked':
             ttl = _num(cfg, 'locked_block_ms', 120_000.0)
             added = mem.mark_locked(yaw, ctx.now_ns, label=verdict.matched_term, cls_vec=cvec, ttl_ms=ttl)
-            if added:
+            bb = getattr(ctx, 'bb', None)
+            prev_ld = bb.get('locked_door_event') if bb is not None else None
+            suppressed = False
+            if isinstance(prev_ld, dict):
+                py = prev_ld.get('yaw')
+                pt = prev_ld.get('t_ns')
+                if (isinstance(py, (int, float)) and isinstance(pt, (int, float))
+                        and not isinstance(py, bool) and not isinstance(pt, bool)):
+                    dyaw = abs(((yaw - float(py) + 180.0) % 360.0) - 180.0)
+                    suppressed = dyaw <= 35.0 and 0.0 <= (ctx.now_ns - float(pt)) / 1e6 < 2_500.0
+            if bb is not None and not suppressed:
+                bb.set('locked_door_event', {'t_ns': ctx.now_ns, 'yaw': round(yaw, 2), 'label': verdict.matched_term})
+            if added and not suppressed:
                 ctx.emit('bt', 'prompt_locked_skip', {'text': norm[:48], 'reason': verdict.reason})
             return None
         if not verdict.allow_press:
