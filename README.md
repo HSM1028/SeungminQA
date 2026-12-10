@@ -16,8 +16,10 @@
 
 ### 1-1. Cyberpunk 2077 — 블랙박스 자율 플레이 (3분 하이라이트)
 
-- 로컬 보관 경로: `prototype-local-qa/artifacts/archive/videos/cyberpunk_highlight_180s.mp4` (`00:02:59.97`, `52.74 MB`, `1280×720`, `30 fps`, `H.264 High`, `yuv420p bt709`, 무음)  
-- <!-- GitHub 업로드 시 이 줄 아래에 3분 하이라이트 MP4(52.74 MB)를 드래그 앤 드롭하거나 YouTube/Release 링크를 붙여 넣으세요. -->
+[![SeungminQA Cyberpunk 2077 테스트 영상](https://img.youtube.com/vi/fVKYUq4A8vg/hqdefault.jpg)](https://youtu.be/fVKYUq4A8vg)
+
+- **YouTube:** https://youtu.be/fVKYUq4A8vg (`하승민_SeungminQA_CyberPunk2077_테스트영상`)
+- 로컬 보관 경로: `prototype-local-qa/artifacts/archive/videos/cyberpunk_highlight_180s.mp4` (`00:02:59.97`, `52.74 MB`, `1280×720`, `30 fps`, `H.264 High`, `yuv420p bt709`, 무음)
 
 `I WALK THE LINE` 메인 퀘스트 구간, 전 구간 수동 입력 `0` · 사망 `0` · 실속 `1.0×` 기준:
 
@@ -39,9 +41,11 @@
 
 > **참고:** 여기서 사용된 `inGameBot` (`-ckg-qa-bot`, [cgw-4p-bot.json](prototype-local-qa/qa/parties/cgw-4p-bot.json))은 단일 PC의 Windows 전경 포커스 제약을 넘어 **동시 4개 클라이언트 오케스트레이션만을 위해 추가한 전용 컨트롤 옵션**입니다. 프로젝트의 핵심 QA 에이전트 아키텍처는 아니며, 외부 상용 게임 범용 적용을 위한 본체는 화면 캡처와 OS 입력만으로 동작하는 블랙박스 `agent/`입니다.
 
+[![SeungminQA UNLOAD 4인 LAN 테스트 영상](https://img.youtube.com/vi/mY2Ev6O4CLU/hqdefault.jpg)](https://youtu.be/mY2Ev6O4CLU)
+
+- **YouTube:** https://youtu.be/mY2Ev6O4CLU (`하승민_SeungminQA_2_Unload 테스트 영상`)
 - 로컬 보관 경로 (3분 편집본 · 권장): `prototype-local-qa/artifacts/archive/videos/unload_4p_lan_highlight_180s.mp4` (`00:03:00.00`, `88.79 MB`, `1920×1080`, `30 fps`, `H.264 High`, `yuv420p bt709`, 원본 무음 트랙 유지)
 - 로컬 보관 경로 (7분 풀 자막본): `prototype-local-qa/artifacts/archive/videos/unload_4p_lan_bug_discovery_sub.mp4` (`00:07:13.23`, `394.94 MB`, `1920×1080`, `30 fps`)
-- <!-- 3분 편집본(88.79 MB)은 GitHub 웹 편집기 드래그 앤 드롭 또는 YouTube/Release 링크로 이 줄 아래에 삽입할 수 있습니다. -->
 
 | 사분면 | 역할 (`inGameBot`) | 수행 동작 |
 | --- | --- | --- |
@@ -54,6 +58,27 @@
 
 - **대형 화물 투입구 끼임** (3분본 `01:48 – 02:02` / 원본 `03:34 – 03:46`): P2·P3가 협동 운반한 대형 흰색 화물이 트럭 `ITEM INTAKE` 투입구에 비스듬히 끼여 수납되지 않고 세션 후반까지 잔존.
 - **가방 UI 고정 및 복귀 소프트락** (3분본 `02:08 – 02:31`, 경고 `02:47 – 03:00` / 원본 `03:57 → 07:13`): P4(`chaos`, `PLAYER-0175`)가 벽 앞에서 `drop/pick at wall`을 수행한 직후 `[BAG]` UI가 닫히지 않고 3분 이상 고정. 가방 창에는 `현재 : 01 (가방 내 금액 : 1,200)`이 표시되나 하단 HUD는 `BAG 현재 00`으로 수량 상태가 불일치하며, `06:20` 복귀 단계에서도 미탑승 상태에 머물러 출발 단말에 `"전 인원이 도착하지 않았습니다."` 경고가 발생.
+
+### 1-3. SeungminQA Studio GUI (빌드 · 조작 · 시나리오 설정)
+
+`prototype-local-qa/src/`의 데스크톱 프로토타입(C# / `.NET 10` / `Avalonia 11.3.7`)에서 빌드 등록(폴더 SHA-256 지문), 조작 프로필 매핑, JSON 시나리오 편집, 로컬 LM Studio 모델 연결, 실행 이력 조회를 GUI로 수행할 수 있습니다.
+
+| 빌드 라이브러리 (SHA-256 지문 등록) | 조작 프로필 (키·유지시간 매핑) |
+| :---: | :---: |
+| ![빌드 라이브러리](prototype-local-qa/docs/images/studio/05-demo-builds.png) | ![조작 프로필](prototype-local-qa/docs/images/studio/03-controls.png) |
+
+| 시나리오 편집기 (단계 + 상태 분류 JSON) | 게임 실행 (대상 빌드·시나리오·파티 선택) |
+| :---: | :---: |
+| ![시나리오 편집기](prototype-local-qa/docs/images/studio/02-scenarios.png) | ![게임 실행](prototype-local-qa/docs/images/studio/01-run.png) |
+
+<details>
+<summary>추가 화면 보기: 실행 기록 / 로컬 모델 설정</summary>
+
+| 실행 기록 (단계 결과·증거 폴더) | 설정 · 모델 (로컬 LM Studio) |
+| :---: | :---: |
+| ![실행 기록](prototype-local-qa/docs/images/studio/04-history.png) | ![설정 및 모델](prototype-local-qa/docs/images/studio/08-settings.png) |
+
+</details>
 
 ---
 
