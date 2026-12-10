@@ -843,6 +843,44 @@ class CloseMarkerHomingTest(unittest.TestCase):
         self.assertIsNone(_usable_text(ctx_r, cfg, {'text': 'f ae fimegpen 4/12 rae'}))
         self.assertIsNotNone(bb.get('locked_door_event'))
 
+    def test_v612_stair_parkour_downgrade_and_take_control_trap(self):
+        from agent.perception.prompt_classifier import classify_prompt
+        from agent.runtime.subgoal_leaves import SubgoalMonitor
+
+        # 1. Ambient 'Take control' (including OCR typo 'take contro!') is rejected unless quest requests it.
+        for noisy in ('(f] (@ | take contro! w4/5', '[F] Take control', 'f take contro w45'):
+            self.assertFalse(classify_prompt(noisy, quest_text='Head to the hotel.').allow_press)
+        self.assertTrue(classify_prompt('[F] Take control', quest_text='Take control of the turret.').allow_press)
+        self.assertTrue(classify_prompt('[F] Take keycard', quest_text='Head to the hotel.').allow_press)
+
+        # 2. VLM parkour_climb targeting stairs/ramp under low headroom downgrades to walk-up climb_stairs (climb_taps=0).
+        replies = [SimpleNamespace(
+            ticket=1, kind='subgoal_v4', ok=True, ms=120.0, error='',
+            data={
+                'goal_kind': 'parkour_climb', 'target_x': 0.5,
+                'commit_s': 8, 'climb_taps': 2, 'crouch': False,
+                'reason': 'climb stairs to upper level',
+            },
+        )]
+        adv = SimpleNamespace(
+            poll=lambda: replies.pop(0) if replies else None,
+            busy=lambda: False,
+        )
+        mon = SubgoalMonitor(FakeCard(), advisor=adv)
+        t0 = 70_000_000_000
+        mon._pending_ticket = 1
+        mon._pending_req_yaw = 200.0
+        mon._pending_req_hfov = 80.0
+        mon._pending_req_overhead = True
+        mon._pending_req_was_trapped = True
+        mon._pending_req_had_plan = True
+        mon._pending_req_hazard_front = True  # would otherwise trip _climb_low_headroom veto
+        mon._poll_vlm({'obs': _obs(1, t0, combat=False, route_visible=True)}, t0, 200.0, None, is_trapped=True)
+        self.assertIsNotNone(mon.plan)
+        self.assertEqual(mon.plan.goal_kind, 'climb_stairs')
+        self.assertEqual(mon.plan.climb_taps, 0)
+        self.assertFalse(mon.memory.is_blocked(200.0, t0 + 100_000_000))
+
 
 if __name__ == '__main__':
     unittest.main()

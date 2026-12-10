@@ -158,6 +158,9 @@ def classify_prompt(
         if (re.search(r'^\s*[^a-z0-9]*r[^a-z0-9]+[a-z]{4,}', tail)
                 and not any(k in qnorm for k in ('turn on', 'turn off', 'distract'))):
             return PromptVerdict('vehicle_trap', False, 'distract_prop', norm, 'ambient_distract_toggle')
+    if re.search(r'(?<![0-9a-z])take\s+contro[l1!|i]?(?![0-9a-z])', norm):
+        if 'take control' not in normalize_prompt(quest_text):
+            return PromptVerdict('vehicle_trap', False, 'take control', norm, 'ambient_take_control')
 
     # 4. Dialogue progression prompts
     dl = _match_any(norm, DIALOGUE_TERMS)

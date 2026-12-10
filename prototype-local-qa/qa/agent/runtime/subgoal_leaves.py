@@ -2471,6 +2471,16 @@ class SubgoalMonitor:
                             reason = f'scan_toward_overhead_{req_side}'
                             source = 'vlm_shifted'
                 lh_repositioned = False
+                if (
+                    goal_kind == 'parkour_climb'
+                    and any(w in str(reason).lower() for w in ('stair', 'ramp', 'steps', 'escalator'))
+                    and not self.memory.is_blocked(target_yaw, now_ns)
+                ):
+                    # Covered stairs/ramps sit under low overhead beams and should be walked smoothly without jumping.
+                    goal_kind = 'climb_stairs'
+                    climb_taps = 0
+                    crouch = False
+                    source = 'vlm_shifted'
                 if goal_kind == 'parkour_climb':
                     req_d_lh = self._pending_req_depth
                     aff_lh = self._fresh_affordance(snap, now_ns)
