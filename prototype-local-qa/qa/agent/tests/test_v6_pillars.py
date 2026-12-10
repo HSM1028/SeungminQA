@@ -811,6 +811,38 @@ class CloseMarkerHomingTest(unittest.TestCase):
         self.assertIsNotNone(mon2.plan)
         self.assertNotEqual(mon2.plan.source, 'affordance')
 
+    def test_v611_chain_overhead_handback_and_skill_check_noise_filter(self):
+        from agent.runtime.mission_leaves import _usable_text
+        from agent.runtime.subgoal_leaves import SubgoalMonitor, SubgoalPlan, ROUTE_RETURN_STREAK
+
+        mon = SubgoalMonitor(FakeCard())
+        events = []
+        mon._emit = lambda src, kind, data: events.append((src, kind, dict(data)))
+        t0 = 60_000_000_000
+        # Superseded overhead child plan starting at 40m after chain visited 25m hands back once distance drifts to 50m (>= 25+20).
+        mon._chain_min_dist_m = 25
+        mon.plan = SubgoalPlan(
+            subgoal_id=19, goal_kind='climb_stairs', target_world_yaw=138.0,
+            created_ns=t0 - 1_500_000_000, commit_until_ns=t0 + 8_500_000_000,
+            climb_taps=0, crouch=False, source='vlm', reason='stairs',
+            start_dist_m=40, start_marker_y=0.35, overhead_mode=True,
+        )
+        mon._unfolded_route_streak = ROUTE_RETURN_STREAK
+        mon._check_active_plan({}, t0, 138.0, {'route_visible': True, 'route_reach_px': 70.0}, None, 50, 0.35)
+        self.assertIsNone(mon.plan)
+        self.assertTrue(any(k == 'subgoal_end' and d.get('result') == 'route_restored' for _, k, d in events))
+
+        # Noisy fraction '9/95' OCR garbage must NOT write locked_door_event, while garbled 'fimegpen 4/12' DOES.
+        bb = Blackboard()
+        act = _Act(0)
+        cfg = {'semantic': True, 'roi': 'prompt', 'control': 'advance'}
+        ctx_n = _ctx(FakeCard(), bb, act, t0)
+        self.assertIsNone(_usable_text(ctx_n, cfg, {'text': '9/95 maman ahiig sih niel em en by'}))
+        self.assertIsNone(bb.get('locked_door_event'))
+        ctx_r = _ctx(FakeCard(), bb, act, t0 + 3_000_000_000)
+        self.assertIsNone(_usable_text(ctx_r, cfg, {'text': 'f ae fimegpen 4/12 rae'}))
+        self.assertIsNotNone(bb.get('locked_door_event'))
+
 
 if __name__ == '__main__':
     unittest.main()

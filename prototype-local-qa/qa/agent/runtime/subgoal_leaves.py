@@ -494,6 +494,7 @@ class SubgoalMonitor:
         self._locked_bypass_yaw: Optional[float] = None
         self._last_blocked_yaw: Optional[float] = None
         self._last_blocked_ns: Optional[int] = None
+        self._chain_min_dist_m: Optional[int] = None
         self._last_input_rest_ns: Optional[int] = None
         self._last_progress_ns: Optional[int] = None
         self._last_aff_emit_ns: Optional[int] = None
@@ -560,6 +561,7 @@ class SubgoalMonitor:
         self._locked_bypass_yaw = None
         self._last_blocked_yaw = None
         self._last_blocked_ns = None
+        self._chain_min_dist_m = None
         self._last_input_rest_ns = None
         self._last_progress_ns = None
         self._last_aff_emit_ns = None
@@ -902,6 +904,7 @@ class SubgoalMonitor:
             self._locked_bypass_yaw = None
             self._last_blocked_yaw = None
             self._last_blocked_ns = None
+            self._chain_min_dist_m = None
             if self.plan is not None:
                 self._finish_plan('objective_changed', now_ns, progressed=True)
             self._chev_hits.clear()
@@ -1099,7 +1102,15 @@ class SubgoalMonitor:
         # 3. Monitor active subgoal lifecycle (early success, altitude extension, room shift, divergence, timeout)
         self._last_plan_progressed = False
         if self.plan is not None:
+            if trap_state.stable_m is not None:
+                self._chain_min_dist_m = (
+                    trap_state.stable_m
+                    if self._chain_min_dist_m is None
+                    else min(self._chain_min_dist_m, trap_state.stable_m)
+                )
             self._check_active_plan(snap, now_ns, current_yaw, signals, depth, trap_state.stable_m, trap_state.marker_y)
+        elif not is_trapped:
+            self._chain_min_dist_m = None
         if self._last_plan_progressed:
             # v5.31 N2: do not spawn a duplicate plan in the same tick after early progress cleared trap state
             is_trapped = False
@@ -1332,7 +1343,12 @@ class SubgoalMonitor:
         )
         overhead_escaped = bool(
             plan.overhead_mode
-            and (plan.start_dist_m is None or plan.start_dist_m < OVERHEAD_HANDBACK_MIN_M)
+            and plan_age_ms >= 500.0
+            and (
+                plan.start_dist_m is None
+                or plan.start_dist_m < OVERHEAD_HANDBACK_MIN_M
+                or (self._chain_min_dist_m is not None and stable_m is not None and stable_m >= self._chain_min_dist_m + 20)
+            )
             and stable_m is not None
             and stable_m >= OVERHEAD_HANDBACK_MIN_M
             and _is_finite(raw_reach_chk)

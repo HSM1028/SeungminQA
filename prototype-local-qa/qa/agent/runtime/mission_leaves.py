@@ -201,7 +201,16 @@ def _usable_text(ctx, cfg: dict, entry: Optional[dict]) -> Optional[str]:
                     dyaw = abs(((yaw - float(py) + 180.0) % 360.0) - 180.0)
                     suppressed = dyaw <= 35.0 and 0.0 <= (ctx.now_ns - float(pt)) / 1e6 < 2_500.0
             if bb is not None and not suppressed:
-                bb.set('locked_door_event', {'t_ns': ctx.now_ns, 'yaw': round(yaw, 2), 'label': verdict.matched_term})
+                trigger_bypass = verdict.matched_term != 'skill_check'
+                if not trigger_bypass:
+                    m_sc = re.search(r'\b(\d{1,2})\s*/\s*(\d{1,2})\b', raw_text)
+                    trigger_bypass = bool(
+                        m_sc is not None
+                        and int(m_sc.group(1)) < int(m_sc.group(2)) <= 30
+                        and re.search(r'(?:open|pen|lock|hack|force|breach|body|tech|int|cool|reflex|requires)', raw_text, re.I)
+                    )
+                if trigger_bypass:
+                    bb.set('locked_door_event', {'t_ns': ctx.now_ns, 'yaw': round(yaw, 2), 'label': verdict.matched_term})
             if added and not suppressed:
                 ctx.emit('bt', 'prompt_locked_skip', {'text': norm[:48], 'reason': verdict.reason})
             return None
